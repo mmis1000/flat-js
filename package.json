@@ -58,7 +58,7 @@
     "vue-tsc": "^3.2.7",
     "webpack": "^5.34.0",
     "webpack-cli": "^5.1.4",
-    "webpack-dev-server": "^5.2.3"
+    "webpack-dev-server": "^6.1.0"
   },
   "overrides": {
     "eshost": {
