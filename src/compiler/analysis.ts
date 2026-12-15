@@ -10,6 +10,7 @@ export type VariableDeclaration = {
 }
 
 export type VariableRoot = ts.SourceFile |
+    ts.PropertyDeclaration |
     ts.FunctionDeclaration |
     ts.FunctionExpression |
     ts.MethodDeclaration |
@@ -73,7 +74,7 @@ export function markParent(node: ts.Node, parentMap: ParentMap) {
 }
 
 export function isScopeRoot(node: ts.Node): node is VariableRoot {
-    return ts.isSourceFile(node) || (
+    return ts.isSourceFile(node) || ts.isPropertyDeclaration(node) || (
         ts.isFunctionLike(node)
         && !ts.isCallSignatureDeclaration(node)
         && !ts.isConstructSignatureDeclaration(node)
@@ -255,6 +256,10 @@ export function getFunctionBodyScopeNode(node: ts.FunctionLikeDeclarationBase | 
     return hasParameterExpressions(node) ? node.body : null
 }
 
+export function isPrivateField(member: ts.ClassElement): member is ts.PropertyDeclaration & { name: ts.PrivateIdentifier } {
+    return ts.isPropertyDeclaration(member) && ts.isPrivateIdentifier(member.name)
+}
+
 function hasClassHeritage(node: ts.ClassDeclaration | ts.ClassExpression) {
     return node.heritageClauses?.some(
         (clause) => clause.token === ts.SyntaxKind.ExtendsKeyword
@@ -299,7 +304,7 @@ export function searchFunctionAndScope(node: ts.Node, parentMap: ParentMap, func
 
         if (
             (ts.isClassDeclaration(current) || ts.isClassExpression(current))
-            && (current.name != null || hasClassHeritage(current))
+            && (current.name != null || hasClassHeritage(current) || current.members.some(isPrivateField))
         ) {
             scopes.set(current, new Map())
         }
@@ -367,6 +372,12 @@ export function resolveScopes(node: ts.Node, parentMap: ParentMap, functions: Fu
             scopes.get(current)!.set(SpecialVariable.IteratorEntry, {
                 type: VariableType.Var
             })
+        }
+
+        if (ts.isClassLike(current)) {
+            for (const member of current.members) {
+                if (isPrivateField(member)) scopes.get(current)!.set('[' + member.name.text + ']', { type: VariableType.Const })
+            }
         }
 
         if (ts.isClassDeclaration(current) && current.name) {

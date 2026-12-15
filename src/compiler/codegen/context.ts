@@ -13,6 +13,7 @@ type IdentifierWriteOptions = {
 }
 
 export type CodegenContext = {
+    anonymousDefault?: string
     root: VariableRoot
     scopes: Scopes
     parentMap: ParentMap
@@ -42,7 +43,7 @@ export function createCodegenContext(
     parentMap: ParentMap,
     functions: Functions,
     evalTaintedFunctions: Set<VariableRoot>,
-    { withPos = false, withEval = false, withStrict = false, preserveRuntimeBindingNames = false }: SegmentOptions = {}
+    { anonymousDefault, withPos = false, withEval = false, withStrict = false, preserveRuntimeBindingNames = false }: SegmentOptions = {}
 ): CodegenContext {
     const functionDeclarations: ts.FunctionDeclaration[] = []
     const nextOps = new Map<ts.Node, Op>()
@@ -55,7 +56,7 @@ export function createCodegenContext(
         || evalTaintedFunctions.has(root)
         || containsWithStatement(root)
     let preservedRuntimeBindingNames: Map<ts.Node, Set<string>> | null = null
-    const rootHasParameterExpressions = !ts.isSourceFile(root) && hasParameterExpressions(root)
+    const rootHasParameterExpressions = !ts.isSourceFile(root) && !ts.isPropertyDeclaration(root) && hasParameterExpressions(root)
     const rootExpressionBody = rootHasParameterExpressions && root.body != null && !ts.isBlock(root.body)
         ? root.body
         : null
@@ -355,6 +356,10 @@ export function createCodegenContext(
                 depth += 1
             }
 
+            if (ts.isComputedPropertyName(current) && parent && ts.isPropertyDeclaration(parent)) {
+                current = parentMap.get(parent)?.node
+                continue
+            }
             if (isRuntimeScopeNode(current)) {
                 const scope = scopes.get(current)
                 if (scope?.has(name)) {
@@ -492,6 +497,15 @@ export function createCodegenContext(
             ]
         }
 
+        if (ts.isPropertyAccessExpression(rawNode) && ts.isPrivateIdentifier(rawNode.name)) {
+            return [
+                ...generate(rawNode.expression, flag),
+                op(OpCode.GetRecord),
+                op(OpCode.Literal, 2, ['[' + rawNode.name.text + ']']),
+                op(OpCode.Get)
+            ]
+        }
+
         if (ts.isPropertyAccessExpression(rawNode) && ts.isIdentifier(rawNode.name)) {
             return [
                 ...generate(rawNode.expression, flag),
@@ -522,6 +536,7 @@ export function createCodegenContext(
     }
 
     const ctx: CodegenContext = {
+        anonymousDefault,
         root,
         scopes,
         parentMap,

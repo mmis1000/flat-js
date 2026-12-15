@@ -83,9 +83,10 @@ export function generateSegment(
     parentMap: ParentMap,
     functions: Functions,
     evalTaintedFunctions: Set<VariableRoot>,
-    { withPos = false, withEval = false, withRuntimeEval = false, withStrict = false, preserveRuntimeBindingNames = false }: SegmentOptions = {}
+    { anonymousDefault, withPos = false, withEval = false, withRuntimeEval = false, withStrict = false, preserveRuntimeBindingNames = false }: SegmentOptions = {}
 ): Segment {
     const ctx = createCodegenContext(node, scopes, parentMap, functions, evalTaintedFunctions, {
+        anonymousDefault,
         withPos,
         withEval,
         withStrict,
@@ -94,7 +95,7 @@ export function generateSegment(
 
     let bodyNodes: Op<OpCode>[]
 
-    const functionNode = ts.isSourceFile(node) ? null : node
+    const functionNode = ts.isSourceFile(node) || ts.isPropertyDeclaration(node) ? null : node
     const hasParameterExpr = functionNode != null && hasParameterExpressions(functionNode)
     const bodyScopeNode = functionNode == null ? null : getFunctionBodyScopeNode(functionNode)
     const restParameterIndex = functionNode?.parameters.findIndex((parameter) => parameter.dotDotDotToken != null) ?? -1
@@ -152,6 +153,11 @@ export function generateSegment(
         const statements = [...node.statements]
         bodyNodes = statements.map((statement) => ctx.generate(statement, withEval ? StatementFlag.Eval : 0)).flat()
             .concat(markInternals([op(OpCode.UndefinedLiteral), op(OpCode.Return)]))
+    } else if (ts.isPropertyDeclaration(node)) {
+        bodyNodes = [
+            ...(node.initializer ? ctx.generate(node.initializer, 0) : [op(OpCode.UndefinedLiteral)]),
+            markInternal(op(OpCode.Return))
+        ]
     } else if (node.body != undefined && ts.isBlock(node.body)) {
         const statements = [...node.body.statements]
         bodyNodes = statements.map((statement) => ctx.generate(statement, 0)).flat()
@@ -183,7 +189,7 @@ export function generateSegment(
     const functionDeclarationNodes = ctx.functionDeclarations.map((declaration) => [
         op(OpCode.GetRecord),
         op(OpCode.Literal, 2, [declaration.name?.text]),
-        op(OpCode.Literal, 2, [declaration.name?.text]),
+        op(OpCode.Literal, 2, [anonymousDefault && declaration.name?.text === anonymousDefault ? 'default' : declaration.name?.text]),
         op(OpCode.Literal, 2, [getExpectedArgumentCount(declaration)]),
         op(OpCode.NodeOffset, 2, [declaration]),
         op(OpCode.NodeOffset, 2, [declaration, 'bodyStart']),
@@ -195,7 +201,7 @@ export function generateSegment(
 
     const entry: Op[] = []
 
-    if (ts.isSourceFile(node)) {
+    if (ts.isSourceFile(node) || ts.isPropertyDeclaration(node)) {
         entry.push(op(OpCode.Literal, 2, [0]))
         entry.push(op(OpCode.Literal, 2, [1]))
         entry.push(op(OpCode.Literal, 2, [0]))

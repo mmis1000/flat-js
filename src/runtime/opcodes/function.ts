@@ -10,6 +10,7 @@ import {
     GeneratorResumeKind,
     GeneratorState,
     HOST_FUNCTION,
+    initializeInstanceFields,
     IDENTIFIER_REFERENCE_FRAME,
     IDENTIFIER_REFERENCE_SCOPE,
     Scope,
@@ -696,16 +697,11 @@ export const handleFunctionOpcode = (command: OpCode, ctx: RuntimeOpcodeContext)
                     case FunctionTypes.SetAccessor:
                         throw new TypeError('- not a constructor')
                 }
-                initializeVariableBindings(
-                    activationScope,
-                    bindingScope,
-                    name,
-                    fn,
-                    functionType === FunctionTypes.DerivedConstructor
-                        ? undefined
-                        : createConstructThis(newTarget, ctx[OpcodeContextField.currentFrame][Fields.globalThis]),
-                    newTarget
-                )
+                const instance = functionType === FunctionTypes.DerivedConstructor
+                    ? undefined
+                    : createConstructThis(newTarget, ctx[OpcodeContextField.currentFrame][Fields.globalThis])
+                initializeVariableBindings(activationScope, bindingScope, name, fn, instance, newTarget)
+                if (functionType === FunctionTypes.Constructor) initializeInstanceFields(fn as Function, instance!)
             }
         }
             break

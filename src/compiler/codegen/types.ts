@@ -17,6 +17,7 @@ export type Op<Code extends OpCode = OpCode> = {
 export type Segment = Op[]
 
 export type SegmentOptions = {
+    anonymousDefault?: string
     withPos?: boolean
     withEval?: boolean
     withRuntimeEval?: boolean

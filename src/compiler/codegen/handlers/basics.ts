@@ -66,6 +66,16 @@ function isInsideAsyncGenerator(node: ts.Node, ctx: CodegenContext): boolean {
 }
 
 export function generateBasics(node: ts.Node, flag: number, ctx: CodegenContext): Segment | undefined {
+    if (ts.isPrivateIdentifier(node)) {
+        return [op(OpCode.GetRecord), op(OpCode.Literal, 2, ['[' + node.text + ']']), op(OpCode.Get)]
+    }
+    if (node.kind === ts.SyntaxKind.ImportKeyword || (ts.isMetaProperty(node) && node.keywordToken === ts.SyntaxKind.ImportKeyword)) {
+        const binding = !ts.isMetaProperty(node) ? SpecialVariable.DynamicImport
+            : node.name.text === 'source' ? SpecialVariable.ImportSource
+            : node.name.text === 'defer' ? SpecialVariable.ImportDefer
+            : SpecialVariable.ImportMeta
+        return [op(OpCode.GetRecord), op(OpCode.Literal, 2, [binding]), op(OpCode.Get)]
+    }
     switch (node.kind) {
         case ts.SyntaxKind.TrueKeyword:
             return [op(OpCode.Literal, 2, [true])]
@@ -121,7 +131,7 @@ export function generateBasics(node: ts.Node, flag: number, ctx: CodegenContext)
             if (declaration.initializer) {
                 const initializer = generateNamedInitializer(
                     declaration.initializer,
-                    declaration.name.text,
+                    declaration.name.text === ctx.anonymousDefault ? 'default' : declaration.name.text,
                     flag,
                     ctx
                 ) ?? ctx.generate(declaration.initializer, flag)

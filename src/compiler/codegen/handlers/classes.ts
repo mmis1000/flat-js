@@ -1,3 +1,4 @@
+import { isPrivateField } from '../../analysis'
 import * as ts from 'typescript'
 
 import { FunctionTypes, OpCode, SpecialVariable } from '../../shared'
@@ -10,8 +11,8 @@ function getBigIntPropertyName(name: ts.BigIntLiteral): string {
     return BigInt(name.text.slice(0, -1).replace(/_/g, '')).toString()
 }
 
-function getStaticPropertyName(name: ts.Identifier | ts.StringLiteral | ts.NumericLiteral | ts.BigIntLiteral): string {
-    if (ts.isIdentifier(name) || ts.isStringLiteral(name)) {
+function getStaticPropertyName(name: ts.Identifier | ts.StringLiteralLike | ts.NumericLiteral | ts.BigIntLiteral): string {
+    if (ts.isIdentifier(name) || ts.isStringLiteralLike(name)) {
         return name.text
     }
     if (ts.isBigIntLiteral(name)) {
@@ -56,7 +57,7 @@ export function generateClassValue(
     const classBindingAccess = classBindingName != null && node.name != null
         ? ctx.tryResolveStaticAccess(node.name, classBindingName)
         : null
-    const hasClassScope = classBindingName != null || hasSuper
+    const hasClassScope = classBindingName != null || hasSuper || node.members.some(isPrivateField)
 
     const ctorMember = node.members.find(isRuntimeConstructor)
 
@@ -141,7 +142,25 @@ export function generateClassValue(
 
         const isStatic = isStaticClassElement(member)
 
-        if (isEmittedMethodLikeMember(member)) {
+        if (ts.isPropertyDeclaration(member)) {
+            if (ts.isComputedPropertyName(member.name)) {
+                res.push(...ctx.generate(member.name.expression, flag), op(OpCode.ToPropertyKey))
+            } else {
+                const key = ts.isPrivateIdentifier(member.name) ? '[' + member.name.text + ']' : getStaticPropertyName(member.name)
+                res.push(op(OpCode.Literal, 2, [key]))
+            }
+            res.push(
+                op(OpCode.Literal, 2, [isPrivateField(member) ? 1 : 0]),
+                op(OpCode.Literal, 2, ['']),
+                op(OpCode.Literal, 2, [0]),
+                op(OpCode.NodeOffset, 2, [member]),
+                op(OpCode.NodeOffset, 2, [member, 'bodyStart']),
+                op(OpCode.NodeFunctionType, 2, [member]),
+                op(OpCode.DefineFunction),
+                op(OpCode.Literal, 2, [isStatic ? 1 : 0]),
+                op(OpCode.DefineClassField),
+            )
+        } else if (isEmittedMethodLikeMember(member)) {
             res.push(op(OpCode.Duplicate))
             if (!isStatic) {
                 res.push(

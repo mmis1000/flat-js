@@ -1,5 +1,5 @@
 import { FunctionTypes, OpCode } from "../../compiler"
-import { bindInfo, defaultClassConstructors, Fields, formatFunctionName, functionDescriptors, markVmOwned } from "../shared"
+import { privateFieldBrands, instanceInitializers, initializeInstanceFields, bindInfo, defaultClassConstructors, Fields, formatFunctionName, functionDescriptors, markVmOwned } from "../shared"
 import { OpcodeContextField, type RuntimeOpcodeContext } from "./types"
 
 const isClassVmConstructible = (fn: any) => {
@@ -38,6 +38,36 @@ const isClassVmConstructible = (fn: any) => {
 
 export const handleClassOpcode = (command: OpCode, ctx: RuntimeOpcodeContext): void => {
     switch (command) {
+        case OpCode.DefineClassField: {
+            const isStatic = ctx[OpcodeContextField.popCurrentFrameStack]()
+            const initializer = ctx[OpcodeContextField.popCurrentFrameStack]<Function>()
+            const isPrivate = ctx[OpcodeContextField.popCurrentFrameStack]()
+            const name = ctx[OpcodeContextField.popCurrentFrameStack]<PropertyKey>()
+            const ctor = ctx[OpcodeContextField.peak]<Function>(ctx[OpcodeContextField.currentFrameStack])
+            const brand = isPrivate ? new WeakMap<object, unknown>() : null
+            if (brand) {
+                privateFieldBrands.add(brand)
+                const scope = ctx[OpcodeContextField.findScope](ctx[OpcodeContextField.currentFrame], name as string)!
+                ctx[OpcodeContextField.initializeBindingValue](scope, name as string, brand)
+            }
+            functionDescriptors.get(initializer)![Fields.homeObject] = isStatic ? ctor : ctor.prototype
+            const initialize = (instance: object) => {
+                const value = Reflect.apply(initializer, instance, [])
+                if (brand) {
+                    if (brand.has(instance) || !Object.isExtensible(instance)) throw new TypeError('Cannot add private field')
+                    brand.set(instance, value)
+                } else {
+                    Object.defineProperty(instance, name, { value, writable: true, enumerable: true, configurable: true })
+                }
+            }
+            if (isStatic) initialize(ctor)
+            else {
+                const list = instanceInitializers.get(ctor) ?? []
+                list.push(initialize)
+                instanceInitializers.set(ctor, list)
+            }
+            break
+        }
         case OpCode.CreateClass: {
             const name = ctx[OpcodeContextField.popCurrentFrameStack]<PropertyKey | undefined>()
             const superClass = ctx[OpcodeContextField.popCurrentFrameStack]<any>()
@@ -57,13 +87,16 @@ export const handleClassOpcode = (command: OpCode, ctx: RuntimeOpcodeContext): v
                         if (!new.target) {
                             throw new TypeError('Class constructor cannot be invoked without new')
                         }
-                        return Reflect.construct(superClass, args, new.target)
+                        const instance = Reflect.construct(superClass, args, new.target)
+                        initializeInstanceFields(classFn, instance)
+                        return instance
                     }
                 } else {
-                    classFn = function () {
+                    classFn = function (this: object) {
                         if (!new.target) {
                             throw new TypeError('Class constructor cannot be invoked without new')
                         }
+                        initializeInstanceFields(classFn, this)
                     }
                 }
                 Object.defineProperty(classFn, 'name', { value: className, configurable: true })

@@ -44,6 +44,7 @@ import {
     SCOPE_WITH_OBJECT,
     Stack,
     TDZ_VALUE,
+    privateFieldBrands,
     TryFrame,
     IDENTIFIER_REFERENCE_FRAME,
     IDENTIFIER_REFERENCE_SCOPE,
@@ -1396,6 +1397,11 @@ export const getExecution = (
     }
 
     const getValue = (ctx: any, name: PropertyKey) => {
+        if (typeof name === 'object' && privateFieldBrands.has(name)) {
+            const brand = name as WeakMap<object, unknown>
+            if (!brand.has(ctx)) throw new TypeError('Invalid private field receiver')
+            return brand.get(ctx)
+        }
         const bindingName = name as string
         if (!environments.has(ctx)) {
             if (isIdentifierReference(ctx)) {
@@ -1448,6 +1454,12 @@ export const getExecution = (
     }
 
     const setValue = (ctx: any, name: PropertyKey, value: any) => {
+        if (typeof name === 'object' && privateFieldBrands.has(name)) {
+            const brand = name as WeakMap<object, unknown>
+            if (!brand.has(ctx)) throw new TypeError('Invalid private field receiver')
+            brand.set(ctx, value)
+            return value
+        }
         const bindingName = name as string
         if (!environments.has(ctx)) {
             if (isIdentifierReference(ctx)) {
@@ -2235,6 +2247,7 @@ export const getExecution = (
                     }
                 }
                     break
+                case OpCode.DefineClassField:
                 case OpCode.CreateClass:
                 case OpCode.DefineMethod:
                 case OpCode.DefineGetter:

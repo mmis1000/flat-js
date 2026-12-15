@@ -1,6 +1,7 @@
 import { OpCode, SpecialVariable } from "../../compiler"
 import {
     Context,
+    privateFieldBrands,
     Fields,
     Frame,
     SUPER_REFERENCE_BASE,
@@ -350,7 +351,11 @@ export const handleValueOpcode = (command: OpCode, ctx: RuntimeOpcodeContext): O
                 [OpCode.BPlus]: (lhs: any, rhs: any) => lhs + rhs,
                 [OpCode.BMinus]: (lhs: any, rhs: any) => lhs - rhs,
                 [OpCode.InstanceOf]: (lhs: any, rhs: any) => lhs instanceof rhs,
-                [OpCode.BIn]: (lhs: any, rhs: any) => lhs in rhs,
+                [OpCode.BIn]: (lhs: any, rhs: any) => {
+                    if (!privateFieldBrands.has(lhs)) return lhs in rhs
+                    if (Object(rhs) !== rhs) throw new TypeError('Invalid private field receiver')
+                    return lhs.has(rhs)
+                },
                 [OpCode.BAsterisk]: (lhs: any, rhs: any) => lhs * rhs,
                 [OpCode.BAsteriskAsterisk]: (lhs: any, rhs: any) => lhs ** rhs,
                 [OpCode.BSlash]: (lhs: any, rhs: any) => lhs / rhs,

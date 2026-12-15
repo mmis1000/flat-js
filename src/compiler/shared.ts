@@ -32,6 +32,10 @@ export const getProgramSource = (program: number[]): string | undefined =>
 
 export const enum SpecialVariable {
     This = '[this]',
+    ImportMeta = '[import.meta]',
+    DynamicImport = '[import]',
+    ImportSource = '[import.source]',
+    ImportDefer = '[import.defer]',
     SwitchValue = '[switch]',
     LoopIterator = '[iter]',
     IteratorEntry = '[entry]',
@@ -1012,6 +1016,8 @@ export const enum OpCode {
      * Notes: Captures the current home object's prototype before later ToPropertyKey conversion.
      */
     MakeSuperReference,
+    /** Register a field initializer with its property key or class-local private brand. */
+    DefineClassField,
 }
 
 export const enum ResolveType {

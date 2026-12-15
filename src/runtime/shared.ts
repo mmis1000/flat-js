@@ -303,6 +303,14 @@ const markVmOwned = <T extends object>(value: T): T => {
 const getEmptyObject = () => markVmOwned(Object.create(null) as Record<PropertyKey, any>)
 const TDZ_VALUE = Symbol()
 
+// A new brand is allocated for each evaluation of the declaring class.
+const privateFieldBrands = new WeakSet<object>()
+const instanceInitializers = new WeakMap<Function, Array<(instance: object) => void>>()
+const initializeInstanceFields = (ctor: Function, instance: object) => {
+    const initializers = instanceInitializers.get(ctor)
+    if (initializers) for (const initialize of initializers) initialize(instance)
+}
+
 export type ResultStep = {
     [Fields.done]: false,
     [Fields.yield]?: undefined,
@@ -703,6 +711,9 @@ export {
     SCOPE_WITH_OBJECT,
     SCOPE_REJECT_EVAL_ARGUMENTS_VAR,
     TDZ_VALUE,
+    privateFieldBrands,
+    instanceInitializers,
+    initializeInstanceFields,
     TEXT_DADA_MASK,
     IDENTIFIER_REFERENCE_FRAME,
     IDENTIFIER_REFERENCE_SCOPE,

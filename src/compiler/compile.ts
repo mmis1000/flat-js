@@ -8,6 +8,9 @@ import { OpCode, setProgramSource, type ProgramScopeDebugMap } from './shared'
 export type CompileOptions = {
     /** prints debug info to stdout */
     debug?: boolean
+    /** Internal entry for the validated Module goal. */
+    moduleBody?: boolean
+    anonymousDefault?: string
     /** generate sourcemap */
     range?: boolean
     /** generate with eval result op inserted */
@@ -28,6 +31,7 @@ export type DebugInfo = {
     scopeDebugMap: ProgramScopeDebugMap
     /** Byte length of executable code (words before literal pool tail). */
     codeLength: number
+    moduleBodyOffset?: number
 }
 
 function createLocationMap(src: string) {
@@ -725,8 +729,11 @@ function validateVariableDeclarationSyntax(sourceNode: ts.SourceFile) {
     visit(sourceNode)
 }
 
-function validateMetaPropertySyntax(sourceNode: ts.SourceFile) {
+function validateMetaPropertySyntax(sourceNode: ts.SourceFile, moduleBody: boolean) {
     const visit = (node: ts.Node) => {
+        if (!moduleBody && ts.isMetaProperty(node) && node.keywordToken === ts.SyntaxKind.ImportKeyword && node.name.text === 'meta') {
+            throw new SyntaxError('import.meta requires a module')
+        }
         if (
             ts.isMetaProperty(node)
             && node.keywordToken === ts.SyntaxKind.NewKeyword
@@ -1703,11 +1710,13 @@ function toSourceRange(locationMap: Map<number, [number, number]>, start: number
 }
 
 export function compile(src: string, {
+    moduleBody = false,
+    anonymousDefault,
     debug = false,
     range = false,
     evalMode = false,
     runtimeEval = false,
-    withStrict = false,
+    withStrict = moduleBody,
     allowDirectEvalNewTarget = false,
     allowDirectEvalSuperProperty = false,
 }: CompileOptions = {}): [number[], DebugInfo] {
@@ -1721,17 +1730,29 @@ export function compile(src: string, {
             normalizeAmbiguousLabeledLetAsi(src)
         )
     )
-    const sourceNode = ts.createSourceFile('output.ts', normalizedSrc, ts.ScriptTarget.ESNext, true, ts.ScriptKind.TS)
+    // The module parser separates imports/exports before code generation. Keep
+    // the Module parse goal even when no syntax marker remains (e.g. await []).
+    const language: ts.CreateSourceFileOptions = { languageVersion: ts.ScriptTarget.ESNext }
+    if (moduleBody) {
+        language.setExternalModuleIndicator = file => { Object.assign(file, { externalModuleIndicator: true }) }
+    }
+    const sourceNode = ts.createSourceFile('output.ts', normalizedSrc, language, true, ts.ScriptKind.TS)
     const locationMap = createLocationMap(normalizedSrc)
 
-    validateSyntax(sourceNode, locationMap, withStrict, allowDirectEvalNewTarget, allowDirectEvalSuperProperty)
+    if (!moduleBody) {
+        if (sourceNode.statements.some(statement =>
+            ts.isImportDeclaration(statement) || ts.isExportDeclaration(statement) || ts.isExportAssignment(statement)
+            || (ts.canHaveModifiers(statement) && ts.getModifiers(statement)?.some(m => m.kind === ts.SyntaxKind.ExportKeyword))
+        )) throw new SyntaxError('Static imports and exports require a module')
+        validateSyntax(sourceNode, locationMap, withStrict, allowDirectEvalNewTarget, allowDirectEvalSuperProperty)
+    }
     validateCoalesceSyntax(sourceNode)
     validateObjectLiteralSyntax(sourceNode)
     validateClassFieldArgumentsSyntax(sourceNode)
     validateClassStaticElementSyntax(sourceNode)
     validateVariableDeclarationSyntax(sourceNode)
-    validateMetaPropertySyntax(sourceNode)
-    validateScriptDeclarationSyntax(sourceNode)
+    validateMetaPropertySyntax(sourceNode, moduleBody)
+    if (!moduleBody) validateScriptDeclarationSyntax(sourceNode)
     validateReferenceSyntax(sourceNode, withStrict)
     validateDestructuringSyntax(sourceNode, withStrict)
     validateFunctionParameterSyntax(sourceNode, withStrict)
@@ -1753,11 +1774,12 @@ export function compile(src: string, {
 
     for (const item of functions) {
         const generated = generateSegment(item, scopes, parentMap, functions, evalTaintedFunctions, {
+            anonymousDefault: item === sourceNode ? anonymousDefault : undefined,
             withPos: range,
             withEval: (item.kind === ts.SyntaxKind.SourceFile) && evalMode,
             withRuntimeEval: (item.kind === ts.SyntaxKind.SourceFile) && runtimeEval,
             withStrict,
-            preserveRuntimeBindingNames: debug || range
+            preserveRuntimeBindingNames: moduleBody || debug || range
         })
         program.push(generated)
         functionToSegment.set(item, generated)
@@ -1826,5 +1848,7 @@ export function compile(src: string, {
     finalizeLiteralPool(programData, literalValues)
     setProgramSource(programData, src)
 
-    return [programData, { sourceMap, internals, scopeDebugMap, codeLength }]
+    const info: DebugInfo = { sourceMap, internals, scopeDebugMap, codeLength }
+    if (moduleBody) info.moduleBodyOffset = functionToBodyStart.get(sourceNode)!.offset
+    return [programData, info]
 }

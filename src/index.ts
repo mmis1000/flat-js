@@ -74,3 +74,5 @@ export function compileAndRun(src: string, global: any = globalThis) {
     const [programData] = compile(src, { evalMode: true })
     return run(programData, 0, global, [], undefined, [], compile)
 }
+
+export { compileModule, createModuleLoader, ModuleLoader, type CompiledModule, type ModuleHost, type ModuleNamespace, type ModuleRequest } from './modules'

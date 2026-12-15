@@ -4,6 +4,10 @@ Generated: 2026-04-28
 
 Status (checked 2026-05-04): actionable runtime-semantic and supported early-error cleanup is closed for the latest broad scan. The remaining intended-scope failures are parser-delegation gaps recorded in `plan/test262-language-summary.md`; the batch sections below are historical completed work, not active TODOs.
 
+## Module goal verification
+
+The pinned Test262 suite passed 2,574 scenarios in 1,723 files with zero failures or unsupported cases on Node 26.15.0 using `node --js-immutable-arraybuffer scripts/test262-modules.js`. The selection combines every module-flagged language test with the module-code, import, export, expressions/dynamic-import and expressions/import.meta directories. Tests use Flat JS for the entry and dependencies, with isolated host realms for harness helpers. The runner checks the phase and type of negative outcomes. These results supplement the historical script scan below.
+
 ## Goal
 
 Reduce the `language` category failures in targeted batches:

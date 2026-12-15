@@ -4,6 +4,8 @@ import {
     Context,
     Fields,
     Frame,
+    FrameType,
+    FunctionFrame,
     IDENTIFIER_REFERENCE_SCOPE,
     REGEXP,
     Scope,
@@ -15,6 +17,7 @@ import {
     VariableRecord,
     getEmptyObject,
     getLiteralFromPool,
+    initializeInstanceFields,
     environments,
     isSmallNumber,
     is_a_constant,
@@ -193,6 +196,10 @@ export const handleBasicOpcode = (command: OpCode, ctx: RuntimeOpcodeContext): v
                 throw new ReferenceError('this has already been initialized')
             }
             ctx[OpcodeContextField.initializeBindingValue](scope, name, value)
+            if (name === SpecialVariable.This) {
+                const frame = ctx[OpcodeContextField.stack].findLast(item => item[Fields.type] === FrameType.Function)
+                if (frame) initializeInstanceFields((frame as FunctionFrame)[Fields.function] as Function, value as object)
+            }
             ctx[OpcodeContextField.pushCurrentFrameStack](value)
         }
             break

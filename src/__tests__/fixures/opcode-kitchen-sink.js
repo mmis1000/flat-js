@@ -334,3 +334,9 @@ spreadCopy.spreadMarker;
     inCheck: 'count' in target,
     ternary: target.flag ? outerVar : outerLet,
 });
+
+class PrivateCounter {
+    #value = 1;
+    read() { return this.#value; }
+}
+new PrivateCounter().read();
