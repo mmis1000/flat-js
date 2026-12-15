@@ -40,6 +40,7 @@ jobs:
     - run: npm run build-web
     - run: npm run build-example
     - run: npm run build-example:opcode-kitchen-sink
+    - run: node .codex/skills/flat-js-loader-output-audit/scripts/audit-loader-output.js example/opcode-kitchen-sink-loader.js
     - run: npm test
   publish:
     needs: build

@@ -126,7 +126,17 @@ run(programData, 0, globalThis, [{ _$_: run }])
         if (noMinimize) {
             console.log(joined)
         } else {
-            const res = await uglify.minify(joined, {
+            // Keep helper declarations local when a generated loader is compiled again.
+            const source = debugMode ? joined : '(() => ' + joined + ')()'
+            const res = await uglify.minify(source, {
+                // Only the standalone runtime owns these properties. Keep host and public API names intact.
+                mangle: debugMode ? true : {
+                    properties: {
+                        // Terser otherwise reserves inverse and weight as built-in property names.
+                        builtins: true,
+                        regex: /^(globalSeed|inverse|seeds|protectedMode|opcode|weight|minStackDepth)$/,
+                    },
+                },
                 compress: {
                     drop_debugger: false,
                 },

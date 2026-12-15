@@ -87,6 +87,24 @@ for (const needle of knownLeaks) {
     }
 }
 
+const decoderNames = [
+    'globalSeed', 'inverse', 'seeds', 'protectedMode', 'opcode', 'weight', 'minStackDepth',
+    'inverseModMul', 'blockTransform', 'blockInverseTransform', 'opcodeStreamMask',
+    'getDerivedKey', 'opcodeShufflePrng', 'generateOpcodePermutation', 'getDecoder',
+    'getBlockSeed', 'getCanonicalOpcodeFamily', 'getOpcodeFamilyMembers', 'getOpcodeWordArity',
+    'isPrivilegedOpcodeFamily', 'getOpcodeSafetyClass', 'mixProjectionWord',
+    'getProjectedRuntimeOpcode', 'getProjectedRuntimeOpcodeKeepSet', 'getProjectedLiteralOperand',
+]
+const decoderPattern = new RegExp('\\b(?:' + decoderNames.join('|') + ')\\b', 'g')
+const decoderHits = [...text.matchAll(decoderPattern)]
+console.log('readable decoder names:', decoderHits.length)
+if (decoderHits.length) {
+    failed = true
+    for (const match of decoderHits.slice(0, 3)) {
+        console.log('  ' + match[0] + ' at ' + match.index + ': ' + snippet(match.index))
+    }
+}
+
 console.log('quoted internal names:')
 if (quoteHits.length === 0) {
     console.log('  none')
