@@ -17,27 +17,30 @@ function getOpcodeNames(): string[] {
     if (!opCodeEnum) {
         throw new Error('OpCode enum not found in compiler/shared.ts')
     }
+    return opCodeEnum.members
+        .map((member) => {
+            if (!ts.isIdentifier(member.name)) {
+                throw new Error('Unexpected non-identifier OpCode member name')
+            }
 
-    return opCodeEnum.members.map((member) => {
-        if (!ts.isIdentifier(member.name)) {
-            throw new Error('Unexpected non-identifier OpCode member name')
-        }
-
-        return member.name.text
-    })
+            return member.name.text
+        })
+        .filter((name) => name !== '_COUNT')
 }
 
 test('opcode kitchen sink fixture keeps broad opcode coverage', () => {
     const source = fs.readFileSync(FIXTURE_PATH, 'utf8')
 
-    const collect = (evalMode: boolean) => {
-        const [program, info] = compile(source, { evalMode })
+    const collect = (evalMode: boolean, protectedMode = false) => {
+        const [program, info] = compile(source, { evalMode, protectedMode })
         return new Set(collectUsedOpcodes(program, info.codeLength))
     }
 
     const used = new Set<number>([
         ...collect(false),
         ...collect(true),
+        ...collect(false, true),
+        ...collect(true, true),
     ])
 
     const allowMissing = new Set<number>([

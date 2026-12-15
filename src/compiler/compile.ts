@@ -2,7 +2,9 @@ import * as ts from 'typescript'
 
 import { collectEvalTaintedFunctions, extractVariable, isNonAnnexBFunctionDeclaration, linkScopes, markParent, resolveScopes, searchFunctionAndScope, type Functions, type ParentMap, type ScopeChild, type Scopes } from './analysis'
 import { generateSegment, type Op, type Segment } from './codegen'
-import { finalizeLiteralPool, genOffset, generateData } from './encoding'
+import { applyEncodingLayers, collectUsedOpcodes, finalizeLiteralPool, genOffset, generateData, layoutBlocks, widenProtectedLiteralOps, type ProtectedLiteralPlaceholder } from './encoding'
+import { OPCODE_SEED_MASK, PROGRAM_ENCODED_TRAILER, PROGRAM_PROTECTED_MODE_TRAILER, blockTransform, generateOpcodePermutation, getDerivedKey, protectedLiteralSiteMix } from './protection'
+import { getProjectedRuntimeOpcodeKeepSet } from './opcode-families'
 import { OpCode, setProgramSource, type ProgramScopeDebugMap } from './shared'
 
 export type CompileOptions = {
@@ -12,6 +14,8 @@ export type CompileOptions = {
     range?: boolean
     /** generate with eval result op inserted */
     evalMode?: boolean
+    shuffleSeed?: number
+    protectedMode?: boolean
     /** use EvalDeclarationInstantiation source-file entry semantics; internal runtime eval only */
     runtimeEval?: boolean
     /** force strict-mode source semantics for direct eval / synthetic entry points */
@@ -26,8 +30,13 @@ export type DebugInfo = {
     sourceMap: [number, number, number, number][]
     internals: boolean[]
     scopeDebugMap: ProgramScopeDebugMap
-    /** Byte length of executable code (words before literal pool tail). */
+    /** Number of executable words before the literal pool. */
     codeLength: number
+    usedOpcodes: number[]
+    projectedOpcodes: number[]
+    globalSeed: number
+    activeSeedAtPos: Map<number, number>
+    protectedMode: boolean
 }
 
 function createLocationMap(src: string) {
@@ -1702,7 +1711,31 @@ function toSourceRange(locationMap: Map<number, [number, number]>, start: number
     return [startPos[0], startPos[1], endPos[0], endPos[1]]
 }
 
+function mulberry32(seed: number): () => number {
+    let s = seed >>> 0
+    return () => {
+        s = (s + 0x6d2b79f5) >>> 0
+        let t = Math.imul(s ^ (s >>> 15), 1 | s)
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) >>> 0
+        return ((t ^ (t >>> 14)) >>> 0) / 0x100000000
+    }
+}
+
+function backfillMissingSources(flattened: Segment, sourceNode: ts.SourceFile) {
+    let nextKnown = { start: sourceNode.pos, end: sourceNode.end }
+    for (let index = flattened.length - 1; index >= 0; index--) {
+        const op = flattened[index]!
+        if (op.source) {
+            nextKnown = op.source
+        } else {
+            op.source = nextKnown
+        }
+    }
+}
+
 export function compile(src: string, {
+    shuffleSeed,
+    protectedMode = false,
     debug = false,
     range = false,
     evalMode = false,
@@ -1768,7 +1801,21 @@ export function compile(src: string, {
         functionToBodyStart.set(item, bodyStart)
     }
 
-    const flattened = program.flat()
+    const isJestRun = typeof process !== 'undefined' && process.env?.JEST_WORKER_ID !== undefined
+    const envTestSeed = typeof process !== 'undefined' && process.env?.FLATJS_TEST_SEED !== undefined
+        ? Number(process.env.FLATJS_TEST_SEED) >>> 0
+        : undefined
+    const rngSeed = shuffleSeed !== undefined
+        ? shuffleSeed
+        : envTestSeed !== undefined
+            ? envTestSeed
+            : isJestRun
+                ? 1
+                : ((Date.now() ^ (Math.random() * 0xffffffff)) >>> 0)
+    const rng = mulberry32(rngSeed)
+
+    if (protectedMode) widenProtectedLiteralOps(program)
+    const flattened = layoutBlocks(program, rng)
 
     genOffset(flattened)
 
@@ -1796,6 +1843,7 @@ export function compile(src: string, {
     }
 
     if (range) {
+        backfillMissingSources(flattened, sourceNode)
         for (const item of flattened) {
             const start = item.offset
             const end = item.offset + item.length
@@ -1819,12 +1867,37 @@ export function compile(src: string, {
         }
     }
 
-    generateData(flattened, functionToSegment, functionToBodyStart, programData, literalValues)
+    const protectedLiteralPlaceholders: ProtectedLiteralPlaceholder[] = []
+    generateData(flattened, functionToSegment, functionToBodyStart, programData, literalValues, rng, protectedLiteralPlaceholders, protectedMode)
 
     const codeLength = programData.length
+    const usedOpcodes = collectUsedOpcodes(programData, codeLength)
+    const projectedOpcodes = [...getProjectedRuntimeOpcodeKeepSet()]
 
-    finalizeLiteralPool(programData, literalValues)
+    const literalPoolEntryInfo = finalizeLiteralPool(programData, literalValues, protectedMode, rng, protectedLiteralPlaceholders)
+
+    const globalSeed = (shuffleSeed !== undefined ? shuffleSeed : (rng() * 0x100000000) | 0) >>> 0
+    const perm = generateOpcodePermutation((globalSeed ^ OPCODE_SEED_MASK) >>> 0)
+    const activeSeedAtPos = applyEncodingLayers(programData, codeLength, perm, globalSeed)
+
+    for (const placeholder of protectedLiteralPlaceholders) {
+        const activeSeed = activeSeedAtPos.get(placeholder.opcodePos) ?? 0
+        const literalSeed = literalPoolEntryInfo[placeholder.slot]!.literalSeed >>> 0
+        const seedDelta = (literalSeed ^ activeSeed ^ protectedLiteralSiteMix(placeholder.seedDeltaOperandPos, globalSeed)) >>> 0
+        programData[placeholder.seedDeltaOperandPos] = blockTransform(
+            seedDelta,
+            getDerivedKey(activeSeed, placeholder.seedDeltaOperandPos, globalSeed)
+        )
+    }
+
+    programData.push((globalSeed ^ OPCODE_SEED_MASK) | 0)
+    if (protectedMode) {
+        programData.push(codeLength | 0)
+        programData.push(PROGRAM_PROTECTED_MODE_TRAILER | 0)
+    } else {
+        programData.push(PROGRAM_ENCODED_TRAILER)
+    }
     setProgramSource(programData, src)
 
-    return [programData, { sourceMap, internals, scopeDebugMap, codeLength }]
+    return [programData, { sourceMap, internals, scopeDebugMap, codeLength, usedOpcodes, projectedOpcodes, globalSeed, activeSeedAtPos, protectedMode }]
 }

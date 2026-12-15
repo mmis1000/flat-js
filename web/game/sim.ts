@@ -9,6 +9,7 @@ import {
     enqueueRotateRadians,
     enqueueShoot,
     getPrimaryActorId,
+    needsWorldTick,
     vmBarrierBlocksExecution,
 } from './core/systems'
 import { createWorldState } from './core/world'
@@ -72,6 +73,7 @@ export type Sim = {
     armLastMoveDistanceBarrier: () => void
     deliverLastMoveDistanceResult: (cb: (distance: number) => void) => void
     vmBarrierBlocksExecution: () => boolean
+    needsWorldTick: () => boolean
 }
 
 export type SimulationRunner = {
@@ -129,6 +131,7 @@ function createSession(options?: SimOptions, hooks?: SimulationTestHooks): Simul
             deliverLastMoveDistanceResult(world, primaryActorId, cb)
             refreshView()
         },
+        needsWorldTick: () => needsWorldTick(world),
         vmBarrierBlocksExecution() {
             return vmBarrierBlocksExecution(world)
         },

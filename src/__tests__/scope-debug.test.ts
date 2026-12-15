@@ -1,3 +1,4 @@
+import { getDecoder, getBlockSeed, getDerivedKey, blockInverseTransform } from '../compiler/protection'
 import { compile, OpCode, SpecialVariable } from '../compiler'
 import { Fields, getExecution, getScopeDebugEntries, getScopeDebugPtr, isRuntimeInternalKey, materializeScopeStaticBindings, run } from '../runtime'
 
@@ -16,14 +17,12 @@ runner(2)
     const scopeDebugMap = info.scopeDebugMap
     expect(scopeDebugMap).toBeDefined()
 
-    const enterPtrs = program
-        .slice(0, info.codeLength)
-        .map((opcode, ptr) =>
-            opcode === OpCode.EnterFunction || opcode === OpCode.EnterScope || opcode === OpCode.EnterBodyScope
-                ? ptr
-                : -1
-        )
-        .filter(ptr => ptr >= 0)
+    const decoder = getDecoder(program)!
+    const enterPtrs = [...info.activeSeedAtPos.keys()].filter(ptr => {
+        const key = getDerivedKey(getBlockSeed(program, decoder, ptr), ptr, info.globalSeed)
+        const opcode = decoder.inverse[blockInverseTransform(program[ptr], key)]
+        return opcode === OpCode.EnterFunction || opcode === OpCode.EnterScope || opcode === OpCode.EnterBodyScope
+    })
 
     expect(enterPtrs.length).toBeGreaterThan(0)
     expect(enterPtrs.every(ptr => scopeDebugMap?.has(ptr))).toBe(true)

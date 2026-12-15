@@ -50,6 +50,8 @@ const isRuntimeLocalImport = (fromFile, specifier) => {
     }
     const runtimeRoot = path.join(ROOT, 'src', 'runtime') + path.sep
     return resolved.startsWith(runtimeRoot)
+        || resolved === path.join(ROOT, 'src', 'compiler', 'protection.ts')
+        || resolved === path.join(ROOT, 'src', 'compiler', 'opcode-families.ts')
 }
 
 const shouldKeepExport = (statement) => {

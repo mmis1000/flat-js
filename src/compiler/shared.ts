@@ -1012,6 +1012,107 @@ export const enum OpCode {
      * Notes: Captures the current home object's prototype before later ToPropertyKey conversion.
      */
     MakeSuperReference,
+
+    /**
+     * Replaces the active opcode-decode seed.
+     * Stack (bottom to top): nextBlockSeed
+     * Result: no stack result.
+     * Notes: The decoder reads the header seed by position so resumed frames can skip the header.
+     */
+    Reseed,
+
+    /**
+     * Alias of `Literal` with identical stack behavior.
+     * Stack (bottom to top): <empty>
+     * Result: literalValue
+     * Notes: Used only for opcode-frequency obfuscation.
+     */
+    LiteralAlias1,
+    /**
+     * Alias of `Literal` with identical stack behavior.
+     * Stack (bottom to top): <empty>
+     * Result: literalValue
+     * Notes: Used only for opcode-frequency obfuscation.
+     */
+    LiteralAlias2,
+    /**
+     * Alias of `Get` with identical stack behavior.
+     * Stack (bottom to top): target, name
+     * Result: value
+     * Notes: Used only for opcode-frequency obfuscation.
+     */
+    GetAlias1,
+    /**
+     * Alias of `Set` with identical stack behavior.
+     * Stack (bottom to top): target, name, value
+     * Result: value
+     * Notes: Used only for opcode-frequency obfuscation.
+     */
+    SetAlias1,
+    /**
+     * Alias of `Pop` with identical stack behavior.
+     * Stack (bottom to top): value
+     * Result: no stack result.
+     * Notes: Used only for opcode-frequency obfuscation.
+     */
+    PopAlias1,
+    /**
+     * Alias of `Jump` with identical stack behavior.
+     * Stack (bottom to top): offset
+     * Result: no stack result.
+     * Notes: Used only for opcode-frequency obfuscation.
+     */
+    JumpAlias1,
+    /**
+     * Alias of `JumpIfNot` with identical stack behavior.
+     * Stack (bottom to top): offset, condition
+     * Result: no stack result.
+     * Notes: Used only for opcode-frequency obfuscation.
+     */
+    JumpIfNotAlias1,
+    /**
+     * Alias of `GetRecord` with identical stack behavior.
+     * Stack (bottom to top): <empty>
+     * Result: currentRecord
+     * Notes: Used only for opcode-frequency obfuscation.
+     */
+    GetRecordAlias1,
+    /**
+     * Alias of `Duplicate` with identical stack behavior.
+     * Stack (bottom to top): value
+     * Result: value, value
+     * Notes: Used only for opcode-frequency obfuscation.
+     */
+    DuplicateAlias1,
+    /**
+     * Pushes a pooled literal that is protected by the current block seed and a site-specific delta.
+     * Stack (bottom to top): <empty>
+     * Result: literalValue
+     * Notes: Reads a pool-entry address plus a seed delta; protected builds use this for deduped non-inline literals.
+     */
+    ProtectedLiteral,
+    /**
+     * Alias of `ProtectedLiteral` with identical stack behavior.
+     * Stack (bottom to top): <empty>
+     * Result: literalValue
+     * Notes: Used only for opcode-frequency obfuscation.
+     */
+    ProtectedLiteralAlias1,
+    /**
+     * Alias of `ProtectedLiteral` with identical stack behavior.
+     * Stack (bottom to top): <empty>
+     * Result: literalValue
+     * Notes: Used only for opcode-frequency obfuscation.
+     */
+    ProtectedLiteralAlias2,
+
+    /**
+     * Sentinel marking the opcode-domain size.
+     * Stack (bottom to top): <empty>
+     * Result: not executed directly.
+     * Notes: Must remain last so the Fisher-Yates permutation covers every real opcode.
+     */
+    _COUNT,
 }
 
 export const enum ResolveType {

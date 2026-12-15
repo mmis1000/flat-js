@@ -1,5 +1,7 @@
+import { getBlockSeed, getDecoder, getDerivedKey, blockInverseTransform } from '../compiler/protection'
+import { getCanonicalOpcodeFamily, getProjectedLiteralOperand, getProjectedRuntimeOpcode } from '../compiler/opcode-families'
 import { FunctionTypes, InvokeType, OpCode, ResolveType, SpecialVariable, TryCatchFinallyState, VariableType } from "../compiler"
-import { STATIC_SLOT_NAMELESS } from "../compiler/shared"
+import { STATIC_SLOT_NAMELESS, TEXT_DADA_MASK } from "../compiler/shared"
 import {
     bindInfo,
     BIND,
@@ -20,6 +22,8 @@ import {
     generatorStates,
     GeneratorState,
     getEmptyObject,
+    getProtectedLiteralFromPool,
+    recoverProtectedLiteralSeed,
     InvokeParam,
     isAsyncGeneratorType,
     isAsyncType,
@@ -227,6 +231,8 @@ const usesOrdinaryFunctionWrapper = (functionType: FunctionTypes) =>
     || functionType === FunctionTypes.Constructor
     || functionType === FunctionTypes.DerivedConstructor
 
+const unsupportedCompile: typeof import('../compiler').compile = () => { throw new Error('not supported') }
+
 export const getExecution = (
     program: number[],
     entryPoint: number = 0,
@@ -240,11 +246,12 @@ export const getExecution = (
     },
     args: any[] = [],
     getDebugFunction: () => null | DebugCallback = () => null,
-    compileFunction: typeof import('../compiler').compile = (...args: any[]) => { throw new Error('not supported') },
+    compileFunction: typeof import('../compiler').compile = unsupportedCompile,
     functionRedirects: WeakMap<Function, Function> = new WeakMap(),
     variableEnvironmentScope: Scope | null = null,
     admitValue: RuntimeAdmitValue = () => {},
-    asyncHost: RuntimeAsyncHost | null = null
+    asyncHost: RuntimeAsyncHost | null = null,
+    onInstruction?: (ptr: number, opcode: number, blockSeed: number, projected: boolean) => void
 ) => {
     markVmOwned(program as unknown as object)
     for (const scope of scopes) {
@@ -294,7 +301,19 @@ export const getExecution = (
     const stack: Stack = markVmOwned([initialFrame])
     let ptr: number = entryPoint
 
-    const read = () => currentProgram[ptr++]
+    let decoder = getDecoder(program)
+    let blockSeed = 0
+    let projectedOperand: number | undefined
+    const read = () => {
+        const pos = ptr++
+        if (projectedOperand !== undefined) {
+            const value = projectedOperand
+            projectedOperand = undefined
+            return value
+        }
+        if (!decoder) return currentProgram[pos]
+        return blockInverseTransform(currentProgram[pos], getDerivedKey(blockSeed, pos, decoder.globalSeed)) | 0
+    }
     const getCurrentFrame = () => stack[stack.length - 1]
     const peak = <T>(arr: T[], offset = 1): T => arr[arr.length - offset]
     const setScopeDebugPtr = (scopePtr: number, scope: Scope) => {
@@ -1539,6 +1558,10 @@ export const getExecution = (
             return value
         }
 
+        if (compileFunction === unsupportedCompile) {
+            return EVAL_FUNCTION(value)
+        }
+
         const hasLocalBinding = (name: string) => {
             if (!includesLocalScope) {
                 return false
@@ -1587,6 +1610,11 @@ export const getExecution = (
         const parameterStrings = parameterValues.map((v) => String(v))
         if (parameterStrings.length === 0) {
             parameterStrings.push('')
+        }
+        if (compileFunction === unsupportedCompile && kind === DynamicFunctionKind.Function) {
+            const host = Reflect.get(getCurrentFrame()[Fields.globalThis], 'Function')
+            const ctor = typeof host === 'function' ? host : Function
+            return Reflect.construct(ctor, parameterStrings, newTarget ?? ctor)
         }
         const body = parameterStrings[parameterStrings.length - 1]
         const paramNames = parameterStrings.slice(0, -1)
@@ -2062,7 +2090,6 @@ export const getExecution = (
 
             // console.log(ptr)
             const currentPtr = commandPtr = ptr
-            const command: OpCode = read()
             currentFrame = getCurrentFrame()
             currentFrameStack = currentFrame[Fields.valueStack]
 
@@ -2070,7 +2097,34 @@ export const getExecution = (
                 debugger
             }
 
+            decoder = getDecoder(currentProgram)
+            blockSeed = decoder ? getBlockSeed(currentProgram, decoder, ptr) : 0
+            const word = read() >>> 0
+            const exact = decoder ? decoder.inverse[word] : word
+            let command: OpCode
+            if (exact === undefined && decoder?.protectedMode) {
+                const salt = getDerivedKey(blockSeed, currentPtr, decoder.globalSeed)
+                command = getProjectedRuntimeOpcode(word, salt, currentFrameStack.length)
+                if (command === OpCode.Literal) {
+                    const operand = blockInverseTransform(currentProgram[ptr], getDerivedKey(blockSeed, ptr, decoder.globalSeed))
+                    projectedOperand = getProjectedLiteralOperand(word, salt, operand, ptr)
+                }
+            } else {
+                command = getCanonicalOpcodeFamily(exact ?? word)
+            }
+            onInstruction?.(currentPtr, command, blockSeed, exact === undefined && !!decoder?.protectedMode)
             command: switch (command) {
+                case OpCode.Nop:
+                    break
+                case OpCode.Reseed:
+                    currentFrameStack.pop()
+                    break
+                case OpCode.ProtectedLiteral: {
+                    const poolPos = read() ^ TEXT_DADA_MASK
+                    const seed = recoverProtectedLiteralSeed(read(), blockSeed, currentPtr + 2, decoder!.globalSeed)
+                    currentFrameStack.push(getProtectedLiteralFromPool(currentProgram, poolPos, seed))
+                    break
+                }
                 case OpCode.Literal:
                 case OpCode.Pop:
                 case OpCode.SetEvalResult:
@@ -2254,8 +2308,6 @@ export const getExecution = (
                 }
                     break
                 default:
-                    type NonRuntimeCommands = OpCode.NodeFunctionType | OpCode.NodeOffset | OpCode.Nop
-                    const nothing: NonRuntimeCommands = command
                     throw new Error('Um?')
             }
 

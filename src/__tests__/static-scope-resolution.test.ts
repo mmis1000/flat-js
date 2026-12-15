@@ -1,4 +1,4 @@
-import { collectUsedOpcodes, compile, OpCode, type CompileOptions } from '../compiler'
+import { getProgramMetadataStart, collectUsedOpcodes, compile, OpCode, type CompileOptions } from '../compiler'
 import { LiteralPoolKind, literalPoolWordMask } from '../compiler/shared'
 import { run } from '../runtime'
 
@@ -13,7 +13,7 @@ function collectStringLiterals(code: string, options?: CompileOptions) {
     const strings: string[] = []
     let pos = info.codeLength
 
-    while (pos < program.length) {
+    while (pos < getProgramMetadataStart(program)) {
         const kind = (program[pos] ^ literalPoolWordMask(pos)) | 0
         const length = (program[pos + 1] ^ literalPoolWordMask(pos + 1)) | 0
         if (kind === LiteralPoolKind.String) {

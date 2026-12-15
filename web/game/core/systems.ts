@@ -482,6 +482,13 @@ export function vmBarrierBlocksExecution(world: WorldState) {
     return barrier.phase !== 'ready'
 }
 
+export function needsWorldTick(world: WorldState) {
+    const actor = getPrimaryActor(world)
+    return !!(actor && !isActorActionIdle(actor))
+        || vmBarrierBlocksExecution(world)
+        || world.projectiles.size > 0
+}
+
 export function advanceWorldOneTick(world: WorldState) {
     world.tick += 1
 

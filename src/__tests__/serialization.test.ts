@@ -61,9 +61,10 @@ const continueToDone = (execution: ReturnType<typeof getExecution>) => {
 const createPausedHarness = (
     source: string,
     inputValue = '',
-    functionRedirects = new WeakMap<Function, Function>()
+    functionRedirects = new WeakMap<Function, Function>(),
+    protectedMode = false
 ): Harness => {
-    const [program] = compile(source, { range: true })
+    const [program] = compile(source, { range: true, protectedMode })
     const logs: string[] = []
     let nextInput = inputValue
     const log = (value: unknown) => logs.push(String(value))
@@ -995,4 +996,20 @@ test('runtime-inline does not include optional serializer API when generated', (
     expect(text).not.toContain('snapshotExecution')
     expect(text).not.toContain('restoreExecution')
     expect(text).not.toContain('UnsupportedSerializationError')
+})
+
+test('protected program resumes across blocks, function calls and finally', () => {
+    const harness = createPausedHarness(`
+        function run(value) {
+            try {
+                debugger
+                return value + 9007199254740993n
+            } finally {
+                log('resumed')
+            }
+        }
+        log(run(2n))
+    `, '', undefined, true)
+    continueToDone(snapshotAndRestore(harness))
+    expect(harness.logs).toEqual(['resumed', '9007199254740995'])
 })

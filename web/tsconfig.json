@@ -75,6 +75,7 @@
     "../src/**/*.ts"
   ],
   "exclude": [
+    "./__tests__/**/*",
     "../src/__tests__/**/*"
   ],
   "references": [

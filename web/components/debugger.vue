@@ -82,7 +82,12 @@ export default defineComponent({
                     sourceMap: [],
                     internals: [],
                     scopeDebugMap: new Map(),
-                    codeLength: 0
+                    codeLength: 0,
+                    usedOpcodes: [],
+                    projectedOpcodes: [],
+                    globalSeed: 0,
+                    activeSeedAtPos: new Map(),
+                    protectedMode: false
                 }
             }
         }

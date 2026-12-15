@@ -244,7 +244,12 @@ function emptyDebugInfo(): DebugInfo {
         sourceMap: [],
         internals: [],
         scopeDebugMap: new Map(),
-        codeLength: 0
+        codeLength: 0,
+        usedOpcodes: [],
+        projectedOpcodes: [],
+        globalSeed: 0,
+        activeSeedAtPos: new Map(),
+        protectedMode: false
     }
 }
 import { resetVmMathRandom } from './vm-deterministic-math'
@@ -392,6 +397,7 @@ export default defineComponent({
             continuousRun: false,
             /** Ticks at end of each completed run (not counted on Kill). */
             scoreHistory: [] as number[],
+            vmDone: false,
             execution: null as ReturnType<typeof getExecution> | null,
             program: [] as number[],
             /** Last `createVmHostRedirects` map (Math.random + forEach); used by REPL `run`. */
@@ -735,6 +741,17 @@ export default defineComponent({
                 const runner = this.simRunner
                 if (!sim || !runner) return
 
+                if (this.vmDone) {
+                    runner.stepOneTick()
+                    if (sim.view.won || !sim.needsWorldTick()) {
+                        this.state = 'idle'
+                        this.scoreHistory.push(sim.view.tick)
+                        this.releaseVmExecution()
+                    }
+                    return
+                }
+                if (sim.needsWorldTick()) runner.stepOneTick()
+
                 const drainVmBarrier = () => {
                     let barrierTicks = 0
                     while (sim.vmBarrierBlocksExecution()) {
@@ -811,8 +828,11 @@ export default defineComponent({
                 if (!result[Fields.done]) {
                     this.scheduleDebugHighlight()
                 }
-                if (result[Fields.done] || sim.view.won) {
+                this.vmDone = result[Fields.done]
+                if ((this.vmDone && !sim.needsWorldTick()) || sim.view.won) {
                     this.state = 'idle'
+                    this.scoreHistory.push(sim.view.tick)
+                    this.releaseVmExecution()
                 }
                 if (this.state === 'idle') {
                     this.cancelDebugHighlightRaf()
@@ -840,7 +860,7 @@ export default defineComponent({
 
             this.updateDebugStackContainer(execution)
 
-            let result: Result = { [Fields.done]: false } as any
+            let result: Result = { [Fields.done]: this.vmDone } as Result
 
             const getPos = () => {
                 return this.getSourceMapAtPtr(execution)
@@ -874,16 +894,17 @@ export default defineComponent({
 
             try {
                 while (<State>this.state === 'play') {
-                    if (result[Fields.done]) break
+                    if (result[Fields.done] && !sim.needsWorldTick()) break
 
                     await waitTick()
-                    if (result[Fields.done]) break
+                    if (result[Fields.done] && !sim.needsWorldTick()) break
 
                     // One timer wake may advance several sim ticks when TICK_MS < MIN_TIMER_MS.
                     // After each world tick, run VM until debug line changes, read barrier, or guard.
                     let wonThisBatch = false
                     let highlightChangedBatch = false
                     for (let t = 0; t < ticksPerTimer; t++) {
+                        if (result[Fields.done] && !sim.needsWorldTick()) break
                         runner.stepOneTick()
                         if (sim.view.won) {
                             wonThisBatch = true
@@ -899,6 +920,7 @@ export default defineComponent({
                             && !sim.vmBarrierBlocksExecution()
                         ) {
                             result = execution[Fields.step]()
+                            this.vmDone = result[Fields.done]
                             if (sim.vmBarrierBlocksExecution()) {
                                 break
                             }
@@ -940,7 +962,7 @@ export default defineComponent({
                     this.flushDebugHighlightSync()
                 }
 
-                if (result[Fields.done] || sim.view.won) {
+                if ((result[Fields.done] && !sim.needsWorldTick()) || sim.view.won) {
                     this.state = 'idle'
                     this.scoreHistory.push(sim.view.tick)
                 }
@@ -1052,6 +1074,7 @@ vmLastMovePoly`, { evalMode: true })
                 () => this.getDebugPauseCallback()
             )
 
+            this.vmDone = false
             this.execution = getExecution(
                 programData,
                 0,

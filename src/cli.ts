@@ -1,7 +1,8 @@
 import { promises as fs } from "fs"
+import { getCanonicalOpcodeFamily } from './compiler/opcode-families'
 import * as path from "path"
 import { gzipSync } from "zlib"
-import { collectUsedOpcodes, compile } from "./compiler"
+import { compile, OpCode } from "./compiler"
 import { stripRuntimeCommandSwitch } from "./strip-runtime-opcodes"
 import * as uglify from 'terser'
 
@@ -89,7 +90,7 @@ async function main () {
         throw new Error('fail to minimize')
     }
 
-    const compileOpts = { debug: debugMode, range: debugMode }
+    const compileOpts = { debug: debugMode, range: debugMode, protectedMode: !debugMode }
     const [programDataRaw, compileInfo] = compile(contentMinimized, compileOpts)
     const programBytes = Buffer.from(new Uint32Array(programDataRaw).buffer)
     const programData = programBytes.toString('base64')
@@ -101,15 +102,16 @@ async function main () {
     }
 
     if (stripRuntime) {
-        const opcodeSet = new Set(collectUsedOpcodes(programDataRaw, compileInfo.codeLength))
+        // Separately compiled inputs can insert different noise branches.
+        const opcodeSet = new Set([OpCode.Nop, OpCode.Jump, ...compileInfo.usedOpcodes.map(getCanonicalOpcodeFamily), ...compileInfo.projectedOpcodes])
         for (const extra of mergeOpcodePaths) {
             const extraSrc = await fs.readFile(extra, { encoding: 'utf-8' })
             const extraMin = await minifyInput(extraSrc)
             if (!extraMin) {
                 throw new Error('fail to minimize')
             }
-            const [extraProg, extraInfo] = compile(extraMin, compileOpts)
-            for (const n of collectUsedOpcodes(extraProg, extraInfo.codeLength)) {
+            const [, extraInfo] = compile(extraMin, compileOpts)
+            for (const n of extraInfo.usedOpcodes.map(getCanonicalOpcodeFamily)) {
                 opcodeSet.add(n)
             }
         }

@@ -179,3 +179,18 @@ test('compileAndRun: cross-context native errors keep inherited realm constructo
 
     expect(context.result).toEqual([true])
 })
+
+test('compile with range: synthetic ops inherit nearby source spans', () => {
+    const [, info] = compile(`
+        class Derived extends Array {
+            constructor() {
+                super()
+            }
+        }
+
+        new Derived()
+    `, { range: true })
+
+    expect(info.sourceMap.length).toBeGreaterThan(0)
+    expect(info.sourceMap.every(Boolean)).toBe(true)
+})

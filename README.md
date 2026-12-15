@@ -161,8 +161,16 @@ npm run test262           # broad Test262 harness run
 
 1. Parse with the TypeScript compiler API.
 2. Discover functions and scopes; resolve variable references.
-3. Emit opcodes (lengths first; offsets fixed after concatenation).
-4. Output program + text sections; optional range metadata for debugging.
+3. Lay out instructions in 64-word blocks, then resolve jump targets, function entries, body offsets and debug ranges.
+4. Encode the instruction stream and append the literal pool and program metadata.
+
+### Bytecode encoding
+
+`compile(source, { shuffleSeed: 42, protectedMode: true })` produces repeatable encoded bytecode. Omitting the seed randomizes the layout and opcode permutation. The library defaults to ordinary encoded mode. The CLI enables protected mode unless you pass `--debug`. Protected mode adds per-entry literal masks, site-specific seed deltas, checksums and a fallback for unknown instructions.
+
+Each block starts with a seed literal and a `Reseed` instruction. Both use the previous block’s seed. The runtime caches the seed chain per program, so it can restart at a saved instruction offset without changing call frames or snapshot fields. Unmarked master programs still use direct dispatch. Rebuild older encryption-branch bytecode with its matching loader when upgrading.
+
+These transforms provide obfuscation. The program carries its own decoding material.
 
 ### Runtime
 
