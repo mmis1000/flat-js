@@ -28,9 +28,10 @@
 </template>
 
 <script lang="ts">
-import { defineComponent, PropType } from 'vue'
+import { defineComponent, PropType, toRaw } from 'vue'
 import { DebugInfo } from '../../src/compiler'
 import { Fields, getScopeDebugPtr, Scope, Stack } from '../../src/runtime'
+import { getScopeDebugNames } from '../../src/runtime/debug'
 import { getLogicalDebugFrames, LogicalDebugFrame, resolveDebugFrameIndex } from '../debug-stack'
 import DebuggerValue from './debugger-value.vue'
 
@@ -95,7 +96,9 @@ export default defineComponent({
     computed: {
         stackFrames (): LogicalDebugFrame[] {
             return getLogicalDebugFrames(
-                this.stackContainer.stack,
+                // The VM owns these objects. Proxying a frozen binding can change
+                // its identity and violate the property's read-only invariant.
+                toRaw(this.stackContainer.stack),
                 this.disabledProgramSections,
                 this.selectableProgramSections
             )
@@ -105,7 +108,10 @@ export default defineComponent({
         },
         scopes (): Scope[] {
             const frame = this.stackFrames[this.activeFrameIndex]
-            return frame ? frame.scopeFrame[Fields.scopes].slice(0).reverse() : []
+            if (!frame) return []
+            return frame.scopeFrame[Fields.scopes]
+                .filter(scope => getScopeDebugNames(scope, this.getScopeDebugNames(scope)).length > 0)
+                .reverse()
         }
     },
     methods: {

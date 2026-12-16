@@ -1,5 +1,5 @@
 import { compile } from '../compiler'
-import { Fields, getExecution } from '../runtime'
+import { Fields, getExecution, getScopeDebugEntries } from '../runtime'
 import { createHostRegistry, restoreExecution, snapshotExecution, snapshotVmAsyncSession, restoreVmAsyncSession } from '../serialization'
 import { linkProject, sourceFile, snapshotExample, timerExample } from '../../web/module-project'
 import { createSnapshotProject, packProject, unpackProject } from '../../web/snapshot-project'
@@ -82,4 +82,21 @@ test('async projects resume with imported closures and pending VM jobs', () => {
 test('missing imports identify the importer and unresolved path', () => {
     expect(() => linkProject([sourceFile('main.js', "import './missing.js'")], globalThis,
         record => getExecution(record.compiled.program, 0, globalThis, [record.environment]))).toThrow(/main.js.*missing.js/)
+})
+
+test('module scopes show live imports and host bindings without exposing snapshot internals', () => {
+    const { options, drive } = setup()
+    const vm = createSnapshotProject(snapshotExample(), options)
+    drive(vm)
+    const saved = snapshotExecution(vm.prepareSnapshot(), { hostRegistry: vm.registry })
+    const restored = createSnapshotProject(snapshotExample(), options)
+    restored.restore(restoreExecution(saved, { hostRegistry: restored.registry, compileFunction: compile }))
+    for (const project of [vm, restored]) {
+        const [bindings, imports] = project.project.cursor[Fields.scopes]
+        expect(getScopeDebugEntries(bindings)).toEqual([['log', options.bindings.log, false]])
+        expect(getScopeDebugEntries(imports)).toEqual([
+            ['add', expect.any(Function), false],
+            ['total', 2, false],
+        ])
+    }
 })

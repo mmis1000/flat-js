@@ -34,6 +34,7 @@ export const enum SpecialVariable {
     This = '[this]',
     InitializerOwner = '[initializerOwner]',
     FieldName = '[fieldName]',
+    ModuleRoots = '[module roots]',
     ImportMeta = '[import.meta]',
     DynamicImport = '[import]',
     ImportSource = '[import.source]',

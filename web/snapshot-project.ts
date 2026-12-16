@@ -1,4 +1,4 @@
-import { compile } from '../src/compiler'
+import { compile, SpecialVariable } from '../src/compiler'
 import { Fields, getExecution, type Stack } from '../src/runtime'
 import { markVmOwned, type Execution, type ScopeWithInternals } from '../src/runtime/shared'
 import { createVmAsyncSession, type VmAsyncSession, type HostCapabilityRegistry } from '../src/serialization'
@@ -24,13 +24,12 @@ type Options = {
 // Put all module stacks in one VM-owned lexical environment. The regular
 // snapshot writer then preserves shared objects, closures and async jobs in
 // one graph, including while a dependency is still being initialized.
-const rootsKey = '[module roots]'
 export function createSnapshotProject(files: SourceFile[], options: Options) {
     let session: VmAsyncSession | undefined
     const global = options.async ? Object.create(options.globalThis) : options.globalThis
     const bindings = markVmOwned(Object.assign(Object.create(null), options.bindings))
     let roots: Roots = markVmOwned({ index: 0, modules: markVmOwned([] as SavedModule[]) })
-    Object.defineProperty(bindings, rootsKey, { value: roots })
+    Object.defineProperty(bindings, SpecialVariable.ModuleRoots, { value: roots })
     const project = linkProject(files, global, record => {
         const program = record.compiled.program
         const scopes = [bindings, record.environment]
@@ -71,7 +70,7 @@ export function createSnapshotProject(files: SourceFile[], options: Options) {
         return project.entry.execution
     }
     function restore(entry: Execution, scheduler?: VmAsyncSession) {
-        const state = entry[Fields.stack][0]?.[Fields.scopes][0]?.[rootsKey] as Roots
+        const state = entry[Fields.stack][0]?.[Fields.scopes][0]?.[SpecialVariable.ModuleRoots] as Roots
         if (state?.modules?.length !== project.order.length) throw new Error('Snapshot module graph does not match the project')
         roots = state
         session = scheduler

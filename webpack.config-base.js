@@ -35,6 +35,7 @@ module.exports = (dev = false) => ({
           use: {
             loader: 'ts-loader',
             options: {
+              configFile: path.resolve(__dirname, 'web/tsconfig.json'),
               transpileOnly: dev,
               appendTsSuffixTo: [/\.vue$/]
             },

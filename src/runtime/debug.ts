@@ -1,4 +1,4 @@
-import { STATIC_SLOT_NAMELESS } from "../compiler/shared"
+import { SpecialVariable, STATIC_SLOT_NAMELESS } from "../compiler/shared"
 import { Fields, getScopeInternal, SCOPE_DEBUG_PTR, SCOPE_FLAGS, SCOPE_STATIC_SLOTS, SCOPE_STATIC_STORE, TDZ_VALUE, type Scope, type ScopeDebugEntry } from "./shared"
 
 export const isRuntimeInternalKey = (key: string | symbol) =>
@@ -17,10 +17,18 @@ const hasScopeBindingForDebug = (scope: Scope, name: string) => {
         || name in scope
 }
 
-const getScopeDebugNames = (scope: Scope, debugNames: readonly string[] = []) => {
+export const getScopeDebugNames = (scope: Scope, debugNames: readonly string[] = []) => {
     const names: string[] = []
     const seen = new Set<string>()
+    const moduleEnvironment = Object.hasOwn(scope, SpecialVariable.ImportMeta)
     const push = (name: string) => {
+        // Skip the graph and loader hooks before reading any binding values.
+        if (name === SpecialVariable.ModuleRoots) return
+        if (moduleEnvironment && (
+            name === SpecialVariable.This || name === SpecialVariable.ImportMeta
+            || name === SpecialVariable.DynamicImport || name === SpecialVariable.ImportSource
+            || name === SpecialVariable.ImportDefer
+        )) return
         if (!seen.has(name) && hasScopeBindingForDebug(scope, name)) {
             seen.add(name)
             names.push(name)
