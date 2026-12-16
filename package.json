@@ -35,7 +35,7 @@
   "dependencies": {
     "acorn": "^8.19.2",
     "acorn-import-phases": "^1.0.4",
-    "terser": "^5.7.0",
+    "terser": "^5.51.4",
     "three": "^0.184.0",
     "typescript": "~6.0.3",
     "vue": "^3.5.33"
