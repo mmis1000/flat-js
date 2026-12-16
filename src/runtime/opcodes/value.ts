@@ -9,12 +9,14 @@ import {
     getAsyncIteratorRecord,
     getRealmAwait,
     getIterator,
+    getIteratorMethod,
     getIteratorRecord,
     iteratorClose,
     iteratorRecordNext,
     iteratorComplete,
     iteratorNext,
     environments,
+    getRealmObject,
     markVmOwned,
     toNumeric,
     toPropertyKey,
@@ -33,9 +35,10 @@ type PropertyIteratorRecord = {
     index: number
 }
 
-const createPropertyIteratorRecord = (input: unknown): PropertyIteratorRecord => {
+const createPropertyIteratorRecord = (input: unknown, intrinsic: ObjectConstructor): PropertyIteratorRecord => {
     const keys = markVmOwned([] as string[])
-    for (const key in input as object) {
+    const target = input == null ? input : intrinsic(input)
+    for (const key in target) {
         keys.push(key)
     }
     return markVmOwned({
@@ -82,11 +85,8 @@ const createRealmArray = (ctx: RuntimeOpcodeContext, values: any[] = []) => {
     return arr
 }
 
-const createRealmObject = (ctx: RuntimeOpcodeContext) => {
-    const vmObject = Reflect.get(ctx[OpcodeContextField.currentFrame][Fields.globalThis], 'Object')
-    const prototype = vmObject?.prototype
-    return markVmOwned(prototype ? Object.create(prototype) : {})
-}
+const realmObject = (ctx: RuntimeOpcodeContext) => getRealmObject(ctx[OpcodeContextField.currentFrame][Fields.globalThis])
+const createRealmObject = (ctx: RuntimeOpcodeContext) => markVmOwned(Object.create(realmObject(ctx).prototype))
 
 export const handleValueOpcode = (command: OpCode, ctx: RuntimeOpcodeContext): OpcodeHandlerResult => {
     switch (command) {
@@ -99,7 +99,7 @@ export const handleValueOpcode = (command: OpCode, ctx: RuntimeOpcodeContext): O
             if (!Array.isArray(arr)) {
                 throw new TypeError('ArraySpread expects an array')
             }
-            const iterator = getIterator(iterable)
+            const iterator = getIterator(iterable, getIteratorMethod(iterable, realmObject(ctx), Symbol.iterator))
             while (true) {
                 const result = iteratorNext(iterator)
                 if (iteratorComplete(result)) {
@@ -166,7 +166,7 @@ export const handleValueOpcode = (command: OpCode, ctx: RuntimeOpcodeContext): O
 
             const source = ctx[OpcodeContextField.popCurrentFrameStack]()
             const rest = createRealmObject(ctx)
-            const from = Object(source)
+            const from = realmObject(ctx)(source)
             const excluded = new Set(excludedKeys)
 
             for (const key of Reflect.ownKeys(from)) {
@@ -190,7 +190,7 @@ export const handleValueOpcode = (command: OpCode, ctx: RuntimeOpcodeContext): O
             const target = ctx[OpcodeContextField.popCurrentFrameStack]<Record<PropertyKey, any>>()
 
             if (source != null) {
-                const from = Object(source)
+                const from = realmObject(ctx)(source)
                 for (const key of Reflect.ownKeys(from)) {
                     const descriptor = Reflect.getOwnPropertyDescriptor(from, key)
                     if (!descriptor?.enumerable) {
@@ -260,17 +260,17 @@ export const handleValueOpcode = (command: OpCode, ctx: RuntimeOpcodeContext): O
             break
         case OpCode.GetPropertyIterator: {
             const value = ctx[OpcodeContextField.popCurrentFrameStack]()
-            ctx[OpcodeContextField.pushCurrentFrameStack](createPropertyIteratorRecord(value))
+            ctx[OpcodeContextField.pushCurrentFrameStack](createPropertyIteratorRecord(value, realmObject(ctx)))
         }
             break
         case OpCode.GetIterator: {
             const value = ctx[OpcodeContextField.popCurrentFrameStack]()
-            ctx[OpcodeContextField.pushCurrentFrameStack](getIteratorRecord(value))
+            ctx[OpcodeContextField.pushCurrentFrameStack](getIteratorRecord(value, realmObject(ctx)))
         }
             break
         case OpCode.GetAsyncIterator: {
             const value = ctx[OpcodeContextField.popCurrentFrameStack]()
-            ctx[OpcodeContextField.pushCurrentFrameStack](getAsyncIteratorRecord(value))
+            ctx[OpcodeContextField.pushCurrentFrameStack](getAsyncIteratorRecord(value, realmObject(ctx)))
         }
             break
         case OpCode.IteratorNext: {
@@ -472,7 +472,7 @@ export const handleValueOpcode = (command: OpCode, ctx: RuntimeOpcodeContext): O
                     throw new TypeError('Cannot convert undefined or null to object')
                 }
                 const propertyKey = toPropertyKey(name)
-                const deleted = Reflect.deleteProperty(Object(target), propertyKey)
+                const deleted = Reflect.deleteProperty(realmObject(ctx)(target), propertyKey)
                 if (!deleted && ctx[OpcodeContextField.currentFrame][Fields.strict]) {
                     throw new TypeError(`Cannot delete property '${String(propertyKey)}'`)
                 }

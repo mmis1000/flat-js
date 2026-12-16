@@ -55,6 +55,22 @@ const CALL = Function.prototype.call
 const APPLY = Function.prototype.apply
 const BIND = Function.prototype.bind
 const REGEXP = RegExp
+// Executions, eval and restored frames sharing a global share its original intrinsic.
+const realmObjects = new WeakMap<object, ObjectConstructor>()
+const hostObject = Object
+const getRealmObject = (global: object): ObjectConstructor => {
+    const cached = realmObjects.get(global)
+    if (cached) return cached
+    let owner: object | null = global
+    let descriptor: PropertyDescriptor | undefined
+    while (owner && !(descriptor = Reflect.getOwnPropertyDescriptor(owner, 'Object'))) {
+        owner = Reflect.getPrototypeOf(owner)
+    }
+    const intrinsic = typeof descriptor?.value === 'function' ? descriptor.value : hostObject
+    realmObjects.set(global, intrinsic)
+    return intrinsic
+}
+
 const ARRAY_ITERATOR = Array.prototype[Symbol.iterator]
 const ARRAY_ITERATOR_NEXT = Object.getPrototypeOf([][Symbol.iterator]()).next
 /** Intrinsic `Function` from this realm; used to detect `Function(...)` / `new Function(...)` like `eval`. */
@@ -379,15 +395,18 @@ const isIteratorYieldDone = (x: unknown): x is { value: unknown, done: boolean }
     x !== null && typeof x === 'object' && 'value' in x && 'done' in x
 
 /** ECMA-262 GetIterator: @@iterator must be present and callable; result must be an object. */
-const getIterator = (iterable: unknown) => {
+const getIteratorMethod = (iterable: unknown, intrinsic: ObjectConstructor, key: symbol) => {
     if (iterable == null) {
         throw new TypeError('Cannot convert undefined or null to object')
     }
-    const method = (iterable as any)[Symbol.iterator]
+    return Reflect.get(intrinsic(iterable), key, iterable)
+}
+
+const getIterator = (iterable: unknown, method: unknown) => {
     if (typeof method !== 'function') {
         throw new TypeError('object is not iterable')
     }
-    const iterator = method.call(iterable)
+    const iterator: any = Reflect.apply(method, iterable, [])
     if (iterator == null || typeof iterator !== 'object') {
         throw new TypeError('iterator must be an object')
     }
@@ -395,8 +414,8 @@ const getIterator = (iterable: unknown) => {
 }
 
 /** ECMA-262 IteratorRecord creation captures the `next` method once. */
-const getIteratorRecord = (iterable: unknown): IteratorRecord => {
-    const method = (iterable as any)?.[Symbol.iterator]
+const getIteratorRecord = (iterable: unknown, intrinsic: ObjectConstructor): IteratorRecord => {
+    const method = getIteratorMethod(iterable, intrinsic, Symbol.iterator)
     if (
         Array.isArray(iterable)
         && method === ARRAY_ITERATOR
@@ -405,7 +424,7 @@ const getIteratorRecord = (iterable: unknown): IteratorRecord => {
         return markVmOwned({ iterator: iterable, done: false, kind: 'array' as const, index: 0 })
     }
 
-    const iterator = getIterator(iterable)
+    const iterator = getIterator(iterable, method)
     const next = (iterator as any).next
     if (typeof next !== 'function') {
         throw new TypeError('iterator must have next method')
@@ -413,20 +432,13 @@ const getIteratorRecord = (iterable: unknown): IteratorRecord => {
     return markVmOwned({ iterator, next, done: false })
 }
 
-const getAsyncIteratorRecord = (iterable: unknown): IteratorRecord => {
-    if (iterable == null) {
-        throw new TypeError('Cannot convert undefined or null to object')
-    }
-
-    const asyncMethod = (iterable as any)[Symbol.asyncIterator]
+const getAsyncIteratorRecord = (iterable: unknown, intrinsic: ObjectConstructor): IteratorRecord => {
+    const asyncMethod = getIteratorMethod(iterable, intrinsic, Symbol.asyncIterator)
     if (asyncMethod != null) {
         if (typeof asyncMethod !== 'function') {
             throw new TypeError('async iterator method must be callable')
         }
-        const iterator = asyncMethod.call(iterable)
-        if (iterator == null || typeof iterator !== 'object') {
-            throw new TypeError('async iterator must be an object')
-        }
+        const iterator = getIterator(iterable, asyncMethod)
         const next = iterator.next
         if (typeof next !== 'function') {
             throw new TypeError('iterator must have next method')
@@ -434,14 +446,11 @@ const getAsyncIteratorRecord = (iterable: unknown): IteratorRecord => {
         return markVmOwned({ iterator, next, done: false, asyncFromSync: false })
     }
 
-    const syncMethod = (iterable as any)[Symbol.iterator]
+    const syncMethod = getIteratorMethod(iterable, intrinsic, Symbol.iterator)
     if (typeof syncMethod !== 'function') {
         throw new TypeError('object is not async iterable')
     }
-    const iterator = syncMethod.call(iterable)
-    if (iterator == null || typeof iterator !== 'object') {
-        throw new TypeError('iterator must be an object')
-    }
+    const iterator = getIterator(iterable, syncMethod)
     const next = iterator.next
     if (typeof next !== 'function') {
         throw new TypeError('iterator must have next method')
@@ -719,6 +728,7 @@ export {
     nativeAwait,
     registerRealmAwait,
     getRealmAwait,
+    getRealmObject,
     assertIteratorResult,
     BIND,
     bindInfo,
@@ -738,6 +748,7 @@ export {
     prepareGlobalScope,
     getAsyncIteratorRecord,
     getIterator,
+    getIteratorMethod,
     getIteratorRecord,
     getLiteralFromPool,
     HOST_FUNCTION,

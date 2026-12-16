@@ -2,6 +2,69 @@ import * as vm from 'vm'
 
 import { compileAndRun } from '../index'
 
+test('realm boxing survives replacement and deletion of the global Object binding', () => {
+    const realm = vm.runInNewContext('globalThis')
+    const original = realm.Object
+    expect(compileAndRun(`
+        globalThis.Object = function replacement() { throw new Error('called replacement') }
+        ;[(1).toString, 'abc'[1], true.valueOf, (1n).valueOf, Symbol().valueOf, Object.name]
+    `, realm)).toEqual([
+        realm.Number.prototype.toString, 'b', realm.Boolean.prototype.valueOf,
+        realm.BigInt.prototype.valueOf, realm.Symbol.prototype.valueOf, 'replacement',
+    ])
+    expect(compileAndRun(`
+        delete globalThis.Object
+        function boxed() { return this }
+        class Example {}
+        ;[typeof Object, (1).toString, boxed.call(1).constructor, ({}).constructor, Example.prototype.__proto__]
+    `, realm)).toEqual(['undefined', realm.Number.prototype.toString, realm.Number, original, original.prototype])
+})
+
+test('eval and later executions reuse the original Object intrinsic for each context', () => {
+    const realm = vm.runInNewContext('globalThis')
+    const other = vm.runInNewContext('globalThis')
+    expect(compileAndRun(`
+        globalThis.Object = null
+        eval("[(1).toString, Object]")
+    `, realm)).toEqual([realm.Number.prototype.toString, null])
+    expect(compileAndRun('(1).toString', other)).toBe(other.Number.prototype.toString)
+    expect(compileAndRun('(1).toString', realm)).toBe(realm.Number.prototype.toString)
+})
+
+test('primitive iteration uses the context prototype and preserves the receiver after Object changes', async () => {
+    const realm = vm.runInNewContext('globalThis')
+    const result = compileAndRun(`
+        String.prototype[Symbol.iterator] = function () {
+            'use strict'
+            return [typeof this][Symbol.iterator]()
+        }
+        globalThis.Object = null
+        function* delegate() { yield* 'x' }
+        async function collect() {
+            for await (const item of 'x') return item
+        }
+        const items = [...'x']
+        for (const item of 'x') items.push(item)
+        items.push(delegate().next().value, collect())
+        items
+    `, realm)
+    expect(await Promise.all(result)).toEqual(['string', 'string', 'string', 'string'])
+})
+
+test('implicit property access preserves primitive receivers and skips global Object getters', () => {
+    const realm = vm.runInNewContext('globalThis')
+    expect(compileAndRun(`
+        let saved
+        Object.defineProperty(Number.prototype, 'sample', {
+            get() { 'use strict'; return typeof this },
+            set(value) { 'use strict'; saved = this + value }
+        })
+        Object.defineProperty(globalThis, 'Object', { get() { throw new Error('read global Object') } })
+        ;(3).sample = 4
+        ;[(3).sample, saved, ({}).constructor.name]
+    `, realm)).toEqual(['number', 7, 'Object'])
+})
+
 test('rest parameters create an unmapped arguments object', () => {
     const result = compileAndRun(`
         function collect(a, ...rest) {

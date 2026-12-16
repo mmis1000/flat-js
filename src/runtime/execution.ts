@@ -23,6 +23,7 @@ import {
     getScopeInternal,
     prepareGlobalScope,
     getRealmAwait,
+    getRealmObject,
     InvokeParam,
     isAsyncGeneratorType,
     isAsyncType,
@@ -161,9 +162,7 @@ const getGeneratorFunctionIntrinsics = (
     const functionPrototype = isObjectLikeValue(globalThis?.Function?.prototype)
         ? globalThis.Function.prototype
         : Function.prototype
-    const objectPrototype = isObjectLikeValue(globalThis?.Object?.prototype)
-        ? globalThis.Object.prototype
-        : Object.prototype
+    const objectPrototype = getRealmObject(globalThis).prototype
     let cached = generatorIntrinsicsByFunctionPrototype.get(functionPrototype)
     if (!cached) {
         cached = {
@@ -259,6 +258,7 @@ export const getExecution = (
         return value
     }
     admitRuntimeValue(globalThis, '$.globalThis')
+    getRealmObject(globalThis)
     scopes.forEach((scope, index) => admitRuntimeValue(scope, `$.scopes[${index}]`))
     args.forEach((arg, index) => admitRuntimeValue(arg, `$.args[${index}]`))
     const invokeRecord = invokeData as Record<number, unknown>
@@ -367,7 +367,7 @@ export const getExecution = (
         }
 
         const scope = getEmptyObject() as ScopeWithInternals
-        scope[SCOPE_WITH_OBJECT] = admitRuntimeValue(Object(value), '$.withObject')
+        scope[SCOPE_WITH_OBJECT] = admitRuntimeValue(toObjectInCurrentRealm(value), '$.withObject')
         return scope
     }
 
@@ -559,10 +559,8 @@ export const getExecution = (
         return writeBindingValue(scope, name, value)
     }
 
-    const toObjectInCurrentRealm = (value: unknown) => {
-        const objectCtor = getCurrentFrame()[Fields.globalThis]?.Object
-        return typeof objectCtor === 'function' ? objectCtor(value) : Object(value)
-    }
+    const toObjectInCurrentRealm = (value: unknown) =>
+        getRealmObject(getCurrentFrame()[Fields.globalThis])(value)
 
     const toSuperReferenceBaseObject = (value: unknown) => {
         if (value == null) {
@@ -759,7 +757,7 @@ export const getExecution = (
     }
 
     const createArgumentObject = (globalThis: any) => {
-        const objectPrototype = globalThis?.Object?.prototype ?? Object.prototype
+        const objectPrototype = getRealmObject(globalThis).prototype
         const obj = markVmOwned(Object.create(objectPrototype))
         const iterator = globalThis?.Array?.prototype?.[Symbol.iterator] ?? Array.prototype[Symbol.iterator]
         Object.defineProperty(obj, Symbol.iterator, {
@@ -1322,7 +1320,7 @@ export const getExecution = (
             if (functionPrototype && Object.getPrototypeOf(fn) !== functionPrototype) {
                 Object.setPrototypeOf(fn, functionPrototype)
             }
-            const objectPrototype = globalThis?.Object?.prototype
+            const objectPrototype = getRealmObject(globalThis).prototype
             const ownPrototype = hasOwnPrototype(type) ? Reflect.get(fn, 'prototype') : undefined
             if (
                 objectPrototype

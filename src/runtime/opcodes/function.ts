@@ -29,6 +29,7 @@ import {
     isAsyncGeneratorType,
     isAsyncType,
     isGeneratorType,
+    getRealmObject,
     markVmOwned
 } from "../shared"
 import { BREAK_COMMAND, OpcodeContextField, type OpcodeHandlerResult, type RuntimeOpcodeContext } from "./types"
@@ -90,14 +91,14 @@ const createConstructThis = (newTarget: ConstructTarget, globalThis: any) => {
 const getDefaultPrototypeFromConstructor = (newTarget: ConstructTarget, globalThis: any) => {
     const descriptor = functionDescriptors.get(newTarget)
     if (descriptor) {
-        return descriptor[Fields.globalThis]?.Object?.prototype ?? Object.prototype
+        return getRealmObject(descriptor[Fields.globalThis]).prototype
     }
 
-    const objectCtor = globalThis?.Object ?? Object
+    const objectCtor = getRealmObject(globalThis)
     try {
         return Reflect.getPrototypeOf(Reflect.construct(objectCtor, [], newTarget))
     } catch {
-        return globalThis?.Object?.prototype ?? Object.prototype
+        return objectCtor.prototype
     }
 }
 
@@ -175,8 +176,7 @@ export const handleFunctionOpcode = (command: OpCode, ctx: RuntimeOpcodeContext)
                     return ctx[OpcodeContextField.currentFrame][Fields.globalThis]
                 }
                 if (typeof thisValue !== 'object' && typeof thisValue !== 'function') {
-                    const objectCtor = ctx[OpcodeContextField.currentFrame][Fields.globalThis]?.Object
-                    return typeof objectCtor === 'function' ? objectCtor(thisValue) : Object(thisValue)
+                    return getRealmObject(ctx[OpcodeContextField.currentFrame][Fields.globalThis])(thisValue)
                 }
                 return thisValue
             }

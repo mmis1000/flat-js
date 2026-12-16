@@ -5,6 +5,7 @@ import {
     Fields,
     functionDescriptors,
     isAsyncType,
+    getRealmObject,
     markVmOwned,
     type Execution,
     type FunctionDescriptor,
@@ -238,7 +239,7 @@ export class VmAsyncSession implements RuntimeAsyncHost {
         this.admitValue = options.admitValue ?? (() => {})
         this.hostPromisePolicy = options.hostPromisePolicy ?? strictHostPromisePolicy
         this.onPause = options.onPause
-        this.promisePrototype = markVmOwned(Object.create((this.globalThisValue as any).Object?.prototype ?? Object.prototype))
+        this.promisePrototype = markVmOwned(Object.create(getRealmObject(this.globalThisValue).prototype))
         this.Promise = this.createPromiseConstructor()
         this.vmSleep = markVmOwned((ticks?: unknown, value?: unknown) => this.sleep(ticks, value))
         this.registerSerializationBuiltin('vmSleep', this.vmSleep)

@@ -1,6 +1,6 @@
 import { beginDecorators, decorateElement, decorations, type Decorators } from '../decorators'
 import { FunctionTypes, OpCode } from "../../compiler"
-import { privateFieldBrands, staticInitializers, instanceInitializers, initializeInstanceFields, bindInfo, defaultClassConstructors, Fields, formatFunctionName, functionDescriptors, markVmOwned } from "../shared"
+import { privateFieldBrands, staticInitializers, instanceInitializers, initializeInstanceFields, bindInfo, defaultClassConstructors, Fields, formatFunctionName, functionDescriptors, getRealmObject, markVmOwned } from "../shared"
 import { OpcodeContextField, type RuntimeOpcodeContext } from "./types"
 
 const isClassVmConstructible = (fn: any) => {
@@ -230,7 +230,7 @@ export const handleClassOpcode = (command: OpCode, ctx: RuntimeOpcodeContext): v
                 classFn = ctorFn
             }
 
-            let prototypeParent = vmGlobal?.Object?.prototype ?? Object.prototype
+            let prototypeParent: object | null = getRealmObject(vmGlobal).prototype
             let constructorParent = vmGlobal?.Function?.prototype ?? Function.prototype
             if (hasHeritage) {
                 if (superClass === null) {

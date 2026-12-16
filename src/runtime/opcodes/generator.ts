@@ -8,6 +8,10 @@ import {
     assertIteratorResult,
     generatorStates,
     iteratorComplete,
+    getRealmObject,
+    getAsyncIteratorRecord,
+    getIterator,
+    getIteratorMethod,
     markVmOwned,
 } from "../shared"
 import { BREAK_COMMAND, OpcodeContextField, type OpcodeHandlerResult, type RuntimeOpcodeContext } from "./types"
@@ -151,70 +155,6 @@ export const handleGeneratorOpcode = (command: OpCode, ctx: RuntimeOpcodeContext
                 }
             }
 
-            const getAsyncIterator = (iterable: any) => {
-                if (iterable == null) {
-                    throw new TypeError('Cannot convert undefined or null to object')
-                }
-
-                const asyncMethod = iterable[Symbol.asyncIterator]
-                if (asyncMethod != null) {
-                    if (typeof asyncMethod !== 'function') {
-                        throw new TypeError('async iterator method must be callable')
-                    }
-                    const iterator = asyncMethod.call(iterable)
-                    if (iterator == null || typeof iterator !== 'object') {
-                        throw new TypeError('async iterator must be an object')
-                    }
-                    const next = iterator.next
-                    if (typeof next !== 'function') {
-                        throw new TypeError('iterator must have next method')
-                    }
-                    return { iterator, next, asyncFromSync: false }
-                }
-
-                const syncMethod = iterable[Symbol.iterator]
-                if (typeof syncMethod !== 'function') {
-                    throw new TypeError('object is not iterable')
-                }
-                const iterator = syncMethod.call(iterable)
-                if (iterator == null || typeof iterator !== 'object') {
-                    throw new TypeError('iterator must be an object')
-                }
-                const next = iterator.next
-                if (typeof next !== 'function') {
-                    throw new TypeError('iterator must have next method')
-                }
-                return { iterator, next, asyncFromSync: true }
-            }
-
-            const toObjectForIteratorLookup = (value: any) => {
-                if (value == null || (typeof value === 'object' || typeof value === 'function')) {
-                    return value
-                }
-                const objectCtor = frame[Fields.globalThis]?.Object ?? Object
-                return Reflect.apply(objectCtor, undefined, [value])
-            }
-
-            const getSyncIteratorRecord = (iterable: any) => {
-                if (iterable == null) {
-                    throw new TypeError('Cannot convert undefined or null to object')
-                }
-                const object = toObjectForIteratorLookup(iterable)
-                const method = object[Symbol.iterator]
-                if (typeof method !== 'function') {
-                    throw new TypeError('object is not iterable')
-                }
-                const iterator = method.call(object)
-                if (iterator == null || typeof iterator !== 'object') {
-                    throw new TypeError('iterator must be an object')
-                }
-                const next = iterator.next
-                if (typeof next !== 'function') {
-                    throw new TypeError('iterator must have next method')
-                }
-                return { iterator, next }
-            }
-
             const completeAsyncDelegateValue = (value: any): OpcodeHandlerResult => {
                 const done = !!delegate?.[Fields.delegateAwaitDone]
                 const lastMode = delegate?.[Fields.delegateMode]
@@ -289,7 +229,7 @@ export const handleGeneratorOpcode = (command: OpCode, ctx: RuntimeOpcodeContext
                     mode = GeneratorResumeKind.Return
                 } else if (!delegate) {
                     const iterable = ctx[OpcodeContextField.popCurrentFrameStack]<any>()
-                    const iteratorRecord = getAsyncIterator(iterable)
+                    const iteratorRecord = getAsyncIteratorRecord(iterable, getRealmObject(frame[Fields.globalThis]))
                     iter = iteratorRecord.iterator
                     delegate = markVmOwned({ [Fields.delegateIterator]: iter, [Fields.delegatePhase]: 0 })
                     delegate[Fields.delegateNextMethod] = iteratorRecord.next
@@ -368,10 +308,12 @@ export const handleGeneratorOpcode = (command: OpCode, ctx: RuntimeOpcodeContext
 
             if (!delegate) {
                 const iterable = ctx[OpcodeContextField.popCurrentFrameStack]<any>()
-                const iteratorRecord = getSyncIteratorRecord(iterable)
-                iter = iteratorRecord.iterator
+                const method = getIteratorMethod(iterable, getRealmObject(frame[Fields.globalThis]), Symbol.iterator)
+                iter = getIterator(iterable, method)
+                const next = iter.next
+                if (typeof next !== 'function') throw new TypeError('iterator must have next method')
                 delegate = markVmOwned({ [Fields.delegateIterator]: iter, [Fields.delegatePhase]: 0 })
-                delegate[Fields.delegateNextMethod] = iteratorRecord.next
+                delegate[Fields.delegateNextMethod] = next
                 frame[Fields.delegate] = delegate
                 sentVal = undefined
             } else {

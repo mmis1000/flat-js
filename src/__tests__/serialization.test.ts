@@ -254,6 +254,23 @@ log(descriptors.parsed.value === parsed)
     expect(harness.logs).toEqual(['2', 'Ada', 'true', 'true'])
 })
 
+test('restored execution keeps boxing independent of the registered global Object binding', () => {
+    const realm = { Object, globalThis: null as unknown, result: '' }
+    realm.globalThis = realm
+    const hostRegistry = createHostRegistry([['globalThis', realm]])
+    const [program] = compile(`
+        globalThis.Object = function () { throw 'unexpected boxing' }
+        debugger
+        globalThis.result = (42).toString()
+    `, { range: true })
+    let paused = false
+    const execution = getExecution(program, 0, realm, [], undefined, [], () => () => { paused = true }, compile)
+    runUntilPause(execution, () => paused)
+    const saved = snapshotExecution(execution, { hostRegistry })
+    continueToDone(restoreExecution(saved, { hostRegistry, compileFunction: compile }))
+    expect(realm.result).toBe('42')
+})
+
 test('checkpointable admission rejects unsupported initial scope state', () => {
     const [program] = compile(`debugger`, { range: true })
     const scope = { bad: {}, __proto__: null } as Record<string, unknown>
