@@ -1806,6 +1806,11 @@ export const getExecution = (
                 case FrameType.Try: {
                     const frame = currentFrame as TryFrame
 
+                    if (frame[Fields.awaitingDisposal]) {
+                        frame[Fields.awaitingDisposal] = false
+                        frame[Fields.valueStack].push(value)
+                        return
+                    }
                     if (frame[Fields.state] === TryCatchFinallyState.Finally) {
                         stack.pop()
                     } else {
@@ -2183,6 +2188,9 @@ export const getExecution = (
                 case OpCode.Return:
                 case OpCode.Throw:
                 case OpCode.ThrowReferenceError:
+                case OpCode.AddDisposableResource:
+                case OpCode.CloseResourceIterator:
+                case OpCode.DisposeResources:
                 case OpCode.InitTryCatch:
                 case OpCode.ReturnInTryCatchFinally:
                 case OpCode.ThrowInTryCatchFinally:
@@ -2271,6 +2279,12 @@ export const getExecution = (
                 case OpCode.InitializeStaticElements:
                 case OpCode.CreatePrivateName:
                 case OpCode.DefinePrivateMethod:
+                case OpCode.CollectDecorators:
+                case OpCode.BeginDecorators:
+                case OpCode.DefineDecoratedMethod:
+                case OpCode.ApplyDecorators:
+                case OpCode.FinishDecorators:
+                case OpCode.DefineAutoAccessor:
                 case OpCode.DefineClassField:
                 case OpCode.CreateClass:
                 case OpCode.DefineMethod:

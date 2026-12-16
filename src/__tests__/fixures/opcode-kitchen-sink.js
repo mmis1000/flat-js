@@ -336,6 +336,7 @@ spreadCopy.spreadMarker;
 });
 
 class PrivateCounter {
+    accessor number = 1;
     static start = 1;
     static { this.start++; }
     #value = 1;
@@ -343,3 +344,8 @@ class PrivateCounter {
     read() { return this.#get(); }
 }
 new PrivateCounter().read();
+
+for (using resource of [null]) {}
+
+function decorate() {}
+@decorate class Decorated { @decorate method() {} }

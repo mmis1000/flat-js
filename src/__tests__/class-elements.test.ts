@@ -139,3 +139,69 @@ test('super in a nested arrow initializes the declaring class before returning',
         new B().other
     `)).toBe(8)
 })
+
+test('auto-accessors have prototype descriptors and branded per-instance storage', () => {
+    expect(evaluate(`
+        class A {
+            accessor x = 2
+            static accessor y = 3
+            accessor #z = 4
+            inc(){ return ++this.#z }
+        }
+        const a = new A()
+        a.x++
+        const d = Object.getOwnPropertyDescriptor(A.prototype, 'x')
+        ;[a.x, new A().x, A.y, a.inc(), d.get.name, d.set.name, d.enumerable, Object.keys(a)]
+    `)).toEqual([3, 2, 3, 5, 'get x', 'set x', false, []])
+    expect(() => evaluate('class A { accessor x }; Object.create(A.prototype).x')).toThrow(TypeError)
+})
+
+test('decorators evaluate in source order and compose in reverse with per-instance hooks', () => {
+    expect(evaluate(`
+        let log = []
+        function wrap(label) {
+            log.push('eval '+label)
+            return (fn, ctx) => {
+                log.push(ctx.kind+' '+label)
+                ctx.addInitializer(function(){log.push(label)})
+                return function(){return label+fn.call(this)}
+            }
+        }
+        function field(_, ctx) {
+            ctx.addInitializer(function(){log.push(ctx.access.get(this))})
+            return x => x * 2
+        }
+        class A { @field x = 4; @wrap('a') @wrap('b') m(){return this.x} }
+        ;[new A().m(), ...log]
+    `)).toEqual(['ab8', 'eval a', 'eval b', 'method b', 'method a', 'b', 'a', 8])
+})
+
+test('class decorators can replace constructors and run initializers after static blocks', () => {
+    expect(evaluate(`
+        let log = []
+        const obj = { decorate(C, ctx) {
+            log.push(this === obj, ctx.name)
+            ctx.addInitializer(function(){log.push(this.answer)})
+            return class extends C { static seed = 42; x = 7 }
+        }}
+        @obj.decorate class A { static {log.push('block'); this.answer = A.seed} }
+        ;[new A().x, ...log]
+    `)).toEqual([7, true, 'A', 'block', 42])
+})
+
+test('private auto-accessor decorators preserve access checks and initializer lifetime', () => {
+    expect(evaluate(`
+        let access, add
+        function d({get}, ctx) {
+            access = ctx.access
+            add = ctx.addInitializer
+            return {get(){return get.call(this)+3},init(x){return x+2}}
+        }
+        class A { @d accessor #v = 1 }
+        const a = new A()
+        let failed = false
+        try { add(()=>{}) } catch(e) { failed = e instanceof TypeError }
+        ;[access.has(a), access.has({}), access.get(a), failed]
+    `)).toEqual([true, false, 6, true])
+    expect(() => evaluate('function d(){return 1}; class A { @d m(){} }')).toThrow(TypeError)
+})

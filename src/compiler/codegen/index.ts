@@ -1,3 +1,4 @@
+import { hasResources, resourceScope } from './resources'
 import * as ts from 'typescript'
 
 import { getFunctionBodyScopeNode, hasParameterExpressions, type Functions, type ParentMap, type Scopes, type VariableRoot } from '../analysis'
@@ -151,8 +152,10 @@ export function generateSegment(
         })
 
     if (ts.isSourceFile(node)) {
-        const statements = [...node.statements]
-        bodyNodes = statements.map((statement) => ctx.generate(statement, withEval ? StatementFlag.Eval : 0)).flat()
+        const statements = node.statements
+        const emit = (inner: number) => statements.flatMap(statement => ctx.generate(statement, inner))
+        const flag = withEval ? StatementFlag.Eval : 0
+        bodyNodes = (hasResources(node) ? resourceScope(flag, emit) : emit(flag))
             .concat(markInternals([op(OpCode.UndefinedLiteral), op(OpCode.Return)]))
     } else if (ts.isPropertyDeclaration(node)) {
         const value = node.initializer && ctx.extractQuote(node.initializer)
@@ -166,8 +169,10 @@ export function generateSegment(
         }
         bodyNodes.push(markInternal(op(OpCode.Return)))
     } else if (node.body != undefined && ts.isBlock(node.body)) {
-        const statements = [...node.body.statements]
-        bodyNodes = statements.map((statement) => ctx.generate(statement, 0)).flat()
+        const statements = node.body.statements
+        const emit = (inner: number) => statements.flatMap(statement => ctx.generate(statement, inner))
+        const flag = 0
+        bodyNodes = (hasResources(node.body) ? resourceScope(flag, emit) : emit(flag))
             .concat(markInternals([op(OpCode.UndefinedLiteral), op(OpCode.Return)]))
     } else {
         bodyNodes = [

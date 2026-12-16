@@ -1,3 +1,4 @@
+import { registerResource, resourceScope, resourceIteration } from '../resources'
 import * as ts from 'typescript'
 
 import { extractVariable } from '../../analysis'
@@ -144,7 +145,7 @@ export function generateLoops(node: ts.Node, flag: number, ctx: CodegenContext):
                 for (const name of extractVariable(item.name)) {
                     loopScopeCopyItems.push({
                         name: name.text,
-                        flags: SetFlag.DeTDZ | ((initializer.flags & ts.NodeFlags.Const) ? SetFlag.Freeze : 0),
+                        flags: SetFlag.DeTDZ | ((initializer.flags & (ts.NodeFlags.Const | ts.NodeFlags.Using)) ? SetFlag.Freeze : 0),
                     })
                 }
             }
@@ -252,7 +253,7 @@ export function generateLoops(node: ts.Node, flag: number, ctx: CodegenContext):
         const hasVariable = ts.isVariableDeclarationList(node.initializer) && (node.initializer.flags & ts.NodeFlags.BlockScoped)
         const variableIsConst =
             ts.isVariableDeclarationList(node.initializer)
-                ? (node.initializer.flags & ts.NodeFlags.Const)
+                ? (node.initializer.flags & (ts.NodeFlags.Const | ts.NodeFlags.Using))
                 : 0
         const variableNames =
             ts.isVariableDeclarationList(node.initializer)
@@ -400,7 +401,7 @@ export function generateLoops(node: ts.Node, flag: number, ctx: CodegenContext):
         const hasVariable = ts.isVariableDeclarationList(node.initializer) && !!(node.initializer.flags & ts.NodeFlags.BlockScoped)
         const variableIsConst =
             ts.isVariableDeclarationList(node.initializer)
-                ? !!(node.initializer.flags & ts.NodeFlags.Const)
+                ? !!(node.initializer.flags & (ts.NodeFlags.Const | ts.NodeFlags.Using))
                 : false
         const variableNames =
             ts.isVariableDeclarationList(node.initializer)
@@ -428,6 +429,7 @@ export function generateLoops(node: ts.Node, flag: number, ctx: CodegenContext):
                 op(OpCode.Get),
             ]
 
+            if (ts.isVariableDeclarationList(node.initializer)) entryValue.push(...registerResource(node.initializer))
             if (declarationName && !ts.isIdentifier(declarationName)) {
                 return generateBindingInitialization(
                     declarationName,
@@ -520,10 +522,11 @@ export function generateLoops(node: ts.Node, flag: number, ctx: CodegenContext):
             op(OpCode.Get),
             op(OpCode.Set),
             op(OpCode.Pop),
-            ...generateProtectedForOfEntryBinding(generateEntryBinding(), ctx),
         ]
 
-        const body = ctx.generate(node.statement, flag)
+        const body = resourceIteration(node)
+            ? resourceScope(flag, inner => [...generateEntryBinding(), ...ctx.generate(node.statement, inner)], true)
+            : [...generateProtectedForOfEntryBinding(generateEntryBinding(), ctx), ...ctx.generate(node.statement, flag)]
 
         const continueOrLeave = [
             ...generateLoopScopeCopy(node, [

@@ -360,7 +360,7 @@ export function resolveScopes(node: ts.Node, parentMap: ParentMap, functions: Fu
 
             for (const variable of variables) {
                 setScopeVariable(scopes.get(block)!, variable.text, {
-                    type: current.flags & ts.NodeFlags.Const ? VariableType.Const :
+                    type: current.flags & (ts.NodeFlags.Const | ts.NodeFlags.Using) ? VariableType.Const :
                         current.flags & ts.NodeFlags.Let ? VariableType.Let :
                             VariableType.Var
                 })

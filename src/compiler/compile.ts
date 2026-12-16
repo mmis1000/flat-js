@@ -1,3 +1,4 @@
+import { recoverScriptGrammar } from './script-grammar'
 import * as ts from 'typescript'
 
 import { collectEvalTaintedFunctions, extractVariable, isNonAnnexBFunctionDeclaration, linkScopes, markParent, resolveScopes, searchFunctionAndScope, type Functions, type ParentMap, type ScopeChild, type Scopes } from './analysis'
@@ -75,7 +76,7 @@ function normalizeAmbiguousStatementLetAsi(src: string) {
     // TypeScript similarly parses `if/while/for (...) let // ASI\n...` as a lexical
     // declaration, but sloppy JavaScript treats it as an expression statement `let;`
     // followed by the next statement on the following line.
-    return src.replace(/(((?:if|while|for)\s*\([^)]*\)\s*let))([ \t]+)(?=\/\/[^\r\n]*(?:\r\n?|\n))/g, (_, prefix: string, _statement: string, whitespace: string) => {
+    return src.replace(/(((?:if|while|for(?:\s+await)?)\s*\([^)]*\)\s*let))([ \t]+)(?=\/\/[^\r\n]*(?:\r\n?|\n))/g, (_, prefix: string, _statement: string, whitespace: string) => {
         return `${prefix};${whitespace.slice(1)}`
     })
 }
@@ -96,6 +97,9 @@ function hasUseStrictDirective(statements: readonly ts.Statement[]): boolean {
 }
 
 function getStrictContext(node: ts.Node, inheritedStrict: boolean, withStrict: boolean): boolean {
+    if (ts.isDecorator(node) && ts.isClassLike(node.parent)) {
+        return isNodeInStrictContext(node.parent.parent, withStrict)
+    }
     if (inheritedStrict || withStrict) {
         return true
     }
@@ -529,12 +533,17 @@ function validateSyntax(
         ))
 
     if (diagnostics.length > 0) {
+        if (syntacticDiagnostics.length || diagnostics.some(d => d.code === 1106 || d.code === 1123 || d.code === 1260 || d.code === 1359)) {
+            const recovered = recoverScriptGrammar(sourceNode.text, withStrict)
+            if (recovered) return recovered
+        }
         const errorMessages = diagnostics.map((diagnostic) => {
             const pos = locationMap.get(diagnostic.start ?? -1)
             return `at ${pos?.map((value) => value + 1)?.join(', ') ?? 'unknown'} TS${diagnostic.code} ${diagnostic.messageText}`
         }).join('\r\n')
         throw new SyntaxError(errorMessages)
     }
+    return sourceNode
 }
 
 function findSmallestNodeAtSpan(root: ts.SourceFile, start: number, end: number): ts.Node | null {
@@ -669,6 +678,18 @@ function validateClassFieldArgumentsSyntax(sourceNode: ts.SourceFile) {
                 }
 
                 if (ts.isClassStaticBlockDeclaration(member)) {
+                    const checkAwait = (current: ts.Node) => {
+                        if (ts.isArrowFunction(current)) {
+                            current.parameters.forEach(checkAwait)
+                            return
+                        }
+                        if (ts.isFunctionLike(current) || ts.isClassLike(current)) return
+                        if (ts.isIdentifier(current) && current.text === 'await'
+                            && !((ts.isPropertyAccessExpression(current.parent) || ts.isPropertyAssignment(current.parent))
+                                && current.parent.name === current)) throw new SyntaxError('Unexpected await in static block')
+                        current.forEachChild(checkAwait)
+                    }
+                    checkAwait(member)
                     if (containsClassFieldArgumentsReference(member)) {
                         throwPatternSyntaxError('arguments is not allowed in class static initialization block')
                     }
@@ -691,6 +712,7 @@ function validatePrivateNames(source: ts.SourceFile, inherited?: CompileOptions[
     const environments: Set<string>[] = []
     const visit = (node: ts.Node): void => {
         if (ts.isClassLike(node)) {
+            ts.getDecorators(node)?.forEach(visit)
             node.heritageClauses?.forEach(visit)
             const names = new Map<string, ts.ClassElement>()
             const pairs = new Set<string>()
@@ -752,7 +774,7 @@ function validateClassStaticElementSyntax(sourceNode: ts.SourceFile) {
     visit(sourceNode)
 }
 
-function validateVariableDeclarationSyntax(sourceNode: ts.SourceFile) {
+function validateVariableDeclarationSyntax(sourceNode: ts.SourceFile, moduleBody: boolean) {
     const isForInOrOfDeclaration = (node: ts.VariableDeclaration) => {
         const list = node.parent
         const parent = list?.parent
@@ -766,13 +788,27 @@ function validateVariableDeclarationSyntax(sourceNode: ts.SourceFile) {
         if (
             ts.isVariableDeclaration(node)
             && ts.isVariableDeclarationList(node.parent)
-            && (node.parent.flags & ts.NodeFlags.Const) !== 0
+            && (node.parent.flags & (ts.NodeFlags.Const | ts.NodeFlags.Using)) !== 0
             && node.initializer == null
             && !isForInOrOfDeclaration(node)
         ) {
             throwPatternSyntaxError('const declarations require an initializer')
         }
 
+        if (ts.isVariableDeclarationList(node) && (node.flags & ts.NodeFlags.Using)) {
+            const owner = node.parent
+            if (ts.isForInStatement(owner) || (ts.isVariableStatement(owner) && !ts.isBlock(owner.parent)
+                && !(moduleBody && ts.isSourceFile(owner.parent)))) throw new SyntaxError('Invalid using declaration context')
+            if (node.declarations.some(d => !ts.isIdentifier(d.name) || d.name.text === 'let'
+                || (ts.isForOfStatement(owner) && d.initializer))) throw new SyntaxError('Invalid using binding')
+            if ((node.flags & ts.NodeFlags.AwaitUsing) === ts.NodeFlags.AwaitUsing) {
+                const scope = ts.findAncestor(node, n => ts.isFunctionLike(n) || ts.isClassStaticBlockDeclaration(n) || ts.isSourceFile(n))!
+                if (!(moduleBody && ts.isSourceFile(scope)) && !(ts.canHaveModifiers(scope)
+                    && ts.getModifiers(scope)?.some(m => m.kind === ts.SyntaxKind.AsyncKeyword))) {
+                    throw new SyntaxError('await using requires an async context')
+                }
+            }
+        }
         node.forEachChild(visit)
     }
 
@@ -1328,6 +1364,11 @@ function validateReferenceSyntax(sourceNode: ts.SourceFile, withStrict: boolean)
     function visit(node: ts.Node, inheritedStrict: boolean) {
         const strictContext = getStrictContext(node, inheritedStrict, withStrict)
 
+        if (ts.isRegularExpressionLiteral(node)) {
+            const end = node.text.lastIndexOf('/')
+            // RegExp literals must fail before any statement executes.
+            new RegExp(node.text.slice(1, end), node.text.slice(end + 1))
+        }
         if (ts.isDeleteExpression(node)) {
             const expression = unwrapParenthesizedExpression(node.expression)
             if (ts.isPropertyAccessExpression(expression) && ts.isPrivateIdentifier(expression.name)) {
@@ -1340,6 +1381,7 @@ function validateReferenceSyntax(sourceNode: ts.SourceFile, withStrict: boolean)
 
         if (ts.isBinaryExpression(node) && isAssignmentOperatorToken(node.operatorToken.kind)) {
             const target = unwrapParenthesizedExpression(node.left)
+            if (strictContext && ts.isCallExpression(target)) throw new SyntaxError('Invalid strict assignment target')
             if (ts.isIdentifier(target)) {
                 validateStrictIdentifierReference(target, strictContext)
             }
@@ -1791,7 +1833,7 @@ export function compile(src: string, {
     if (moduleBody) {
         language.setExternalModuleIndicator = file => { Object.assign(file, { externalModuleIndicator: true }) }
     }
-    const sourceNode = ts.createSourceFile('output.ts', normalizedSrc, language, true, ts.ScriptKind.TS)
+    let sourceNode = ts.createSourceFile('output.ts', normalizedSrc, language, true, ts.ScriptKind.TS)
     const locationMap = createLocationMap(normalizedSrc)
 
     if (!moduleBody) {
@@ -1799,7 +1841,7 @@ export function compile(src: string, {
             ts.isImportDeclaration(statement) || ts.isExportDeclaration(statement) || ts.isExportAssignment(statement)
             || (ts.canHaveModifiers(statement) && ts.getModifiers(statement)?.some(m => m.kind === ts.SyntaxKind.ExportKeyword))
         )) throw new SyntaxError('Static imports and exports require a module')
-        validateSyntax(sourceNode, locationMap, withStrict, allowDirectEvalNewTarget, allowDirectEvalSuperProperty)
+        sourceNode = validateSyntax(sourceNode, locationMap, withStrict, allowDirectEvalNewTarget, allowDirectEvalSuperProperty)
     }
     validateCoalesceSyntax(sourceNode)
     validateObjectLiteralSyntax(sourceNode)
@@ -1809,7 +1851,7 @@ export function compile(src: string, {
     validatePrivateNames(sourceNode, hasPrivateName)
     validateClassFieldArgumentsSyntax(sourceNode)
     validateClassStaticElementSyntax(sourceNode)
-    validateVariableDeclarationSyntax(sourceNode)
+    validateVariableDeclarationSyntax(sourceNode, moduleBody)
     validateMetaPropertySyntax(sourceNode, moduleBody)
     if (!moduleBody) validateScriptDeclarationSyntax(sourceNode)
     validateReferenceSyntax(sourceNode, withStrict)

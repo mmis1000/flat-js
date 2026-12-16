@@ -15,9 +15,11 @@ const isModuleTest = test => test.attrs.flags.module || moduleDirectories.test(t
 async function execute(test) {
     const { flags, negative, includes } = test.attrs
     const id = path.resolve(root, test.file)
-    const context = vm.createContext({ console })
+    // Test262 exercises non-extensible globals and non-configurable properties.
+    const context = vm.createContext(vm.constants.DONT_CONTEXTIFY)
+    context.console = console
     const globalThis = vm.runInContext('globalThis', context)
-    const loader = createModuleLoader({
+    const options = {
         globalThis,
         resolve(specifier, from, request) {
             const target = path.resolve(path.dirname(from), specifier)
@@ -37,7 +39,8 @@ async function execute(test) {
             if (type === 'text') return { default: source }
             return source
         },
-    })
+    }
+    const loader = createModuleLoader(options)
     let compiled
     let done
     if (flags.async) {
@@ -48,11 +51,24 @@ async function execute(test) {
     }
     globalThis.$262 = {
         global: globalThis,
+        createRealm() {
+            const realm = vm.runInNewContext('globalThis')
+            const modules = createModuleLoader({ ...options, globalThis: realm })
+            return { global: realm, evalScript: source => modules.runScript(source, id) }
+        },
         evalScript: source => loader.runScript(source, id),
     }
     if (!flags.raw) {
         for (const include of ['sta.js', 'assert.js', ...includes]) {
-            vm.runInContext(fs.readFileSync(path.join(root, 'harness', include), 'utf8'), context, { filename: include })
+            const helper = fs.readFileSync(path.join(root, 'harness', include), 'utf8')
+            vm.runInContext(helper, context, { filename: include })
+            // Host lexical declarations are invisible to the VM's global object.
+            const declarations = helper.match(/defines:\s*\n((?:[ \t]+- [^\n]+\n)+)/)?.[1] ?? ''
+            for (const [, name] of declarations.matchAll(/- ([$\w]+)/g)) {
+                if (!(name in globalThis) && vm.runInContext('typeof ' + name, context) !== 'undefined') {
+                    Object.defineProperty(globalThis, name, { configurable: true, get: () => vm.runInContext(name, context) })
+                }
+            }
         }
     }
 
@@ -110,6 +126,16 @@ async function main() {
             }
         }
     }
+    if (paths[0] === '--resources') {
+        paths.shift()
+        const base = 'test/language/statements/'
+        paths.push(base + 'using', base + 'await-using')
+        for (const dir of ['for-of', 'for-await-of']) {
+            for (const file of fs.readdirSync(path.join(root, base, dir))) {
+                if (/using.*\.js$/.test(file)) paths.push(base + dir + '/' + file)
+            }
+        }
+    }
     const defaultSuite = !paths.length
     if (defaultSuite) paths.push('test/language')
     const stream = new TestStream(root, { paths, omitRuntime: true })
@@ -158,5 +184,5 @@ function executeAgent(test, print) {
     })
 }
 
-module.exports = { executeAgent, isModuleTest }
+module.exports = { executeAgent, isModuleTest, check, onRejection }
 if (require.main === module) main().catch(error => { console.error(error); process.exitCode = 1 })

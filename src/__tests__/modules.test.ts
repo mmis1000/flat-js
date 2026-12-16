@@ -118,3 +118,20 @@ test('field initializers run per instance and private names are scoped to each e
     expect(new A().field).toBe(1)
     expect(() => A.prototype.read.call(new B())).toThrow(TypeError)
 })
+
+test('module completion awaits disposal and exports a decorated class', async () => {
+    const options = host({
+        a: `
+            export const log = []
+            await using resource = { async [Symbol.asyncDispose]() { await 0; log.push('closed') } }
+            function twice(_, context){ return v => v*2 }
+            function decorate(C){ return class extends C { answer = 42 } }
+            @decorate export class A { @twice x = 4; accessor y = 1 }
+            log.push('body')
+        `,
+    })
+    const ns = await createModuleLoader(options).import('a')
+    expect(ns.log).toEqual(['body', 'closed'])
+    const a = new ns.A()
+    expect([a.x, a.y, a.answer]).toEqual([8, 1, 42])
+})

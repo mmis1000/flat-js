@@ -2,7 +2,27 @@
 
 Generated: 2026-04-28
 
-Status (checked 2026-05-04): actionable runtime-semantic and supported early-error cleanup is closed for the latest broad scan. The remaining intended-scope failures are parser-delegation gaps recorded in `plan/test262-language-summary.md`; the batch sections below are historical completed work, not active TODOs.
+## Language scan on 2026-12-16
+
+The pinned Test262 language tree ran on Node 26.15.0 with `node --js-immutable-arraybuffer scripts/test262-language.js` after `npm run build`. Four workers run the Flat JS compiler and runtime in fresh realms with host harness helpers. The runner checks the error phase and type for negative tests. It terminates a worker after ten seconds per scenario. These counts use scenarios, while the May summary below grouped script failures by file.
+
+The full run covered 23,646 files and 44,354 scenarios. It passed 44,314, reported 40 failures and skipped none. Four scenarios for nested function and generator names inside static blocks passed after extending contextual identifier handling. Three tail-call scenarios passed when rerun separately. That leaves 33 scenarios in 17 files.
+
+| Area | Scenarios | Observation |
+|---|---:|---|
+| Comments and regular expressions | 12 | Six exhaustive dynamic eval stress files timed out in both modes. |
+| Async iteration | 8 | Promise constructor lookups and rejection timing differ for sync and async iterators. |
+| Global lexical declarations | 4 | Restricted names fail at the wrong phase and non-extensible globals reject lexical slot storage. |
+| Unhandled rejections | 4 | The async function body and optional chaining cases discard rejected promises. The runner reports these rejections. |
+| Async arrow functions | 2 | The intrinsic prototype differs from the expected async function prototype. |
+| Property enumeration | 2 | A deleted property remains in the pending for-in key list. |
+| Object generator methods | 1 | TypeScript diagnostics overflow the stack on `generator-prop-name-yield-expr.js`. |
+
+## Resources, decorators and script grammar
+
+- `npm run test262:resources` passed all 358 scenarios in 185 files, including loop heads. VM cleanup uses a finally frame to preserve control flow and compose disposal errors.
+- `npm run test262:decorators` passed all 34 syntax scenarios in 20 files. Jest covers public and private auto-accessors, decorator application and initialization, and an exported decorated class with top-level async disposal.
+- All 26 scenarios from the 15 historical parser gaps pass. When TypeScript rejects one of these forms, the compiler validates the script with Acorn and preserves original identifier spellings and source offsets in the code generation tree.
 
 ## Class element verification
 

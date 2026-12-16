@@ -1,3 +1,4 @@
+import { hasResources, resourceScope } from './resources'
 import * as ts from 'typescript'
 
 import { extractVariable, getFunctionBodyScopeNode, hasParameterExpressions, type Functions, type ParentMap, type Scopes, type VariableRoot } from '../analysis'
@@ -356,7 +357,7 @@ export function createCodegenContext(
                 depth += 1
             }
 
-            if (ts.isComputedPropertyName(current) && parent && (ts.isPropertyDeclaration(parent) || ts.isFunctionLike(parent))) {
+            if ((ts.isComputedPropertyName(current) || ts.isDecorator(current)) && parent && (ts.isPropertyDeclaration(parent) || ts.isFunctionLike(parent))) {
                 current = parentMap.get(parent)?.node
                 continue
             }
@@ -523,6 +524,9 @@ export function createCodegenContext(
     }
 
     function generateRaw(node: ts.Node, flag: number): Segment {
+        if (!ts.isForOfStatement(node) && hasResources(node)) {
+            return resourceScope(flag, inner => dispatchGenerate(node, inner, ctx))
+        }
         return dispatchGenerate(node, flag, ctx)
     }
 

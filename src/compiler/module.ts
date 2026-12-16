@@ -1,3 +1,4 @@
+import * as ts from 'typescript'
 import * as acorn from 'acorn'
 import importPhases from 'acorn-import-phases'
 import { compile } from './compile'
@@ -5,8 +6,32 @@ import { setProgramSource } from './shared'
 
 const parser = acorn.Parser.extend(importPhases({ source: true, defer: true }))
 
+// Acorn handles imports and exports. Preserve offsets while leaving decorator
+// expressions and auto-accessor names to the class compiler.
+function parseGoal(source: string, options: acorn.Options) {
+    try {
+        return parser.parse(source, options)
+    } catch (error) {
+        if (!source.includes('@') && !source.includes('accessor')) throw error
+        const file = ts.createSourceFile('goal.ts', source, ts.ScriptTarget.ESNext, true)
+        const input = source.split('')
+        let changed = false
+        const visit = (node: ts.Node) => {
+            if (ts.isDecorator(node) || node.kind === ts.SyntaxKind.AccessorKeyword) {
+                for (let i = node.getStart(file); i < node.end; i++) {
+                    if (input[i] !== '\n' && input[i] !== '\r') input[i] = ' '
+                }
+                changed = true
+            } else node.forEachChild(visit)
+        }
+        visit(file)
+        if (!changed) throw error
+        return parser.parse(input.join(''), options)
+    }
+}
+
 export function validateScript(source: string) {
-    parser.parse(source, { ecmaVersion: 'latest', sourceType: 'script' })
+    parseGoal(source, { ecmaVersion: 'latest', sourceType: 'script' })
 }
 export type ModuleRequest = {
     specifier: string
@@ -63,7 +88,7 @@ export function compileModule(source: string): CompiledModule {
             input = input.slice(0, tokens[i + 1].start) + '      ' + input.slice(tokens[i + 1].end)
         }
     }
-    const ast = parser.parse(input, options)
+    const ast = parseGoal(input, options)
     const requests: ModuleRequest[] = []
     const imports = new Map<string, ModuleReference>()
     const exports = new Map<string, string | ModuleReference>()
@@ -80,6 +105,13 @@ export function compileModule(source: string): CompiledModule {
     const edits: { start: number, end: number, text: string }[] = []
     const replace = (start: number, end: number, text: string) => {
         edits.push({ start, end, text })
+    }
+    const replaceExport = (node: acorn.ExportNamedDeclaration | acorn.ExportDefaultDeclaration, decl: acorn.Node) => {
+        if (decl.type !== 'ClassDeclaration') return replace(node.start, decl.start, ';')
+        const tokens = acorn.tokenizer(source.slice(node.start), { ecmaVersion: 'latest' })
+        let token = tokens.getToken()
+        if (node.type === 'ExportDefaultDeclaration') token = tokens.getToken()
+        replace(node.start, node.start + token.end, '')
     }
     for (const node of ast.body) {
         switch (node.type) {
@@ -107,7 +139,7 @@ export function compileModule(source: string): CompiledModule {
                         ? decl.declarations.flatMap(item => boundNames(item.id))
                         : [decl.id.name]
                     for (const name of names) exports.set(name, name)
-                    replace(node.start, decl.start, ';')
+                    replaceExport(node, decl)
                 } else {
                     const request = node.source ? requestFor(node) : null
                     for (const spec of node.specifiers) {
@@ -122,7 +154,7 @@ export function compileModule(source: string): CompiledModule {
                 const decl = node.declaration
                 if ((decl.type === 'FunctionDeclaration' || decl.type === 'ClassDeclaration') && decl.id) {
                     exports.set('default', decl.id.name)
-                    replace(node.start, decl.start, ';')
+                    replaceExport(node, decl)
                     break
                 }
                 let local = '__flatDefault'
@@ -134,7 +166,7 @@ export function compileModule(source: string): CompiledModule {
                     const tokens = acorn.tokenizer(source.slice(decl.start), { ecmaVersion: 'latest' })
                     let token = tokens.getToken()
                     while (token.type.label !== '(') token = tokens.getToken()
-                    replace(node.start, decl.start, ';')
+                    replaceExport(node, decl)
                     const offset = decl.start + token.start
                     replace(offset, offset, ' ' + local)
                 } else {
@@ -159,6 +191,7 @@ export function compileModule(source: string): CompiledModule {
     let hasAwait = false
     const visit = (node: acorn.Node, topLevel: boolean) => {
         if (node.type === 'FunctionExpression' || node.type === 'FunctionDeclaration' || node.type === 'ArrowFunctionExpression') topLevel = false
+        if (topLevel && node.type === 'VariableDeclaration' && (node as acorn.VariableDeclaration).kind === 'await using') hasAwait = true
         if (topLevel && (node.type === 'AwaitExpression' || (node.type === 'ForOfStatement' && (node as acorn.ForOfStatement).await))) hasAwait = true
         if (node.type === 'AwaitExpression') {
             const arg = (node as acorn.AwaitExpression).argument

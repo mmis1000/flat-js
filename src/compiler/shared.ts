@@ -1028,6 +1028,15 @@ export const enum OpCode {
     CreatePrivateName,
     /** Attach a private method or accessor to its private name. */
     DefinePrivateMethod,
+    AddDisposableResource,
+    DisposeResources,
+    CloseResourceIterator,
+    DefineAutoAccessor,
+    CollectDecorators,
+    BeginDecorators,
+    DefineDecoratedMethod,
+    ApplyDecorators,
+    FinishDecorators,
 }
 
 export const enum ResolveType {

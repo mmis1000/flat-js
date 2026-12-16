@@ -6,6 +6,8 @@ import {
     GeneratorState,
     TryFrame,
     environments,
+    iteratorClose,
+    IteratorRecord,
     functionDescriptors,
     markVmOwned,
 } from "../shared"
@@ -97,6 +99,92 @@ export const handleControlOpcode = (command: OpCode, ctx: RuntimeOpcodeContext):
         case OpCode.ThrowReferenceError: {
             const msg = ctx[OpcodeContextField.popCurrentFrameStack]<string>()
             throw new ReferenceError(msg)
+        }
+        case OpCode.AddDisposableResource: {
+            const frame = ctx[OpcodeContextField.currentFrame] as TryFrame
+            const async = !!ctx[OpcodeContextField.popCurrentFrameStack]()
+            const value = ctx[OpcodeContextField.peak]<any>(frame[Fields.valueStack])
+            let method
+            let fallback = false
+            if (value == null) {
+                if (!async) break
+            } else {
+                if (typeof value !== 'object' && typeof value !== 'function') throw new TypeError('Invalid resource')
+                if (async) method = value[Symbol.asyncDispose]
+                if (method == null) {
+                    fallback = async
+                    method = value[Symbol.dispose]
+                }
+                if (typeof method !== 'function') throw new TypeError('Invalid disposal method')
+            }
+            const resources = frame[Fields.resources] ??= markVmOwned([])
+            resources.push(markVmOwned([value, method, async, fallback] as [unknown, Function | undefined, boolean, boolean]))
+            break
+        }
+        case OpCode.CloseResourceIterator: {
+            const frame = ctx[OpcodeContextField.currentFrame] as TryFrame
+            const abruptOnly = ctx[OpcodeContextField.popCurrentFrameStack]()
+            const completion = frame[Fields.resolveType]
+            const throwing = abruptOnly && completion === ResolveType.throw
+            if (!abruptOnly || throwing || completion === ResolveType.return) {
+                const record: IteratorRecord = ctx[OpcodeContextField.getValue](frame, SpecialVariable.LoopIterator)
+                if (record.asyncFromSync === undefined) iteratorClose(record, !!throwing)
+                else if (!record.done) {
+                    record.done = true
+                    try {
+                        const close = record.iterator.return
+                        if (close != null) {
+                            const result: any = Reflect.apply(close, record.iterator, [])
+                            if (record.asyncFromSync && Object(result) !== result) throw new TypeError('Invalid iterator result')
+                            const promise = Promise.resolve(record.asyncFromSync ? result.value : result).then(value => {
+                                if (!record.asyncFromSync && Object(value) !== value) throw new TypeError('Invalid iterator result')
+                            })
+                            return { [Fields.done]: false, [Fields.await]: true, [Fields.value]: throwing ? promise.catch(() => {}) : promise }
+                        }
+                    } catch (error) {
+                        if (!throwing) throw error
+                    }
+                }
+            }
+            ctx[OpcodeContextField.pushCurrentFrameStack](undefined)
+            break
+        }
+        case OpCode.DisposeResources: {
+            const frame = ctx[OpcodeContextField.currentFrame] as TryFrame
+            const resources = frame[Fields.resources]
+            const fail = (error: unknown) => {
+                if (frame[Fields.resolveType] === ResolveType.throw) {
+                    const Suppressed = frame[Fields.globalThis].SuppressedError ?? SuppressedError
+                    error = new Suppressed(error, frame[Fields.value])
+                }
+                frame[Fields.resolveType] = ResolveType.throw
+                frame[Fields.value] = error
+            }
+            if (frame[Fields.awaitingDisposal] !== undefined) {
+                const result = frame[Fields.valueStack].pop()
+                if (!frame[Fields.awaitingDisposal]) fail(result)
+                frame[Fields.awaitingDisposal] = undefined
+            }
+            while (resources?.length) {
+                const [value, method, async, fallback] = resources.pop()!
+                let result
+                try {
+                    if (method) result = Reflect.apply(method, value, [])
+                    if (fallback) result = undefined
+                } catch (error) {
+                    if (!fallback) {
+                        fail(error)
+                        continue
+                    }
+                    result = Promise.reject(error)
+                }
+                if (async) {
+                    frame[Fields.awaitingDisposal] = true
+                    ctx[OpcodeContextField.ptr] = ctx[OpcodeContextField.commandPtr]
+                    return { [Fields.done]: false, [Fields.await]: true as const, [Fields.value]: result }
+                }
+            }
+            break
         }
         case OpCode.InitTryCatch: {
             const catchName = ctx[OpcodeContextField.popCurrentFrameStack]<string>()

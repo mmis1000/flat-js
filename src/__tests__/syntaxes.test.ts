@@ -227,3 +227,22 @@ test.each([
         compiler.compile(code)
     }).toThrow(SyntaxError)
 })
+
+test.each([
+    'async function await(){}; await instanceof Function',
+    'class C { static { (function await(await) {}) } }',
+    'var let; for (let in {}) {}',
+    'var x; for ([x = "a" in {}] of [[]]) {}',
+    'let async; for (\\u0061sync of [1]) {}',
+    'let \\u088f = 1; class C { #\\u088f = \\u088f }',
+])('accepts JavaScript grammar rejected by the TypeScript parser in %s', source => {
+    expect(() => compiler.compile(source, { range: true })).not.toThrow()
+})
+
+test.each([
+    '"use strict"; f() = 1',
+    'class C { static { ((x = await) => 0) } }',
+    '/(?\\u0069:a)/u',
+])('rejects early errors before evaluation in %s', source => {
+    expect(() => compiler.compile(source)).toThrow(SyntaxError)
+})

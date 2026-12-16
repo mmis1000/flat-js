@@ -191,6 +191,8 @@ export const enum Fields {
     delegateAwaitDone,
     delegateNextMethod,
     asyncYieldResumeAwaitReturn,
+    resources,
+    awaitingDisposal,
 }
 
 interface BaseFrame {
@@ -240,6 +242,8 @@ interface TryFrame extends BaseFrame {
 
     [Fields.variable]: string
     [Fields.savedEvalResult]: unknown
+    [Fields.resources]?: [unknown, Function | undefined, boolean, boolean][]
+    [Fields.awaitingDisposal]?: boolean
 }
 
 export type Frame = FunctionFrame | TryFrame
@@ -410,7 +414,7 @@ const getAsyncIteratorRecord = (iterable: unknown): IteratorRecord => {
         if (typeof next !== 'function') {
             throw new TypeError('iterator must have next method')
         }
-        return markVmOwned({ iterator, next, done: false })
+        return markVmOwned({ iterator, next, done: false, asyncFromSync: false })
     }
 
     const syncMethod = (iterable as any)[Symbol.iterator]
