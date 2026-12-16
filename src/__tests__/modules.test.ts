@@ -135,3 +135,23 @@ test('module completion awaits disposal and exports a decorated class', async ()
     const a = new ns.A()
     expect([a.x, a.y, a.answer]).toEqual([8, 1, 42])
 })
+
+test('restricted globals are checked at script instantiation in the target realm', () => {
+    const options = host({})
+    const loader = createModuleLoader(options)
+    const program = loader.compileScript("let undefined;")
+    Object.defineProperty(options.globalThis, 'undefined', { configurable: false, value: undefined })
+    expect(() => loader.runScript(program, 'restricted')).toThrow(SyntaxError)
+    expect(() => loader.runScript('let Infinity;', 'inherited')).not.toThrow()
+})
+
+test('a non-extensible global retains lexical bindings between scripts without creating properties', () => {
+    const options = host({})
+    const loader = createModuleLoader(options)
+    Object.preventExtensions(options.globalThis)
+    loader.runScript('let n = 3; const step = 2', 'first')
+    expect(loader.runScript('n += step; n', 'second')).toBe(5)
+    expect(Object.hasOwn(options.globalThis, 'n')).toBe(false)
+    expect(() => loader.runScript('step = 1', 'immutable')).toThrow(TypeError)
+    expect(() => loader.runScript('let n', 'duplicate')).toThrow(SyntaxError)
+})

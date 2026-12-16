@@ -1018,3 +1018,18 @@ test('snapshot rejects a decorated constructor with pending instance initializer
     `)
     expect(() => snapshotAndRestore(harness)).toThrow(UnsupportedSerializationError)
 })
+
+test('restored for-in skips pending keys deleted after resume', () => {
+    const harness = createPausedHarness(`
+        const object = { first: 1, removed: 2, last: 3 }
+        for (const key in object) {
+            log(key)
+            if (key === 'first') {
+                debugger
+                delete object.removed
+            }
+        }
+    `)
+    continueToDone(snapshotAndRestore(harness))
+    expect(harness.logs).toEqual(['first', 'last'])
+})

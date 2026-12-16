@@ -1509,6 +1509,7 @@ type BuiltinRefId =
     | 'Promise.prototype'
     | 'Array.prototype[Symbol.iterator]'
     | 'String.prototype[Symbol.iterator]'
+    | 'AsyncFunction.prototype'
     | 'GeneratorFunction'
     | 'GeneratorFunction.prototype'
     | 'Generator.prototype'
@@ -1543,7 +1544,9 @@ const nameToWellKnownSymbol = new Map<WellKnownSymbolName, symbol>(
     [...wellKnownSymbolToName.entries()].map(([symbol, name]) => [name, symbol])
 )
 
+const asyncFunctionPrototype = Object.getPrototypeOf(async () => {})
 const builtinEntries = (): Array<[BuiltinRefId, unknown]> => [
+    ['AsyncFunction.prototype', asyncFunctionPrototype],
     ['GeneratorFunction', getGeneratorFunctionIntrinsicsForSerialization(globalThis, false).constructor],
     ['GeneratorFunction.prototype', getGeneratorFunctionIntrinsicsForSerialization(globalThis, false).functionPrototype],
     ['Generator.prototype', getGeneratorFunctionIntrinsicsForSerialization(globalThis, false).prototype],

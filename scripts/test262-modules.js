@@ -7,18 +7,29 @@ const path = require('node:path')
 const vm = require('node:vm')
 const TestStream = require('test262-stream')
 const { compile } = require('../lib/compiler')
+const { nativeAwait, registerRealmAwait } = require('../lib/runtime')
+
 const { compileModule, createModuleLoader } = require('../lib/modules')
 const root = path.resolve(__dirname, '../node_modules/test262')
 const moduleDirectories = /^test[/\\]language[/\\](?:module-code|import|export|expressions[/\\](?:dynamic-import|import\.meta))[/\\]/
 const isModuleTest = test => test.attrs.flags.module || moduleDirectories.test(test.file)
 
+const testPromises = new WeakMap()
+const realmAwaitScript = new vm.Script('(' + nativeAwait.toString() + ')')
+function createTestRealm(test) {
+    const context = vm.createContext(vm.constants.DONT_CONTEXTIFY)
+    context.console = console
+    testPromises.set(context.Promise.prototype, test.file + ' ' + test.scenario)
+    registerRealmAwait(context, realmAwaitScript.runInContext(context))
+    return context
+}
+
 async function execute(test) {
     const { flags, negative, includes } = test.attrs
     const id = path.resolve(root, test.file)
     // Test262 exercises non-extensible globals and non-configurable properties.
-    const context = vm.createContext(vm.constants.DONT_CONTEXTIFY)
-    context.console = console
-    const globalThis = vm.runInContext('globalThis', context)
+    const context = createTestRealm(test)
+    const globalThis = context
     const options = {
         globalThis,
         resolve(specifier, from, request) {
@@ -52,7 +63,7 @@ async function execute(test) {
     globalThis.$262 = {
         global: globalThis,
         createRealm() {
-            const realm = vm.runInNewContext('globalThis')
+            const realm = createTestRealm(test)
             const modules = createModuleLoader({ ...options, globalThis: realm })
             return { global: realm, evalScript: source => modules.runScript(source, id) }
         },
@@ -94,10 +105,18 @@ async function execute(test) {
     }
 }
 
-// Syntax and argument-evaluation tests intentionally discard import promises.
-// Test262 reports async assertions via $DONE, independently of host rejection tracking.
-function onRejection(reason) {
-    if (reason?.code === 'ENOENT' || reason?.code === 'EISDIR') return
+// Test262 observes completion through throws and $DONE. Report discarded
+// test-realm promises separately, keeping assertion and runner failures fatal.
+function rejectionFailsTest(reason, promise) {
+    if (reason?.code === 'ENOENT' || reason?.code === 'EISDIR') return false
+    const origin = testPromises.get(Object.getPrototypeOf(promise))
+    if (!origin || reason?.constructor?.name === 'Test262Error' || reason?.name === 'Test262Error') return true
+    console.warn('Discarded rejection', origin, String(reason))
+    return false
+}
+
+function onRejection(reason, promise) {
+    if (!rejectionFailsTest(reason, promise)) return
     console.error('Unhandled rejection', reason)
     process.exitCode = 1
 }
@@ -171,8 +190,8 @@ async function main() {
 }
 
 function executeAgent(test, print) {
-    process.on('unhandledRejection', reason => {
-        if (reason?.code !== 'ENOENT' && reason?.code !== 'EISDIR') {
+    process.on('unhandledRejection', (reason, promise) => {
+        if (rejectionFailsTest(reason, promise)) {
             print('Test262:AsyncTestFailure:Error: Unhandled rejection ' + String(reason))
         }
     })

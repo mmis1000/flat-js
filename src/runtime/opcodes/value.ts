@@ -7,6 +7,7 @@ import {
     SUPER_REFERENCE_BASE,
     asyncIteratorRecordNext,
     getAsyncIteratorRecord,
+    getRealmAwait,
     getIterator,
     getIteratorRecord,
     iteratorClose,
@@ -27,6 +28,8 @@ const templateObjectCache = new WeakMap<number[], WeakMap<object, any[]>>()
 type PropertyIteratorRecord = {
     __flatPropertyIterator: true
     keys: string[]
+    // Earlier snapshots and immutable primitive inputs only carry keys.
+    target?: object
     index: number
 }
 
@@ -38,6 +41,7 @@ const createPropertyIteratorRecord = (input: unknown): PropertyIteratorRecord =>
     return markVmOwned({
         __flatPropertyIterator: true as const,
         keys,
+        target: input !== null && (typeof input === 'object' || typeof input === 'function') ? input : undefined,
         index: 0,
     })
 }
@@ -48,13 +52,16 @@ const isPropertyIteratorRecord = (value: unknown): value is PropertyIteratorReco
     && (value as Partial<PropertyIteratorRecord>).__flatPropertyIterator === true
 
 const nextPropertyIteratorEntry = (iterator: PropertyIteratorRecord) => {
-    if (iterator.index >= iterator.keys.length) {
-        return markVmOwned({ value: undefined, done: true })
+    while (iterator.index < iterator.keys.length) {
+        const key = iterator.keys[iterator.index++]
+        if (iterator.target) {
+            let owner: object | null = iterator.target
+            while (owner && !Object.hasOwn(owner, key)) owner = Object.getPrototypeOf(owner)
+            if (!owner) continue
+        }
+        return markVmOwned({ value: key, done: false })
     }
-    return markVmOwned({
-        value: iterator.keys[iterator.index++],
-        done: false,
-    })
+    return markVmOwned({ value: undefined, done: true })
 }
 
 const applyUpdate = (value: unknown, delta: 1 | -1) => {
@@ -273,9 +280,8 @@ export const handleValueOpcode = (command: OpCode, ctx: RuntimeOpcodeContext): O
             break
         case OpCode.AsyncIteratorNext: {
             const record = ctx[OpcodeContextField.popCurrentFrameStack]<IteratorRecord>()
-            const PromiseCtor = Reflect.get(ctx[OpcodeContextField.currentFrame][Fields.globalThis], 'Promise') ?? Promise
-            const promiseResolve = (value: unknown) => Reflect.get(PromiseCtor, 'resolve').call(PromiseCtor, value) as PromiseLike<unknown>
-            ctx[OpcodeContextField.pushCurrentFrameStack](asyncIteratorRecordNext(record, promiseResolve))
+            const awaitValue = getRealmAwait(ctx[OpcodeContextField.currentFrame][Fields.globalThis])
+            ctx[OpcodeContextField.pushCurrentFrameStack](asyncIteratorRecordNext(record, awaitValue))
         }
             break
         case OpCode.IteratorClose: {

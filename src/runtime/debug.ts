@@ -1,7 +1,5 @@
 import { STATIC_SLOT_NAMELESS } from "../compiler/shared"
-import { Fields, SCOPE_DEBUG_PTR, SCOPE_FLAGS, SCOPE_STATIC_SLOTS, SCOPE_STATIC_STORE, TDZ_VALUE, type Scope, type ScopeDebugEntry, type ScopeWithInternals } from "./shared"
-
-const getScopeInternal = (scope: Scope) => scope as ScopeWithInternals
+import { Fields, getScopeInternal, SCOPE_DEBUG_PTR, SCOPE_FLAGS, SCOPE_STATIC_SLOTS, SCOPE_STATIC_STORE, TDZ_VALUE, type Scope, type ScopeDebugEntry } from "./shared"
 
 export const isRuntimeInternalKey = (key: string | symbol) =>
     key === SCOPE_FLAGS

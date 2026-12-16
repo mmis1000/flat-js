@@ -6,6 +6,8 @@ Current assumption check (2026-05-05): the overall direction below still matches
 
 Goal: support pausing a Flat JS execution, serializing its observable state to a string-friendly snapshot, restoring it in another runtime instance, and continuing execution from the same VM point.
 
+The snapshot builtin table preserves the native async function prototype. A restored for-in iterator retains its source object so deletion of a pending key also affects resumed enumeration. Pending native promises remain unsupported.
+
 ## Module graphs
 
 The optional module snapshot API shares one object graph across all module executions. Restore reconnects import environments and namespace objects by module ID. Linked modules can start later, and evaluated modules keep their live slots without repeating side effects. The host supplies globals and any future resolution hooks. Active host promises, failed evaluations, synthetic data modules and class field initializer side tables are outside this snapshot format. See `src/__tests__/modules.test.ts` for the round-trip and rejection cases.

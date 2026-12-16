@@ -20,6 +20,9 @@ import {
     generatorStates,
     GeneratorState,
     getEmptyObject,
+    getScopeInternal,
+    prepareGlobalScope,
+    getRealmAwait,
     InvokeParam,
     isAsyncGeneratorType,
     isAsyncType,
@@ -299,6 +302,7 @@ export const getExecution = (
     const getCurrentFrame = () => stack[stack.length - 1]
     const peak = <T>(arr: T[], offset = 1): T => arr[arr.length - offset]
     const setScopeDebugPtr = (scopePtr: number, scope: Scope) => {
+        if (scope === currentFrame[Fields.globalThis]) prepareGlobalScope(scope)
         getScopeInternal(scope)[SCOPE_DEBUG_PTR] = scopePtr
     }
 
@@ -326,7 +330,6 @@ export const getExecution = (
         throw remapErrorToRealm(e, vmGlobal)
     }
 
-    const getScopeInternal = (scope: Scope) => scope as ScopeWithInternals
     const hasRuntimeBindingName = (name: string) => name !== STATIC_SLOT_NAMELESS
     const hasMaterializedBindingAlias = (scope: Scope, name: string) =>
         hasRuntimeBindingName(name) && Object.prototype.hasOwnProperty.call(scope, name)
@@ -957,22 +960,11 @@ export const getExecution = (
         }
 
         const PromiseCtor = Reflect.get(gt, 'Promise') ?? Promise
-        const promiseResolve = (value: unknown) => Reflect.get(PromiseCtor, 'resolve').call(PromiseCtor, value) as PromiseLike<unknown>
-        const performPromiseThen = (
-            promise: PromiseLike<unknown>,
-            onFulfilled: (value: unknown) => unknown,
-            onRejected: (error: unknown) => unknown
-        ) => {
-            const then = Reflect.get(PromiseCtor.prototype, 'then')
-            if (typeof then === 'function') {
-                return Reflect.apply(then, promise, [onFulfilled, onRejected])
-            }
-            return promise.then(onFulfilled, onRejected)
-        }
+        const awaitValue = getRealmAwait(gt)
         let requestRunning = false
         const queuedRequests: AsyncGeneratorQueuedRequest[] = []
         const continueWith = (
-            promise: PromiseLike<unknown>,
+            promise: unknown,
             onFulfilled: (value: unknown) => AsyncGeneratorRequestResult,
             onRejected: (error: unknown) => AsyncGeneratorRequestResult
         ): AsyncGeneratorRequestContinuation => ({
@@ -985,7 +977,7 @@ export const getExecution = (
                     }
                 }
 
-                performPromiseThen(
+                awaitValue(
                     promise,
                     (value) => {
                         try {
@@ -1062,7 +1054,7 @@ export const getExecution = (
                             return { value: res[Fields.value], done: false }
                         }
                         return continueWith(
-                            promiseResolve(res[Fields.value]),
+                            res[Fields.value],
                             (yieldedValue) => ({ value: yieldedValue, done: false }),
                             (error) => {
                                 state[Fields.completed] = true
@@ -1083,7 +1075,7 @@ export const getExecution = (
                     if (res[Fields.await]) {
                         const awaited = res as ResultAwait
                         return continueWith(
-                            promiseResolve(awaited[Fields.value]),
+                            awaited[Fields.value],
                             (value) => {
                                 exec[Fields.pushValue](value)
                                 return runLoop()
@@ -1184,18 +1176,7 @@ export const getExecution = (
         }
         const execution: Execution = getExecution(pr, offset, gt, scopes, invokeData, args, getDebugFunction, compileFunction, functionRedirects, null, admitValue)
         const PromiseCtor = Reflect.get(gt, 'Promise') ?? Promise
-        const promiseResolve = (value: unknown) => Reflect.get(PromiseCtor, 'resolve').call(PromiseCtor, value) as PromiseLike<unknown>
-        const performPromiseThen = (
-            promise: PromiseLike<unknown>,
-            onFulfilled: (value: unknown) => unknown,
-            onRejected: (error: unknown) => unknown
-        ) => {
-            const then = Reflect.get(PromiseCtor.prototype, 'then')
-            if (typeof then === 'function') {
-                return Reflect.apply(then, promise, [onFulfilled, onRejected])
-            }
-            return promise.then(onFulfilled, onRejected)
-        }
+        const awaitValue = getRealmAwait(gt)
 
         return new PromiseCtor((resolve: (value: unknown) => void, reject: (reason?: unknown) => void) => {
             const continueExecution = (value: unknown, isFirst: boolean) => {
@@ -1209,8 +1190,8 @@ export const getExecution = (
                     if (res[Fields.done]) {
                         resolve(res[Fields.value])
                     } else if (res[Fields.await]) {
-                        performPromiseThen(
-                            promiseResolve(res[Fields.value]),
+                        awaitValue(
+                            res[Fields.value],
                             (val: unknown) => continueExecution(val, false),
                             (err: unknown) => continueWithThrow(err)
                         )
@@ -1227,8 +1208,8 @@ export const getExecution = (
                     if (res[Fields.done]) {
                         resolve(res[Fields.value])
                     } else if (res[Fields.await]) {
-                        performPromiseThen(
-                            promiseResolve(res[Fields.value]),
+                        awaitValue(
+                            res[Fields.value],
                             (val: unknown) => continueExecution(val, false),
                             (err: unknown) => continueWithThrow(err)
                         )
@@ -1335,7 +1316,9 @@ export const getExecution = (
             }
             Object.setPrototypeOf(fn, intrinsics.functionPrototype)
         } else {
-            const functionPrototype = globalThis?.Function?.prototype
+            const functionPrototype = isAsyncType(type)
+                ? Object.getPrototypeOf(getRealmAwait(globalThis))
+                : globalThis?.Function?.prototype
             if (functionPrototype && Object.getPrototypeOf(fn) !== functionPrototype) {
                 Object.setPrototypeOf(fn, functionPrototype)
             }

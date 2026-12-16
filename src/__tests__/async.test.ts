@@ -389,3 +389,44 @@ describe('Async/Await', () => {
         expect(result).toBe('a1b1a2b2')
     })
 })
+
+test('async declarations, arrows and methods share the intrinsic async function prototype', () => {
+    const functions = compileAndRun(`
+        async function f() {}
+        ;[f, async () => {}, {async m(){}}.m]
+    `, Object.create(globalThis))
+    for (const fn of functions) {
+        expect(Object.getPrototypeOf(fn)).toBe(Object.getPrototypeOf(async () => {}))
+        expect(Object.hasOwn(fn, 'prototype')).toBe(false)
+    }
+})
+
+test('await reads the promise constructor once and ignores an own then', async () => {
+    const result = compileAndRun(`
+        (async function(){
+            let reads = 0
+            const p = Promise.resolve(7)
+            Object.defineProperty(p, 'constructor', { get(){ reads++; return Promise } })
+            Object.defineProperty(p, 'then', { get(){ throw Error('unexpected then lookup') } })
+            return [await p, reads]
+        })()
+    `, Object.create(globalThis))
+    await expect(result).resolves.toEqual([7, 1])
+})
+
+test('async-from-sync iterator converts a throwing promise constructor to a rejection', async () => {
+    const result = compileAndRun(`
+        const order = []
+        const p = Promise.resolve(1)
+        Object.defineProperty(p, 'constructor', {get(){ throw 42 }})
+        async function run(){
+            try { for await (const x of [p]) {} }
+            catch (e) { order.push(e) }
+            return order
+        }
+        const done = run()
+        order.push('started')
+        done
+    `, Object.create(globalThis))
+    await expect(result).resolves.toEqual(['started', 42])
+})

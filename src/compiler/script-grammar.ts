@@ -1,9 +1,7 @@
 import * as acorn from 'acorn'
 import * as ts from 'typescript'
 
-// Only retry a rejected script after the JS parser has validated the entire
-// input. Keep TypeScript's tree shape for codegen and restore source positions.
-export function recoverScriptGrammar(source: string, strict: boolean): ts.SourceFile | undefined {
+export function parseScriptGrammar(source: string, strict: boolean) {
     const prefix = strict ? '"use strict";\n' : ''
     let tree: acorn.Program
     try {
@@ -11,6 +9,15 @@ export function recoverScriptGrammar(source: string, strict: boolean): ts.Source
     } catch {
         return
     }
+    return { prefix, tree }
+}
+
+// Only retry a rejected script after the JS parser has validated the entire
+// input. Keep TypeScript's tree shape for codegen and restore source positions.
+export function recoverScriptGrammar(source: string, strict: boolean): ts.SourceFile | undefined {
+    const parsed = parseScriptGrammar(source, strict)
+    if (!parsed) return
+    const { prefix, tree } = parsed
     const names = new Map<number, string>()
     const groups = new Map<number, string>()
     const input = source.split('')

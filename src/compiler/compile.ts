@@ -1,4 +1,4 @@
-import { recoverScriptGrammar } from './script-grammar'
+import { parseScriptGrammar, recoverScriptGrammar } from './script-grammar'
 import * as ts from 'typescript'
 
 import { collectEvalTaintedFunctions, extractVariable, isNonAnnexBFunctionDeclaration, linkScopes, markParent, resolveScopes, searchFunctionAndScope, type Functions, type ParentMap, type ScopeChild, type Scopes } from './analysis'
@@ -521,9 +521,19 @@ function validateSyntax(
         // TS18030 rejects JavaScript optional private access despite preserving its AST.
         diagnostic.code !== 18030 && !isNonStrictLegacyLiteralDiagnostic(sourceNode, diagnostic, withStrict)
     ))
+    const semanticDiagnostics = () => {
+        try {
+            return program.getSemanticDiagnostics(validationSourceNode)
+        } catch (error) {
+            // Type inference can recurse through an object method's computed
+            // name. Only proceed if the independent JS parser validates it.
+            if (!(error instanceof RangeError) || !parseScriptGrammar(sourceNode.text, withStrict)) throw error
+            return []
+        }
+    }
     const diagnostics = syntacticDiagnostics.length > 0
         ? syntacticDiagnostics
-        : program.getSemanticDiagnostics(validationSourceNode).filter((diagnostic) => (
+        : semanticDiagnostics().filter((diagnostic) => (
             javascriptEarlyErrorSemanticDiagnosticCodes.has(diagnostic.code)
             && !isNonStrictOnlySemanticDiagnostic(sourceNode, diagnostic, withStrict)
             && !isAllowedNewTargetDiagnostic(sourceNode, diagnostic, allowDirectEvalNewTarget)
@@ -836,7 +846,6 @@ function validateMetaPropertySyntax(sourceNode: ts.SourceFile, moduleBody: boole
 }
 
 function validateScriptDeclarationSyntax(sourceNode: ts.SourceFile) {
-    const restrictedGlobalLexicalNames = new Set(['undefined', 'NaN', 'Infinity'])
     const lexicalNames = new Set<string>()
 
     const collectDirectLexicalNames = (statement: ts.Statement): string[] => {
@@ -857,9 +866,6 @@ function validateScriptDeclarationSyntax(sourceNode: ts.SourceFile) {
         for (const name of collectDirectLexicalNames(statement)) {
             if (lexicalNames.has(name)) {
                 throwPatternSyntaxError('duplicate script lexical declaration')
-            }
-            if (restrictedGlobalLexicalNames.has(name)) {
-                throwPatternSyntaxError('restricted global lexical declaration')
             }
 
             lexicalNames.add(name)

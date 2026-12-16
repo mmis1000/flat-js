@@ -421,7 +421,6 @@ export const handleFunctionOpcode = (command: OpCode, ctx: RuntimeOpcodeContext)
                 if (
                     functionType === FunctionTypes.SourceFileInPlace
                     && isGlobalVariableEnvironment(activationScope)
-                    && activationScope !== globalThis
                 ) {
                     validateGlobalScriptDeclarations(activationScope, variables)
                 }
@@ -515,6 +514,8 @@ export const handleFunctionOpcode = (command: OpCode, ctx: RuntimeOpcodeContext)
 
                 for (const name of lexicalNames) {
                     const flags = ctx[OpcodeContextField.getVariableFlag](globalScope, name)
+                    // The default host reuses VM-created bindings across independent runs.
+                    if (globalScope === globalThis && flags !== undefined) continue
                     if (flags !== undefined && (flags & VariableFlags.Lexical)) {
                         throw new SyntaxError(`Identifier '${name}' has already been declared`)
                     }
@@ -524,6 +525,8 @@ export const handleFunctionOpcode = (command: OpCode, ctx: RuntimeOpcodeContext)
                         throw new SyntaxError(`Identifier '${name}' has already been declared`)
                     }
                 }
+
+                if (globalScope === globalThis) return
 
                 for (const name of [...functionNames, ...varNames]) {
                     const flags = ctx[OpcodeContextField.getVariableFlag](globalScope, name)

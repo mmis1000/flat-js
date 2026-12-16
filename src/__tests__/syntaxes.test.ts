@@ -147,7 +147,6 @@ test.each([
 test.each([
     ['duplicate classes', 'class A {} class A {}'],
     ['duplicate lexical declarations', 'let a; const a = 1;'],
-    ['restricted global undefined', 'let undefined;'],
 ])('Script lexical declaration %s is a syntax error', (_name, code) => {
     expect(() => {
         compiler.compile(code)
