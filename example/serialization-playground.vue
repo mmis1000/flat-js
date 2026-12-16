@@ -1233,7 +1233,7 @@ export default defineComponent({
     grid-template-rows: auto auto minmax(0, 1fr);
     gap: 12px;
     width: 100%;
-    min-height: 100dvh;
+    height: 100dvh;
     padding: 18px;
     box-sizing: border-box;
     color: var(--ink);
@@ -1335,10 +1335,12 @@ button:disabled {
 .debug-body {
     overflow: auto;
 }
+.io-pane {
+    overflow-y: auto;
+}
 .pane-body-small {
-    flex: 0 0 auto;
+    flex: 1 0 3lh;
     min-width: 0;
-    min-height: 108px;
     max-height: 24vh;
     margin: 0;
     padding: 10px;
@@ -1366,7 +1368,7 @@ button:disabled {
     color: #7b8796;
 }
 .snapshot {
-    flex: 1 1 auto;
+    flex: 2 0 3lh;
     min-width: 0;
     min-height: 0;
     border: 0;
@@ -1396,8 +1398,9 @@ button:disabled {
     font: 13px/1.45 ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace;
 }
 .history-list {
+    flex: 1 0 3lh;
     min-width: 0;
-    min-height: 132px;
+    min-height: 0;
     max-height: 220px;
     border: 0;
     padding: 8px 10px;
@@ -1406,7 +1409,7 @@ button:disabled {
     font: 12px/1.42 ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace;
 }
 .snapshot-url {
-    flex: 0 0 86px;
+    flex: 0 0 2lh;
     min-width: 0;
     border: 0;
     border-top: 1px solid #dbe4ee;
@@ -1417,8 +1420,34 @@ button:disabled {
     background: #f8fafc;
     font: 12px/1.42 ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace;
 }
+@media (width > 1120px) and (max-height: 900px) {
+    .serialization-app {
+        gap: 8px;
+        padding-block: 10px;
+    }
+    .io-pane .pane-title {
+        padding-block: 4px;
+    }
+    .io-pane :is(pre, textarea, select, form, .history-controls) {
+        padding-block: 5px;
+    }
+    .history-controls {
+        gap: 4px;
+    }
+    .history-controls button {
+        padding: 4px 6px;
+        font-size: 0.875rem;
+    }
+}
+@media (width > 1120px) and (max-height: 730px) {
+    .pane-body-small,
+    .history-list {
+        flex-basis: 2lh;
+    }
+}
 @media (max-width: 1120px) {
     .serialization-app {
+        height: auto;
         min-height: 100dvh;
         padding-bottom: calc(18px + env(safe-area-inset-bottom, 0px));
     }
@@ -1436,8 +1465,15 @@ button:disabled {
     .debug-pane {
         min-height: min(420px, 58dvh);
     }
-    .io-pane {
-        min-height: 0;
+    .pane-body-small {
+        flex: 0 0 auto;
+        min-height: 108px;
+    }
+    .history-list {
+        min-height: 132px;
+    }
+    .snapshot-url {
+        min-height: 86px;
     }
     .snapshot {
         min-height: 220px;
