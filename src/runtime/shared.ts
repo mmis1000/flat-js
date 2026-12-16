@@ -54,22 +54,65 @@ const getLiteralFromPool = (program: number[], pos: number): any => {
 const CALL = Function.prototype.call
 const APPLY = Function.prototype.apply
 const BIND = Function.prototype.bind
-const REGEXP = RegExp
-// Executions, eval and restored frames sharing a global share its original intrinsic.
-const realmObjects = new WeakMap<object, ObjectConstructor>()
-const hostObject = Object
-const getRealmObject = (global: object): ObjectConstructor => {
-    const cached = realmObjects.get(global)
-    if (cached) return cached
-    let owner: object | null = global
-    let descriptor: PropertyDescriptor | undefined
-    while (owner && !(descriptor = Reflect.getOwnPropertyDescriptor(owner, 'Object'))) {
-        owner = Reflect.getPrototypeOf(owner)
+
+// A context can be reused by eval, modules, resumed frames and later scripts.
+// Read data descriptors only, so initialization never calls a guest getter.
+const intrinsicValue = <T>(owner: object | undefined, key: PropertyKey, fallback: T): T => {
+    for (let current: object | null | undefined = owner; current; current = Reflect.getPrototypeOf(current)) {
+        const descriptor = Reflect.getOwnPropertyDescriptor(current, key)
+        if (!descriptor) continue
+        const expected = fallback === null ? 'function' : typeof fallback
+        return typeof descriptor.value === expected ? descriptor.value : fallback
     }
-    const intrinsic = typeof descriptor?.value === 'function' ? descriptor.value : hostObject
-    realmObjects.set(global, intrinsic)
-    return intrinsic
+    return fallback
 }
+
+export const enum RealmField {
+    ArrayIterator,
+    PromiseResolve,
+    PromiseThen,
+    ErrorConstructors,
+}
+
+const hostErrors = { Error, EvalError, RangeError, ReferenceError, SyntaxError, TypeError, URIError }
+const captureRealmIntrinsics = (global: object) => {
+    const array = intrinsicValue(global, 'Array', Array)
+    const promise = intrinsicValue(global, 'Promise', Promise)
+    const reflect = intrinsicValue(global, 'Reflect', Reflect)
+    const errors = new Map<Function, ErrorConstructor>()
+    for (const name of Object.keys(hostErrors) as (keyof typeof hostErrors)[]) {
+        const ctor = hostErrors[name]
+        errors.set(ctor, intrinsicValue(global, name, ctor))
+    }
+    return {
+        Object: intrinsicValue(global, 'Object', Object),
+        JSON: intrinsicValue(global, 'JSON', JSON),
+        Array: array,
+        [RealmField.ArrayIterator]: intrinsicValue(array.prototype, Symbol.iterator, Array.prototype[Symbol.iterator]),
+        RegExp: intrinsicValue(global, 'RegExp', RegExp),
+        Function: intrinsicValue(global, 'Function', Function),
+        eval: intrinsicValue(global, 'eval', eval),
+        construct: intrinsicValue(reflect, 'construct', Reflect.construct),
+        Promise: promise,
+        [RealmField.PromiseResolve]: intrinsicValue(promise, 'resolve', Promise.resolve),
+        [RealmField.PromiseThen]: intrinsicValue(promise.prototype, 'then', Promise.prototype.then),
+        [RealmField.ErrorConstructors]: errors,
+        AggregateError: intrinsicValue(global, 'AggregateError', AggregateError),
+        SuppressedError: intrinsicValue(global, 'SuppressedError', null as (new (error: unknown, suppressed: unknown) => Error) | null),
+    }
+}
+
+const realmIntrinsics = new WeakMap<object, ReturnType<typeof captureRealmIntrinsics>>()
+const hasRealmIntrinsics = (global: object) => realmIntrinsics.has(global)
+const getRealmIntrinsics = (global: object) => {
+    let intrinsics = realmIntrinsics.get(global)
+    if (!intrinsics) {
+        intrinsics = captureRealmIntrinsics(global)
+        realmIntrinsics.set(global, intrinsics)
+    }
+    return intrinsics
+}
+const getRealmObject = (global: object) => getRealmIntrinsics(global).Object
 
 const ARRAY_ITERATOR = Array.prototype[Symbol.iterator]
 const ARRAY_ITERATOR_NEXT = Object.getPrototypeOf([][Symbol.iterator]()).next
@@ -337,6 +380,13 @@ const markVmOwned = <T extends object>(value: T): T => {
     vmOwnedObjects.add(value)
     return value
 }
+const createRealmArray = (global: object, values: any[] = []) => {
+    const array = markVmOwned([...values])
+    const prototype = getRealmIntrinsics(global).Array.prototype
+    if (prototype && Object.getPrototypeOf(array) !== prototype) Object.setPrototypeOf(array, prototype)
+    return array
+}
+
 const getEmptyObject = () => markVmOwned(Object.create(null) as Record<PropertyKey, any>)
 const TDZ_VALUE = Symbol()
 
@@ -743,6 +793,7 @@ export {
     generatorObjectStates,
     generatorSelfMethods,
     generatorStates,
+    createRealmArray,
     getEmptyObject,
     getScopeInternal,
     prepareGlobalScope,
@@ -768,7 +819,8 @@ export {
     literalPoolCache,
     literalPoolWordMask,
     markVmOwned,
-    REGEXP,
+    getRealmIntrinsics,
+    hasRealmIntrinsics,
     SCOPE_DEBUG_PTR,
     SCOPE_FLAGS,
     SCOPE_STATIC_SLOTS,

@@ -5,6 +5,7 @@ import {
     Fields,
     functionDescriptors,
     isAsyncType,
+    getRealmIntrinsics,
     getRealmObject,
     markVmOwned,
     type Execution,
@@ -616,7 +617,7 @@ export class VmAsyncSession implements RuntimeAsyncHost {
                 value: rejectMethod,
             },
         })
-        Object.setPrototypeOf(PromiseCtor, (this.globalThisValue as any).Function?.prototype ?? Function.prototype)
+        Object.setPrototypeOf(PromiseCtor, getRealmIntrinsics(this.globalThisValue).Function.prototype)
         this.registerSerializationBuiltin('Promise', PromiseCtor)
         this.registerSerializationBuiltin('Promise.prototype', this.promisePrototype)
         this.registerSerializationBuiltin('Promise.prototype.then', then)

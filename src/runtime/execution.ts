@@ -24,6 +24,8 @@ import {
     prepareGlobalScope,
     getRealmAwait,
     getRealmObject,
+    RealmField,
+    getRealmIntrinsics,
     InvokeParam,
     isAsyncGeneratorType,
     isAsyncType,
@@ -67,8 +69,6 @@ import { handleFunctionOpcode } from "./opcodes/function"
 import { handleGeneratorOpcode } from "./opcodes/generator"
 import { BREAK_COMMAND, OpcodeContextField, type DebugCallback, type RuntimeOpcodeContext } from "./opcodes/types"
 import { handleValueOpcode } from "./opcodes/value"
-
-const HOST_GLOBAL_THIS = globalThis
 
 type GeneratorFunctionIntrinsics = {
     constructor: Function
@@ -159,9 +159,7 @@ const getGeneratorFunctionIntrinsics = (
     asyncGenerator: boolean,
     dynamicFactory?: (asyncGenerator: boolean, newTarget: Function | undefined, args: unknown[]) => Function
 ): GeneratorFunctionIntrinsics => {
-    const functionPrototype = isObjectLikeValue(globalThis?.Function?.prototype)
-        ? globalThis.Function.prototype
-        : Function.prototype
+    const functionPrototype = getRealmIntrinsics(globalThis).Function.prototype
     const objectPrototype = getRealmObject(globalThis).prototype
     let cached = generatorIntrinsicsByFunctionPrototype.get(functionPrototype)
     if (!cached) {
@@ -258,7 +256,7 @@ export const getExecution = (
         return value
     }
     admitRuntimeValue(globalThis, '$.globalThis')
-    getRealmObject(globalThis)
+    getRealmIntrinsics(globalThis)
     scopes.forEach((scope, index) => admitRuntimeValue(scope, `$.scopes[${index}]`))
     args.forEach((arg, index) => admitRuntimeValue(arg, `$.args[${index}]`))
     const invokeRecord = invokeData as Record<number, unknown>
@@ -311,13 +309,11 @@ export const getExecution = (
         if (e === null || typeof e !== 'object') return e
         const ctor = (e as any).constructor
         if (typeof ctor !== 'function') return e
-        const ctorName = ctor.name
-        if (!ctorName) return e
-        const hostCtor = (HOST_GLOBAL_THIS as any)[ctorName]
-        if (typeof hostCtor !== 'function' || ctor !== hostCtor) {
-            return e
+        const realm = getRealmIntrinsics(vmGlobal)
+        if (ctor === AggregateError && ctor !== realm.AggregateError && e instanceof AggregateError) {
+            return new realm.AggregateError(e.errors, e.message)
         }
-        const local = vmGlobal?.[ctorName]
+        const local = realm[RealmField.ErrorConstructors].get(ctor)
         if (typeof local === 'function' && ctor !== local) {
             const msg = Reflect.get(e, 'message')
             return new local(typeof msg === 'string' ? msg : '')
@@ -759,7 +755,7 @@ export const getExecution = (
     const createArgumentObject = (globalThis: any) => {
         const objectPrototype = getRealmObject(globalThis).prototype
         const obj = markVmOwned(Object.create(objectPrototype))
-        const iterator = globalThis?.Array?.prototype?.[Symbol.iterator] ?? Array.prototype[Symbol.iterator]
+        const iterator = getRealmIntrinsics(globalThis)[RealmField.ArrayIterator]
         Object.defineProperty(obj, Symbol.iterator, {
             configurable: true,
             writable: true,
@@ -957,7 +953,7 @@ export const getExecution = (
             f[Fields.generator] = state
         }
 
-        const PromiseCtor = Reflect.get(gt, 'Promise') ?? Promise
+        const PromiseCtor = getRealmIntrinsics(gt).Promise
         const awaitValue = getRealmAwait(gt)
         let requestRunning = false
         const queuedRequests: AsyncGeneratorQueuedRequest[] = []
@@ -1173,7 +1169,7 @@ export const getExecution = (
             }) as Promise<unknown>
         }
         const execution: Execution = getExecution(pr, offset, gt, scopes, invokeData, args, getDebugFunction, compileFunction, functionRedirects, null, admitValue)
-        const PromiseCtor = Reflect.get(gt, 'Promise') ?? Promise
+        const PromiseCtor = getRealmIntrinsics(gt).Promise
         const awaitValue = getRealmAwait(gt)
 
         return new PromiseCtor((resolve: (value: unknown) => void, reject: (reason?: unknown) => void) => {
@@ -1316,7 +1312,7 @@ export const getExecution = (
         } else {
             const functionPrototype = isAsyncType(type)
                 ? Object.getPrototypeOf(getRealmAwait(globalThis))
-                : globalThis?.Function?.prototype
+                : getRealmIntrinsics(globalThis).Function.prototype
             if (functionPrototype && Object.getPrototypeOf(fn) !== functionPrototype) {
                 Object.setPrototypeOf(fn, functionPrototype)
             }
@@ -1537,8 +1533,6 @@ export const getExecution = (
 
     //     return result
     // })
-
-    const EVAL_FUNCTION = eval
 
     const emulateEval = (value: unknown, includesLocalScope: boolean) => {
         if (typeof value !== 'string') {

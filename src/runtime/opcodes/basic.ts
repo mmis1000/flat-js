@@ -5,7 +5,7 @@ import {
     Fields,
     Frame,
     IDENTIFIER_REFERENCE_SCOPE,
-    REGEXP,
+    getRealmIntrinsics,
     Scope,
     SUPER_REFERENCE_BASE,
     SUPER_REFERENCE_THIS,
@@ -139,10 +139,7 @@ export const handleBasicOpcode = (command: OpCode, ctx: RuntimeOpcodeContext): v
         case OpCode.RegexpLiteral: {
             const flags = ctx[OpcodeContextField.popCurrentFrameStack]<string>()
             const source = ctx[OpcodeContextField.popCurrentFrameStack]<string>()
-            const RegExpCtor = (Reflect.get(
-                ctx[OpcodeContextField.currentFrame][Fields.globalThis],
-                'RegExp'
-            ) ?? REGEXP) as typeof RegExp
+            const RegExpCtor = getRealmIntrinsics(ctx[OpcodeContextField.currentFrame][Fields.globalThis]).RegExp
             ctx[OpcodeContextField.pushCurrentFrameStack](new RegExpCtor(source, flags))
         }
             break

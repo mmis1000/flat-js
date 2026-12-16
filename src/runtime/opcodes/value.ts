@@ -16,6 +16,7 @@ import {
     iteratorComplete,
     iteratorNext,
     environments,
+    createRealmArray,
     getRealmObject,
     markVmOwned,
     toNumeric,
@@ -75,23 +76,13 @@ const applyUpdate = (value: unknown, delta: 1 | -1) => {
     return { oldValue, newValue }
 }
 
-const createRealmArray = (ctx: RuntimeOpcodeContext, values: any[] = []) => {
-    const arr = markVmOwned([...values])
-    const vmArray = Reflect.get(ctx[OpcodeContextField.currentFrame][Fields.globalThis], 'Array')
-    const prototype = vmArray?.prototype
-    if (prototype && Object.getPrototypeOf(arr) !== prototype) {
-        Object.setPrototypeOf(arr, prototype)
-    }
-    return arr
-}
-
 const realmObject = (ctx: RuntimeOpcodeContext) => getRealmObject(ctx[OpcodeContextField.currentFrame][Fields.globalThis])
 const createRealmObject = (ctx: RuntimeOpcodeContext) => markVmOwned(Object.create(realmObject(ctx).prototype))
 
 export const handleValueOpcode = (command: OpCode, ctx: RuntimeOpcodeContext): OpcodeHandlerResult => {
     switch (command) {
         case OpCode.ArrayLiteral:
-            ctx[OpcodeContextField.pushCurrentFrameStack](createRealmArray(ctx))
+            ctx[OpcodeContextField.pushCurrentFrameStack](createRealmArray(ctx[OpcodeContextField.currentFrame][Fields.globalThis]))
             break
         case OpCode.ArraySpread: {
             const iterable = ctx[OpcodeContextField.popCurrentFrameStack]()
@@ -138,8 +129,8 @@ export const handleValueOpcode = (command: OpCode, ctx: RuntimeOpcodeContext): O
             const site = ctx[OpcodeContextField.commandPtr]
             let templateObject = siteCache[site]
             if (templateObject === undefined) {
-                const raw = Object.freeze(createRealmArray(ctx, rawParts))
-                templateObject = createRealmArray(ctx, cookedParts)
+                const raw = Object.freeze(createRealmArray(realm, rawParts))
+                templateObject = createRealmArray(realm, cookedParts)
                 Object.defineProperty(templateObject, 'raw', {
                     configurable: false,
                     enumerable: false,

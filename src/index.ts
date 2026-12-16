@@ -1,6 +1,7 @@
 import { compile } from './compiler'
 export { compile } from './compiler'
 import { run } from './runtime'
+import { hasRealmIntrinsics } from './runtime/shared'
 export { run, getExecution } from './runtime'
 
 const findPropertyDescriptor = (target: any, name: string) => {
@@ -68,9 +69,11 @@ const pinGlobalValueProperties = (global: any) => {
 }
 
 export function compileAndRun(src: string, global: any = globalThis) {
-    pinGlobalErrorConstructors(global)
-    pinGlobalConstructorProperties(global)
-    pinGlobalValueProperties(global)
+    if (!hasRealmIntrinsics(global)) {
+        pinGlobalErrorConstructors(global)
+        pinGlobalConstructorProperties(global)
+        pinGlobalValueProperties(global)
+    }
     const [programData] = compile(src, { evalMode: true })
     return run(programData, 0, global, [], undefined, [], compile)
 }

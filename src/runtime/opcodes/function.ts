@@ -25,10 +25,13 @@ import {
     environments,
     functionDescriptors,
     generatorStates,
+    createRealmArray,
     getEmptyObject,
     isAsyncGeneratorType,
     isAsyncType,
     isGeneratorType,
+    RealmField,
+    getRealmIntrinsics,
     getRealmObject,
     markVmOwned
 } from "../shared"
@@ -181,16 +184,6 @@ export const handleFunctionOpcode = (command: OpCode, ctx: RuntimeOpcodeContext)
                 return thisValue
             }
 
-            const createRealmArray = (values: any[]) => {
-                const arr = markVmOwned([...values])
-                const vmArray = Reflect.get(ctx[OpcodeContextField.currentFrame][Fields.globalThis], 'Array')
-                const prototype = vmArray?.prototype
-                if (prototype && Object.getPrototypeOf(arr) !== prototype) {
-                    Object.setPrototypeOf(arr, prototype)
-                }
-                return arr
-            }
-
             const ensureSloppyLegacyFunctionProperties = (fn: any) => {
                 if (
                     strict
@@ -258,11 +251,10 @@ export const handleFunctionOpcode = (command: OpCode, ctx: RuntimeOpcodeContext)
                 })
 
                 if (strict) {
-                    const TypeErrorCtor = ctx[OpcodeContextField.currentFrame][Fields.globalThis]?.TypeError
-                    const throwTypeError = !TypeErrorCtor || TypeErrorCtor === TypeError ? strictArgumentsThrower : () => {
-                        throw typeof TypeErrorCtor === 'function'
-                            ? new TypeErrorCtor('Invalid arguments object callee access')
-                            : new TypeError('Invalid arguments object callee access')
+                    const realm = getRealmIntrinsics(ctx[OpcodeContextField.currentFrame][Fields.globalThis])
+                    const TypeErrorCtor = realm[RealmField.ErrorConstructors].get(TypeError) ?? TypeError
+                    const throwTypeError = TypeErrorCtor === TypeError ? strictArgumentsThrower : () => {
+                        throw new TypeErrorCtor('Invalid arguments object callee access')
                     }
                     Object.defineProperty(obj, 'callee', {
                         enumerable: false,
@@ -450,7 +442,9 @@ export const handleFunctionOpcode = (command: OpCode, ctx: RuntimeOpcodeContext)
 
                 bindFunctionSelfName(functionType, bindingScope, name, fn, ctx)
 
-                const restValues = hasRestParameter ? createRealmArray(parameters.slice(restParameterIndex)) : null
+                const restValues = hasRestParameter
+                    ? createRealmArray(ctx[OpcodeContextField.currentFrame][Fields.globalThis], parameters.slice(restParameterIndex))
+                    : null
                 for (const [index, parameterName] of argumentNames.entries()) {
                     ctx[OpcodeContextField.initializeBindingValue](
                         bindingScope,
@@ -826,7 +820,7 @@ export const handleFunctionOpcode = (command: OpCode, ctx: RuntimeOpcodeContext)
 
             const fnTarget = ctx[OpcodeContextField.functionRedirects].has(fn) ? ctx[OpcodeContextField.functionRedirects].get(fn) : fn
             const vmGlobal = ctx[OpcodeContextField.currentFrame][Fields.globalThis]
-            const realmEval = Reflect.get(vmGlobal, 'eval')
+            const intrinsics = getRealmIntrinsics(vmGlobal)
             const descriptor = functionDescriptors.get(fnTarget)
 
             if (fn === BIND) {
@@ -843,13 +837,13 @@ export const handleFunctionOpcode = (command: OpCode, ctx: RuntimeOpcodeContext)
                     throw new TypeError(`(intermediate value) is not a function`)
                 }
 
-                if (fnTarget === EVAL_FUNCTION || fnTarget === realmEval) {
+                if (fnTarget === EVAL_FUNCTION || fnTarget === intrinsics.eval) {
                     if (command === OpCode.CallAsEval || command === OpCode.CallAsEvalResolved) {
                         ctx[OpcodeContextField.pushCurrentFrameStack](ctx[OpcodeContextField.emulateEval](parameters[0], true))
                     } else {
                         ctx[OpcodeContextField.pushCurrentFrameStack](ctx[OpcodeContextField.emulateEval](parameters[0], false))
                     }
-                } else if (self === Reflect.get(vmGlobal, 'Reflect') && name === 'construct') {
+                } else if (fnTarget === intrinsics.construct) {
                     const target = parameters[0]
                     const newTarget = parameters[2] === undefined ? target : parameters[2]
 
@@ -857,9 +851,9 @@ export const handleFunctionOpcode = (command: OpCode, ctx: RuntimeOpcodeContext)
                         throw new TypeError('target is not a constructor')
                     }
 
-                    ctx[OpcodeContextField.pushCurrentFrameStack](Reflect.construct(target, parameters[1], newTarget))
+                    ctx[OpcodeContextField.pushCurrentFrameStack](intrinsics.construct(target, parameters[1], newTarget))
                 } else if (
-                    fnTarget === Reflect.get(vmGlobal, 'Function') || fnTarget === HOST_FUNCTION
+                    fnTarget === intrinsics.Function || fnTarget === HOST_FUNCTION
                 ) {
                     ctx[OpcodeContextField.pushCurrentFrameStack](ctx[OpcodeContextField.emulateFunctionConstructor](parameters))
                 } else {
@@ -1045,7 +1039,7 @@ export const handleFunctionOpcode = (command: OpCode, ctx: RuntimeOpcodeContext)
 
             if (!functionDescriptors.has(fn)) {
                 const vmGlobal = ctx[OpcodeContextField.currentFrame][Fields.globalThis]
-                if (typeof fn === 'function' && (fn === Reflect.get(vmGlobal, 'Function') || fn === HOST_FUNCTION)) {
+                if (typeof fn === 'function' && (fn === getRealmIntrinsics(vmGlobal).Function || fn === HOST_FUNCTION)) {
                     ctx[OpcodeContextField.pushCurrentFrameStack](ctx[OpcodeContextField.emulateFunctionConstructor](parameters))
                 } else {
                     ctx[OpcodeContextField.pushCurrentFrameStack](Reflect.construct(fn, parameters, fn))

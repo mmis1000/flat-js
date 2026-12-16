@@ -1,5 +1,6 @@
 import * as fs from 'fs'
 import * as path from 'path'
+import * as vm from 'vm'
 import { compile } from '../compiler'
 import { Fields, getExecution, materializeScopeStaticBindings, run } from '../runtime'
 import {
@@ -269,6 +270,28 @@ test('restored execution keeps boxing independent of the registered global Objec
     const saved = snapshotExecution(execution, { hostRegistry })
     continueToDone(restoreExecution(saved, { hostRegistry, compileFunction: compile }))
     expect(realm.result).toBe('42')
+})
+
+test('restore uses the registered context intrinsics after global bindings change', () => {
+    const realm = vm.runInNewContext('globalThis')
+    const { Array, RegExp, JSON, Object: objectCtor } = realm
+    const hostRegistry = createHostRegistry([['globalThis', realm]])
+    const [program] = compile(`
+        globalThis.Array = globalThis.RegExp = globalThis.JSON = globalThis.Object = null
+        debugger
+        globalThis.result = [[], /test/]
+    `, { range: true })
+    let paused = false
+    const execution = getExecution(program, 0, realm, [], undefined, [], () => () => { paused = true }, compile)
+    runUntilPause(execution, () => paused)
+    const saved = snapshotExecution(execution, { hostRegistry })
+    const functionRedirects = createSerializableHostObjectRedirects({ globalThis: realm })
+    expect(functionRedirects.has(JSON.parse)).toBe(true)
+    expect(functionRedirects.has(objectCtor.create)).toBe(true)
+    continueToDone(restoreExecution(saved, { hostRegistry, compileFunction: compile, functionRedirects }))
+    expect(realm.result[0]).toBeInstanceOf(Array)
+    expect(realm.result[1]).toBeInstanceOf(RegExp)
+    expect(realm.Array).toBeNull()
 })
 
 test('checkpointable admission rejects unsupported initial scope state', () => {

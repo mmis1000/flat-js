@@ -15,6 +15,7 @@ import {
     type VmTimerRecord,
 } from "./async-session"
 import {
+    getRealmIntrinsics,
     privateFieldBrands,
     strictArgumentsThrower,
     staticInitializers,
@@ -1760,8 +1761,7 @@ export const createSerializableHostObjectRedirects = (
 ): WeakMap<Function, Function> => {
     const redirects = options.functionRedirects ?? new WeakMap<Function, Function>()
     const globalObject = options.globalThis ?? globalThis
-    const objectCtor = globalObject?.Object ?? Object
-    const jsonObject = globalObject?.JSON ?? JSON
+    const { Object: objectCtor, JSON: jsonObject } = getRealmIntrinsics(globalObject)
 
     redirectHostFactory(redirects, jsonObject?.parse, trackSerializableJsonGraph)
     redirectHostFactory(redirects, objectCtor?.create, trackSerializableHostObject)

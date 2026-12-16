@@ -6,6 +6,8 @@ import {
     GeneratorState,
     TryFrame,
     environments,
+    RealmField,
+    getRealmIntrinsics,
     iteratorClose,
     IteratorRecord,
     functionDescriptors,
@@ -154,13 +156,13 @@ export const handleControlOpcode = (command: OpCode, ctx: RuntimeOpcodeContext):
             const resources = frame[Fields.resources]
             const fail = (error: unknown) => {
                 if (frame[Fields.resolveType] === ResolveType.throw) {
-                    const realm = frame[Fields.globalThis]
+                    const realm = getRealmIntrinsics(frame[Fields.globalThis])
                     const Suppressed = realm.SuppressedError
                     if (typeof Suppressed === 'function') {
                         error = new Suppressed(error, frame[Fields.value])
                     } else {
                         // Older hosts still need to carry both errors through the remaining disposers.
-                        const ErrorCtor = realm.Error ?? Error
+                        const ErrorCtor = realm[RealmField.ErrorConstructors].get(Error) ?? Error
                         error = Object.defineProperties(new ErrorCtor(), {
                             name: { value: 'SuppressedError', writable: true, configurable: true },
                             error: { value: error, writable: true, configurable: true },

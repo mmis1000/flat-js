@@ -1,7 +1,7 @@
 import { compile, SpecialVariable } from './compiler'
 import { validateScript, compileModule, type CompiledModule, type ModuleReference, type ModuleRequest } from './compiler/module'
 import { Fields, getExecution, run, type ResultAwait } from './runtime'
-import { markVmOwned, SCOPE_STATIC_SLOTS, SCOPE_STATIC_STORE, TDZ_VALUE, type ScopeWithInternals, type Execution } from './runtime/shared'
+import { RealmField, getRealmIntrinsics, markVmOwned, SCOPE_STATIC_SLOTS, SCOPE_STATIC_STORE, TDZ_VALUE, type ScopeWithInternals, type Execution } from './runtime/shared'
 
 export { compileModule, type CompiledModule, type ModuleRequest }
 export type ModuleNamespace = Readonly<Record<string, any>>
@@ -195,13 +195,15 @@ export class ModuleLoader {
     readonly records = new Map<string, ModuleRecord>()
     readonly globalThis: object
 
-    private readonly promiseCtor: PromiseConstructor
-    private readonly then: typeof Promise.prototype.then
+    private readonly intrinsics: ReturnType<typeof getRealmIntrinsics>
 
     constructor(readonly host: ModuleHost) {
         this.globalThis = host.globalThis ?? globalThis
-        this.promiseCtor = (this.globalThis as any).Promise ?? Promise
-        this.then = this.promiseCtor.prototype.then
+        this.intrinsics = getRealmIntrinsics(this.globalThis)
+    }
+
+    private resolvePromise(value: unknown) {
+        return Reflect.apply(this.intrinsics[RealmField.PromiseResolve], this.intrinsics.Promise, [value])
     }
 
     resume(value: unknown, ok: (value: unknown) => void | Promise<void>, fail: (error: unknown) => void | Promise<void>) {
@@ -209,7 +211,8 @@ export class ModuleLoader {
             const settle = (handler: typeof ok) => (item: unknown) => {
                 try { resolve(handler(item)) } catch (error) { reject(error) }
             }
-            Reflect.apply(this.then, this.promiseCtor.resolve(value), [settle(ok), settle(fail)])
+            const promise = this.resolvePromise(value)
+            Reflect.apply(this.intrinsics[RealmField.PromiseThen], promise, [settle(ok), settle(fail)])
         })
     }
 
@@ -278,7 +281,7 @@ export class ModuleLoader {
             if (seen.has(dep) || dep.status === 'evaluated' || dep.status === 'failed') return
             seen.add(dep)
             if (dep.compiled.hasAwait || dep.status === 'evaluating') {
-                const ErrorCtor = (this.globalThis as any).TypeError ?? TypeError
+                const ErrorCtor = this.intrinsics[RealmField.ErrorConstructors].get(TypeError) ?? TypeError
                 throw new ErrorCtor('Module cannot be evaluated synchronously')
             }
             for (const child of this.eagerDependencies(dep)) check(child)
@@ -357,7 +360,6 @@ export class ModuleLoader {
     }
 
     private dynamicImport(referrer: string, phase: ModuleRequest['phase']) {
-        const PromiseCtor = (this.globalThis as any).Promise ?? Promise
         const load = async (value: unknown, options?: { with?: Record<string, string> }) => {
             const specifier = `${value}`
             const attributes = Object.create(null)
@@ -376,14 +378,16 @@ export class ModuleLoader {
             await Promise.resolve()
             return this.import(this.resolve(request, referrer), request)
         }
-        return (value: unknown, options?: { with?: Record<string, string> }) => PromiseCtor.resolve(load(value, options).catch(error => {
+        const rethrow = (error: any): never => {
             const ctor = error?.constructor
             if (ctor === TypeError || ctor === SyntaxError || ctor === ReferenceError) {
-                const local = (this.globalThis as any)[ctor.name]
+                const local = this.intrinsics[RealmField.ErrorConstructors].get(ctor)
                 if (typeof local === 'function' && local !== ctor) throw new local(error.message)
             }
             throw error
-        }))
+        }
+        return (value: unknown, options?: { with?: Record<string, string> }) =>
+            this.resolvePromise(load(value, options).catch(rethrow))
     }
 
     compileScript(source: string) {
