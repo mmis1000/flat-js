@@ -55,3 +55,18 @@ test('for await waits for resource disposal and async iterator close on break', 
         })()
     `)).resolves.toEqual(['dispose', 'close', 'end'])
 })
+
+test('hosts without SuppressedError retain both errors and finish cleanup', () => {
+    const realm = Object.assign(Object.create(globalThis), { SuppressedError: undefined })
+    const result = compileAndRun(`
+        let cleaned = false
+        try {
+            using first = { [Symbol.dispose]() { cleaned = true } }
+            using second = { [Symbol.dispose]() { throw 2 } }
+            throw 1
+        } catch (e) {
+            [cleaned, e instanceof Error, e.name, e.error, e.suppressed, Object.keys(e)]
+        }
+    `, realm)
+    expect(result).toEqual([true, true, 'SuppressedError', 2, 1, []])
+})

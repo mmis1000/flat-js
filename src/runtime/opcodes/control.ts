@@ -154,8 +154,19 @@ export const handleControlOpcode = (command: OpCode, ctx: RuntimeOpcodeContext):
             const resources = frame[Fields.resources]
             const fail = (error: unknown) => {
                 if (frame[Fields.resolveType] === ResolveType.throw) {
-                    const Suppressed = frame[Fields.globalThis].SuppressedError ?? SuppressedError
-                    error = new Suppressed(error, frame[Fields.value])
+                    const realm = frame[Fields.globalThis]
+                    const Suppressed = realm.SuppressedError
+                    if (typeof Suppressed === 'function') {
+                        error = new Suppressed(error, frame[Fields.value])
+                    } else {
+                        // Older hosts still need to carry both errors through the remaining disposers.
+                        const ErrorCtor = realm.Error ?? Error
+                        error = Object.defineProperties(new ErrorCtor(), {
+                            name: { value: 'SuppressedError', writable: true, configurable: true },
+                            error: { value: error, writable: true, configurable: true },
+                            suppressed: { value: frame[Fields.value], writable: true, configurable: true },
+                        })
+                    }
                 }
                 frame[Fields.resolveType] = ResolveType.throw
                 frame[Fields.value] = error
