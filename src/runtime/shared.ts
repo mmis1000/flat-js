@@ -51,9 +51,23 @@ const getLiteralFromPool = (program: number[], pos: number): any => {
     return value
 }
 
-const CALL = Function.prototype.call
-const APPLY = Function.prototype.apply
-const BIND = Function.prototype.bind
+// Borrowed methods can come from any initialized context, including the host.
+export const enum FunctionMethod { Call, Apply, Bind }
+const functionMethods = new WeakMap<Function, FunctionMethod>()
+const registeredFunctionPrototypes = new WeakSet<object>()
+const registerFunctionMethods = (prototype: object) => {
+    if (!prototype || registeredFunctionPrototypes.has(prototype)) return
+    registeredFunctionPrototypes.add(prototype)
+    for (const [name, kind] of [
+        ['call', FunctionMethod.Call],
+        ['apply', FunctionMethod.Apply],
+        ['bind', FunctionMethod.Bind],
+    ] as const) {
+        const method = Reflect.getOwnPropertyDescriptor(prototype, name)?.value
+        if (typeof method === 'function') functionMethods.set(method, kind)
+    }
+}
+registerFunctionMethods(Function.prototype)
 
 // A context can be reused by eval, modules, resumed frames and later scripts.
 // Read data descriptors only, so initialization never calls a guest getter.
@@ -76,6 +90,8 @@ export const enum RealmField {
 
 const hostErrors = { Error, EvalError, RangeError, ReferenceError, SyntaxError, TypeError, URIError }
 const captureRealmIntrinsics = (global: object) => {
+    const functionCtor = intrinsicValue(global, 'Function', Function)
+    registerFunctionMethods(functionCtor.prototype)
     const array = intrinsicValue(global, 'Array', Array)
     const promise = intrinsicValue(global, 'Promise', Promise)
     const reflect = intrinsicValue(global, 'Reflect', Reflect)
@@ -90,7 +106,7 @@ const captureRealmIntrinsics = (global: object) => {
         Array: array,
         [RealmField.ArrayIterator]: intrinsicValue(array.prototype, Symbol.iterator, Array.prototype[Symbol.iterator]),
         RegExp: intrinsicValue(global, 'RegExp', RegExp),
-        Function: intrinsicValue(global, 'Function', Function),
+        Function: functionCtor,
         eval: intrinsicValue(global, 'eval', eval),
         construct: intrinsicValue(reflect, 'construct', Reflect.construct),
         Promise: promise,
@@ -773,16 +789,14 @@ type RuntimeAsyncHost = {
 
 
 export {
-    APPLY,
+    functionMethods,
     asyncIteratorRecordNext,
     nativeAwait,
     registerRealmAwait,
     getRealmAwait,
     getRealmObject,
     assertIteratorResult,
-    BIND,
     bindInfo,
-    CALL,
     decodeLiteralFromProgram,
     defaultClassConstructors,
     environments,

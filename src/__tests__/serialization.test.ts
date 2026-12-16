@@ -712,6 +712,29 @@ log(box instanceof Box)
     expect(harness.logs).toEqual(['13', '5', 'true'])
 })
 
+test('bound functions from a separate realm retain VM metadata across snapshot restore', () => {
+    const realm = vm.runInNewContext('globalThis')
+    const hostRegistry = createHostRegistry([
+        ['globalThis', realm],
+        ['functionPrototype', realm.Function.prototype],
+        ['objectPrototype', realm.Object.prototype],
+    ])
+    const [program] = compile(`
+        function sum(a, b) { return this.base + a + b }
+        const bound = sum.bind({ base: 1 }, 2)
+        debugger
+        globalThis.answer = bound(3)
+        globalThis.samePrototype = Object.getPrototypeOf(bound) === Function.prototype
+    `, { range: true })
+    let paused = false
+    const execution = getExecution(program, 0, realm, [], undefined, [], () => () => { paused = true }, compile)
+    runUntilPause(execution, () => paused)
+    const saved = snapshotExecution(execution, { hostRegistry })
+    continueToDone(restoreExecution(saved, { hostRegistry, compileFunction: compile }))
+    expect(realm.answer).toBe(6)
+    expect(realm.samePrototype).toBe(true)
+})
+
 test('snapshot and restore preserve suspended generator state and method references', () => {
     const harness = createPausedHarness(`
 function* counter() {

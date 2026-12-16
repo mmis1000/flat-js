@@ -1,8 +1,6 @@
 import { FunctionTypes, InvokeType, OpCode, ResolveType, SpecialVariable, TryCatchFinallyState, VariableType } from "../compiler"
 import { STATIC_SLOT_NAMELESS } from "../compiler/shared"
 import {
-    bindInfo,
-    BIND,
     DynamicFunctionKind,
     environments,
     Execution,
@@ -1336,26 +1334,6 @@ export const getExecution = (
         return fn
     }
 
-    const bindInternal = (fn: any, self: any, args: any[]) => {
-        if (typeof fn !== 'function') {
-            return undefined
-        }
-
-        const target = markVmOwned(function (...additionalArgs: any[]) {
-            return Reflect.apply(fn, self, [...args, ...additionalArgs])
-        })
-        const bindFn = Reflect.apply(BIND, target, [undefined])
-        markVmOwned(bindFn)
-
-        bindInfo.set(bindFn, {
-            [Fields.function]: fn,
-            [Fields.self]: self,
-            [Fields.arguments]: args
-        })
-
-        return bindFn
-    }
-
     const findScope = (ctx: Frame, name: string): Scope | null => {
         if (!ctx) {
             return null;
@@ -2041,7 +2019,6 @@ export const getExecution = (
     opcodeContextSlots[OpcodeContextField.defineFunction] = defineFunction
     opcodeContextSlots[OpcodeContextField.createGeneratorFromExecution] = createGeneratorFromExecution
     opcodeContextSlots[OpcodeContextField.createAsyncGeneratorFromExecution] = createAsyncGeneratorFromExecution
-    opcodeContextSlots[OpcodeContextField.bindInternal] = bindInternal
     opcodeContextSlots[OpcodeContextField.emulateEval] = emulateEval
     opcodeContextSlots[OpcodeContextField.emulateFunctionConstructor] = emulateFunctionConstructor
     opcodeContextSlots[OpcodeContextField.findScope] = findScope

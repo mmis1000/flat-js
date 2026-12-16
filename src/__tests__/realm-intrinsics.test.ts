@@ -1,5 +1,5 @@
 import * as vm from 'vm'
-import { compileAndRun, createModuleLoader } from '../index'
+import { compileAndRun, createModuleLoader, run } from '../index'
 import { compile } from '../compiler'
 import { createVmAsyncSession } from '../serialization'
 
@@ -175,4 +175,34 @@ test('async sessions keep their own scheduler and the original function prototyp
     expect(Object.getPrototypeOf(session.Promise)).toBe(prototype)
     session.runUntilIdleOrPause()
     expect(realm.result).toBe(5)
+})
+
+test('call, apply and bind from another VM context keep function redirects', () => {
+    const owner = createRealm()
+    const caller = createRealm()
+    caller.target = owner.Math.abs
+    const redirects = new WeakMap<Function, Function>([[caller.target, (n = 0) => 10 + n]])
+    const [program] = compile(`
+        const bound = target.bind(null, 3)
+        ;[target.call(null, 1), target.apply(null, {0: 2, length: 1}), bound(),
+          target.apply(null, null), Function.prototype.call.call(target, null, 4),
+          bound instanceof target.constructor, bound.name, bound.length]
+    `, { evalMode: true })
+    expect(run(program, 0, caller, [], undefined, [], compile, redirects))
+        .toEqual([11, 12, 13, 10, 14, true, 'bound abs', 0])
+})
+
+test('apply uses native argument conversion and replacements stay observable', () => {
+    const realm = createRealm()
+    const result = compileAndRun(`
+        function collect(...args) { return args.length }
+        const original = Function.prototype.apply
+        const empty = collect.apply(null)
+        const count = collect.apply(null, {length: 1.9})
+        let rejected = false
+        try { collect.apply(null, 'abc') } catch (e) { rejected = e instanceof TypeError }
+        Function.prototype.apply = () => 42
+        ;[empty, count, rejected, collect.apply(null, []), original.call(collect, null, [1, 2])]
+    `, realm)
+    expect(result).toEqual([0, 1, true, 42, 2])
 })

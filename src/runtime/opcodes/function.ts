@@ -1,8 +1,7 @@
 import { FunctionTypes, InvokeType, OpCode, SpecialVariable, VariableType } from "../../compiler"
 import {
-    APPLY,
-    BIND,
-    CALL,
+    FunctionMethod,
+    functionMethods,
     Fields,
     Frame,
     FrameType,
@@ -749,7 +748,7 @@ export const handleFunctionOpcode = (command: OpCode, ctx: RuntimeOpcodeContext)
                 parameters.unshift(ctx[OpcodeContextField.popCurrentFrameStack]())
             }
 
-            let fn
+            let fn: any
             let envOrRecord
             let name = ''
 
@@ -766,37 +765,25 @@ export const handleFunctionOpcode = (command: OpCode, ctx: RuntimeOpcodeContext)
                 fn = ctx[OpcodeContextField.popCurrentFrameStack]()
             }
 
-            while (fn === CALL || fn === APPLY || bindInfo.has(fn)) {
-                let newFn
-                let newSelf
-                let newParameters
-                if (fn === CALL) {
-                    newFn = envOrRecord
-                    newSelf = parameters[0]
-                    newParameters = parameters.slice(1)
-                } else if (fn === APPLY) {
-                    newFn = envOrRecord
-                    newSelf = parameters[0]
-                    const parameterArrayLike = parameters != null ? parameters[1] : []
-                    const parameterLength = parameterArrayLike.length
-                    newParameters = []
-                    for (let i = 0; i < parameterLength; i++) {
-                        newParameters.push(parameterArrayLike[i])
-                    }
+            let method = functionMethods.get(fn)
+            while (true) {
+                if (method === FunctionMethod.Call || method === FunctionMethod.Apply) {
+                    // Let the native method validate non-callable targets in its own realm.
+                    if (typeof envOrRecord !== 'function') break
+                    const receiver = parameters[0]
+                    parameters = method === FunctionMethod.Call
+                        ? parameters.slice(1)
+                        : Reflect.apply(fn, (...args: any[]) => args, parameters)
+                    fn = envOrRecord
+                    envOrRecord = receiver
                 } else {
-                    const info = bindInfo.get(fn)! as {
-                        [Fields.function]: any
-                        [Fields.self]: any
-                        [Fields.arguments]: any[]
-                    }
-                    newSelf = info[Fields.self]
-                    newParameters = [...info[Fields.arguments], ...parameters]
-                    newFn = info[Fields.function]
+                    const info = bindInfo.get(fn)
+                    if (!info) break
+                    fn = info[Fields.function]
+                    envOrRecord = info[Fields.self]
+                    parameters = [...info[Fields.arguments], ...parameters]
                 }
-
-                fn = environments.has(newFn) ? undefined : newFn
-                envOrRecord = newSelf
-                parameters = newParameters
+                method = functionMethods.get(fn)
             }
 
             let self = undefined
@@ -823,8 +810,13 @@ export const handleFunctionOpcode = (command: OpCode, ctx: RuntimeOpcodeContext)
             const intrinsics = getRealmIntrinsics(vmGlobal)
             const descriptor = functionDescriptors.get(fnTarget)
 
-            if (fn === BIND) {
-                const bound = ctx[OpcodeContextField.bindInternal](self, parameters[0], parameters.slice(1))
+            if (method === FunctionMethod.Bind) {
+                const bound = markVmOwned(Reflect.apply(fn, self, parameters) as Function)
+                bindInfo.set(bound, {
+                    [Fields.function]: self,
+                    [Fields.self]: parameters[0],
+                    [Fields.arguments]: parameters.slice(1),
+                })
                 ctx[OpcodeContextField.pushCurrentFrameStack](bound)
             } else if (
                 !descriptor ||

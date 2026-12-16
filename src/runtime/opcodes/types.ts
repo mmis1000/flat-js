@@ -62,7 +62,6 @@ export const enum OpcodeContextField {
     defineFunction,
     createGeneratorFromExecution,
     createAsyncGeneratorFromExecution,
-    bindInternal,
     emulateEval,
     emulateFunctionConstructor,
     findScope,
@@ -147,7 +146,6 @@ export interface RuntimeOpcodeContext {
         return(value?: unknown): Promise<IteratorResult<unknown>>
         throw(error?: unknown): Promise<IteratorResult<unknown>>
     }
-    [OpcodeContextField.bindInternal](fn: any, self: any, args: any[]): any
     [OpcodeContextField.emulateEval](value: unknown, includesLocalScope: boolean): any
     [OpcodeContextField.emulateFunctionConstructor](
         parameterValues: any[],
