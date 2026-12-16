@@ -10,6 +10,8 @@ import {
     GeneratorResumeKind,
     GeneratorState,
     HOST_FUNCTION,
+    initializeInstanceFields,
+    instanceInitializers,
     IDENTIFIER_REFERENCE_FRAME,
     IDENTIFIER_REFERENCE_SCOPE,
     Scope,
@@ -114,13 +116,9 @@ const bindFunctionSelfName = (
 ) => {
     switch (functionType) {
         case FunctionTypes.FunctionExpression:
-        case FunctionTypes.MethodDeclaration:
         case FunctionTypes.GeneratorExpression:
-        case FunctionTypes.GeneratorMethod:
         case FunctionTypes.AsyncGeneratorExpression:
-        case FunctionTypes.AsyncGeneratorMethod:
         case FunctionTypes.AsyncFunctionExpression:
-        case FunctionTypes.AsyncMethod:
             if (name !== '') {
                 if (ctx[OpcodeContextField.hasBinding](scope, name)) {
                     ctx[OpcodeContextField.initializeBindingValue](scope, name, fn)
@@ -423,7 +421,6 @@ export const handleFunctionOpcode = (command: OpCode, ctx: RuntimeOpcodeContext)
                 if (
                     functionType === FunctionTypes.SourceFileInPlace
                     && isGlobalVariableEnvironment(activationScope)
-                    && activationScope !== globalThis
                 ) {
                     validateGlobalScriptDeclarations(activationScope, variables)
                 }
@@ -517,6 +514,8 @@ export const handleFunctionOpcode = (command: OpCode, ctx: RuntimeOpcodeContext)
 
                 for (const name of lexicalNames) {
                     const flags = ctx[OpcodeContextField.getVariableFlag](globalScope, name)
+                    // The default host reuses VM-created bindings across independent runs.
+                    if (globalScope === globalThis && flags !== undefined) continue
                     if (flags !== undefined && (flags & VariableFlags.Lexical)) {
                         throw new SyntaxError(`Identifier '${name}' has already been declared`)
                     }
@@ -526,6 +525,8 @@ export const handleFunctionOpcode = (command: OpCode, ctx: RuntimeOpcodeContext)
                         throw new SyntaxError(`Identifier '${name}' has already been declared`)
                     }
                 }
+
+                if (globalScope === globalThis) return
 
                 for (const name of [...functionNames, ...varNames]) {
                     const flags = ctx[OpcodeContextField.getVariableFlag](globalScope, name)
@@ -696,16 +697,16 @@ export const handleFunctionOpcode = (command: OpCode, ctx: RuntimeOpcodeContext)
                     case FunctionTypes.SetAccessor:
                         throw new TypeError('- not a constructor')
                 }
-                initializeVariableBindings(
-                    activationScope,
-                    bindingScope,
-                    name,
-                    fn,
-                    functionType === FunctionTypes.DerivedConstructor
-                        ? undefined
-                        : createConstructThis(newTarget, ctx[OpcodeContextField.currentFrame][Fields.globalThis]),
-                    newTarget
-                )
+                const instance = functionType === FunctionTypes.DerivedConstructor
+                    ? undefined
+                    : createConstructThis(newTarget, ctx[OpcodeContextField.currentFrame][Fields.globalThis])
+                initializeVariableBindings(activationScope, bindingScope, name, fn, instance, newTarget)
+                // super() may execute in an arrow that closes over this binding.
+                if (functionType === FunctionTypes.DerivedConstructor && instanceInitializers.has(fn as Function)) {
+                    ctx[OpcodeContextField.defineVariable](activationScope, SpecialVariable.InitializerOwner, VariableType.Var, false)
+                    ctx[OpcodeContextField.initializeBindingValue](activationScope, SpecialVariable.InitializerOwner, fn)
+                }
+                if (functionType === FunctionTypes.Constructor) initializeInstanceFields(fn as Function, instance!)
             }
         }
             break

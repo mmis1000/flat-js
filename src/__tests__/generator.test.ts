@@ -402,3 +402,15 @@ describe('Generators', () => {
         expect(result).toEqual([1, 2, 3, 4])
     })
 })
+
+test('a generator method computed key yields from its enclosing generator', () => {
+    expect(compileAndRun(`
+        var obj = null
+        var yield = 'identifier'
+        const iter = (function*(){ obj = { *[yield]() { yield 7 } } })()
+        const first = iter.next()
+        const before = obj
+        iter.next('key')
+        ;[first.done, before, Object.keys(obj), obj.key().next().value]
+    `, Object.create(globalThis))).toEqual([false, null, ['key'], 7])
+})

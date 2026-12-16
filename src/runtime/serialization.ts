@@ -15,6 +15,9 @@ import {
     type VmTimerRecord,
 } from "./async-session"
 import {
+    privateFieldBrands,
+    staticInitializers,
+    instanceInitializers,
     bindInfo,
     defaultClassConstructors,
     DefaultClassConstructorInfo,
@@ -1506,6 +1509,7 @@ type BuiltinRefId =
     | 'Promise.prototype'
     | 'Array.prototype[Symbol.iterator]'
     | 'String.prototype[Symbol.iterator]'
+    | 'AsyncFunction.prototype'
     | 'GeneratorFunction'
     | 'GeneratorFunction.prototype'
     | 'Generator.prototype'
@@ -1540,7 +1544,9 @@ const nameToWellKnownSymbol = new Map<WellKnownSymbolName, symbol>(
     [...wellKnownSymbolToName.entries()].map(([symbol, name]) => [name, symbol])
 )
 
+const asyncFunctionPrototype = Object.getPrototypeOf(async () => {})
 const builtinEntries = (): Array<[BuiltinRefId, unknown]> => [
+    ['AsyncFunction.prototype', asyncFunctionPrototype],
     ['GeneratorFunction', getGeneratorFunctionIntrinsicsForSerialization(globalThis, false).constructor],
     ['GeneratorFunction.prototype', getGeneratorFunctionIntrinsicsForSerialization(globalThis, false).functionPrototype],
     ['Generator.prototype', getGeneratorFunctionIntrinsicsForSerialization(globalThis, false).prototype],
@@ -1922,7 +1928,7 @@ class SnapshotWriter {
         return snapshot
     }
 
-    private executionState(execution: Execution, path: string): SnapshotExecutionState {
+    executionState(execution: Execution, path: string): SnapshotExecutionState {
         return {
             ptr: execution[Fields.ptr],
             evalResult: this.value(execution[Fields.evalResult], `${path}.evalResult`),
@@ -2175,6 +2181,10 @@ class SnapshotWriter {
         const builtinId = getBuiltinId(value)
         if (builtinId !== undefined) {
             return { t: 'builtin', id: builtinId }
+        }
+
+        if ((typeof value === 'function' && (instanceInitializers.has(value) || staticInitializers.has(value))) || privateFieldBrands.has(value as object)) {
+            return this.unsupported('Class field initializer state is unsupported', path)
         }
 
         if (typeof value === 'function') {
@@ -3479,4 +3489,31 @@ export const restoreVmAsyncSession = (
     }
     session.restoreSerializableState(state)
     return session
+}
+
+// Module environments and closures share references across execution roots.
+// Use a single graph writer so an imported object is restored exactly once.
+export function snapshotModuleExecutions(
+    roots: { execution: Execution, meta: object }[],
+    hostRegistry: HostCapabilityRegistry
+) {
+    const writer = new SnapshotWriter(hostRegistry)
+    const states = roots.map(({ execution, meta }, i) => ({
+        execution: writer.executionState(execution, '$.modules[' + i + ']'),
+        meta: writer.value(meta, '$.modules[' + i + '].meta'),
+    }))
+    return { states, graph: writer.snapshot(roots[0].execution) }
+}
+
+export function restoreModuleExecutions(
+    snapshot: ReturnType<typeof snapshotModuleExecutions>,
+    options: RestoreOptions,
+    globalThis: object
+) {
+    const reader = new SnapshotReader(snapshot.graph, options)
+    reader.restoreGraph()
+    return snapshot.states.map(({ execution, meta }) => ({
+        execution: reader.restoreExecutionState(execution, [], globalThis),
+        meta: reader.value(meta) as object,
+    }))
 }

@@ -535,3 +535,17 @@ describe('array spread [...iterable]', () => {
         expect(sum).toBe(6)
     })
 })
+
+test('for-in skips deleted keys without invoking a proxy has trap', () => {
+    expect(compileAndRun(`
+        const target = Object.create({ inherited: 1 })
+        target.first = target.second = 1
+        const keys = []
+        const proxy = new Proxy(target, { has() { throw Error('unexpected has trap') } })
+        for (const key in proxy) {
+            keys.push(key)
+            delete target.first
+        }
+        keys
+    `, Object.create(globalThis))).toEqual(['second', 'inherited'])
+})

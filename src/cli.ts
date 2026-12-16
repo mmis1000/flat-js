@@ -1,3 +1,4 @@
+import * as ts from 'typescript'
 import { promises as fs } from "fs"
 import * as path from "path"
 import { gzipSync } from "zlib"
@@ -50,8 +51,19 @@ if (gzipBin && !binMode) {
     throw new Error('--gzip is only valid with --bin')
 }
 
+// Terser's input grammar and optimizations do not cover all class elements
+// and disposal boundaries. The emitted runtime is still minified separately.
+function requiresNativeParsing(source: string): boolean {
+    if (!/@|\b(?:accessor|using)\b/.test(source)) return false
+    const file = ts.createSourceFile('input.ts', source, ts.ScriptTarget.ESNext)
+    const visit = (node: ts.Node): boolean => ts.isDecorator(node) || ts.isAutoAccessorPropertyDeclaration(node)
+        || (ts.isVariableDeclarationList(node) && !!(node.flags & ts.NodeFlags.Using))
+        || !!node.forEachChild(visit)
+    return visit(file)
+}
+
 async function minifyInput(source: string): Promise<string> {
-    if (noMinimize) {
+    if (noMinimize || requiresNativeParsing(source)) {
         return source
     }
     const r = await uglify.minify(source, {

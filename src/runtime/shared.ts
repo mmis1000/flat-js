@@ -191,6 +191,8 @@ export const enum Fields {
     delegateAwaitDone,
     delegateNextMethod,
     asyncYieldResumeAwaitReturn,
+    resources,
+    awaitingDisposal,
 }
 
 interface BaseFrame {
@@ -240,6 +242,8 @@ interface TryFrame extends BaseFrame {
 
     [Fields.variable]: string
     [Fields.savedEvalResult]: unknown
+    [Fields.resources]?: [unknown, Function | undefined, boolean, boolean][]
+    [Fields.awaitingDisposal]?: boolean
 }
 
 export type Frame = FunctionFrame | TryFrame
@@ -293,6 +297,20 @@ type ScopeWithInternals = Scope & {
     [SCOPE_REJECT_EVAL_ARGUMENTS_VAR]?: boolean
 }
 
+// Lexical bindings belong to one global environment, even when the host
+// seals its global object or inherits from another global.
+const detachedScopes = new WeakMap<Scope, ScopeWithInternals>()
+const getScopeInternal = (scope: Scope) => detachedScopes.get(scope) ?? scope as ScopeWithInternals
+const prepareGlobalScope = (scope: ScopeWithInternals) => {
+    if (detachedScopes.has(scope)) return
+    if (Object.isExtensible(scope) && (!scope[SCOPE_FLAGS] || Object.hasOwn(scope, SCOPE_FLAGS))) return
+    const internal = Object.create(null)
+    for (const key of [SCOPE_FLAGS, SCOPE_STATIC_SLOTS, SCOPE_STATIC_STORE, SCOPE_DEBUG_PTR]) {
+        if (Object.hasOwn(scope, key)) internal[key] = Reflect.get(scope, key)
+    }
+    detachedScopes.set(scope, internal)
+}
+
 const is_not_defined = ' is not defined'
 const is_a_constant = ' is a constant'
 const vmOwnedObjects = new WeakSet<object>()
@@ -302,6 +320,21 @@ const markVmOwned = <T extends object>(value: T): T => {
 }
 const getEmptyObject = () => markVmOwned(Object.create(null) as Record<PropertyKey, any>)
 const TDZ_VALUE = Symbol()
+
+// A new brand is allocated for each evaluation of the declaring class.
+const privateFieldBrands = new WeakMap<object, PropertyDescriptor | null>()
+// Private names are internal references and must survive calls and updates intact.
+const toReferencePropertyKey = (target: unknown, name: unknown) => {
+    if (target == null) throw new TypeError('Cannot convert undefined or null to object')
+    return privateFieldBrands.has(name as object) ? name as PropertyKey : toPropertyKey(name)
+}
+
+const staticInitializers = new WeakMap<Function, Array<(receiver: object) => void>>()
+const instanceInitializers = new WeakMap<Function, Array<(instance: object) => void>>()
+const initializeInstanceFields = (ctor: Function, instance: object) => {
+    const initializers = instanceInitializers.get(ctor)
+    if (initializers) for (const initialize of initializers) initialize(instance)
+}
 
 export type ResultStep = {
     [Fields.done]: false,
@@ -395,7 +428,7 @@ const getAsyncIteratorRecord = (iterable: unknown): IteratorRecord => {
         if (typeof next !== 'function') {
             throw new TypeError('iterator must have next method')
         }
-        return markVmOwned({ iterator, next, done: false })
+        return markVmOwned({ iterator, next, done: false, asyncFromSync: false })
     }
 
     const syncMethod = (iterable as any)[Symbol.iterator]
@@ -451,9 +484,30 @@ const iteratorRecordNext = (record: IteratorRecord, value?: unknown) => {
     return result
 }
 
+// Native await uses the realm's intrinsic Promise operations. Calling .then
+// instead would perform an observable SpeciesConstructor lookup.
+const nativeAwait = async (
+    value: unknown,
+    fulfilled: (value: unknown) => unknown,
+    rejected: (error: unknown) => unknown
+) => {
+    let result
+    try {
+        result = await value
+    } catch (error) {
+        return rejected(error)
+    }
+    return fulfilled(result)
+}
+const realmAwait = new WeakMap<object, typeof nativeAwait>()
+const registerRealmAwait = (global: object, operation: typeof nativeAwait) => {
+    realmAwait.set(global, operation)
+}
+const getRealmAwait = (global: object) => realmAwait.get(global) ?? nativeAwait
+
 const asyncIteratorRecordNext = (
     record: IteratorRecord,
-    promiseResolve: (value: unknown) => PromiseLike<unknown>
+    awaitValue: typeof nativeAwait
 ) => {
     if (typeof record.next !== 'function') {
         throw new TypeError('iterator must have next method')
@@ -468,7 +522,7 @@ const asyncIteratorRecordNext = (
     if (done) {
         record.done = true
     }
-    return promiseResolve(syncResult.value).then((value) => ({ value, done }))
+    return awaitValue(syncResult.value, value => ({ value, done }), error => { throw error })
 }
 
 const iteratorClose = (record: IteratorRecord, suppressErrors: boolean) => {
@@ -659,6 +713,9 @@ type RuntimeAsyncHost = {
 export {
     APPLY,
     asyncIteratorRecordNext,
+    nativeAwait,
+    registerRealmAwait,
+    getRealmAwait,
     assertIteratorResult,
     BIND,
     bindInfo,
@@ -674,6 +731,8 @@ export {
     generatorSelfMethods,
     generatorStates,
     getEmptyObject,
+    getScopeInternal,
+    prepareGlobalScope,
     getAsyncIteratorRecord,
     getIterator,
     getIteratorRecord,
@@ -703,6 +762,11 @@ export {
     SCOPE_WITH_OBJECT,
     SCOPE_REJECT_EVAL_ARGUMENTS_VAR,
     TDZ_VALUE,
+    privateFieldBrands,
+    toReferencePropertyKey,
+    staticInitializers,
+    instanceInitializers,
+    initializeInstanceFields,
     TEXT_DADA_MASK,
     IDENTIFIER_REFERENCE_FRAME,
     IDENTIFIER_REFERENCE_SCOPE,

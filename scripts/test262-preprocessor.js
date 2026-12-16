@@ -13,6 +13,21 @@ const flatEntry = path.join(__dirname, '..', 'lib', 'index.js');
  * support TemplateExpression for tests to execute past compile. Until then, many cases fail at compile.
  */
 module.exports = function flatJsTest262Preprocessor(test) {
+  // The harness injects script helpers into test.contents. Modules need the
+  // original source and a separate global harness so self-imports share an ID.
+  const file = path.join('test', test.relative);
+  const runner = require.resolve('./test262-modules');
+  if (require(runner).isModuleTest({ file, attrs: test.attrs })) {
+    const attrs = { ...test.attrs, flags: { ...test.attrs.flags },
+      includes: test.attrs.includes.filter(name => !['assert.js', 'sta.js', 'doneprintHandle.js'].includes(name)) };
+    const strict = !attrs.flags.module && test.scenario === 'strict mode';
+    const source = (strict ? '"use strict";\n' : '') + require('fs').readFileSync(test.file, 'utf8');
+    const input = JSON.stringify({ file, attrs, contents: source });
+    // eshost launches the driver as a script. The driver selects the actual parse goal.
+    test.attrs = { ...test.attrs, flags: { ...test.attrs.flags, module: false } };
+    test.contents = `require(${JSON.stringify(runner)}).executeAgent(${input}, print);`;
+    return test;
+  }
   const src = test.contents;
   try {
     compile(src, { evalMode: true });

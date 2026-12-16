@@ -1,3 +1,4 @@
+import { hasResources, resourceScope } from './resources'
 import * as ts from 'typescript'
 
 import { extractVariable, getFunctionBodyScopeNode, hasParameterExpressions, type Functions, type ParentMap, type Scopes, type VariableRoot } from '../analysis'
@@ -13,6 +14,7 @@ type IdentifierWriteOptions = {
 }
 
 export type CodegenContext = {
+    anonymousDefault?: string
     root: VariableRoot
     scopes: Scopes
     parentMap: ParentMap
@@ -42,7 +44,7 @@ export function createCodegenContext(
     parentMap: ParentMap,
     functions: Functions,
     evalTaintedFunctions: Set<VariableRoot>,
-    { withPos = false, withEval = false, withStrict = false, preserveRuntimeBindingNames = false }: SegmentOptions = {}
+    { anonymousDefault, withPos = false, withEval = false, withStrict = false, preserveRuntimeBindingNames = false }: SegmentOptions = {}
 ): CodegenContext {
     const functionDeclarations: ts.FunctionDeclaration[] = []
     const nextOps = new Map<ts.Node, Op>()
@@ -55,7 +57,7 @@ export function createCodegenContext(
         || evalTaintedFunctions.has(root)
         || containsWithStatement(root)
     let preservedRuntimeBindingNames: Map<ts.Node, Set<string>> | null = null
-    const rootHasParameterExpressions = !ts.isSourceFile(root) && hasParameterExpressions(root)
+    const rootHasParameterExpressions = !ts.isSourceFile(root) && !ts.isPropertyDeclaration(root) && hasParameterExpressions(root)
     const rootExpressionBody = rootHasParameterExpressions && root.body != null && !ts.isBlock(root.body)
         ? root.body
         : null
@@ -355,6 +357,10 @@ export function createCodegenContext(
                 depth += 1
             }
 
+            if ((ts.isComputedPropertyName(current) || ts.isDecorator(current)) && parent && (ts.isPropertyDeclaration(parent) || ts.isFunctionLike(parent))) {
+                current = parentMap.get(parent)?.node
+                continue
+            }
             if (isRuntimeScopeNode(current)) {
                 const scope = scopes.get(current)
                 if (scope?.has(name)) {
@@ -492,6 +498,10 @@ export function createCodegenContext(
             ]
         }
 
+        if (ts.isPropertyAccessExpression(rawNode) && ts.isPrivateIdentifier(rawNode.name)) {
+            return [...generate(rawNode.expression, flag), ...generate(rawNode.name, flag)]
+        }
+
         if (ts.isPropertyAccessExpression(rawNode) && ts.isIdentifier(rawNode.name)) {
             return [
                 ...generate(rawNode.expression, flag),
@@ -514,6 +524,9 @@ export function createCodegenContext(
     }
 
     function generateRaw(node: ts.Node, flag: number): Segment {
+        if (!ts.isForOfStatement(node) && hasResources(node)) {
+            return resourceScope(flag, inner => dispatchGenerate(node, inner, ctx))
+        }
         return dispatchGenerate(node, flag, ctx)
     }
 
@@ -522,6 +535,7 @@ export function createCodegenContext(
     }
 
     const ctx: CodegenContext = {
+        anonymousDefault,
         root,
         scopes,
         parentMap,

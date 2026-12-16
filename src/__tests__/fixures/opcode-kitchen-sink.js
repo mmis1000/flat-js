@@ -334,3 +334,18 @@ spreadCopy.spreadMarker;
     inCheck: 'count' in target,
     ternary: target.flag ? outerVar : outerLet,
 });
+
+class PrivateCounter {
+    accessor number = 1;
+    static start = 1;
+    static { this.start++; }
+    #value = 1;
+    #get() { return this.#value; }
+    read() { return this.#get(); }
+}
+new PrivateCounter().read();
+
+for (using resource of [null]) {}
+
+function decorate() {}
+@decorate class Decorated { @decorate method() {} }

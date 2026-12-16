@@ -59,7 +59,7 @@ function isHoistedFunctionDeclaration(node: ts.FunctionDeclaration, ctx: Codegen
     }
 
     const blockOwner = ctx.parentMap.get(parent)
-    return blockOwner?.key === 'body' && ts.isFunctionLike(blockOwner.node)
+    return blockOwner?.key === 'body' && (ts.isFunctionLike(blockOwner.node) || ts.isClassStaticBlockDeclaration(blockOwner.node))
 }
 
 export function generateFunctions(node: ts.Node, _flag: number, ctx: CodegenContext): Segment | undefined {

@@ -191,6 +191,7 @@ async function main() {
     await vmSleep(1)
     debugger
     log('first')
+    log(Object.getPrototypeOf(main) === Object.getPrototypeOf(async () => {}))
 }
 main()
 `, { range: true })
@@ -224,11 +225,11 @@ main()
     expect(logs).toEqual([])
 
     expect(restored.resume().paused).toBe(false)
-    expect(logs).toEqual(['first'])
+    expect(logs).toEqual(['first', 'true'])
 
     expect(restored.advanceTime(1).settledTimers).toBe(1)
     expect(restored.runUntilIdleOrPause().paused).toBe(false)
-    expect(logs).toEqual(['first', 'later'])
+    expect(logs).toEqual(['first', 'true', 'later'])
 })
 
 

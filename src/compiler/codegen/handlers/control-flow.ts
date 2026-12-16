@@ -1,3 +1,4 @@
+import { closeResourceIterator, hasResources, resourceIteration } from '../resources'
 import * as ts from 'typescript'
 
 import { extractVariable, findAncient, isLexicalSwitchFunctionDeclaration } from '../../analysis'
@@ -7,6 +8,10 @@ import { headOf, op, generateEnterScope, generateIteratorClose, generateLeaveSco
 import { generateFunctionDefinitionWithStackName } from './functions'
 import type { CodegenContext } from '../context'
 import type { Op, Segment } from '../types'
+
+function closeIteration(loop: ts.ForOfStatement): Segment {
+    return resourceIteration(loop) ? closeResourceIterator(false) : generateIteratorClose(false)
+}
 
 function unwrapLabeledIterationTarget(statement: ts.Statement): ts.IterationStatement | null {
     let current: ts.Statement = statement
@@ -47,12 +52,13 @@ function hasSyntheticRuntimeScope(node: ts.Node): boolean {
 }
 
 function shouldCloseContainingForOf(node: ts.Node, ctx: CodegenContext): boolean {
-    return findAncient(node, ctx.parentMap, (ancestor) => {
-        if (ts.isTryStatement(ancestor) || ctx.functions.has(ancestor as any)) {
+    const target = findAncient(node, ctx.parentMap, (ancestor) => {
+        if (resourceIteration(ancestor) || ts.isTryStatement(ancestor) || ctx.functions.has(ancestor as any)) {
             return true
         }
         return ts.isForOfStatement(ancestor)
-    })?.kind === ts.SyntaxKind.ForOfStatement
+    })
+    return target != null && ts.isForOfStatement(target) && !resourceIteration(target)
 }
 
 function hasUseStrictDirective(statements: readonly ts.Statement[]): boolean {
@@ -440,8 +446,12 @@ export function generateControlFlow(node: ts.Node, flag: number, ctx: CodegenCon
     if (ts.isBreakStatement(node) && node.label != null) {
         let crossedTryCatch = 0
         let scopeCount = 0
-        let closesForOf = false
+        let close: Segment = []
         const target = findAncient(node, ctx.parentMap, (ancestor) => {
+            if (resourceIteration(ancestor)) {
+                crossedTryCatch++
+                scopeCount = 0
+            }
             if ((ctx.scopes.get(ancestor)?.size ?? 0) > 0) {
                 scopeCount++
             }
@@ -451,7 +461,7 @@ export function generateControlFlow(node: ts.Node, flag: number, ctx: CodegenCon
             }
 
             if (ts.isForOfStatement(ancestor)) {
-                closesForOf = true
+                if (!close.length) close = closeIteration(ancestor)
             }
 
             if (ts.isLabeledStatement(ancestor) && ancestor.label.text === node.label!.text) {
@@ -462,7 +472,7 @@ export function generateControlFlow(node: ts.Node, flag: number, ctx: CodegenCon
                 throw new Error('bug check')
             }
 
-            if (ts.isTryStatement(ancestor)) {
+            if (ts.isTryStatement(ancestor) || (hasResources(ancestor) && !ts.isForOfStatement(ancestor))) {
                 crossedTryCatch++
                 scopeCount = 0
             }
@@ -481,7 +491,7 @@ export function generateControlFlow(node: ts.Node, flag: number, ctx: CodegenCon
 
         if (crossedTryCatch === 0) {
             return [
-                ...(closesForOf ? generateIteratorClose(false) : []),
+                ...close,
                 ...new Array(scopeCount).fill(0).map(() => op(OpCode.LeaveScope)),
                 op(OpCode.NodeOffset, 2, [nextNode]),
                 op(OpCode.Jump)
@@ -490,7 +500,7 @@ export function generateControlFlow(node: ts.Node, flag: number, ctx: CodegenCon
 
         const exitStub: Op[] = [
             op(OpCode.Nop, 0),
-            ...(closesForOf ? generateIteratorClose(false) : []),
+            ...close,
             ...new Array(scopeCount).fill(0).map(() => op(OpCode.LeaveScope)),
             op(OpCode.NodeOffset, 2, [nextNode]),
             op(OpCode.Jump)
@@ -509,8 +519,12 @@ export function generateControlFlow(node: ts.Node, flag: number, ctx: CodegenCon
     if (ts.isBreakStatement(node) && node.label == null) {
         let crossedTryCatch = 0
         let scopeCount = 0
-        let closesForOf = false
+        let close: Segment = []
         const target = findAncient(node, ctx.parentMap, (ancestor) => {
+            if (resourceIteration(ancestor)) {
+                crossedTryCatch++
+                scopeCount = 0
+            }
             if ((ctx.scopes.get(ancestor)?.size ?? 0) > 0) {
                 scopeCount++
             }
@@ -520,7 +534,7 @@ export function generateControlFlow(node: ts.Node, flag: number, ctx: CodegenCon
             }
 
             if (ts.isForOfStatement(ancestor)) {
-                closesForOf = true
+                if (!close.length) close = closeIteration(ancestor)
             }
 
             if (ctx.nextOps.has(ancestor)) {
@@ -530,7 +544,7 @@ export function generateControlFlow(node: ts.Node, flag: number, ctx: CodegenCon
                 throw new Error('bug check')
             }
 
-            if (ts.isTryStatement(ancestor)) {
+            if (ts.isTryStatement(ancestor) || (hasResources(ancestor) && !ts.isForOfStatement(ancestor))) {
                 crossedTryCatch++
                 scopeCount = 0
             }
@@ -549,7 +563,7 @@ export function generateControlFlow(node: ts.Node, flag: number, ctx: CodegenCon
 
         if (crossedTryCatch === 0) {
             return [
-                ...(closesForOf ? generateIteratorClose(false) : []),
+                ...close,
                 ...new Array(scopeCount).fill(0).map(() => op(OpCode.LeaveScope)),
                 op(OpCode.NodeOffset, 2, [nextNode]),
                 op(OpCode.Jump)
@@ -558,7 +572,7 @@ export function generateControlFlow(node: ts.Node, flag: number, ctx: CodegenCon
 
         const exitStub: Op[] = [
             op(OpCode.Nop, 0),
-            ...(closesForOf ? generateIteratorClose(false) : []),
+            ...close,
             ...new Array(scopeCount).fill(0).map(() => op(OpCode.LeaveScope)),
             op(OpCode.NodeOffset, 2, [nextNode]),
             op(OpCode.Jump)
@@ -579,6 +593,10 @@ export function generateControlFlow(node: ts.Node, flag: number, ctx: CodegenCon
         let scopeCount = 0
         let crossedForOf: ts.ForOfStatement | null = null
         const target = findAncient(node, ctx.parentMap, (ancestor) => {
+            if (resourceIteration(ancestor)) {
+                crossedTryCatch++
+                scopeCount = 0
+            }
             if ((ctx.scopes.get(ancestor)?.size ?? 0) > 0) {
                 scopeCount++
             }
@@ -595,7 +613,7 @@ export function generateControlFlow(node: ts.Node, flag: number, ctx: CodegenCon
                 return true
             }
 
-            if (ts.isTryStatement(ancestor)) {
+            if (ts.isTryStatement(ancestor) || (hasResources(ancestor) && !ts.isForOfStatement(ancestor))) {
                 crossedTryCatch++
                 scopeCount = 0
             }
@@ -621,7 +639,7 @@ export function generateControlFlow(node: ts.Node, flag: number, ctx: CodegenCon
         const closesForOf = crossedForOf != null && loopTarget !== crossedForOf
 
         const continueOps: Segment = [
-            ...(closesForOf ? generateIteratorClose(false) : []),
+            ...(closesForOf ? closeIteration(crossedForOf!) : []),
             ...new Array(loopHasScope ? scopeCount - 1 : scopeCount).fill(0).map(() => op(OpCode.LeaveScope)),
             op(OpCode.NodeOffset, 2, [nextNode]),
             op(OpCode.Jump)
@@ -648,6 +666,10 @@ export function generateControlFlow(node: ts.Node, flag: number, ctx: CodegenCon
         let scopeCount = 0
         let crossedForOf: ts.ForOfStatement | null = null
         const target = findAncient(node, ctx.parentMap, (ancestor) => {
+            if (resourceIteration(ancestor)) {
+                crossedTryCatch++
+                scopeCount = 0
+            }
             if ((ctx.scopes.get(ancestor)?.size ?? 0) > 0) {
                 scopeCount++
             }
@@ -664,7 +686,7 @@ export function generateControlFlow(node: ts.Node, flag: number, ctx: CodegenCon
                 return true
             }
 
-            if (ts.isTryStatement(ancestor)) {
+            if (ts.isTryStatement(ancestor) || (hasResources(ancestor) && !ts.isForOfStatement(ancestor))) {
                 crossedTryCatch++
                 scopeCount = 0
             }
@@ -685,7 +707,7 @@ export function generateControlFlow(node: ts.Node, flag: number, ctx: CodegenCon
         const closesForOf = crossedForOf != null && target !== crossedForOf
 
         const continueOps: Segment = [
-            ...(closesForOf ? generateIteratorClose(false) : []),
+            ...(closesForOf ? closeIteration(crossedForOf!) : []),
             ...new Array(forHasScope ? scopeCount - 1 : scopeCount).fill(0).map(() => op(OpCode.LeaveScope)),
             op(OpCode.NodeOffset, 2, [nextNode]),
             op(OpCode.Jump)

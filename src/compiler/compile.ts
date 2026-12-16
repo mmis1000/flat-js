@@ -1,3 +1,4 @@
+import { parseScriptGrammar, recoverScriptGrammar } from './script-grammar'
 import * as ts from 'typescript'
 
 import { collectEvalTaintedFunctions, extractVariable, isNonAnnexBFunctionDeclaration, linkScopes, markParent, resolveScopes, searchFunctionAndScope, type Functions, type ParentMap, type ScopeChild, type Scopes } from './analysis'
@@ -8,6 +9,9 @@ import { OpCode, setProgramSource, type ProgramScopeDebugMap } from './shared'
 export type CompileOptions = {
     /** prints debug info to stdout */
     debug?: boolean
+    /** Internal entry for the validated Module goal. */
+    moduleBody?: boolean
+    anonymousDefault?: string
     /** generate sourcemap */
     range?: boolean
     /** generate with eval result op inserted */
@@ -20,6 +24,9 @@ export type CompileOptions = {
     allowDirectEvalNewTarget?: boolean
     /** direct eval inherited a lexical super binding from its caller */
     allowDirectEvalSuperProperty?: boolean
+    /** Direct eval inherits the private environment and class initialization context. */
+    hasPrivateName?: (name: string) => boolean
+    inClassInitializer?: boolean
 }
 
 export type DebugInfo = {
@@ -28,6 +35,7 @@ export type DebugInfo = {
     scopeDebugMap: ProgramScopeDebugMap
     /** Byte length of executable code (words before literal pool tail). */
     codeLength: number
+    moduleBodyOffset?: number
 }
 
 function createLocationMap(src: string) {
@@ -68,7 +76,7 @@ function normalizeAmbiguousStatementLetAsi(src: string) {
     // TypeScript similarly parses `if/while/for (...) let // ASI\n...` as a lexical
     // declaration, but sloppy JavaScript treats it as an expression statement `let;`
     // followed by the next statement on the following line.
-    return src.replace(/(((?:if|while|for)\s*\([^)]*\)\s*let))([ \t]+)(?=\/\/[^\r\n]*(?:\r\n?|\n))/g, (_, prefix: string, _statement: string, whitespace: string) => {
+    return src.replace(/(((?:if|while|for(?:\s+await)?)\s*\([^)]*\)\s*let))([ \t]+)(?=\/\/[^\r\n]*(?:\r\n?|\n))/g, (_, prefix: string, _statement: string, whitespace: string) => {
         return `${prefix};${whitespace.slice(1)}`
     })
 }
@@ -89,6 +97,9 @@ function hasUseStrictDirective(statements: readonly ts.Statement[]): boolean {
 }
 
 function getStrictContext(node: ts.Node, inheritedStrict: boolean, withStrict: boolean): boolean {
+    if (ts.isDecorator(node) && ts.isClassLike(node.parent)) {
+        return isNodeInStrictContext(node.parent.parent, withStrict)
+    }
     if (inheritedStrict || withStrict) {
         return true
     }
@@ -256,7 +267,7 @@ const javascriptEarlyErrorSemanticDiagnosticCodes = new Set([
     2779, // Optional property access cannot be used as an assignment target.
     2813, // Class declaration cannot merge with a function declaration.
     2814, // Function declaration cannot merge with a class declaration.
-    2815, // 'arguments' cannot be referenced in property initializers.
+    18037, 18038, 18039, 18041, 18054, // Invalid await, control flow or return in static blocks.
     5076, // Nullish coalescing cannot be mixed with && / || without parentheses.
     17013, // 'new.target' is only allowed in functions and constructors.
 ])
@@ -346,7 +357,7 @@ function isAllowedNewTargetDiagnostic(sourceNode: ts.SourceFile, diagnostic: ts.
 
     let current: ts.Node | undefined = node.parent
     while (current != null) {
-        if (ts.isFunctionLike(current) && !ts.isArrowFunction(current)) {
+        if (ts.isClassStaticBlockDeclaration(current) || ts.isPropertyDeclaration(current) || (ts.isFunctionLike(current) && !ts.isArrowFunction(current))) {
             return true
         }
         if (ts.isSourceFile(current)) {
@@ -364,7 +375,7 @@ function isDerivedClassConstructor(node: ts.ConstructorDeclaration): boolean {
 function getLexicalSuperTarget(node: ts.Node): ts.Node | null {
     let current: ts.Node | undefined = node.parent
     while (current != null) {
-        if (ts.isFunctionLike(current) && !ts.isArrowFunction(current)) {
+        if (ts.isClassStaticBlockDeclaration(current) || ts.isPropertyDeclaration(current) || (ts.isFunctionLike(current) && !ts.isArrowFunction(current))) {
             return current
         }
         if (ts.isClassLike(current) || ts.isSourceFile(current)) {
@@ -410,7 +421,9 @@ function isAllowedSuperDiagnostic(
     if (
         lexicalTarget == null
         || (
-            !ts.isMethodDeclaration(lexicalTarget)
+            !ts.isPropertyDeclaration(lexicalTarget)
+            && !ts.isClassStaticBlockDeclaration(lexicalTarget)
+            && !ts.isMethodDeclaration(lexicalTarget)
             && !ts.isConstructorDeclaration(lexicalTarget)
             && !ts.isGetAccessorDeclaration(lexicalTarget)
             && !ts.isSetAccessorDeclaration(lexicalTarget)
@@ -505,11 +518,22 @@ function validateSyntax(
 
     const program = ts.createProgram(['output.ts'], { target: ts.ScriptTarget.ESNext, noLib: true }, servicesHost)
     const syntacticDiagnostics = program.getSyntacticDiagnostics(validationSourceNode).filter((diagnostic) => (
-        !isNonStrictLegacyLiteralDiagnostic(sourceNode, diagnostic, withStrict)
+        // TS18030 rejects JavaScript optional private access despite preserving its AST.
+        diagnostic.code !== 18030 && !isNonStrictLegacyLiteralDiagnostic(sourceNode, diagnostic, withStrict)
     ))
+    const semanticDiagnostics = () => {
+        try {
+            return program.getSemanticDiagnostics(validationSourceNode)
+        } catch (error) {
+            // Type inference can recurse through an object method's computed
+            // name. Only proceed if the independent JS parser validates it.
+            if (!(error instanceof RangeError) || !parseScriptGrammar(sourceNode.text, withStrict)) throw error
+            return []
+        }
+    }
     const diagnostics = syntacticDiagnostics.length > 0
         ? syntacticDiagnostics
-        : program.getSemanticDiagnostics(validationSourceNode).filter((diagnostic) => (
+        : semanticDiagnostics().filter((diagnostic) => (
             javascriptEarlyErrorSemanticDiagnosticCodes.has(diagnostic.code)
             && !isNonStrictOnlySemanticDiagnostic(sourceNode, diagnostic, withStrict)
             && !isAllowedNewTargetDiagnostic(sourceNode, diagnostic, allowDirectEvalNewTarget)
@@ -519,12 +543,17 @@ function validateSyntax(
         ))
 
     if (diagnostics.length > 0) {
+        if (syntacticDiagnostics.length || diagnostics.some(d => d.code === 1106 || d.code === 1123 || d.code === 1260 || d.code === 1359)) {
+            const recovered = recoverScriptGrammar(sourceNode.text, withStrict)
+            if (recovered) return recovered
+        }
         const errorMessages = diagnostics.map((diagnostic) => {
             const pos = locationMap.get(diagnostic.start ?? -1)
             return `at ${pos?.map((value) => value + 1)?.join(', ') ?? 'unknown'} TS${diagnostic.code} ${diagnostic.messageText}`
         }).join('\r\n')
         throw new SyntaxError(errorMessages)
     }
+    return sourceNode
 }
 
 function findSmallestNodeAtSpan(root: ts.SourceFile, start: number, end: number): ts.Node | null {
@@ -613,15 +642,7 @@ function throwPatternSyntaxError(message: string): never {
     throw new SyntaxError(message)
 }
 
-function isClassFieldArgumentsBoundary(node: ts.Node): boolean {
-    return ts.isClassLike(node) || (ts.isFunctionLike(node) && !ts.isArrowFunction(node))
-}
-
 function containsClassFieldArgumentsReference(node: ts.Node): boolean {
-    if (isClassFieldArgumentsBoundary(node)) {
-        return false
-    }
-
     let found = false
 
     const visit = (current: ts.Node) => {
@@ -629,12 +650,23 @@ function containsClassFieldArgumentsReference(node: ts.Node): boolean {
             return
         }
 
-        if (ts.isIdentifier(current) && current.text === 'arguments') {
+        if (ts.isIdentifier(current) && current.text === 'arguments'
+            && !((ts.isPropertyAccessExpression(current.parent) || ts.isPropertyAssignment(current.parent))
+                && current.parent.name === current)) {
             found = true
             return
         }
 
-        if (current !== node && isClassFieldArgumentsBoundary(current)) {
+        if (ts.isClassLike(current)) {
+            current.heritageClauses?.forEach(visit)
+            for (const member of current.members) {
+                if (member.name && ts.isComputedPropertyName(member.name)) visit(member.name)
+            }
+            return
+        }
+
+        if (ts.isFunctionLike(current) && !ts.isArrowFunction(current)) {
+            if (current.name && ts.isComputedPropertyName(current.name)) visit(current.name)
             return
         }
 
@@ -656,6 +688,18 @@ function validateClassFieldArgumentsSyntax(sourceNode: ts.SourceFile) {
                 }
 
                 if (ts.isClassStaticBlockDeclaration(member)) {
+                    const checkAwait = (current: ts.Node) => {
+                        if (ts.isArrowFunction(current)) {
+                            current.parameters.forEach(checkAwait)
+                            return
+                        }
+                        if (ts.isFunctionLike(current) || ts.isClassLike(current)) return
+                        if (ts.isIdentifier(current) && current.text === 'await'
+                            && !((ts.isPropertyAccessExpression(current.parent) || ts.isPropertyAssignment(current.parent))
+                                && current.parent.name === current)) throw new SyntaxError('Unexpected await in static block')
+                        current.forEachChild(checkAwait)
+                    }
+                    checkAwait(member)
                     if (containsClassFieldArgumentsReference(member)) {
                         throwPatternSyntaxError('arguments is not allowed in class static initialization block')
                     }
@@ -674,20 +718,62 @@ function isStaticClassElement(member: ts.ClassElement): boolean {
         && ts.getModifiers(member)?.some((modifier) => modifier.kind === ts.SyntaxKind.StaticKeyword) === true
 }
 
+function validatePrivateNames(source: ts.SourceFile, inherited?: CompileOptions['hasPrivateName']) {
+    const environments: Set<string>[] = []
+    const visit = (node: ts.Node): void => {
+        if (ts.isClassLike(node)) {
+            ts.getDecorators(node)?.forEach(visit)
+            node.heritageClauses?.forEach(visit)
+            const names = new Map<string, ts.ClassElement>()
+            const pairs = new Set<string>()
+            for (const member of node.members) {
+                if (!member.name || !ts.isPrivateIdentifier(member.name)) continue
+                const name = member.name.text
+                if (name === '#constructor') throw new SyntaxError('Invalid private constructor name')
+                const prior = names.get(name)
+                if (prior) {
+                    const pair = (ts.isGetAccessor(prior) && ts.isSetAccessor(member))
+                        || (ts.isSetAccessor(prior) && ts.isGetAccessor(member))
+                    if (!pair || pairs.has(name) || isStaticClassElement(prior) !== isStaticClassElement(member)) {
+                        throw new SyntaxError('Duplicate private name ' + name)
+                    }
+                    pairs.add(name)
+                }
+                names.set(name, member)
+            }
+            environments.push(new Set(names.keys()))
+            node.members.forEach(visit)
+            environments.pop()
+            return
+        }
+        if (ts.isPrivateIdentifier(node)) {
+            const parent = node.parent
+            const declaration = ts.isClassElement(parent) && parent.name === node && ts.isClassLike(parent.parent)
+            const access = ts.isPropertyAccessExpression(parent) && parent.name === node
+                && parent.expression.kind !== ts.SyntaxKind.SuperKeyword
+            const brandCheck = ts.isBinaryExpression(parent) && parent.left === node
+                && parent.operatorToken.kind === ts.SyntaxKind.InKeyword
+            if (!declaration && !access && !brandCheck) throw new SyntaxError('Invalid private name ' + node.text)
+            if (!environments.some(env => env.has(node.text)) && !inherited?.(node.text)) {
+                throw new SyntaxError('Undeclared private name ' + node.text)
+            }
+        }
+        node.forEachChild(visit)
+    }
+    visit(source)
+}
+
 function validateClassStaticElementSyntax(sourceNode: ts.SourceFile) {
     const visit = (node: ts.Node) => {
         if (ts.isClassLike(node)) {
             for (const member of node.members) {
-                if (
-                    isStaticClassElement(member)
-                    && (
-                        ts.isMethodDeclaration(member)
-                        || ts.isGetAccessorDeclaration(member)
-                        || ts.isSetAccessorDeclaration(member)
-                    )
-                    && getStaticPropertyName(member.name) === 'prototype'
-                ) {
-                    throwPatternSyntaxError('static class method may not be named prototype')
+                if (!member.name) continue
+                const name = getStaticPropertyName(member.name)
+                if (isStaticClassElement(member) && name === 'prototype') {
+                    throwPatternSyntaxError('static class element may not be named prototype')
+                }
+                if (ts.isPropertyDeclaration(member) && name === 'constructor') {
+                    throwPatternSyntaxError('class field may not be named constructor')
                 }
             }
         }
@@ -698,7 +784,7 @@ function validateClassStaticElementSyntax(sourceNode: ts.SourceFile) {
     visit(sourceNode)
 }
 
-function validateVariableDeclarationSyntax(sourceNode: ts.SourceFile) {
+function validateVariableDeclarationSyntax(sourceNode: ts.SourceFile, moduleBody: boolean) {
     const isForInOrOfDeclaration = (node: ts.VariableDeclaration) => {
         const list = node.parent
         const parent = list?.parent
@@ -712,21 +798,38 @@ function validateVariableDeclarationSyntax(sourceNode: ts.SourceFile) {
         if (
             ts.isVariableDeclaration(node)
             && ts.isVariableDeclarationList(node.parent)
-            && (node.parent.flags & ts.NodeFlags.Const) !== 0
+            && (node.parent.flags & (ts.NodeFlags.Const | ts.NodeFlags.Using)) !== 0
             && node.initializer == null
             && !isForInOrOfDeclaration(node)
         ) {
             throwPatternSyntaxError('const declarations require an initializer')
         }
 
+        if (ts.isVariableDeclarationList(node) && (node.flags & ts.NodeFlags.Using)) {
+            const owner = node.parent
+            if (ts.isForInStatement(owner) || (ts.isVariableStatement(owner) && !ts.isBlock(owner.parent)
+                && !(moduleBody && ts.isSourceFile(owner.parent)))) throw new SyntaxError('Invalid using declaration context')
+            if (node.declarations.some(d => !ts.isIdentifier(d.name) || d.name.text === 'let'
+                || (ts.isForOfStatement(owner) && d.initializer))) throw new SyntaxError('Invalid using binding')
+            if ((node.flags & ts.NodeFlags.AwaitUsing) === ts.NodeFlags.AwaitUsing) {
+                const scope = ts.findAncestor(node, n => ts.isFunctionLike(n) || ts.isClassStaticBlockDeclaration(n) || ts.isSourceFile(n))!
+                if (!(moduleBody && ts.isSourceFile(scope)) && !(ts.canHaveModifiers(scope)
+                    && ts.getModifiers(scope)?.some(m => m.kind === ts.SyntaxKind.AsyncKeyword))) {
+                    throw new SyntaxError('await using requires an async context')
+                }
+            }
+        }
         node.forEachChild(visit)
     }
 
     visit(sourceNode)
 }
 
-function validateMetaPropertySyntax(sourceNode: ts.SourceFile) {
+function validateMetaPropertySyntax(sourceNode: ts.SourceFile, moduleBody: boolean) {
     const visit = (node: ts.Node) => {
+        if (!moduleBody && ts.isMetaProperty(node) && node.keywordToken === ts.SyntaxKind.ImportKeyword && node.name.text === 'meta') {
+            throw new SyntaxError('import.meta requires a module')
+        }
         if (
             ts.isMetaProperty(node)
             && node.keywordToken === ts.SyntaxKind.NewKeyword
@@ -743,7 +846,6 @@ function validateMetaPropertySyntax(sourceNode: ts.SourceFile) {
 }
 
 function validateScriptDeclarationSyntax(sourceNode: ts.SourceFile) {
-    const restrictedGlobalLexicalNames = new Set(['undefined', 'NaN', 'Infinity'])
     const lexicalNames = new Set<string>()
 
     const collectDirectLexicalNames = (statement: ts.Statement): string[] => {
@@ -764,9 +866,6 @@ function validateScriptDeclarationSyntax(sourceNode: ts.SourceFile) {
         for (const name of collectDirectLexicalNames(statement)) {
             if (lexicalNames.has(name)) {
                 throwPatternSyntaxError('duplicate script lexical declaration')
-            }
-            if (restrictedGlobalLexicalNames.has(name)) {
-                throwPatternSyntaxError('restricted global lexical declaration')
             }
 
             lexicalNames.add(name)
@@ -1271,8 +1370,16 @@ function validateReferenceSyntax(sourceNode: ts.SourceFile, withStrict: boolean)
     function visit(node: ts.Node, inheritedStrict: boolean) {
         const strictContext = getStrictContext(node, inheritedStrict, withStrict)
 
+        if (ts.isRegularExpressionLiteral(node)) {
+            const end = node.text.lastIndexOf('/')
+            // RegExp literals must fail before any statement executes.
+            new RegExp(node.text.slice(1, end), node.text.slice(end + 1))
+        }
         if (ts.isDeleteExpression(node)) {
             const expression = unwrapParenthesizedExpression(node.expression)
+            if (ts.isPropertyAccessExpression(expression) && ts.isPrivateIdentifier(expression.name)) {
+                throwPatternSyntaxError('Cannot delete a private member')
+            }
             if (strictContext && ts.isIdentifier(expression)) {
                 throwPatternSyntaxError('delete of an unqualified identifier in strict mode')
             }
@@ -1280,6 +1387,7 @@ function validateReferenceSyntax(sourceNode: ts.SourceFile, withStrict: boolean)
 
         if (ts.isBinaryExpression(node) && isAssignmentOperatorToken(node.operatorToken.kind)) {
             const target = unwrapParenthesizedExpression(node.left)
+            if (strictContext && ts.isCallExpression(target)) throw new SyntaxError('Invalid strict assignment target')
             if (ts.isIdentifier(target)) {
                 validateStrictIdentifierReference(target, strictContext)
             }
@@ -1703,13 +1811,17 @@ function toSourceRange(locationMap: Map<number, [number, number]>, start: number
 }
 
 export function compile(src: string, {
+    moduleBody = false,
+    anonymousDefault,
     debug = false,
     range = false,
     evalMode = false,
     runtimeEval = false,
-    withStrict = false,
+    withStrict = moduleBody,
     allowDirectEvalNewTarget = false,
     allowDirectEvalSuperProperty = false,
+    hasPrivateName,
+    inClassInitializer = false,
 }: CompileOptions = {}): [number[], DebugInfo] {
     const parentMap: ParentMap = new Map()
     const scopes: Scopes = new Map()
@@ -1721,17 +1833,33 @@ export function compile(src: string, {
             normalizeAmbiguousLabeledLetAsi(src)
         )
     )
-    const sourceNode = ts.createSourceFile('output.ts', normalizedSrc, ts.ScriptTarget.ESNext, true, ts.ScriptKind.TS)
+    // The module parser separates imports/exports before code generation. Keep
+    // the Module parse goal even when no syntax marker remains (e.g. await []).
+    const language: ts.CreateSourceFileOptions = { languageVersion: ts.ScriptTarget.ESNext }
+    if (moduleBody) {
+        language.setExternalModuleIndicator = file => { Object.assign(file, { externalModuleIndicator: true }) }
+    }
+    let sourceNode = ts.createSourceFile('output.ts', normalizedSrc, language, true, ts.ScriptKind.TS)
     const locationMap = createLocationMap(normalizedSrc)
 
-    validateSyntax(sourceNode, locationMap, withStrict, allowDirectEvalNewTarget, allowDirectEvalSuperProperty)
+    if (!moduleBody) {
+        if (sourceNode.statements.some(statement =>
+            ts.isImportDeclaration(statement) || ts.isExportDeclaration(statement) || ts.isExportAssignment(statement)
+            || (ts.canHaveModifiers(statement) && ts.getModifiers(statement)?.some(m => m.kind === ts.SyntaxKind.ExportKeyword))
+        )) throw new SyntaxError('Static imports and exports require a module')
+        sourceNode = validateSyntax(sourceNode, locationMap, withStrict, allowDirectEvalNewTarget, allowDirectEvalSuperProperty)
+    }
     validateCoalesceSyntax(sourceNode)
     validateObjectLiteralSyntax(sourceNode)
+    if (inClassInitializer && containsClassFieldArgumentsReference(sourceNode)) {
+        throw new SyntaxError('arguments is not allowed in a class initializer')
+    }
+    validatePrivateNames(sourceNode, hasPrivateName)
     validateClassFieldArgumentsSyntax(sourceNode)
     validateClassStaticElementSyntax(sourceNode)
-    validateVariableDeclarationSyntax(sourceNode)
-    validateMetaPropertySyntax(sourceNode)
-    validateScriptDeclarationSyntax(sourceNode)
+    validateVariableDeclarationSyntax(sourceNode, moduleBody)
+    validateMetaPropertySyntax(sourceNode, moduleBody)
+    if (!moduleBody) validateScriptDeclarationSyntax(sourceNode)
     validateReferenceSyntax(sourceNode, withStrict)
     validateDestructuringSyntax(sourceNode, withStrict)
     validateFunctionParameterSyntax(sourceNode, withStrict)
@@ -1753,11 +1881,12 @@ export function compile(src: string, {
 
     for (const item of functions) {
         const generated = generateSegment(item, scopes, parentMap, functions, evalTaintedFunctions, {
+            anonymousDefault: item === sourceNode ? anonymousDefault : undefined,
             withPos: range,
             withEval: (item.kind === ts.SyntaxKind.SourceFile) && evalMode,
             withRuntimeEval: (item.kind === ts.SyntaxKind.SourceFile) && runtimeEval,
             withStrict,
-            preserveRuntimeBindingNames: debug || range
+            preserveRuntimeBindingNames: moduleBody || debug || range
         })
         program.push(generated)
         functionToSegment.set(item, generated)
@@ -1826,5 +1955,7 @@ export function compile(src: string, {
     finalizeLiteralPool(programData, literalValues)
     setProgramSource(programData, src)
 
-    return [programData, { sourceMap, internals, scopeDebugMap, codeLength }]
+    const info: DebugInfo = { sourceMap, internals, scopeDebugMap, codeLength }
+    if (moduleBody) info.moduleBodyOffset = functionToBodyStart.get(sourceNode)!.offset
+    return [programData, info]
 }

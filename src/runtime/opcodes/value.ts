@@ -1,11 +1,13 @@
 import { OpCode, SpecialVariable } from "../../compiler"
 import {
     Context,
+    privateFieldBrands,
     Fields,
     Frame,
     SUPER_REFERENCE_BASE,
     asyncIteratorRecordNext,
     getAsyncIteratorRecord,
+    getRealmAwait,
     getIterator,
     getIteratorRecord,
     iteratorClose,
@@ -16,6 +18,7 @@ import {
     markVmOwned,
     toNumeric,
     toPropertyKey,
+    toReferencePropertyKey,
 } from "../shared"
 import type { IteratorRecord } from "../shared"
 import { BREAK_COMMAND, OpcodeContextField, type OpcodeHandlerResult, type RuntimeOpcodeContext } from "./types"
@@ -25,6 +28,8 @@ const templateObjectCache = new WeakMap<number[], WeakMap<object, any[]>>()
 type PropertyIteratorRecord = {
     __flatPropertyIterator: true
     keys: string[]
+    // Earlier snapshots and immutable primitive inputs only carry keys.
+    target?: object
     index: number
 }
 
@@ -36,6 +41,7 @@ const createPropertyIteratorRecord = (input: unknown): PropertyIteratorRecord =>
     return markVmOwned({
         __flatPropertyIterator: true as const,
         keys,
+        target: input !== null && (typeof input === 'object' || typeof input === 'function') ? input : undefined,
         index: 0,
     })
 }
@@ -46,13 +52,16 @@ const isPropertyIteratorRecord = (value: unknown): value is PropertyIteratorReco
     && (value as Partial<PropertyIteratorRecord>).__flatPropertyIterator === true
 
 const nextPropertyIteratorEntry = (iterator: PropertyIteratorRecord) => {
-    if (iterator.index >= iterator.keys.length) {
-        return markVmOwned({ value: undefined, done: true })
+    while (iterator.index < iterator.keys.length) {
+        const key = iterator.keys[iterator.index++]
+        if (iterator.target) {
+            let owner: object | null = iterator.target
+            while (owner && !Object.hasOwn(owner, key)) owner = Object.getPrototypeOf(owner)
+            if (!owner) continue
+        }
+        return markVmOwned({ value: key, done: false })
     }
-    return markVmOwned({
-        value: iterator.keys[iterator.index++],
-        done: false,
-    })
+    return markVmOwned({ value: undefined, done: true })
 }
 
 const applyUpdate = (value: unknown, delta: 1 | -1) => {
@@ -61,13 +70,6 @@ const applyUpdate = (value: unknown, delta: 1 | -1) => {
         ? oldValue + BigInt(delta)
         : oldValue + delta
     return { oldValue, newValue }
-}
-
-const toReferencePropertyKey = (target: unknown, name: unknown) => {
-    if (!environments.has(target) && target == null) {
-        throw new TypeError('Cannot convert undefined or null to object')
-    }
-    return toPropertyKey(name)
 }
 
 const createRealmArray = (ctx: RuntimeOpcodeContext, values: any[] = []) => {
@@ -278,9 +280,8 @@ export const handleValueOpcode = (command: OpCode, ctx: RuntimeOpcodeContext): O
             break
         case OpCode.AsyncIteratorNext: {
             const record = ctx[OpcodeContextField.popCurrentFrameStack]<IteratorRecord>()
-            const PromiseCtor = Reflect.get(ctx[OpcodeContextField.currentFrame][Fields.globalThis], 'Promise') ?? Promise
-            const promiseResolve = (value: unknown) => Reflect.get(PromiseCtor, 'resolve').call(PromiseCtor, value) as PromiseLike<unknown>
-            ctx[OpcodeContextField.pushCurrentFrameStack](asyncIteratorRecordNext(record, promiseResolve))
+            const awaitValue = getRealmAwait(ctx[OpcodeContextField.currentFrame][Fields.globalThis])
+            ctx[OpcodeContextField.pushCurrentFrameStack](asyncIteratorRecordNext(record, awaitValue))
         }
             break
         case OpCode.IteratorClose: {
@@ -350,7 +351,11 @@ export const handleValueOpcode = (command: OpCode, ctx: RuntimeOpcodeContext): O
                 [OpCode.BPlus]: (lhs: any, rhs: any) => lhs + rhs,
                 [OpCode.BMinus]: (lhs: any, rhs: any) => lhs - rhs,
                 [OpCode.InstanceOf]: (lhs: any, rhs: any) => lhs instanceof rhs,
-                [OpCode.BIn]: (lhs: any, rhs: any) => lhs in rhs,
+                [OpCode.BIn]: (lhs: any, rhs: any) => {
+                    if (!privateFieldBrands.has(lhs)) return lhs in rhs
+                    if (Object(rhs) !== rhs) throw new TypeError('Invalid private field receiver')
+                    return lhs.has(rhs)
+                },
                 [OpCode.BAsterisk]: (lhs: any, rhs: any) => lhs * rhs,
                 [OpCode.BAsteriskAsterisk]: (lhs: any, rhs: any) => lhs ** rhs,
                 [OpCode.BSlash]: (lhs: any, rhs: any) => lhs / rhs,

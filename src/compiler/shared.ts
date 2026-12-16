@@ -32,6 +32,12 @@ export const getProgramSource = (program: number[]): string | undefined =>
 
 export const enum SpecialVariable {
     This = '[this]',
+    InitializerOwner = '[initializerOwner]',
+    FieldName = '[fieldName]',
+    ImportMeta = '[import.meta]',
+    DynamicImport = '[import]',
+    ImportSource = '[import.source]',
+    ImportDefer = '[import.defer]',
     SwitchValue = '[switch]',
     LoopIterator = '[iter]',
     IteratorEntry = '[entry]',
@@ -1012,6 +1018,25 @@ export const enum OpCode {
      * Notes: Captures the current home object's prototype before later ToPropertyKey conversion.
      */
     MakeSuperReference,
+    /** Register a field initializer with its property key or class-local private brand. */
+    DefineClassField,
+    /** Run queued static elements in declaration order, retaining the constructor. */
+    InitializeStaticElements,
+    /** Queue a static block with the constructor as its home object. */
+    DefineStaticBlock,
+    /** Allocate a class-local private name before evaluating computed keys. */
+    CreatePrivateName,
+    /** Attach a private method or accessor to its private name. */
+    DefinePrivateMethod,
+    AddDisposableResource,
+    DisposeResources,
+    CloseResourceIterator,
+    DefineAutoAccessor,
+    CollectDecorators,
+    BeginDecorators,
+    DefineDecoratedMethod,
+    ApplyDecorators,
+    FinishDecorators,
 }
 
 export const enum ResolveType {

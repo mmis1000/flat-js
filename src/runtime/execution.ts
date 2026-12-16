@@ -20,6 +20,9 @@ import {
     generatorStates,
     GeneratorState,
     getEmptyObject,
+    getScopeInternal,
+    prepareGlobalScope,
+    getRealmAwait,
     InvokeParam,
     isAsyncGeneratorType,
     isAsyncType,
@@ -44,6 +47,7 @@ import {
     SCOPE_WITH_OBJECT,
     Stack,
     TDZ_VALUE,
+    privateFieldBrands,
     TryFrame,
     IDENTIFIER_REFERENCE_FRAME,
     IDENTIFIER_REFERENCE_SCOPE,
@@ -298,6 +302,7 @@ export const getExecution = (
     const getCurrentFrame = () => stack[stack.length - 1]
     const peak = <T>(arr: T[], offset = 1): T => arr[arr.length - offset]
     const setScopeDebugPtr = (scopePtr: number, scope: Scope) => {
+        if (scope === currentFrame[Fields.globalThis]) prepareGlobalScope(scope)
         getScopeInternal(scope)[SCOPE_DEBUG_PTR] = scopePtr
     }
 
@@ -325,7 +330,6 @@ export const getExecution = (
         throw remapErrorToRealm(e, vmGlobal)
     }
 
-    const getScopeInternal = (scope: Scope) => scope as ScopeWithInternals
     const hasRuntimeBindingName = (name: string) => name !== STATIC_SLOT_NAMELESS
     const hasMaterializedBindingAlias = (scope: Scope, name: string) =>
         hasRuntimeBindingName(name) && Object.prototype.hasOwnProperty.call(scope, name)
@@ -348,6 +352,9 @@ export const getExecution = (
     } as IdentifierReference)
     const isSpecialVariableName = (name: string) =>
         name === SpecialVariable.This
+        || name === SpecialVariable.InitializerOwner
+        || name === SpecialVariable.FieldName
+        || name.startsWith('[#')
         || name === SpecialVariable.NewTarget
         || name === SpecialVariable.Super
         || name === SpecialVariable.SuperHomeObject
@@ -953,22 +960,11 @@ export const getExecution = (
         }
 
         const PromiseCtor = Reflect.get(gt, 'Promise') ?? Promise
-        const promiseResolve = (value: unknown) => Reflect.get(PromiseCtor, 'resolve').call(PromiseCtor, value) as PromiseLike<unknown>
-        const performPromiseThen = (
-            promise: PromiseLike<unknown>,
-            onFulfilled: (value: unknown) => unknown,
-            onRejected: (error: unknown) => unknown
-        ) => {
-            const then = Reflect.get(PromiseCtor.prototype, 'then')
-            if (typeof then === 'function') {
-                return Reflect.apply(then, promise, [onFulfilled, onRejected])
-            }
-            return promise.then(onFulfilled, onRejected)
-        }
+        const awaitValue = getRealmAwait(gt)
         let requestRunning = false
         const queuedRequests: AsyncGeneratorQueuedRequest[] = []
         const continueWith = (
-            promise: PromiseLike<unknown>,
+            promise: unknown,
             onFulfilled: (value: unknown) => AsyncGeneratorRequestResult,
             onRejected: (error: unknown) => AsyncGeneratorRequestResult
         ): AsyncGeneratorRequestContinuation => ({
@@ -981,7 +977,7 @@ export const getExecution = (
                     }
                 }
 
-                performPromiseThen(
+                awaitValue(
                     promise,
                     (value) => {
                         try {
@@ -1058,7 +1054,7 @@ export const getExecution = (
                             return { value: res[Fields.value], done: false }
                         }
                         return continueWith(
-                            promiseResolve(res[Fields.value]),
+                            res[Fields.value],
                             (yieldedValue) => ({ value: yieldedValue, done: false }),
                             (error) => {
                                 state[Fields.completed] = true
@@ -1079,7 +1075,7 @@ export const getExecution = (
                     if (res[Fields.await]) {
                         const awaited = res as ResultAwait
                         return continueWith(
-                            promiseResolve(awaited[Fields.value]),
+                            awaited[Fields.value],
                             (value) => {
                                 exec[Fields.pushValue](value)
                                 return runLoop()
@@ -1180,18 +1176,7 @@ export const getExecution = (
         }
         const execution: Execution = getExecution(pr, offset, gt, scopes, invokeData, args, getDebugFunction, compileFunction, functionRedirects, null, admitValue)
         const PromiseCtor = Reflect.get(gt, 'Promise') ?? Promise
-        const promiseResolve = (value: unknown) => Reflect.get(PromiseCtor, 'resolve').call(PromiseCtor, value) as PromiseLike<unknown>
-        const performPromiseThen = (
-            promise: PromiseLike<unknown>,
-            onFulfilled: (value: unknown) => unknown,
-            onRejected: (error: unknown) => unknown
-        ) => {
-            const then = Reflect.get(PromiseCtor.prototype, 'then')
-            if (typeof then === 'function') {
-                return Reflect.apply(then, promise, [onFulfilled, onRejected])
-            }
-            return promise.then(onFulfilled, onRejected)
-        }
+        const awaitValue = getRealmAwait(gt)
 
         return new PromiseCtor((resolve: (value: unknown) => void, reject: (reason?: unknown) => void) => {
             const continueExecution = (value: unknown, isFirst: boolean) => {
@@ -1205,8 +1190,8 @@ export const getExecution = (
                     if (res[Fields.done]) {
                         resolve(res[Fields.value])
                     } else if (res[Fields.await]) {
-                        performPromiseThen(
-                            promiseResolve(res[Fields.value]),
+                        awaitValue(
+                            res[Fields.value],
                             (val: unknown) => continueExecution(val, false),
                             (err: unknown) => continueWithThrow(err)
                         )
@@ -1223,8 +1208,8 @@ export const getExecution = (
                     if (res[Fields.done]) {
                         resolve(res[Fields.value])
                     } else if (res[Fields.await]) {
-                        performPromiseThen(
-                            promiseResolve(res[Fields.value]),
+                        awaitValue(
+                            res[Fields.value],
                             (val: unknown) => continueExecution(val, false),
                             (err: unknown) => continueWithThrow(err)
                         )
@@ -1331,7 +1316,9 @@ export const getExecution = (
             }
             Object.setPrototypeOf(fn, intrinsics.functionPrototype)
         } else {
-            const functionPrototype = globalThis?.Function?.prototype
+            const functionPrototype = isAsyncType(type)
+                ? Object.getPrototypeOf(getRealmAwait(globalThis))
+                : globalThis?.Function?.prototype
             if (functionPrototype && Object.getPrototypeOf(fn) !== functionPrototype) {
                 Object.setPrototypeOf(fn, functionPrototype)
             }
@@ -1396,6 +1383,15 @@ export const getExecution = (
     }
 
     const getValue = (ctx: any, name: PropertyKey) => {
+        if (typeof name === 'object' && privateFieldBrands.has(name)) {
+            const brand = name as WeakMap<object, unknown>
+            if (!brand.has(ctx)) throw new TypeError('Invalid private field receiver')
+            const member = privateFieldBrands.get(brand)
+            if (!member) return brand.get(ctx)
+            if ('value' in member) return member.value
+            if (!member.get) throw new TypeError('Private accessor has no getter')
+            return Reflect.apply(member.get, ctx, [])
+        }
         const bindingName = name as string
         if (!environments.has(ctx)) {
             if (isIdentifierReference(ctx)) {
@@ -1448,6 +1444,18 @@ export const getExecution = (
     }
 
     const setValue = (ctx: any, name: PropertyKey, value: any) => {
+        if (typeof name === 'object' && privateFieldBrands.has(name)) {
+            const brand = name as WeakMap<object, unknown>
+            if (!brand.has(ctx)) throw new TypeError('Invalid private field receiver')
+            const member = privateFieldBrands.get(brand)
+            if (member) {
+                if (!member.set) throw new TypeError('Private member is not writable')
+                Reflect.apply(member.set, ctx, [value])
+            } else {
+                brand.set(ctx, value)
+            }
+            return value
+        }
         const bindingName = name as string
         if (!environments.has(ctx)) {
             if (isIdentifierReference(ctx)) {
@@ -1551,7 +1559,14 @@ export const getExecution = (
             }
         }
 
+        const thisScope = includesLocalScope && findScope(currentFrame, SpecialVariable.This)
         const [programData] = compileFunction(value, {
+            hasPrivateName: includesLocalScope ? name => {
+                const key = '[' + name + ']'
+                const scope = findScope(currentFrame, key)
+                return !!scope && scope !== currentFrame[Fields.globalThis] && privateFieldBrands.has(readBindingValue(scope, key))
+            } : undefined,
+            inClassInitializer: !!thisScope && hasBinding(thisScope, SpecialVariable.FieldName),
             evalMode: true,
             runtimeEval: true,
             withStrict: includesLocalScope && !!currentFrame[Fields.strict],
@@ -1774,6 +1789,11 @@ export const getExecution = (
                 case FrameType.Try: {
                     const frame = currentFrame as TryFrame
 
+                    if (frame[Fields.awaitingDisposal]) {
+                        frame[Fields.awaitingDisposal] = false
+                        frame[Fields.valueStack].push(value)
+                        return
+                    }
                     if (frame[Fields.state] === TryCatchFinallyState.Finally) {
                         stack.pop()
                     } else {
@@ -2151,6 +2171,9 @@ export const getExecution = (
                 case OpCode.Return:
                 case OpCode.Throw:
                 case OpCode.ThrowReferenceError:
+                case OpCode.AddDisposableResource:
+                case OpCode.CloseResourceIterator:
+                case OpCode.DisposeResources:
                 case OpCode.InitTryCatch:
                 case OpCode.ReturnInTryCatchFinally:
                 case OpCode.ThrowInTryCatchFinally:
@@ -2235,6 +2258,17 @@ export const getExecution = (
                     }
                 }
                     break
+                case OpCode.DefineStaticBlock:
+                case OpCode.InitializeStaticElements:
+                case OpCode.CreatePrivateName:
+                case OpCode.DefinePrivateMethod:
+                case OpCode.CollectDecorators:
+                case OpCode.BeginDecorators:
+                case OpCode.DefineDecoratedMethod:
+                case OpCode.ApplyDecorators:
+                case OpCode.FinishDecorators:
+                case OpCode.DefineAutoAccessor:
+                case OpCode.DefineClassField:
                 case OpCode.CreateClass:
                 case OpCode.DefineMethod:
                 case OpCode.DefineGetter:

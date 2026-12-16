@@ -793,7 +793,9 @@ const prepareAssignmentTarget = (
         return {
             capture: [
                 ...setTempValue(baseTemp, shiftStaticDepths(ctx.generate(rawTarget.expression, flag), 1)),
-                ...setTempValue(nameTemp, [op(OpCode.Literal, 2, [rawTarget.name.text])]),
+                ...setTempValue(nameTemp, ts.isPrivateIdentifier(rawTarget.name)
+                    ? ctx.generate(rawTarget.name, flag)
+                    : [op(OpCode.Literal, 2, [rawTarget.name.text])]),
             ],
             apply(sourceTemp) {
                 return [

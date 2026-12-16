@@ -1,3 +1,4 @@
+import { isPrivateMember } from '../../analysis'
 import * as ts from 'typescript'
 
 import { FunctionTypes, OpCode, SpecialVariable } from '../../shared'
@@ -10,8 +11,8 @@ function getBigIntPropertyName(name: ts.BigIntLiteral): string {
     return BigInt(name.text.slice(0, -1).replace(/_/g, '')).toString()
 }
 
-function getStaticPropertyName(name: ts.Identifier | ts.StringLiteral | ts.NumericLiteral | ts.BigIntLiteral): string {
-    if (ts.isIdentifier(name) || ts.isStringLiteral(name)) {
+function getStaticPropertyName(name: ts.Identifier | ts.StringLiteralLike | ts.NumericLiteral | ts.BigIntLiteral): string {
+    if (ts.isIdentifier(name) || ts.isStringLiteralLike(name)) {
         return name.text
     }
     if (ts.isBigIntLiteral(name)) {
@@ -25,6 +26,17 @@ function isStaticClassElement(member: ts.ClassElement): boolean {
         && ts.getModifiers(member)?.some((modifier) => modifier.kind === ts.SyntaxKind.StaticKeyword) === true
 }
 
+function generateInitializer(member: ts.PropertyDeclaration | ts.ClassStaticBlockDeclaration): Segment {
+    return [
+        op(OpCode.Literal, 2, ['']),
+        op(OpCode.Literal, 2, [0]),
+        op(OpCode.NodeOffset, 2, [member]),
+        op(OpCode.NodeOffset, 2, [member, 'bodyStart']),
+        op(OpCode.NodeFunctionType, 2, [member]),
+        op(OpCode.DefineFunction),
+    ]
+}
+
 function isRuntimeConstructor(member: ts.ClassElement): member is ts.ConstructorDeclaration {
     return ts.isConstructorDeclaration(member) && !isStaticClassElement(member)
 }
@@ -36,6 +48,31 @@ function isEmittedMethodLikeMember(
         || ts.isGetAccessorDeclaration(member)
         || ts.isSetAccessorDeclaration(member)
         || (ts.isConstructorDeclaration(member) && isStaticClassElement(member))
+}
+
+function generateMemberKey(name: ts.PropertyName | undefined, flag: number, ctx: CodegenContext): Segment {
+    if (!name) return [op(OpCode.Literal, 2, ['constructor'])]
+    if (ts.isComputedPropertyName(name)) return [...ctx.generate(name.expression, flag), op(OpCode.ToPropertyKey)]
+    return [op(OpCode.Literal, 2, [ts.isPrivateIdentifier(name) ? name.text : getStaticPropertyName(name)])]
+}
+
+function decoratorsOf(node: ts.Node) {
+    return ts.canHaveDecorators(node) ? ts.getDecorators(node) ?? [] : []
+}
+
+function generateDecorators(node: ts.Node, flag: number, ctx: CodegenContext): Segment {
+    const result: Segment = []
+    const decorators = decoratorsOf(node)
+    for (const decorator of decorators) {
+        const expr = ctx.extractQuote(decorator.expression)
+        if (ts.isPropertyAccessExpression(expr) || ts.isElementAccessExpression(expr)) {
+            result.push(...ctx.generateLeft(expr, flag), op(OpCode.GetKeepCtx), op(OpCode.Swap), op(OpCode.Pop))
+        } else {
+            result.push(op(OpCode.UndefinedLiteral), ...ctx.generate(expr, flag))
+        }
+    }
+    result.push(op(OpCode.Literal, 2, [decorators.length]), op(OpCode.Literal, 2, [ts.isClassLike(node) ? 1 : 0]), op(OpCode.CollectDecorators))
+    return result
 }
 
 export function generateClassValue(
@@ -56,8 +93,9 @@ export function generateClassValue(
     const classBindingAccess = classBindingName != null && node.name != null
         ? ctx.tryResolveStaticAccess(node.name, classBindingName)
         : null
-    const hasClassScope = classBindingName != null || hasSuper
+    const hasClassScope = classBindingName != null || hasSuper || node.members.some(isPrivateMember)
 
+    const decorated = decoratorsOf(node).length > 0 || node.members.some(m => decoratorsOf(m).length > 0)
     const ctorMember = node.members.find(isRuntimeConstructor)
 
     const res: Segment = []
@@ -80,7 +118,13 @@ export function generateClassValue(
                 op(OpCode.Literal, 2, [classBindingName]),
                 op(OpCode.FreezeVariable)
             )
+            if (decorated) res.push(op(OpCode.Pop), op(OpCode.Pop))
         }
+    }
+
+    if (decorated) {
+        res.push(...generateDecorators(node, flag, ctx))
+        if (usesStackName) res.push(op(OpCode.Swap))
     }
 
     if (hasSuper) {
@@ -122,26 +166,51 @@ export function generateClassValue(
 
     res.push(usesStackName ? op(OpCode.UndefinedLiteral) : op(OpCode.Literal, 2, [className]))
     res.push(op(OpCode.CreateClass))
+    if (decorated) res.push(op(OpCode.Literal, 2, [usesStackName ? 1 : 0]), op(OpCode.BeginDecorators))
 
-    if (classBindingName != null) {
-        if (classBindingAccess != null) {
-            res.push(
-                op(OpCode.Duplicate),
-                ...ctx.generateStaticAccessOps(classBindingAccess),
-                op(OpCode.SetInitializedStatic),
-                op(OpCode.Pop)
-            )
-        } else {
-            res.push(op(OpCode.SetInitialized))
-        }
+    const privateNames = new Set<string>()
+    for (const member of node.members) {
+        if (!isPrivateMember(member) || privateNames.has(member.name.text)) continue
+        privateNames.add(member.name.text)
+        res.push(op(OpCode.Literal, 2, ['[' + member.name.text + ']']), op(OpCode.CreatePrivateName))
     }
 
     for (const member of node.members) {
-        if (isRuntimeConstructor(member)) continue
+        const hasDecorators = decoratorsOf(member).length > 0
+        if (isRuntimeConstructor(member)) {
+            if (hasDecorators) throw new SyntaxError('Cannot decorate a constructor')
+            continue
+        }
+        if (hasDecorators) res.push(...generateDecorators(member, flag, ctx))
 
         const isStatic = isStaticClassElement(member)
 
-        if (isEmittedMethodLikeMember(member)) {
+        if (ts.isClassStaticBlockDeclaration(member)) {
+            res.push(
+                ...generateInitializer(member),
+                op(OpCode.DefineStaticBlock),
+            )
+        } else if (ts.isPropertyDeclaration(member)) {
+            if (ts.isComputedPropertyName(member.name)) {
+                res.push(...ctx.generate(member.name.expression, flag), op(OpCode.ToPropertyKey))
+            } else {
+                const key = ts.isPrivateIdentifier(member.name) ? '[' + member.name.text + ']' : getStaticPropertyName(member.name)
+                res.push(op(OpCode.Literal, 2, [key]))
+            }
+            res.push(
+                op(OpCode.Literal, 2, [isPrivateMember(member) ? 1 : 0]),
+                ...generateInitializer(member),
+                op(OpCode.Literal, 2, [isStatic ? 1 : 0]),
+                op(ts.isAutoAccessorPropertyDeclaration(member) ? OpCode.DefineAutoAccessor : OpCode.DefineClassField),
+            )
+        } else if (isEmittedMethodLikeMember(member)) {
+            const privateMethod = isPrivateMember(member)
+            if (privateMethod || hasDecorators) {
+                res.push(...generateMemberKey(member.name, flag, ctx))
+                res.push(op(OpCode.Duplicate), ...generateFunctionDefinitionWithStackName(member),
+                    op(OpCode.Literal, 2, [isStatic ? 1 : 0]), op(privateMethod ? OpCode.DefinePrivateMethod : OpCode.DefineDecoratedMethod))
+                continue
+            }
             res.push(op(OpCode.Duplicate))
             if (!isStatic) {
                 res.push(
@@ -150,19 +219,7 @@ export function generateClassValue(
                 )
             }
 
-            if (ts.isConstructorDeclaration(member)) {
-                res.push(op(OpCode.Literal, 2, ['constructor']))
-            } else if (ts.isComputedPropertyName(member.name)) {
-                res.push(...ctx.generate(member.name.expression, flag))
-                res.push(op(OpCode.ToPropertyKey))
-            } else if (ts.isIdentifier(member.name)) {
-                res.push(op(OpCode.Literal, 2, [member.name.text]))
-            } else if (ts.isStringLiteral(member.name) || ts.isNumericLiteral(member.name) || ts.isBigIntLiteral(member.name)) {
-                res.push(op(OpCode.Literal, 2, [getStaticPropertyName(member.name)]))
-            } else {
-                throw new Error('unsupported class member name')
-            }
-
+            res.push(...generateMemberKey(member.name, flag, ctx))
             res.push(op(OpCode.Duplicate))
             res.push(...generateFunctionDefinitionWithStackName(member))
 
@@ -179,6 +236,30 @@ export function generateClassValue(
 
             res.push(op(OpCode.Pop))
         }
+    }
+
+    if (decorated) res.push(op(OpCode.ApplyDecorators))
+
+    // Computed names run with the class binding in the TDZ. Only after all
+    // methods are installed may static initializers observe the constructor.
+    if (classBindingName != null) {
+        if (classBindingAccess != null) {
+            res.push(
+                op(OpCode.Duplicate),
+                ...ctx.generateStaticAccessOps(classBindingAccess),
+                op(OpCode.SetInitializedStatic),
+                op(OpCode.Pop)
+            )
+        } else {
+            // Keep the original constructor beneath the decorated binding.
+            if (decorated) res.push(op(OpCode.GetRecord), op(OpCode.Swap), op(OpCode.Literal, 2, [classBindingName]), op(OpCode.Swap))
+            res.push(op(OpCode.SetInitialized))
+        }
+    }
+
+    if (decorated) res.push(op(OpCode.FinishDecorators))
+    else if (node.members.some(member => ts.isClassStaticBlockDeclaration(member) || (ts.isPropertyDeclaration(member) && isStaticClassElement(member)))) {
+        res.push(op(OpCode.InitializeStaticElements))
     }
 
     if (hasClassScope) {

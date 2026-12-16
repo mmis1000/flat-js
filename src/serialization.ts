@@ -42,3 +42,5 @@ export {
     type VmAsyncSessionSnapshotCheckpoint,
     type VmAsyncSessionSnapshotOptions,
 } from "./runtime/serialization"
+
+export { snapshotModules, restoreModules, type ModuleSnapshot } from './module-serialization'

@@ -186,7 +186,8 @@ function generateOptionalChainLeft(
     }
 
     if (ts.isPropertyAccessExpression(node)) {
-        ops.push(op(OpCode.Literal, 2, [node.name.text]))
+        if (ts.isPrivateIdentifier(node.name)) ops.push(...ctx.generate(node.name, flag))
+        else ops.push(op(OpCode.Literal, 2, [node.name.text]))
     } else if (node.argumentExpression == null) {
         ops.push(op(OpCode.UndefinedLiteral))
     } else {

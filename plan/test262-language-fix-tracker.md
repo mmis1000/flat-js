@@ -2,7 +2,36 @@
 
 Generated: 2026-04-28
 
-Status (checked 2026-05-04): actionable runtime-semantic and supported early-error cleanup is closed for the latest broad scan. The remaining intended-scope failures are parser-delegation gaps recorded in `plan/test262-language-summary.md`; the batch sections below are historical completed work, not active TODOs.
+## Language scan on 2026-12-16
+
+The pinned Test262 language tree ran on Node 26.15.0 with `node --js-immutable-arraybuffer scripts/test262-language.js` after `npm run build`. Four workers run the Flat JS compiler and runtime in fresh realms with host harness helpers. The runner checks the error phase and type for negative tests. It terminates a worker after ten seconds per scenario. These counts use scenarios, while the May summary below grouped script failures by file.
+
+The full run passed 44,342 of 44,354 scenarios across 23,646 files and skipped none. Only the exhaustive dynamic eval stress files timed out. Both modes of `comments/S7.4_A5.js`, `comments/S7.4_A6.js` and `literals/regexp/S7.8.5_A{1,2}.{1,4}_T2.js` hit the ten-second limit. The command exits nonzero for these 12 timeouts.
+
+All 21 previously failing non-timeout scenarios passed on the focused rerun.
+
+| Area | Scenarios | Change |
+|---|---:|---|
+| Async iteration | 8 | Realm-native await preserves the order of promise jobs and avoids extra constructor lookups. |
+| Global lexical declarations | 4 | Script instantiation checks restricted properties. A non-extensible global keeps its lexical slots separately. |
+| Discarded rejections | 4 | The runner reports test-realm rejection notifications separately from assertions, synchronous throws and `$DONE` failures. The same scripts also completed with the same notifications in native Node. |
+| Async arrow functions | 2 | Async functions inherit the registered realm's async function prototype. |
+| Property enumeration | 2 | A for-in iterator skips deleted keys, including after snapshot restore. |
+| Object generator methods | 1 | If TypeScript type inference overflows, Acorn must validate the script before code generation can use the TypeScript syntax tree. |
+
+## Resources, decorators and script grammar
+
+- `npm run test262:resources` passed all 358 scenarios in 185 files, including loop heads. VM cleanup uses a finally frame to preserve control flow and compose disposal errors.
+- `npm run test262:decorators` passed all 34 syntax scenarios in 20 files. Jest covers public and private auto-accessors, decorator application and initialization, and an exported decorated class with top-level async disposal.
+- All 26 scenarios from the 15 historical parser gaps pass. When TypeScript rejects one of these forms, the compiler validates the script with Acorn and preserves original identifier spellings and source offsets in the code generation tree.
+
+## Class element verification
+
+Run `npm run test262:class-elements` for both `language/{statements,expressions}/class/elements` directories and the adjacent `static-init-*.js` files. The pinned suite passed 5,955 scenarios across 2,991 files with zero failures or unsupported cases. Script tests enter the Flat JS compiler directly so it must detect early errors itself. The runner checks negative tests for the expected error type and phase.
+
+## Module goal verification
+
+The pinned Test262 suite passed 2,574 scenarios in 1,723 files with zero failures or unsupported cases on Node 26.15.0 using `node --js-immutable-arraybuffer scripts/test262-modules.js`. The selection combines every module-flagged language test with the module-code, import, export, expressions/dynamic-import and expressions/import.meta directories. Tests use Flat JS for the entry and dependencies, with isolated host realms for harness helpers. The runner checks the phase and type of negative outcomes. These results supplement the historical script scan below.
 
 ## Goal
 

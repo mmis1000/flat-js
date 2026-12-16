@@ -10,6 +10,8 @@ export type VariableDeclaration = {
 }
 
 export type VariableRoot = ts.SourceFile |
+    ts.PropertyDeclaration |
+    ts.ClassStaticBlockDeclaration |
     ts.FunctionDeclaration |
     ts.FunctionExpression |
     ts.MethodDeclaration |
@@ -73,7 +75,7 @@ export function markParent(node: ts.Node, parentMap: ParentMap) {
 }
 
 export function isScopeRoot(node: ts.Node): node is VariableRoot {
-    return ts.isSourceFile(node) || (
+    return ts.isSourceFile(node) || ts.isPropertyDeclaration(node) || ts.isClassStaticBlockDeclaration(node) || (
         ts.isFunctionLike(node)
         && !ts.isCallSignatureDeclaration(node)
         && !ts.isConstructSignatureDeclaration(node)
@@ -194,7 +196,7 @@ export function getStrictLexicalFunctionDeclarationScope(
 
     if (ts.isBlock(parent)) {
         const blockParent = parentMap.get(parent)
-        const isFunctionBody = blockParent?.key === 'body' && ts.isFunctionLike(blockParent.node)
+        const isFunctionBody = blockParent?.key === 'body' && (ts.isFunctionLike(blockParent.node) || ts.isClassStaticBlockDeclaration(blockParent.node))
         return isFunctionBody ? undefined : parent
     }
 
@@ -255,6 +257,10 @@ export function getFunctionBodyScopeNode(node: ts.FunctionLikeDeclarationBase | 
     return hasParameterExpressions(node) ? node.body : null
 }
 
+export function isPrivateMember(member: ts.ClassElement): member is ts.ClassElement & { name: ts.PrivateIdentifier } {
+    return member.name !== undefined && ts.isPrivateIdentifier(member.name)
+}
+
 function hasClassHeritage(node: ts.ClassDeclaration | ts.ClassExpression) {
     return node.heritageClauses?.some(
         (clause) => clause.token === ts.SyntaxKind.ExtendsKeyword
@@ -275,6 +281,7 @@ export function searchFunctionAndScope(node: ts.Node, parentMap: ParentMap, func
                     pair
                     && pair.key === 'body'
                     && (
+                        ts.isClassStaticBlockDeclaration(pair.node) ||
                         ts.isConstructorDeclaration(pair.node) ||
                         ts.isFunctionDeclaration(pair.node) ||
                         ts.isFunctionExpression(pair.node) ||
@@ -299,7 +306,7 @@ export function searchFunctionAndScope(node: ts.Node, parentMap: ParentMap, func
 
         if (
             (ts.isClassDeclaration(current) || ts.isClassExpression(current))
-            && (current.name != null || hasClassHeritage(current))
+            && (current.name != null || hasClassHeritage(current) || current.members.some(isPrivateMember))
         ) {
             scopes.set(current, new Map())
         }
@@ -353,7 +360,7 @@ export function resolveScopes(node: ts.Node, parentMap: ParentMap, functions: Fu
 
             for (const variable of variables) {
                 setScopeVariable(scopes.get(block)!, variable.text, {
-                    type: current.flags & ts.NodeFlags.Const ? VariableType.Const :
+                    type: current.flags & (ts.NodeFlags.Const | ts.NodeFlags.Using) ? VariableType.Const :
                         current.flags & ts.NodeFlags.Let ? VariableType.Let :
                             VariableType.Var
                 })
@@ -367,6 +374,12 @@ export function resolveScopes(node: ts.Node, parentMap: ParentMap, functions: Fu
             scopes.get(current)!.set(SpecialVariable.IteratorEntry, {
                 type: VariableType.Var
             })
+        }
+
+        if (ts.isClassLike(current)) {
+            for (const member of current.members) {
+                if (isPrivateMember(member)) scopes.get(current)!.set('[' + member.name.text + ']', { type: VariableType.Const })
+            }
         }
 
         if (ts.isClassDeclaration(current) && current.name) {

@@ -996,3 +996,40 @@ test('runtime-inline does not include optional serializer API when generated', (
     expect(text).not.toContain('restoreExecution')
     expect(text).not.toContain('UnsupportedSerializationError')
 })
+
+test('snapshot retains pending synchronous disposal after the method is removed', () => {
+    const harness = createPausedHarness(`
+        {
+            using item = { [Symbol.dispose](){ log(this.id) }, id: 'disposed' }
+            delete item[Symbol.dispose]
+            debugger
+        }
+    `)
+    continueToDone(snapshotAndRestore(harness))
+    expect(harness.logs).toEqual(['disposed'])
+})
+
+test('snapshot rejects a decorated constructor with pending instance initializers', () => {
+    const harness = createPausedHarness(`
+        function register(_, ctx){ ctx.addInitializer(function(){ this.x = 1 }) }
+        class A { @register m(){} }
+        debugger
+        new A()
+    `)
+    expect(() => snapshotAndRestore(harness)).toThrow(UnsupportedSerializationError)
+})
+
+test('restored for-in skips pending keys deleted after resume', () => {
+    const harness = createPausedHarness(`
+        const object = { first: 1, removed: 2, last: 3 }
+        for (const key in object) {
+            log(key)
+            if (key === 'first') {
+                debugger
+                delete object.removed
+            }
+        }
+    `)
+    continueToDone(snapshotAndRestore(harness))
+    expect(harness.logs).toEqual(['first', 'last'])
+})

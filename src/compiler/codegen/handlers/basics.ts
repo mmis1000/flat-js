@@ -1,3 +1,4 @@
+import { registerResource, resourceIteration } from '../resources'
 import * as ts from 'typescript'
 
 import { findAncient } from '../../analysis'
@@ -27,12 +28,12 @@ function generateNamedInitializer(initializer: ts.Expression, name: string, flag
 
 function findContainingForOfWithoutInnerTry(node: ts.Node, ctx: CodegenContext): ts.ForOfStatement | null {
     const target = findAncient(node, ctx.parentMap, (ancestor) => {
-        if (ts.isTryStatement(ancestor) || ctx.functions.has(ancestor as any)) {
+        if (resourceIteration(ancestor) || ts.isTryStatement(ancestor) || ctx.functions.has(ancestor as any)) {
             return true
         }
         return ts.isForOfStatement(ancestor)
     })
-    return target != null && ts.isForOfStatement(target) ? target : null
+    return target != null && ts.isForOfStatement(target) && !resourceIteration(target) ? target : null
 }
 
 function generateContainingForOfClose(node: ts.Node, ctx: CodegenContext, suppressErrors: boolean): Segment {
@@ -66,6 +67,16 @@ function isInsideAsyncGenerator(node: ts.Node, ctx: CodegenContext): boolean {
 }
 
 export function generateBasics(node: ts.Node, flag: number, ctx: CodegenContext): Segment | undefined {
+    if (ts.isPrivateIdentifier(node)) {
+        return [op(OpCode.GetRecord), op(OpCode.Literal, 2, ['[' + node.text + ']']), op(OpCode.Get)]
+    }
+    if (node.kind === ts.SyntaxKind.ImportKeyword || (ts.isMetaProperty(node) && node.keywordToken === ts.SyntaxKind.ImportKeyword)) {
+        const binding = !ts.isMetaProperty(node) ? SpecialVariable.DynamicImport
+            : node.name.text === 'source' ? SpecialVariable.ImportSource
+            : node.name.text === 'defer' ? SpecialVariable.ImportDefer
+            : SpecialVariable.ImportMeta
+        return [op(OpCode.GetRecord), op(OpCode.Literal, 2, [binding]), op(OpCode.Get)]
+    }
     switch (node.kind) {
         case ts.SyntaxKind.TrueKeyword:
             return [op(OpCode.Literal, 2, [true])]
@@ -110,7 +121,7 @@ export function generateBasics(node: ts.Node, flag: number, ctx: CodegenContext)
                     flag,
                     ctx,
                     {
-                        freezeConst: !!(node.flags & ts.NodeFlags.Const),
+                        freezeConst: !!(node.flags & (ts.NodeFlags.Const | ts.NodeFlags.Using)),
                     }
                 ))
                 continue
@@ -121,11 +132,12 @@ export function generateBasics(node: ts.Node, flag: number, ctx: CodegenContext)
             if (declaration.initializer) {
                 const initializer = generateNamedInitializer(
                     declaration.initializer,
-                    declaration.name.text,
+                    declaration.name.text === ctx.anonymousDefault ? 'default' : declaration.name.text,
                     flag,
                     ctx
                 ) ?? ctx.generate(declaration.initializer, flag)
 
+                initializer.push(...registerResource(node))
                 if (staticAccess) {
                     ops.push(...initializer)
                     ops.push(...ctx.generateStaticAccessOps(staticAccess))
@@ -138,7 +150,7 @@ export function generateBasics(node: ts.Node, flag: number, ctx: CodegenContext)
                 }
                 ops.push(op(OpCode.Pop))
 
-                if (node.flags & ts.NodeFlags.Const) {
+                if (node.flags & (ts.NodeFlags.Const | ts.NodeFlags.Using)) {
                     if (staticAccess) {
                         ops.push(...markInternals([
                             ...ctx.generateStaticAccessOps(staticAccess),
