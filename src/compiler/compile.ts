@@ -23,6 +23,9 @@ export type CompileOptions = {
     allowDirectEvalNewTarget?: boolean
     /** direct eval inherited a lexical super binding from its caller */
     allowDirectEvalSuperProperty?: boolean
+    /** Direct eval inherits the private environment and class initialization context. */
+    hasPrivateName?: (name: string) => boolean
+    inClassInitializer?: boolean
 }
 
 export type DebugInfo = {
@@ -260,7 +263,7 @@ const javascriptEarlyErrorSemanticDiagnosticCodes = new Set([
     2779, // Optional property access cannot be used as an assignment target.
     2813, // Class declaration cannot merge with a function declaration.
     2814, // Function declaration cannot merge with a class declaration.
-    2815, // 'arguments' cannot be referenced in property initializers.
+    18037, 18038, 18039, 18041, 18054, // Invalid await, control flow or return in static blocks.
     5076, // Nullish coalescing cannot be mixed with && / || without parentheses.
     17013, // 'new.target' is only allowed in functions and constructors.
 ])
@@ -350,7 +353,7 @@ function isAllowedNewTargetDiagnostic(sourceNode: ts.SourceFile, diagnostic: ts.
 
     let current: ts.Node | undefined = node.parent
     while (current != null) {
-        if (ts.isFunctionLike(current) && !ts.isArrowFunction(current)) {
+        if (ts.isClassStaticBlockDeclaration(current) || ts.isPropertyDeclaration(current) || (ts.isFunctionLike(current) && !ts.isArrowFunction(current))) {
             return true
         }
         if (ts.isSourceFile(current)) {
@@ -368,7 +371,7 @@ function isDerivedClassConstructor(node: ts.ConstructorDeclaration): boolean {
 function getLexicalSuperTarget(node: ts.Node): ts.Node | null {
     let current: ts.Node | undefined = node.parent
     while (current != null) {
-        if (ts.isFunctionLike(current) && !ts.isArrowFunction(current)) {
+        if (ts.isClassStaticBlockDeclaration(current) || ts.isPropertyDeclaration(current) || (ts.isFunctionLike(current) && !ts.isArrowFunction(current))) {
             return current
         }
         if (ts.isClassLike(current) || ts.isSourceFile(current)) {
@@ -414,7 +417,9 @@ function isAllowedSuperDiagnostic(
     if (
         lexicalTarget == null
         || (
-            !ts.isMethodDeclaration(lexicalTarget)
+            !ts.isPropertyDeclaration(lexicalTarget)
+            && !ts.isClassStaticBlockDeclaration(lexicalTarget)
+            && !ts.isMethodDeclaration(lexicalTarget)
             && !ts.isConstructorDeclaration(lexicalTarget)
             && !ts.isGetAccessorDeclaration(lexicalTarget)
             && !ts.isSetAccessorDeclaration(lexicalTarget)
@@ -509,7 +514,8 @@ function validateSyntax(
 
     const program = ts.createProgram(['output.ts'], { target: ts.ScriptTarget.ESNext, noLib: true }, servicesHost)
     const syntacticDiagnostics = program.getSyntacticDiagnostics(validationSourceNode).filter((diagnostic) => (
-        !isNonStrictLegacyLiteralDiagnostic(sourceNode, diagnostic, withStrict)
+        // TS18030 rejects JavaScript optional private access despite preserving its AST.
+        diagnostic.code !== 18030 && !isNonStrictLegacyLiteralDiagnostic(sourceNode, diagnostic, withStrict)
     ))
     const diagnostics = syntacticDiagnostics.length > 0
         ? syntacticDiagnostics
@@ -617,15 +623,7 @@ function throwPatternSyntaxError(message: string): never {
     throw new SyntaxError(message)
 }
 
-function isClassFieldArgumentsBoundary(node: ts.Node): boolean {
-    return ts.isClassLike(node) || (ts.isFunctionLike(node) && !ts.isArrowFunction(node))
-}
-
 function containsClassFieldArgumentsReference(node: ts.Node): boolean {
-    if (isClassFieldArgumentsBoundary(node)) {
-        return false
-    }
-
     let found = false
 
     const visit = (current: ts.Node) => {
@@ -633,12 +631,23 @@ function containsClassFieldArgumentsReference(node: ts.Node): boolean {
             return
         }
 
-        if (ts.isIdentifier(current) && current.text === 'arguments') {
+        if (ts.isIdentifier(current) && current.text === 'arguments'
+            && !((ts.isPropertyAccessExpression(current.parent) || ts.isPropertyAssignment(current.parent))
+                && current.parent.name === current)) {
             found = true
             return
         }
 
-        if (current !== node && isClassFieldArgumentsBoundary(current)) {
+        if (ts.isClassLike(current)) {
+            current.heritageClauses?.forEach(visit)
+            for (const member of current.members) {
+                if (member.name && ts.isComputedPropertyName(member.name)) visit(member.name)
+            }
+            return
+        }
+
+        if (ts.isFunctionLike(current) && !ts.isArrowFunction(current)) {
+            if (current.name && ts.isComputedPropertyName(current.name)) visit(current.name)
             return
         }
 
@@ -678,20 +687,61 @@ function isStaticClassElement(member: ts.ClassElement): boolean {
         && ts.getModifiers(member)?.some((modifier) => modifier.kind === ts.SyntaxKind.StaticKeyword) === true
 }
 
+function validatePrivateNames(source: ts.SourceFile, inherited?: CompileOptions['hasPrivateName']) {
+    const environments: Set<string>[] = []
+    const visit = (node: ts.Node): void => {
+        if (ts.isClassLike(node)) {
+            node.heritageClauses?.forEach(visit)
+            const names = new Map<string, ts.ClassElement>()
+            const pairs = new Set<string>()
+            for (const member of node.members) {
+                if (!member.name || !ts.isPrivateIdentifier(member.name)) continue
+                const name = member.name.text
+                if (name === '#constructor') throw new SyntaxError('Invalid private constructor name')
+                const prior = names.get(name)
+                if (prior) {
+                    const pair = (ts.isGetAccessor(prior) && ts.isSetAccessor(member))
+                        || (ts.isSetAccessor(prior) && ts.isGetAccessor(member))
+                    if (!pair || pairs.has(name) || isStaticClassElement(prior) !== isStaticClassElement(member)) {
+                        throw new SyntaxError('Duplicate private name ' + name)
+                    }
+                    pairs.add(name)
+                }
+                names.set(name, member)
+            }
+            environments.push(new Set(names.keys()))
+            node.members.forEach(visit)
+            environments.pop()
+            return
+        }
+        if (ts.isPrivateIdentifier(node)) {
+            const parent = node.parent
+            const declaration = ts.isClassElement(parent) && parent.name === node && ts.isClassLike(parent.parent)
+            const access = ts.isPropertyAccessExpression(parent) && parent.name === node
+                && parent.expression.kind !== ts.SyntaxKind.SuperKeyword
+            const brandCheck = ts.isBinaryExpression(parent) && parent.left === node
+                && parent.operatorToken.kind === ts.SyntaxKind.InKeyword
+            if (!declaration && !access && !brandCheck) throw new SyntaxError('Invalid private name ' + node.text)
+            if (!environments.some(env => env.has(node.text)) && !inherited?.(node.text)) {
+                throw new SyntaxError('Undeclared private name ' + node.text)
+            }
+        }
+        node.forEachChild(visit)
+    }
+    visit(source)
+}
+
 function validateClassStaticElementSyntax(sourceNode: ts.SourceFile) {
     const visit = (node: ts.Node) => {
         if (ts.isClassLike(node)) {
             for (const member of node.members) {
-                if (
-                    isStaticClassElement(member)
-                    && (
-                        ts.isMethodDeclaration(member)
-                        || ts.isGetAccessorDeclaration(member)
-                        || ts.isSetAccessorDeclaration(member)
-                    )
-                    && getStaticPropertyName(member.name) === 'prototype'
-                ) {
-                    throwPatternSyntaxError('static class method may not be named prototype')
+                if (!member.name) continue
+                const name = getStaticPropertyName(member.name)
+                if (isStaticClassElement(member) && name === 'prototype') {
+                    throwPatternSyntaxError('static class element may not be named prototype')
+                }
+                if (ts.isPropertyDeclaration(member) && name === 'constructor') {
+                    throwPatternSyntaxError('class field may not be named constructor')
                 }
             }
         }
@@ -1280,6 +1330,9 @@ function validateReferenceSyntax(sourceNode: ts.SourceFile, withStrict: boolean)
 
         if (ts.isDeleteExpression(node)) {
             const expression = unwrapParenthesizedExpression(node.expression)
+            if (ts.isPropertyAccessExpression(expression) && ts.isPrivateIdentifier(expression.name)) {
+                throwPatternSyntaxError('Cannot delete a private member')
+            }
             if (strictContext && ts.isIdentifier(expression)) {
                 throwPatternSyntaxError('delete of an unqualified identifier in strict mode')
             }
@@ -1719,6 +1772,8 @@ export function compile(src: string, {
     withStrict = moduleBody,
     allowDirectEvalNewTarget = false,
     allowDirectEvalSuperProperty = false,
+    hasPrivateName,
+    inClassInitializer = false,
 }: CompileOptions = {}): [number[], DebugInfo] {
     const parentMap: ParentMap = new Map()
     const scopes: Scopes = new Map()
@@ -1748,6 +1803,10 @@ export function compile(src: string, {
     }
     validateCoalesceSyntax(sourceNode)
     validateObjectLiteralSyntax(sourceNode)
+    if (inClassInitializer && containsClassFieldArgumentsReference(sourceNode)) {
+        throw new SyntaxError('arguments is not allowed in a class initializer')
+    }
+    validatePrivateNames(sourceNode, hasPrivateName)
     validateClassFieldArgumentsSyntax(sourceNode)
     validateClassStaticElementSyntax(sourceNode)
     validateVariableDeclarationSyntax(sourceNode)

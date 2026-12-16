@@ -349,6 +349,9 @@ export const getExecution = (
     } as IdentifierReference)
     const isSpecialVariableName = (name: string) =>
         name === SpecialVariable.This
+        || name === SpecialVariable.InitializerOwner
+        || name === SpecialVariable.FieldName
+        || name.startsWith('[#')
         || name === SpecialVariable.NewTarget
         || name === SpecialVariable.Super
         || name === SpecialVariable.SuperHomeObject
@@ -1400,7 +1403,11 @@ export const getExecution = (
         if (typeof name === 'object' && privateFieldBrands.has(name)) {
             const brand = name as WeakMap<object, unknown>
             if (!brand.has(ctx)) throw new TypeError('Invalid private field receiver')
-            return brand.get(ctx)
+            const member = privateFieldBrands.get(brand)
+            if (!member) return brand.get(ctx)
+            if ('value' in member) return member.value
+            if (!member.get) throw new TypeError('Private accessor has no getter')
+            return Reflect.apply(member.get, ctx, [])
         }
         const bindingName = name as string
         if (!environments.has(ctx)) {
@@ -1457,7 +1464,13 @@ export const getExecution = (
         if (typeof name === 'object' && privateFieldBrands.has(name)) {
             const brand = name as WeakMap<object, unknown>
             if (!brand.has(ctx)) throw new TypeError('Invalid private field receiver')
-            brand.set(ctx, value)
+            const member = privateFieldBrands.get(brand)
+            if (member) {
+                if (!member.set) throw new TypeError('Private member is not writable')
+                Reflect.apply(member.set, ctx, [value])
+            } else {
+                brand.set(ctx, value)
+            }
             return value
         }
         const bindingName = name as string
@@ -1563,7 +1576,14 @@ export const getExecution = (
             }
         }
 
+        const thisScope = includesLocalScope && findScope(currentFrame, SpecialVariable.This)
         const [programData] = compileFunction(value, {
+            hasPrivateName: includesLocalScope ? name => {
+                const key = '[' + name + ']'
+                const scope = findScope(currentFrame, key)
+                return !!scope && scope !== currentFrame[Fields.globalThis] && privateFieldBrands.has(readBindingValue(scope, key))
+            } : undefined,
+            inClassInitializer: !!thisScope && hasBinding(thisScope, SpecialVariable.FieldName),
             evalMode: true,
             runtimeEval: true,
             withStrict: includesLocalScope && !!currentFrame[Fields.strict],
@@ -2247,6 +2267,10 @@ export const getExecution = (
                     }
                 }
                     break
+                case OpCode.DefineStaticBlock:
+                case OpCode.InitializeStaticElements:
+                case OpCode.CreatePrivateName:
+                case OpCode.DefinePrivateMethod:
                 case OpCode.DefineClassField:
                 case OpCode.CreateClass:
                 case OpCode.DefineMethod:

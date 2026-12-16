@@ -6,6 +6,7 @@ const fs = require('node:fs')
 const path = require('node:path')
 const vm = require('node:vm')
 const TestStream = require('test262-stream')
+const { compile } = require('../lib/compiler')
 const { compileModule, createModuleLoader } = require('../lib/modules')
 const root = path.resolve(__dirname, '../node_modules/test262')
 const moduleDirectories = /^test[/\\]language[/\\](?:module-code|import|export|expressions[/\\](?:dynamic-import|import\.meta))[/\\]/
@@ -64,7 +65,9 @@ async function execute(test) {
             phase = 'runtime'
             await loader.import(id)
         } else {
-            const program = loader.compileScript(test.contents)
+            const program = isModuleTest(test)
+                ? loader.compileScript(test.contents)
+                : compile(test.contents, { evalMode: true })[0]
             phase = 'runtime'
             loader.runScript(program, id)
         }
@@ -97,6 +100,16 @@ async function check(test) {
 async function main() {
     process.on('unhandledRejection', onRejection)
     const paths = process.argv.slice(2)
+    if (paths[0] === '--class-elements') {
+        paths.shift()
+        for (const kind of ['statements', 'expressions']) {
+            const dir = 'test/language/' + kind + '/class'
+            paths.push(dir + '/elements')
+            for (const file of fs.readdirSync(path.join(root, dir))) {
+                if (/^static-init-.*\.js$/.test(file)) paths.push(dir + '/' + file)
+            }
+        }
+    }
     const defaultSuite = !paths.length
     if (defaultSuite) paths.push('test/language')
     const stream = new TestStream(root, { paths, omitRuntime: true })

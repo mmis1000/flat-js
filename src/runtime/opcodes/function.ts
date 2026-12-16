@@ -11,6 +11,7 @@ import {
     GeneratorState,
     HOST_FUNCTION,
     initializeInstanceFields,
+    instanceInitializers,
     IDENTIFIER_REFERENCE_FRAME,
     IDENTIFIER_REFERENCE_SCOPE,
     Scope,
@@ -115,13 +116,9 @@ const bindFunctionSelfName = (
 ) => {
     switch (functionType) {
         case FunctionTypes.FunctionExpression:
-        case FunctionTypes.MethodDeclaration:
         case FunctionTypes.GeneratorExpression:
-        case FunctionTypes.GeneratorMethod:
         case FunctionTypes.AsyncGeneratorExpression:
-        case FunctionTypes.AsyncGeneratorMethod:
         case FunctionTypes.AsyncFunctionExpression:
-        case FunctionTypes.AsyncMethod:
             if (name !== '') {
                 if (ctx[OpcodeContextField.hasBinding](scope, name)) {
                     ctx[OpcodeContextField.initializeBindingValue](scope, name, fn)
@@ -701,6 +698,11 @@ export const handleFunctionOpcode = (command: OpCode, ctx: RuntimeOpcodeContext)
                     ? undefined
                     : createConstructThis(newTarget, ctx[OpcodeContextField.currentFrame][Fields.globalThis])
                 initializeVariableBindings(activationScope, bindingScope, name, fn, instance, newTarget)
+                // super() may execute in an arrow that closes over this binding.
+                if (functionType === FunctionTypes.DerivedConstructor && instanceInitializers.has(fn as Function)) {
+                    ctx[OpcodeContextField.defineVariable](activationScope, SpecialVariable.InitializerOwner, VariableType.Var, false)
+                    ctx[OpcodeContextField.initializeBindingValue](activationScope, SpecialVariable.InitializerOwner, fn)
+                }
                 if (functionType === FunctionTypes.Constructor) initializeInstanceFields(fn as Function, instance!)
             }
         }

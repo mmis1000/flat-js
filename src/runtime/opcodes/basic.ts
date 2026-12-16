@@ -4,8 +4,6 @@ import {
     Context,
     Fields,
     Frame,
-    FrameType,
-    FunctionFrame,
     IDENTIFIER_REFERENCE_SCOPE,
     REGEXP,
     Scope,
@@ -23,7 +21,7 @@ import {
     is_a_constant,
     is_not_defined,
     markVmOwned,
-    toPropertyKey,
+    toReferencePropertyKey,
 } from "../shared"
 import { OpcodeContextField, type RuntimeOpcodeContext } from "./types"
 
@@ -47,12 +45,6 @@ export const handleBasicOpcode = (command: OpCode, ctx: RuntimeOpcodeContext): v
             return null
         }
         return (value as { [IDENTIFIER_REFERENCE_SCOPE]: Scope | null })[IDENTIFIER_REFERENCE_SCOPE]
-    }
-    const toReferencePropertyKey = (target: unknown, name: unknown) => {
-        if (!environments.has(target) && target == null) {
-            throw new TypeError('Cannot convert undefined or null to object')
-        }
-        return toPropertyKey(name)
     }
 
     switch (command) {
@@ -196,9 +188,9 @@ export const handleBasicOpcode = (command: OpCode, ctx: RuntimeOpcodeContext): v
                 throw new ReferenceError('this has already been initialized')
             }
             ctx[OpcodeContextField.initializeBindingValue](scope, name, value)
-            if (name === SpecialVariable.This) {
-                const frame = ctx[OpcodeContextField.stack].findLast(item => item[Fields.type] === FrameType.Function)
-                if (frame) initializeInstanceFields((frame as FunctionFrame)[Fields.function] as Function, value as object)
+            if (name === SpecialVariable.This && ctx[OpcodeContextField.hasBinding](scope, SpecialVariable.InitializerOwner)) {
+                const owner = ctx[OpcodeContextField.readBindingValue](scope, SpecialVariable.InitializerOwner)
+                initializeInstanceFields(owner as Function, value as object)
             }
             ctx[OpcodeContextField.pushCurrentFrameStack](value)
         }

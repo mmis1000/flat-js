@@ -16,6 +16,7 @@ import {
 } from "./async-session"
 import {
     privateFieldBrands,
+    staticInitializers,
     instanceInitializers,
     bindInfo,
     defaultClassConstructors,
@@ -2179,7 +2180,7 @@ class SnapshotWriter {
             return { t: 'builtin', id: builtinId }
         }
 
-        if ((typeof value === 'function' && instanceInitializers.has(value)) || privateFieldBrands.has(value as object)) {
+        if ((typeof value === 'function' && (instanceInitializers.has(value) || staticInitializers.has(value))) || privateFieldBrands.has(value as object)) {
             return this.unsupported('Class field initializer state is unsupported', path)
         }
 

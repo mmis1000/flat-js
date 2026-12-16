@@ -17,6 +17,7 @@ import {
     markVmOwned,
     toNumeric,
     toPropertyKey,
+    toReferencePropertyKey,
 } from "../shared"
 import type { IteratorRecord } from "../shared"
 import { BREAK_COMMAND, OpcodeContextField, type OpcodeHandlerResult, type RuntimeOpcodeContext } from "./types"
@@ -62,13 +63,6 @@ const applyUpdate = (value: unknown, delta: 1 | -1) => {
         ? oldValue + BigInt(delta)
         : oldValue + delta
     return { oldValue, newValue }
-}
-
-const toReferencePropertyKey = (target: unknown, name: unknown) => {
-    if (!environments.has(target) && target == null) {
-        throw new TypeError('Cannot convert undefined or null to object')
-    }
-    return toPropertyKey(name)
 }
 
 const createRealmArray = (ctx: RuntimeOpcodeContext, values: any[] = []) => {

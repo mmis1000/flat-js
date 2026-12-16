@@ -1,10 +1,11 @@
 import * as ts from 'typescript'
 
 import { getFunctionBodyScopeNode, hasParameterExpressions, type Functions, type ParentMap, type Scopes, type VariableRoot } from '../analysis'
-import { FunctionTypes, OpCode, StatementFlag } from '../shared'
+import { FunctionTypes, OpCode, SpecialVariable, StatementFlag } from '../shared'
 import { generateBindingInitialization } from './binding-patterns'
 import { createCodegenContext } from './context'
-import { getExpectedArgumentCount } from './handlers/functions'
+import { generateClassValue } from './handlers/classes'
+import { generateFunctionDefinitionWithStackName, getExpectedArgumentCount } from './handlers/functions'
 import { generateVariableList, getScopeDebugNames, markInternal, markInternals, op } from './helpers'
 import type { Op, Segment, SegmentOptions } from './types'
 
@@ -95,7 +96,7 @@ export function generateSegment(
 
     let bodyNodes: Op<OpCode>[]
 
-    const functionNode = ts.isSourceFile(node) || ts.isPropertyDeclaration(node) ? null : node
+    const functionNode = ts.isSourceFile(node) || ts.isPropertyDeclaration(node) || ts.isClassStaticBlockDeclaration(node) ? null : node
     const hasParameterExpr = functionNode != null && hasParameterExpressions(functionNode)
     const bodyScopeNode = functionNode == null ? null : getFunctionBodyScopeNode(functionNode)
     const restParameterIndex = functionNode?.parameters.findIndex((parameter) => parameter.dotDotDotToken != null) ?? -1
@@ -154,10 +155,16 @@ export function generateSegment(
         bodyNodes = statements.map((statement) => ctx.generate(statement, withEval ? StatementFlag.Eval : 0)).flat()
             .concat(markInternals([op(OpCode.UndefinedLiteral), op(OpCode.Return)]))
     } else if (ts.isPropertyDeclaration(node)) {
-        bodyNodes = [
-            ...(node.initializer ? ctx.generate(node.initializer, 0) : [op(OpCode.UndefinedLiteral)]),
-            markInternal(op(OpCode.Return))
-        ]
+        const value = node.initializer && ctx.extractQuote(node.initializer)
+        const key = () => [op(OpCode.GetRecord), op(OpCode.Literal, 2, [SpecialVariable.FieldName]), op(OpCode.Get)]
+        if (value && (ts.isArrowFunction(value) || (ts.isFunctionExpression(value) && !value.name))) {
+            bodyNodes = [...key(), ...generateFunctionDefinitionWithStackName(value)]
+        } else if (value && ts.isClassExpression(value) && !value.name) {
+            bodyNodes = [...key(), ...generateClassValue(value, 0, ctx, undefined, true), op(OpCode.Swap), op(OpCode.Pop)]
+        } else {
+            bodyNodes = node.initializer ? ctx.generate(node.initializer, 0) : [op(OpCode.UndefinedLiteral)]
+        }
+        bodyNodes.push(markInternal(op(OpCode.Return)))
     } else if (node.body != undefined && ts.isBlock(node.body)) {
         const statements = [...node.body.statements]
         bodyNodes = statements.map((statement) => ctx.generate(statement, 0)).flat()
@@ -201,8 +208,9 @@ export function generateSegment(
 
     const entry: Op[] = []
 
-    if (ts.isSourceFile(node) || ts.isPropertyDeclaration(node)) {
-        entry.push(op(OpCode.Literal, 2, [0]))
+    if (ts.isSourceFile(node) || ts.isPropertyDeclaration(node) || ts.isClassStaticBlockDeclaration(node)) {
+        if (!ts.isSourceFile(node)) entry.push(op(OpCode.Literal, 2, [SpecialVariable.FieldName]))
+        entry.push(op(OpCode.Literal, 2, [ts.isSourceFile(node) ? 0 : 1]))
         entry.push(op(OpCode.Literal, 2, [1]))
         entry.push(op(OpCode.Literal, 2, [0]))
         entry.push(op(OpCode.Literal, 2, [-1]))

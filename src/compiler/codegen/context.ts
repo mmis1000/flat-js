@@ -356,7 +356,7 @@ export function createCodegenContext(
                 depth += 1
             }
 
-            if (ts.isComputedPropertyName(current) && parent && ts.isPropertyDeclaration(parent)) {
+            if (ts.isComputedPropertyName(current) && parent && (ts.isPropertyDeclaration(parent) || ts.isFunctionLike(parent))) {
                 current = parentMap.get(parent)?.node
                 continue
             }
@@ -498,12 +498,7 @@ export function createCodegenContext(
         }
 
         if (ts.isPropertyAccessExpression(rawNode) && ts.isPrivateIdentifier(rawNode.name)) {
-            return [
-                ...generate(rawNode.expression, flag),
-                op(OpCode.GetRecord),
-                op(OpCode.Literal, 2, ['[' + rawNode.name.text + ']']),
-                op(OpCode.Get)
-            ]
+            return [...generate(rawNode.expression, flag), ...generate(rawNode.name, flag)]
         }
 
         if (ts.isPropertyAccessExpression(rawNode) && ts.isIdentifier(rawNode.name)) {

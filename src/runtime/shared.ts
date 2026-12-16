@@ -304,7 +304,14 @@ const getEmptyObject = () => markVmOwned(Object.create(null) as Record<PropertyK
 const TDZ_VALUE = Symbol()
 
 // A new brand is allocated for each evaluation of the declaring class.
-const privateFieldBrands = new WeakSet<object>()
+const privateFieldBrands = new WeakMap<object, PropertyDescriptor | null>()
+// Private names are internal references and must survive calls and updates intact.
+const toReferencePropertyKey = (target: unknown, name: unknown) => {
+    if (target == null) throw new TypeError('Cannot convert undefined or null to object')
+    return privateFieldBrands.has(name as object) ? name as PropertyKey : toPropertyKey(name)
+}
+
+const staticInitializers = new WeakMap<Function, Array<(receiver: object) => void>>()
 const instanceInitializers = new WeakMap<Function, Array<(instance: object) => void>>()
 const initializeInstanceFields = (ctor: Function, instance: object) => {
     const initializers = instanceInitializers.get(ctor)
@@ -712,6 +719,8 @@ export {
     SCOPE_REJECT_EVAL_ARGUMENTS_VAR,
     TDZ_VALUE,
     privateFieldBrands,
+    toReferencePropertyKey,
+    staticInitializers,
     instanceInitializers,
     initializeInstanceFields,
     TEXT_DADA_MASK,

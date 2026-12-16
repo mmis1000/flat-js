@@ -336,7 +336,10 @@ spreadCopy.spreadMarker;
 });
 
 class PrivateCounter {
+    static start = 1;
+    static { this.start++; }
     #value = 1;
-    read() { return this.#value; }
+    #get() { return this.#value; }
+    read() { return this.#get(); }
 }
 new PrivateCounter().read();

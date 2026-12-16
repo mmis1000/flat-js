@@ -1,5 +1,5 @@
 import { FunctionTypes, OpCode } from "../../compiler"
-import { privateFieldBrands, instanceInitializers, initializeInstanceFields, bindInfo, defaultClassConstructors, Fields, formatFunctionName, functionDescriptors, markVmOwned } from "../shared"
+import { privateFieldBrands, staticInitializers, instanceInitializers, initializeInstanceFields, bindInfo, defaultClassConstructors, Fields, formatFunctionName, functionDescriptors, markVmOwned } from "../shared"
 import { OpcodeContextField, type RuntimeOpcodeContext } from "./types"
 
 const isClassVmConstructible = (fn: any) => {
@@ -38,21 +38,55 @@ const isClassVmConstructible = (fn: any) => {
 
 export const handleClassOpcode = (command: OpCode, ctx: RuntimeOpcodeContext): void => {
     switch (command) {
+        case OpCode.CreatePrivateName: {
+            const name = ctx[OpcodeContextField.popCurrentFrameStack]<string>()
+            const scope = ctx[OpcodeContextField.findScope](ctx[OpcodeContextField.currentFrame], name)!
+            const brand = new WeakMap<object, unknown>()
+            privateFieldBrands.set(brand, null)
+            ctx[OpcodeContextField.initializeBindingValue](scope, name, brand)
+            break
+        }
+        case OpCode.DefinePrivateMethod: {
+            const isStatic = ctx[OpcodeContextField.popCurrentFrameStack]()
+            const fn = ctx[OpcodeContextField.popCurrentFrameStack]<any>()
+            const name = ctx[OpcodeContextField.popCurrentFrameStack]<string>()
+            const ctor = ctx[OpcodeContextField.peak]<Function>(ctx[OpcodeContextField.currentFrameStack])
+            const brand: WeakMap<object, unknown> = ctx[OpcodeContextField.getValue](ctx[OpcodeContextField.currentFrame], '[' + name + ']')
+            const descriptor = functionDescriptors.get(fn)!
+            descriptor[Fields.homeObject] = isStatic ? ctor : ctor.prototype
+            const existing = privateFieldBrands.get(brand)
+            const member: PropertyDescriptor = existing ?? {}
+            if (descriptor[Fields.type] === FunctionTypes.GetAccessor) member.get = fn
+            else if (descriptor[Fields.type] === FunctionTypes.SetAccessor) member.set = fn
+            else member.value = fn
+            if (existing) break
+            privateFieldBrands.set(brand, member)
+            const install = (instance: object) => {
+                if (brand.has(instance) || !Object.isExtensible(instance)) throw new TypeError('Cannot add private method')
+                brand.set(instance, undefined)
+            }
+            if (isStatic) install(ctor)
+            else {
+                const list = instanceInitializers.get(ctor) ?? []
+                // Private methods and accessors are installed before the first field.
+                list.unshift(install)
+                instanceInitializers.set(ctor, list)
+            }
+            break
+        }
         case OpCode.DefineClassField: {
             const isStatic = ctx[OpcodeContextField.popCurrentFrameStack]()
             const initializer = ctx[OpcodeContextField.popCurrentFrameStack]<Function>()
             const isPrivate = ctx[OpcodeContextField.popCurrentFrameStack]()
             const name = ctx[OpcodeContextField.popCurrentFrameStack]<PropertyKey>()
             const ctor = ctx[OpcodeContextField.peak]<Function>(ctx[OpcodeContextField.currentFrameStack])
-            const brand = isPrivate ? new WeakMap<object, unknown>() : null
-            if (brand) {
-                privateFieldBrands.add(brand)
-                const scope = ctx[OpcodeContextField.findScope](ctx[OpcodeContextField.currentFrame], name as string)!
-                ctx[OpcodeContextField.initializeBindingValue](scope, name as string, brand)
-            }
+            const brand: WeakMap<object, unknown> | null = isPrivate
+                ? ctx[OpcodeContextField.getValue](ctx[OpcodeContextField.currentFrame], name)
+                : null
             functionDescriptors.get(initializer)![Fields.homeObject] = isStatic ? ctor : ctor.prototype
+            const fieldName = isPrivate ? String(name).slice(1, -1) : name
             const initialize = (instance: object) => {
-                const value = Reflect.apply(initializer, instance, [])
+                const value = Reflect.apply(initializer, instance, [fieldName])
                 if (brand) {
                     if (brand.has(instance) || !Object.isExtensible(instance)) throw new TypeError('Cannot add private field')
                     brand.set(instance, value)
@@ -60,12 +94,26 @@ export const handleClassOpcode = (command: OpCode, ctx: RuntimeOpcodeContext): v
                     Object.defineProperty(instance, name, { value, writable: true, enumerable: true, configurable: true })
                 }
             }
-            if (isStatic) initialize(ctor)
-            else {
-                const list = instanceInitializers.get(ctor) ?? []
-                list.push(initialize)
-                instanceInitializers.set(ctor, list)
-            }
+            const registry = isStatic ? staticInitializers : instanceInitializers
+            const list = registry.get(ctor) ?? []
+            list.push(initialize)
+            registry.set(ctor, list)
+            break
+        }
+        case OpCode.DefineStaticBlock: {
+            const block = ctx[OpcodeContextField.popCurrentFrameStack]<Function>()
+            const ctor = ctx[OpcodeContextField.peak]<Function>(ctx[OpcodeContextField.currentFrameStack])
+            functionDescriptors.get(block)![Fields.homeObject] = ctor
+            const list = staticInitializers.get(ctor) ?? []
+            list.push(receiver => Reflect.apply(block, receiver, []))
+            staticInitializers.set(ctor, list)
+            break
+        }
+        case OpCode.InitializeStaticElements: {
+            const ctor = ctx[OpcodeContextField.peak]<Function>(ctx[OpcodeContextField.currentFrameStack])
+            const initializers = staticInitializers.get(ctor)!
+            staticInitializers.delete(ctor)
+            for (const initialize of initializers) initialize(ctor)
             break
         }
         case OpCode.CreateClass: {

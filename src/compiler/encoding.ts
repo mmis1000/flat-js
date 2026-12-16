@@ -188,6 +188,7 @@ export function generateData(
                         [ts.SyntaxKind.GetAccessor]: FunctionTypes.GetAccessor,
                         [ts.SyntaxKind.SetAccessor]: FunctionTypes.SetAccessor,
                         [ts.SyntaxKind.MethodDeclaration]: FunctionTypes.MethodDeclaration,
+                        [ts.SyntaxKind.ClassStaticBlockDeclaration]: FunctionTypes.MethodDeclaration,
                         [ts.SyntaxKind.PropertyDeclaration]: FunctionTypes.MethodDeclaration,
                     }
                     resolvedType = typeMap[func.kind]
