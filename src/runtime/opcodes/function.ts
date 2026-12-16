@@ -17,6 +17,7 @@ import {
     Scope,
     SCOPE_REJECT_EVAL_ARGUMENTS_VAR,
     SCOPE_WITH_OBJECT,
+    strictArgumentsThrower,
     SUPER_REFERENCE_THIS,
     VariableRecord,
     VariableFlags,
@@ -257,8 +258,8 @@ export const handleFunctionOpcode = (command: OpCode, ctx: RuntimeOpcodeContext)
                 })
 
                 if (strict) {
-                    const throwTypeError = () => {
-                        const TypeErrorCtor = ctx[OpcodeContextField.currentFrame][Fields.globalThis]?.TypeError
+                    const TypeErrorCtor = ctx[OpcodeContextField.currentFrame][Fields.globalThis]?.TypeError
+                    const throwTypeError = !TypeErrorCtor || TypeErrorCtor === TypeError ? strictArgumentsThrower : () => {
                         throw typeof TypeErrorCtor === 'function'
                             ? new TypeErrorCtor('Invalid arguments object callee access')
                             : new TypeError('Invalid arguments object callee access')

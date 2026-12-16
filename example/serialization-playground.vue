@@ -34,13 +34,24 @@
 
         <section class="workspace">
             <section class="pane code-pane">
-                <div class="pane-title">Source</div>
+                <div class="pane-title source-heading">
+                    <span>Source</span>
+                    <select v-model="exampleId" aria-label="Example" :disabled="state === 'running'" @change="changeExample">
+                        <option value="modules">Modules · Live counter</option>
+                        <option value="timer-modules">Modules · Async timers</option>
+                        <option value="async">Async timers · Script</option>
+                    </select>
+                </div>
+                <file-tabs v-model:files="files" v-model:active="active" :locked="state === 'running' || state === 'paused'" />
                 <monaco
+                    :key="revision"
+                    :file-name="currentFile.name"
+                    :files="files"
                     ref="editor"
-                    v-model="text"
+                    v-model="currentFile.code"
                     class="pane-body"
-                    :readonly="state === 'running'"
-                    :highlights="highlights"
+                    :readonly="state === 'running' || state === 'paused'"
+                    :highlights="highlighted === active ? highlights : []"
                 />
             </section>
 
@@ -112,7 +123,11 @@
 </template>
 
 <script lang="ts">
-import { ComponentPublicInstance, defineComponent, markRaw } from 'vue'
+import { createSnapshotProject, packProject, unpackProject, type SnapshotProject } from '../web/snapshot-project'
+import FileTabs from '../web/components/file-tabs.vue'
+import { useWorkspace } from '../web/workspace'
+import { entryName, sourceFile, snapshotExample, timerExample } from '../web/module-project'
+import { ComponentPublicInstance, defineComponent, markRaw, type Raw } from 'vue'
 import Monaco from '../web/components/monaco.vue'
 import Debugger from '../web/components/debugger.vue'
 import { compile, type DebugInfo } from '../src/compiler'
@@ -133,9 +148,7 @@ import {
     createSerializableHostObjectRedirects,
     createSnapshotHistory,
     restoreExecution,
-    restoreExecutionCheckpoint,
     restoreVmAsyncSession,
-    restoreVmAsyncSessionCheckpoint,
     serializeExecutionSnapshot,
     serializeSnapshotHistory,
     serializeVmAsyncSessionSnapshot,
@@ -374,11 +387,16 @@ function withNonReactive<TData>(data: TData) {
 export default defineComponent({
     components: {
         Monaco,
+        FileTabs,
         Debugger,
+    },
+    setup() {
+        return useWorkspace(snapshotExample())
     },
     data() {
         return withNonReactive({
-            text: defaultSource,
+            exampleId: 'modules',
+            moduleProject: null as Raw<SnapshotProject> | null,
             logs: [] as string[],
             replText: '',
             replOutput: '',
@@ -391,7 +409,7 @@ export default defineComponent({
             state: 'idle' as VmStatus,
             statusText: 'Idle',
             execution: null as VmExecution | null,
-            asyncSession: null as VmAsyncSession | null,
+            asyncSession: null as Raw<VmAsyncSession> | null,
             program: [] as number[],
             debugInfo: emptyDebugInfo(),
             stackContainer: { stack: [] as Stack },
@@ -405,7 +423,7 @@ export default defineComponent({
     },
     computed: {
         selectableDebugProgramSections(): ReadonlySet<number[]> {
-            return this.program.length === 0 ? new Set() : new Set([this.program])
+            return new Set(this.sections.keys())
         },
         historyCheckpointItems(): HistoryCheckpointListItem[] {
             return this.snapshotHistory ? buildHistoryCheckpointList(this.snapshotHistory) : []
@@ -491,8 +509,10 @@ export default defineComponent({
         },
         resetDebugState() {
             this.cancelDebugHighlightRaf()
+            this.moduleProject = null
             this.execution = null
             this.asyncSession = null
+            this.sections = new Map()
             this.program = []
             this.debugInfo = emptyDebugInfo()
             this.stackContainer = { stack: [] as Stack }
@@ -501,10 +521,11 @@ export default defineComponent({
             this.debugPausePtr = null
             this.refreshKey = Math.random()
         },
-        getSourceMapForProgramPtr(programSection: number[] | undefined, ptr: number): [number, number, number, number] | undefined {
-            return programSection === this.program ? this.debugInfo.sourceMap[ptr] : undefined
+        getSourceMapForProgramPtr(programSection: number[] | undefined, ptr: number) {
+            return this.sectionInfo(programSection)?.sourceMap[ptr]
         },
         getDebugExecution(): VmExecution | null {
+            if (this.moduleProject && !this.moduleProject.project.atEntry) return this.execution
             return this.asyncSession?.debugExecution ?? this.execution
         },
         getSourceMapAtPtr(execution: VmExecution | null): [number, number, number, number] | undefined {
@@ -515,25 +536,27 @@ export default defineComponent({
             return this.getSourceMapForProgramPtr(top[Fields.programSection], execution[Fields.ptr])
         },
         isSourcePointerInternal(programSection: number[] | undefined, ptr: number): boolean {
-            return programSection !== this.program || !!this.debugInfo.internals[ptr]
+            return this.sectionInfo(programSection)?.internals[ptr] ?? true
         },
         findNextVisibleSourcePtr(programSection: number[] | undefined, ptr: number): number | null {
-            if (programSection !== this.program) {
+            const info = this.sectionInfo(programSection)
+            if (!info) {
                 return null
             }
-            for (let index = ptr; index < this.debugInfo.sourceMap.length; index++) {
-                if (this.debugInfo.sourceMap[index] && !this.debugInfo.internals[index]) {
+            for (let index = ptr; index < info.sourceMap.length; index++) {
+                if (info.sourceMap[index] && !info.internals[index]) {
                     return index
                 }
             }
             return null
         },
         findPreviousVisibleSourcePtr(programSection: number[] | undefined, ptr: number): number | null {
-            if (programSection !== this.program) {
+            const info = this.sectionInfo(programSection)
+            if (!info) {
                 return null
             }
-            for (let index = Math.min(ptr, this.debugInfo.sourceMap.length - 1); index >= 0; index--) {
-                if (this.debugInfo.sourceMap[index] && !this.debugInfo.internals[index]) {
+            for (let index = Math.min(ptr, info.sourceMap.length - 1); index >= 0; index--) {
+                if (info.sourceMap[index] && !info.internals[index]) {
                     return index
                 }
             }
@@ -581,6 +604,8 @@ export default defineComponent({
             for (const pointer of pointers) {
                 const pos = this.getSourceMapForProgramPtr(pointer.programSection, pointer.ptr)
                 if (pos && !this.isSourcePointerInternal(pointer.programSection, pointer.ptr)) {
+                    this.followSection(pointer.programSection)
+                    this.debugInfo = this.sectionInfo(pointer.programSection)!
                     return pos
                 }
                 if (allowParkedFallback) {
@@ -589,6 +614,8 @@ export default defineComponent({
                         ? undefined
                         : this.getSourceMapForProgramPtr(pointer.programSection, parkedPtr)
                     if (parkedPos) {
+                        this.followSection(pointer.programSection)
+                        this.debugInfo = this.sectionInfo(pointer.programSection)!
                         return parkedPos
                     }
                 }
@@ -698,7 +725,7 @@ export default defineComponent({
                 const session = this.asyncSession
                 let guard = 0
                 while (this.state === 'running') {
-                    if (session) {
+                    if (session && (!this.moduleProject || this.moduleProject.project.atEntry)) {
                         const result = continueVmAsyncSession(session)
                         if (result.paused) {
                             return
@@ -732,15 +759,12 @@ export default defineComponent({
                         throw new Error('Execution guard exceeded')
                     }
                 }
-                if (this.state === 'running') {
-                    this.pause()
-                }
             } catch (error) {
                 this.setError(error)
             }
         },
         stepExecution(stepIn = false) {
-            if (this.asyncSession) {
+            if (this.asyncSession && (!this.moduleProject || this.moduleProject.project.atEntry)) {
                 this.continueExecution()
                 return
             }
@@ -756,6 +780,7 @@ export default defineComponent({
             try {
                 const getPos = () => this.getSourceMapAtPtr(execution)
                 const originalPos = getPos()
+                const originalProgram = execution[Fields.stack].at(-1)?.[Fields.programSection]
                 const getCurrentStackLength = () => execution[Fields.stack].filter(frame => frame[Fields.type] === FrameType.Function).length
                 let maxStack = getCurrentStackLength()
                 let skipping = false
@@ -784,7 +809,7 @@ export default defineComponent({
                     this.state === 'running'
                     && !result[Fields.done]
                     && (
-                        sameSourceMapPos(getPos(), originalPos)
+                        (execution[Fields.stack].at(-1)?.[Fields.programSection] === originalProgram && sameSourceMapPos(getPos(), originalPos))
                         || this.getInternalsAtPtr(execution)
                         || skipping
                     )
@@ -802,6 +827,25 @@ export default defineComponent({
                 this.setError(error)
             }
         },
+        changeExample() {
+            this.reset()
+            this.replaceFiles(this.exampleId === 'modules' ? snapshotExample()
+                : this.exampleId === 'timer-modules' ? timerExample() : [sourceFile(entryName, defaultSource)])
+        },
+        openProject(async: boolean) {
+            const workspace = markRaw(createSnapshotProject(this.files, {
+                globalThis: vmGlobal, bindings: { log: hostLog, input: hostInput },
+                registry: hostRegistry, redirects: functionRedirects, async,
+                pause: this.getDebugPauseCallback(),
+            }))
+            this.moduleProject = workspace
+            this.sections = workspace.project.sections
+            this.execution = markRaw(workspace.project.cursor)
+            this.asyncSession = workspace.session ? markRaw(workspace.session) : null
+            this.program = markRaw(workspace.project.entry.compiled.program)
+            this.debugInfo = markRaw(workspace.project.entry.compiled.debugInfo!)
+            return workspace
+        },
         start() {
             this.logs = []
             this.replText = ''
@@ -814,11 +858,20 @@ export default defineComponent({
             this.statusText = 'Compiling'
 
             try {
-                const [program, debugInfo] = compile(this.text, { range: true })
+                if (this.exampleId !== 'async' || this.files.length > 1) {
+                    const async = this.files.some(file => shouldUseAsyncSession(file.code))
+                    if (this.exampleId === 'async') this.exampleId = async ? 'timer-modules' : 'modules'
+                    this.openProject(async)
+                    this.continueExecution()
+                    return
+                }
+                const source = this.files[0].code
+                const [program, debugInfo] = compile(source, { range: true })
+                this.sections = new Map([[program, { name: entryName, info: debugInfo }]])
                 this.program = markRaw(program)
                 this.debugInfo = markRaw(debugInfo)
                 const scope = { log: hostLog, input: hostInput, __proto__: null } as Record<string, unknown>
-                if (shouldUseAsyncSession(this.text)) {
+                if (shouldUseAsyncSession(source)) {
                     const session = markRaw(createVmAsyncSession(program, {
                         globalThis: Object.create(vmGlobal),
                         scopes: [scope],
@@ -857,26 +910,30 @@ export default defineComponent({
                 this.setError(error)
             }
         },
+        packSnapshot(text: string): string {
+            return this.moduleProject ? packProject(text, this.files) : text
+        },
         createSnapshotText() {
             if (this.snapshotHistory && !this.historyRuntimeDirty) {
-                return serializeSnapshotHistory(this.snapshotHistory)
+                return this.packSnapshot(serializeSnapshotHistory(this.snapshotHistory))
             }
+            const hostRegistry = this.snapshotRegistry()
+            const execution = this.moduleProject?.prepareSnapshot() ?? this.execution
             if (this.asyncSession && this.state === 'paused') {
                 const snapshot = snapshotVmAsyncSession(this.asyncSession, { hostRegistry })
-                return serializePlaygroundSnapshotDocument({
+                return this.packSnapshot(serializePlaygroundSnapshotDocument({
                     kind: 'vmAsyncSession',
                     snapshot,
                     ...(this.debugPausePtr == null ? {} : { debugPausePtr: this.debugPausePtr }),
-                })
+                }))
             }
-            const execution = this.execution
             if (this.state === 'paused' && execution) {
                 const snapshot = snapshotExecution(execution, { hostRegistry })
-                return serializePlaygroundSnapshotDocument({
+                return this.packSnapshot(serializePlaygroundSnapshotDocument({
                     kind: 'execution',
                     snapshot,
                     ...(this.debugPausePtr == null ? {} : { debugPausePtr: this.debugPausePtr }),
-                })
+                }))
             }
             const text = this.snapshotText.trim()
             if (text) {
@@ -897,15 +954,17 @@ export default defineComponent({
                     ...(this.debugPausePtr == null ? {} : { debugPausePtr: this.debugPausePtr }),
                 }
                 const history = this.snapshotHistory ?? createSnapshotHistory()
+                const hostRegistry = this.snapshotRegistry()
+                const execution = this.moduleProject?.prepareSnapshot() ?? this.execution
                 const updatedHistory = this.asyncSession
                     ? appendVmAsyncSessionSnapshotCheckpoint(history, this.asyncSession, { hostRegistry }, checkpointOptions)
-                    : this.execution
-                        ? appendExecutionSnapshotCheckpoint(history, this.execution, { hostRegistry }, checkpointOptions)
+                    : execution
+                        ? appendExecutionSnapshotCheckpoint(history, execution, { hostRegistry }, checkpointOptions)
                         : null
                 if (!updatedHistory) {
                     throw new Error('No paused execution available for checkpointing')
                 }
-                this.snapshotText = serializeSnapshotHistory(updatedHistory)
+                this.snapshotText = this.packSnapshot(serializeSnapshotHistory(updatedHistory))
                 this.setSnapshotHistory(updatedHistory)
                 this.statusText = `Checkpoint saved: ${updatedHistory.headId}`
             } catch (error) {
@@ -968,13 +1027,24 @@ export default defineComponent({
                 }
             }
         },
+        snapshotRegistry() {
+            return this.moduleProject?.registry ?? hostRegistry
+        },
         loadSnapshotText(snapshotText: string, statusText = 'Snapshot loaded') {
-            const document = parsePlaygroundSnapshotDocument(snapshotText)
+            const { text, files } = unpackProject(snapshotText)
+            const document = parsePlaygroundSnapshotDocument(text)
+            this.resetDebugState()
+            this.snapshotText = snapshotText
+            if (files) {
+                this.exampleId = files.some(file => shouldUseAsyncSession(file.code)) ? 'timer-modules' : 'modules'
+                this.replaceFiles(files)
+            } else {
+                this.exampleId = 'async'
+                this.replaceFiles([sourceFile(entryName)])
+            }
             if (document.kind === 'history') {
-                this.snapshotText = snapshotText
                 this.setSnapshotHistory(document.history)
                 if (!this.snapshotHistory?.headId) {
-                    this.resetDebugState()
                     this.state = 'idle'
                     this.statusText = statusText
                     return
@@ -983,47 +1053,38 @@ export default defineComponent({
                 return
             }
             this.setSnapshotHistory(null)
-            if (document.kind === 'vmAsyncSession') {
-                const snapshot = document.snapshot
-                const [, debugInfo] = compile(snapshot.source, { range: true })
-                const session = markRaw(restoreVmAsyncSession(snapshot, {
-                    hostRegistry,
-                    compileFunction: compile,
-                    functionRedirects,
-                    onPause: ({ ptr }) => {
-                        this.pause(typeof ptr === 'number' ? ptr : null)
-                    },
-                }))
-                this.snapshotText = snapshotText
-                this.text = snapshot.source
-                this.asyncSession = session
-                this.execution = markRaw(session.mainExecution)
-                this.program = markRaw(session.debugExecution[Fields.stack][0]?.[Fields.programSection] ?? [])
-                this.debugInfo = markRaw(debugInfo)
-                this.state = 'paused'
-                this.statusText = statusText
-                this.debugPausePtr = document.debugPausePtr ?? this.getNextVisibleSourcePtr(session.debugExecution)
-                this.flushDebugHighlightSync()
-                this.revealDebugHighlight()
-                return
-            }
-            const snapshot = document.snapshot
-            const [, debugInfo] = compile(snapshot.source, { range: true })
-            const execution = restoreExecution(snapshot, {
-                hostRegistry,
-                compileFunction: compile,
-                functionRedirects,
+            this.restorePaused(document, statusText)
+        },
+        restorePaused(document: Exclude<ReturnType<typeof parsePlaygroundSnapshotDocument>, { kind: 'history' }>, statusText: string) {
+            const workspace = this.exampleId !== 'async' ? this.openProject(document.kind === 'vmAsyncSession') : null
+            const options = {
+                hostRegistry: this.snapshotRegistry(), compileFunction: compile, functionRedirects,
                 getDebugFunction: () => this.getDebugPauseCallback(),
-            })
-            this.snapshotText = snapshotText
-            this.text = snapshot.source
-            this.asyncSession = null
-            this.execution = markRaw(execution)
-            this.program = markRaw(execution[Fields.stack][0]?.[Fields.programSection] ?? [])
-            this.debugInfo = markRaw(debugInfo)
+                onPause: ({ ptr }: { ptr?: number }) => this.pause(ptr ?? null),
+            }
+            let execution: VmExecution
+            if (document.kind === 'vmAsyncSession') {
+                this.asyncSession = markRaw(restoreVmAsyncSession(document.snapshot, options))
+                execution = this.asyncSession.mainExecution
+            } else {
+                this.asyncSession = null
+                execution = markRaw(restoreExecution(document.snapshot, options))
+            }
+            if (workspace) {
+                workspace.restore(execution, this.asyncSession ?? undefined)
+                this.program = markRaw(workspace.project.entry.compiled.program)
+                this.sections = new Map(workspace.project.sections)
+            } else {
+                this.execution = markRaw(execution)
+                const source = document.snapshot.source
+                this.replaceFiles([sourceFile(entryName, source)])
+                this.program = markRaw(execution[Fields.stack][0]?.[Fields.programSection] ?? [])
+                this.debugInfo = markRaw(compile(source, { range: true })[1])
+                this.sections = new Map([[this.program, { name: entryName, info: this.debugInfo }]])
+            }
             this.state = 'paused'
             this.statusText = statusText
-            this.debugPausePtr = document.debugPausePtr ?? this.getNextVisibleSourcePtr(execution)
+            this.debugPausePtr = document.debugPausePtr ?? this.getNextVisibleSourcePtr(this.getDebugExecution()!)
             this.flushDebugHighlightSync()
             this.revealDebugHighlight()
         },
@@ -1031,60 +1092,12 @@ export default defineComponent({
             try {
                 const history = this.snapshotHistory
                 const checkpointId = this.selectedCheckpointId
-                if (!history || !checkpointId) {
-                    throw new Error('No snapshot checkpoint selected')
-                }
+                if (!history || !checkpointId) throw new Error('No snapshot checkpoint selected')
                 const checkpoint = history.checkpoints.find(entry => entry.id === checkpointId)
-                if (!checkpoint) {
-                    throw new Error(`Unknown snapshot checkpoint '${checkpointId}'`)
-                }
-                const serializedHistory = serializeSnapshotHistory(history)
-                if (checkpoint.kind === 'vmAsyncSession') {
-                    const session = markRaw(restoreVmAsyncSessionCheckpoint(history, checkpointId, {
-                        hostRegistry,
-                        compileFunction: compile,
-                        functionRedirects,
-                        onPause: ({ ptr }) => {
-                            this.pause(typeof ptr === 'number' ? ptr : null)
-                        },
-                    }))
-                    const source = checkpoint.snapshot.source
-                    const [, debugInfo] = compile(source, { range: true })
-                    this.snapshotText = serializedHistory
-                    this.text = source
-                    this.asyncSession = session
-                    this.execution = markRaw(session.mainExecution)
-                    this.program = markRaw(session.debugExecution[Fields.stack][0]?.[Fields.programSection] ?? [])
-                    this.debugInfo = markRaw(debugInfo)
-                    this.state = 'paused'
-                    this.statusText = statusText
-                    this.historyRuntimeDirty = checkpointId !== history.headId
-                    this.debugPausePtr = checkpoint.debugPausePtr ?? this.getNextVisibleSourcePtr(session.debugExecution)
-                    this.flushDebugHighlightSync()
-                    this.revealDebugHighlight()
-                    this.syncCheckpointLabelFromSelection()
-                    return
-                }
-                const execution = restoreExecutionCheckpoint(history, checkpointId, {
-                    hostRegistry,
-                    compileFunction: compile,
-                    functionRedirects,
-                    getDebugFunction: () => this.getDebugPauseCallback(),
-                })
-                const source = checkpoint.snapshot.source
-                const [, debugInfo] = compile(source, { range: true })
-                this.snapshotText = serializedHistory
-                this.text = source
-                this.asyncSession = null
-                this.execution = markRaw(execution)
-                this.program = markRaw(execution[Fields.stack][0]?.[Fields.programSection] ?? [])
-                this.debugInfo = markRaw(debugInfo)
-                this.state = 'paused'
-                this.statusText = statusText
+                if (!checkpoint) throw new Error('Unknown snapshot checkpoint ' + checkpointId)
+                this.restorePaused(checkpoint, statusText)
+                this.snapshotText = this.packSnapshot(serializeSnapshotHistory(history))
                 this.historyRuntimeDirty = checkpointId !== history.headId
-                this.debugPausePtr = checkpoint.debugPausePtr ?? this.getNextVisibleSourcePtr(execution)
-                this.flushDebugHighlightSync()
-                this.revealDebugHighlight()
                 this.syncCheckpointLabelFromSelection()
             } catch (error) {
                 this.setError(error)
@@ -1096,7 +1109,7 @@ export default defineComponent({
                     throw new Error('No snapshot checkpoint selected')
                 }
                 const updatedHistory = relabelSnapshotCheckpoint(this.snapshotHistory, this.selectedCheckpointId, this.checkpointLabel)
-                this.snapshotText = serializeSnapshotHistory(updatedHistory)
+                this.snapshotText = this.packSnapshot(serializeSnapshotHistory(updatedHistory))
                 this.setSnapshotHistory(updatedHistory)
                 this.statusText = `Checkpoint renamed: ${this.selectedCheckpointId}`
             } catch (error) {
@@ -1110,7 +1123,7 @@ export default defineComponent({
                 }
                 const deletedCheckpointId = this.selectedCheckpointId
                 const updatedHistory = deleteSnapshotCheckpointBranch(this.snapshotHistory, deletedCheckpointId)
-                this.snapshotText = updatedHistory.checkpoints.length > 0 ? serializeSnapshotHistory(updatedHistory) : ''
+                this.snapshotText = updatedHistory.checkpoints.length > 0 ? this.packSnapshot(serializeSnapshotHistory(updatedHistory)) : ''
                 this.setSnapshotHistory(updatedHistory.checkpoints.length > 0 ? updatedHistory : null)
                 if (this.snapshotHistory?.headId) {
                     this.loadSelectedCheckpoint(`Checkpoint branch deleted: ${deletedCheckpointId}`)
@@ -1303,6 +1316,8 @@ button:disabled {
     border-radius: 8px;
     background: var(--panel);
 }
+.source-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px }
+.source-heading select { color: #234966; border: 1px solid var(--border); background: white; padding: 4px 7px; border-radius: 5px }
 .pane-title {
     flex: 0 0 auto;
     padding: 8px 10px;

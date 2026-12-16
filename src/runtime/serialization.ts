@@ -16,6 +16,7 @@ import {
 } from "./async-session"
 import {
     privateFieldBrands,
+    strictArgumentsThrower,
     staticInitializers,
     instanceInitializers,
     bindInfo,
@@ -1509,6 +1510,7 @@ type BuiltinRefId =
     | 'Promise.prototype'
     | 'Array.prototype[Symbol.iterator]'
     | 'String.prototype[Symbol.iterator]'
+    | 'ThrowTypeError'
     | 'AsyncFunction.prototype'
     | 'GeneratorFunction'
     | 'GeneratorFunction.prototype'
@@ -1546,6 +1548,7 @@ const nameToWellKnownSymbol = new Map<WellKnownSymbolName, symbol>(
 
 const asyncFunctionPrototype = Object.getPrototypeOf(async () => {})
 const builtinEntries = (): Array<[BuiltinRefId, unknown]> => [
+    ['ThrowTypeError', strictArgumentsThrower],
     ['AsyncFunction.prototype', asyncFunctionPrototype],
     ['GeneratorFunction', getGeneratorFunctionIntrinsicsForSerialization(globalThis, false).constructor],
     ['GeneratorFunction.prototype', getGeneratorFunctionIntrinsicsForSerialization(globalThis, false).functionPrototype],

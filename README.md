@@ -124,7 +124,17 @@ npm run build-web    # production bundle → dist-web/
 npm run serve-web    # static server for dist-web/
 ```
 
-The web shell loads user code with `compile` / `getExecution`, drives `execution[Fields.step]` for run / pause / step, and maps `execution[Fields.ptr]` through `debugInfo.sourceMap` for Monaco highlights.
+### Multi-file playgrounds
+
+Both playgrounds open a module project. Use **＋ File** to add a JavaScript file such as `lib/math.js`, then import it from `main.js` with `import { sum } from './lib/math.js'`. The entry file stays fixed. Update import paths when renaming a file. Each tab keeps its own editing history and cursor.
+
+- **Robot pilot** opens in the web debugger. Choose **Run and pause** and use **Step in** to follow the calls from `main.js` into `pilot.js` and `radar.js`. Breakpoints belong to individual files. The snippet menu also includes the single-file programs.
+- **Live counter** opens in the [serialization playground](./example/serialization-playground.html). Choose **Start**, **Save**, **Load**, then **Continue**. The live binding in `counter.js` resumes at 2 and reaches 5. Snapshots, saved URLs and checkpoints include the project files.
+- **Modules · Async timers** pauses inside an imported async function. Save and reload the pause to see the function resume before the later timer fires. The original single-file timer demo remains available.
+
+The step debuggers follow static imports within the in-memory project. Use explicit file extensions. Top-level await and deferred imports require the standalone module loader. In the serialization playground, put asynchronous work inside an async function and use `vmSleep` for scheduled pauses.
+
+The web shell drives `execution[Fields.step]` for run, pause and step. It uses the selected frame's program and instruction pointer to find the file and Monaco highlight.
 
 **Game mode** (when enabled in the UI): builtins talk to a 2D sim (`web/game/sim.ts`): `clear`, `print`, `rotate`, `move`, `lastMoveDistance`, `shoot`, `scan`, `won`, etc. World time advances on a fixed tick cadence; `move`, `rotate`, and `shoot` enqueue sim actions while the VM keeps running, and `scan` / `lastMoveDistance` pause VM progress until queued actions and read timing finish. See snippets and comments in `web/game/code-snippets.ts` for the user-facing game API.
 

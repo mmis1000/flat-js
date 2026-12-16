@@ -9,6 +9,8 @@ export type ModuleHost = {
     globalThis?: object
     resolve?: (specifier: string, referrer: string, request: ModuleRequest) => string
     load: (id: string, request?: ModuleRequest) => string | CompiledModule | { default: unknown }
+    /** Supply debugger hooks or a VM scheduler before module instantiation. */
+    createExecution?: (record: ModuleRecord) => Execution
     initializeImportMeta?: (meta: Record<string, unknown>, id: string) => void
 }
 
@@ -159,12 +161,12 @@ export class ModuleRecord {
             Object.defineProperty(env, local, { get: () => read(binding) })
         }
         if (restoring) return
-        const execution = getExecution(this.compiled.program, 0, loader.globalThis, [env], undefined, [], undefined, compile)
+        const execution = loader.host.createExecution?.(this) ?? getExecution(this.compiled.program, 0, loader.globalThis, [env], undefined, [], undefined, compile)
         while (execution[Fields.ptr] !== this.compiled.bodyOffset) {
             if (execution[Fields.step]()[Fields.done]) throw new Error('Missing module body boundary')
         }
         this.execution = execution
-        this.scope = execution[Fields.scopes][1]
+        this.scope = execution[Fields.scopes].at(-1)!
         this.status = 'linked'
     }
 

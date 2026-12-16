@@ -6,6 +6,8 @@ Current assumption check (2026-05-05): the overall direction below still matches
 
 Goal: support pausing a Flat JS execution, serializing its observable state to a string-friendly snapshot, restoring it in another runtime instance, and continuing execution from the same VM point.
 
+Multi-file playground saves wrap the normal execution, async session or checkpoint history document with the project's file names and sources. The VM graph includes the module scopes and stacks. Restore links the saved files to rebuild the import getters and namespace objects, then reconnects the saved bindings without replaying module bodies. The builtin table recognizes the strict arguments callee thrower so strict module functions can pause during a call. The playground still accepts standalone single-file documents.
+
 The snapshot builtin table preserves the native async function prototype. A restored for-in iterator retains its source object so deletion of a pending key also affects resumed enumeration. Pending native promises remain unsupported.
 
 ## Module graphs

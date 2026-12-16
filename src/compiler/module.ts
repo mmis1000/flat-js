@@ -1,7 +1,7 @@
 import * as ts from 'typescript'
 import * as acorn from 'acorn'
 import importPhases from 'acorn-import-phases'
-import { compile } from './compile'
+import { compile, type DebugInfo } from './compile'
 import { setProgramSource } from './shared'
 
 const parser = acorn.Parser.extend(importPhases({ source: true, defer: true }))
@@ -46,6 +46,7 @@ export type ModuleReference = {
 export type CompiledModule = {
     source: string
     program: number[]
+    debugInfo?: DebugInfo
     bodyOffset: number
     requests: ModuleRequest[]
     imports: Map<string, ModuleReference>
@@ -72,7 +73,7 @@ function boundNames(pattern: acorn.Pattern): string[] {
 
 // Parse the Module goal before separating linking declarations from executable JS.
 // The VM still compiles all initializers, functions and statements itself.
-export function compileModule(source: string): CompiledModule {
+export function compileModule(source: string, debug: { range?: boolean } = {}): CompiledModule {
     const options = { ecmaVersion: 'latest', sourceType: 'module' } as const
     // In "import source from from 'x'", the first from is the local binding.
     // Disambiguate it from a default import named source before phase parsing.
@@ -208,14 +209,33 @@ export function compileModule(source: string): CompiledModule {
         }
     }
     visit(ast, true)
+    // Linking syntax is blanked out below. Keep the inserted characters
+    // separate so debugger columns can be mapped back to the original file.
+    const inserted: { at: number, size: number }[] = []
     let body = ''
     let cursor = 0
     for (const { start, end, text } of edits.sort((a, b) => a.start - b.start || a.end - b.end)) {
+        if (debug.range && text) inserted.push({ at: body.length + start - cursor, size: text.length })
         body += source.slice(cursor, start) + text + source.slice(start, end).replace(/[^\r\n]/g, ' ')
         cursor = end
     }
     body += source.slice(cursor)
-    const [program, info] = compile(body, { moduleBody: true, anonymousDefault })
+    const [program, info] = compile(body, { moduleBody: true, anonymousDefault, range: debug.range })
+    if (debug.range && inserted.length) {
+        const starts = [0]
+        for (let i = 0; i < body.length; i++) if (body[i] === '\n') starts.push(i + 1)
+        const column = (row: number, col: number) => {
+            const start = starts[row]
+            let result = col
+            for (const { at, size } of inserted) {
+                if (at >= start + col) break
+                if (at >= start) result -= Math.min(size, start + col - at)
+            }
+            return result
+        }
+        info.sourceMap = info.sourceMap.map(([r, c, endRow, endCol]) =>
+            [r, column(r, c), endRow, column(endRow, endCol)])
+    }
     setProgramSource(program, source)
-    return { source, program, bodyOffset: info.moduleBodyOffset!, requests, imports, exports, stars, hasAwait }
+    return { source, program, ...(debug.range ? { debugInfo: info } : {}), bodyOffset: info.moduleBodyOffset!, requests, imports, exports, stars, hasAwait }
 }

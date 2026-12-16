@@ -11,6 +11,8 @@ function withNonReactive<TData>(data: TData) {
 
 export default defineComponent({
     props: {
+        files: { type: Array as () => { name: string, code: string }[], default: () => [] },
+        fileName: { type: String, default: 'main.js' },
         modelValue: {
             type: String,
             default: ''
@@ -36,6 +38,8 @@ export default defineComponent({
         return withNonReactive({})<{
             editor: monaco.editor.IStandaloneCodeEditor,
             currentDecorations: string[]
+            models: Map<string, monaco.editor.ITextModel>
+            views: Map<string, monaco.editor.ICodeEditorViewState | null>
         }>()
     },
     computed: {
@@ -47,8 +51,21 @@ export default defineComponent({
         }
     },
     watch: {
+        files () {
+            this.syncModels()
+        },
+        fileName (name, previous) {
+            if (this.models.has(previous)) this.views.set(previous, this.editor.saveViewState())
+            this.editor.deltaDecorations(this.currentDecorations, [])
+            this.currentDecorations = []
+            this.editor.setModel(this.fileModel(name, this.modelValue))
+            const view = this.views.get(name)
+            if (view) this.editor.restoreViewState(view)
+            this.applyDecorations()
+        },
         modelValue (newVal) {
-            const editor = this .editor
+            if (this.editor.getModel() !== this.models.get(this.fileName)) return
+            const editor = this.editor
             const current = editor.getValue()
             if (current !== newVal) {
                 editor.setValue(newVal)
@@ -67,6 +84,24 @@ export default defineComponent({
         }
     },
     methods: {
+        syncModels() {
+            for (const file of this.files) this.fileModel(file.name, file.code)
+            for (const [name, model] of this.models) {
+                if (!this.files.some(file => file.name === name)) {
+                    model.dispose()
+                    this.models.delete(name)
+                    this.views.delete(name)
+                }
+            }
+        },
+        fileModel(name: string, code: string) {
+            let model = this.models.get(name)
+            if (!model) {
+                model = monaco.editor.createModel(code, 'javascript', monaco.Uri.file('/project/' + name))
+                this.models.set(name, model)
+            }
+            return model
+        },
         applyDecorations () {
             this.currentDecorations = this.editor.deltaDecorations(
                 this.currentDecorations,
@@ -98,11 +133,18 @@ export default defineComponent({
             )
         }
     },
+    beforeUnmount () {
+        this.editor.dispose()
+        this.models.forEach(model => model.dispose())
+    },
     mounted () {
+        this.models = new Map()
+        this.views = new Map()
+        this.syncModels()
         this.currentDecorations = []
         const editor = this.editor = monaco.editor.create(this.$refs.editor as any, {
-            value: this.modelValue,
-            language: 'javascript',
+            model: this.fileModel(this.fileName, this.modelValue),
+            padding: { top: 10 },
             scrollBeyondLastLine: false,
             automaticLayout: true,
             glyphMargin: true,

@@ -92,13 +92,17 @@
                     </div>
                 </div>
             </div>
+            <file-tabs v-model:files="files" v-model:active="active" :locked="state !== 'idle'" dark />
             <monaco
+                :key="revision"
+                :file-name="currentFile.name"
+                :files="files"
                 ref="editor"
                 class="pane-content"
-                v-model="text"
+                v-model="currentFile.code"
                 :readonly="state !== 'idle'"
-                :highlights="highlights"
-                :breakpoints="breakpointLines"
+                :highlights="highlighted === active ? highlights : []"
+                :breakpoints="currentFile.breakpoints"
                 @toggle-breakpoint="toggleBreakpoint"
             ></monaco>
         </div>
@@ -227,8 +231,11 @@
 </template>
 
 <script lang="ts">
+import FileTabs from './components/file-tabs.vue'
+import { useWorkspace } from './workspace'
+import { entryName, sourceFile, arenaExample, linkProject } from './module-project'
 import { compile, getExecution, run } from '../src'
-import { ComponentPublicInstance, defineComponent } from 'vue'
+import { ComponentPublicInstance, defineComponent, markRaw } from 'vue'
 import Monaco from './components/monaco.vue'
 import Debugger from './components/debugger.vue'
 import GameCanvas from './components/game-canvas.vue'
@@ -361,13 +368,16 @@ function sameSourceMapPos(
 export default defineComponent({
     components: {
         Monaco,
+        FileTabs,
         Debugger,
         GameCanvas,
     },
+    setup() {
+        return useWorkspace(arenaExample())
+    },
     data() {
         return withNonReactive({
-            text: CODE_SNIPPETS[0].code,
-            selectedSnippetId: CODE_SNIPPETS[0].id,
+            selectedSnippetId: 'modules',
             result: '',
             replText: '',
             stackContainer: {
@@ -379,7 +389,6 @@ export default defineComponent({
             highlights: <[number, number, number, number][]>[],
             selectedDebugFrameIndex: null as number | null,
             debugPausePtr: null as number | null,
-            breakpointLines: [] as number[],
             sim: null as Sim | null,
             simRunner: null as SimulationRunner | null,
             /** Coalesce Monaco/debug updates to one paint per frame (avoids freezing at high tick rates). */
@@ -393,7 +402,6 @@ export default defineComponent({
             /** Ticks at end of each completed run (not counted on Kill). */
             scoreHistory: [] as number[],
             execution: null as ReturnType<typeof getExecution> | null,
-            program: [] as number[],
             /** Last `createVmHostRedirects` map (Math.random + forEach); used by REPL `run`. */
             vmHostRedirects: null as WeakMap<Function, Function> | null,
             debugPaneCollapsed: false,
@@ -406,13 +414,13 @@ export default defineComponent({
     },
     computed: {
         snippetList(): CodeSnippet[] {
-            return CODE_SNIPPETS
+            return [{ id: 'modules', label: 'Modules · Robot pilot', code: '' }, ...CODE_SNIPPETS]
         },
         disabledDebugProgramSections(): ReadonlySet<number[]> {
             return hostPolyfillProgramSet
         },
         selectableDebugProgramSections(): ReadonlySet<number[]> {
-            return new Set([this.program])
+            return new Set(this.sections.keys())
         },
         avgTicksLabel(): string {
             const h = this.scoreHistory
@@ -451,7 +459,7 @@ export default defineComponent({
     methods: {
         applySnippet() {
             const s = CODE_SNIPPETS.find(x => x.id === this.selectedSnippetId)
-            if (s) this.text = s.code
+            this.replaceFiles(s ? [sourceFile(entryName, s.code)] : arenaExample())
         },
         printError(err: any) {
             this.result += String(err) + '\n'
@@ -461,14 +469,8 @@ export default defineComponent({
                 }
             }
         },
-        getSourceMapForProgramPtr(programSection: number[] | undefined, ptr: number): [number, number, number, number] | undefined {
-            if (programSection === this.program) {
-                return this.debugInfo.sourceMap[ptr]
-            }
-            if (programSection && hostPolyfillProgramSet.has(programSection)) {
-                return undefined
-            }
-            return undefined
+        getSourceMapForProgramPtr(programSection: number[] | undefined, ptr: number) {
+            return this.sectionInfo(programSection)?.sourceMap[ptr]
         },
         /** `Fields.ptr` indexes the active frame's `programSection`; user code and host polyfills use different program buffers and source maps. */
         getSourceMapAtPtr(execution: ReturnType<typeof getExecution> | null): [number, number, number, number] | undefined {
@@ -485,31 +487,27 @@ export default defineComponent({
             return this.getSourceMapForProgramPtr(prog, ptr)
         },
         isSourcePointerInternal(programSection: number[] | undefined, ptr: number): boolean {
-            if (programSection === this.program) {
-                return !!this.debugInfo.internals[ptr]
-            }
-            if (programSection && hostPolyfillProgramSet.has(programSection)) {
-                return true
-            }
-            return true
+            return this.sectionInfo(programSection)?.internals[ptr] ?? true
         },
         findNextVisibleSourcePtr(programSection: number[] | undefined, ptr: number): number | null {
-            if (programSection !== this.program) {
+            const info = this.sectionInfo(programSection)
+            if (!info) {
                 return null
             }
-            for (let index = ptr; index < this.debugInfo.sourceMap.length; index++) {
-                if (this.debugInfo.sourceMap[index] && !this.debugInfo.internals[index]) {
+            for (let index = ptr; index < info.sourceMap.length; index++) {
+                if (info.sourceMap[index] && !info.internals[index]) {
                     return index
                 }
             }
             return null
         },
         findPreviousVisibleSourcePtr(programSection: number[] | undefined, ptr: number): number | null {
-            if (programSection !== this.program) {
+            const info = this.sectionInfo(programSection)
+            if (!info) {
                 return null
             }
-            for (let index = Math.min(ptr, this.debugInfo.sourceMap.length - 1); index >= 0; index--) {
-                if (this.debugInfo.sourceMap[index] && !this.debugInfo.internals[index]) {
+            for (let index = Math.min(ptr, info.sourceMap.length - 1); index >= 0; index--) {
+                if (info.sourceMap[index] && !info.internals[index]) {
                     return index
                 }
             }
@@ -574,6 +572,8 @@ export default defineComponent({
             for (const pointer of pointers) {
                 const pos = this.getSourceMapForProgramPtr(pointer.programSection, pointer.ptr)
                 if (pos && !this.isSourcePointerInternal(pointer.programSection, pointer.ptr)) {
+                    this.followSection(pointer.programSection)
+                    this.debugInfo = this.sectionInfo(pointer.programSection)!
                     return pos
                 }
                 if (allowParkedFallback) {
@@ -582,6 +582,8 @@ export default defineComponent({
                         ? undefined
                         : this.getSourceMapForProgramPtr(pointer.programSection, parkedPtr)
                     if (parkedPos) {
+                        this.followSection(pointer.programSection)
+                        this.debugInfo = this.sectionInfo(pointer.programSection)!
                         return parkedPos
                     }
                 }
@@ -599,38 +601,23 @@ export default defineComponent({
             const top = stack[stack.length - 1]
             const prog = top[Fields.programSection]
             const ptr = execution[Fields.ptr]
-            if (prog === this.program) {
-                return !!this.debugInfo.internals[ptr]
-            }
-            if (hostPolyfillProgramSet.has(prog)) {
-                return true
-            }
-            return false
+            return this.isSourcePointerInternal(prog, ptr)
         },
         toggleBreakpoint(lineNumber: number) {
-            const points = new Set(this.breakpointLines)
+            const points = new Set(this.currentFile.breakpoints)
             if (points.has(lineNumber)) {
                 points.delete(lineNumber)
             } else {
                 points.add(lineNumber)
             }
-            this.breakpointLines = [...points].sort((a, b) => a - b)
+            this.currentFile.breakpoints = [...points].sort((a, b) => a - b)
         },
-        posHasBreakpoint(pos: [number, number, number, number] | undefined): boolean {
-            if (!pos) {
-                return false
-            }
-            const startLine = pos[0] + 1
-            const endLine = pos[2] + 1
-            return this.breakpointLines.some((line) => line >= startLine && line <= endLine)
-        },
-        getBreakpointLinesInPos(pos: [number, number, number, number] | undefined): number[] {
-            if (!pos) {
-                return []
-            }
-            const startLine = pos[0] + 1
-            const endLine = pos[2] + 1
-            return this.breakpointLines.filter((line) => line >= startLine && line <= endLine)
+        getBreakpointLinesInPos(pos: [number, number, number, number] | undefined): string[] {
+            const program = this.execution?.[Fields.stack].at(-1)?.[Fields.programSection]
+            const name = program && this.sections.get(program)?.name
+            const file = this.files.find(item => item.name === name)
+            if (!pos || !file) return []
+            return file.breakpoints.filter(line => line > pos[0] && line <= pos[2] + 1).map(line => name + ':' + line)
         },
         cancelDebugHighlightRaf() {
             if (this.highlightRafId) {
@@ -641,7 +628,7 @@ export default defineComponent({
         releaseVmExecution() {
             this.cancelDebugHighlightRaf()
             this.execution = null
-            this.program = []
+            this.sections = new Map()
             this.debugInfo = emptyDebugInfo()
             this.vmHostRedirects = null
             this.selectedDebugFrameIndex = null
@@ -768,6 +755,7 @@ export default defineComponent({
                 }
 
                 const originalPos = getPos()
+                const originalProgram = execution[Fields.stack].at(-1)?.[Fields.programSection]
                 const getCurrentStackLength = () => execution[Fields.stack].filter(it => it[Fields.type] === FrameType.Function).length
                 let maxStack = getCurrentStackLength()
                 let skipping = false
@@ -801,7 +789,7 @@ export default defineComponent({
                     maxStack = Math.min(maxStack, getCurrentStackLength())
                 } while (
                     (
-                        sameSourceMapPos(getPos(), originalPos) ||
+                        (execution[Fields.stack].at(-1)?.[Fields.programSection] === originalProgram && sameSourceMapPos(getPos(), originalPos)) ||
                         this.getInternalsAtPtr(execution) ||
                         skipping
                     )
@@ -847,6 +835,7 @@ export default defineComponent({
             }
 
             let prevPos = getPos()
+            let previousProgram = execution[Fields.stack].at(-1)?.[Fields.programSection]
             const ignoredBreakpointLines = new Set(
                 resumedFromPause ? this.getBreakpointLinesInPos(prevPos) : []
             )
@@ -904,7 +893,9 @@ export default defineComponent({
                             }
                             guardSteps++
                             const pos = getPos()
-                            if (!sameSourceMapPos(pos, prevPos) && !this.getInternalsAtPtr(execution)) {
+                            const program = execution[Fields.stack].at(-1)?.[Fields.programSection]
+                            if ((program !== previousProgram || !sameSourceMapPos(pos, prevPos)) && !this.getInternalsAtPtr(execution)) {
+                                previousProgram = program
                                 const breakpointLinesInPos = this.getBreakpointLinesInPos(pos)
                                 if (
                                     ignoredBreakpointLines.size > 0
@@ -999,16 +990,6 @@ export default defineComponent({
             }
             const won = () => sim.view.won
 
-            let programData: number[], debugInfo: DebugInfo
-            try {
-                [programData, debugInfo] = compile(this.text, { range: true })
-            } catch (err) {
-                this.printError(err)
-                return false
-            }
-
-            this.debugInfo = debugInfo
-            this.program = programData
             const hostRedirects = createVmHostRedirects(compile, () => this.getDebugPauseCallback(), fakeGlobalThis)
             this.vmHostRedirects = hostRedirects.redirects
 
@@ -1052,17 +1033,28 @@ vmLastMovePoly`, { evalMode: true })
                 () => this.getDebugPauseCallback()
             )
 
-            this.execution = getExecution(
-                programData,
-                0,
-                fakeGlobalThis,
-                [{ print, clear, rotate, move, lastMoveDistance, shoot, scan, won, __proto__: null }],
-                undefined,
-                [],
-                () => this.getDebugPauseCallback(),
-                compile,
-                hostRedirects.redirects
-            )
+            const bindings = { print, clear, rotate, move, lastMoveDistance, shoot, scan, won, __proto__: null }
+            const debug = () => this.getDebugPauseCallback()
+            try {
+                if (this.selectedSnippetId === 'modules' || this.files.length > 1) {
+                    const project = linkProject(this.files, fakeGlobalThis, record =>
+                        getExecution(record.compiled.program, 0, fakeGlobalThis, [bindings, record.environment],
+                            undefined, [], debug, compile, hostRedirects.redirects))
+                    this.sections = project.sections
+                    this.execution = markRaw(project.cursor)
+                    this.debugInfo = markRaw(project.entry.compiled.debugInfo!)
+                } else {
+                    const [program, info] = compile(this.files[0].code, { range: true })
+                    this.debugInfo = markRaw(info)
+                    this.sections = new Map([[program, { name: entryName, info }]])
+                    this.execution = markRaw(getExecution(program, 0, fakeGlobalThis, [bindings],
+                        undefined, [], debug, compile, hostRedirects.redirects))
+                }
+            } catch (error) {
+                this.printError(error)
+                this.mobileBottomTab = 'output'
+                return false
+            }
             return true
         },
         async chainContinuousRuns() {

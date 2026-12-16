@@ -311,6 +311,9 @@ const prepareGlobalScope = (scope: ScopeWithInternals) => {
     detachedScopes.set(scope, internal)
 }
 
+// The strict arguments object uses the same intrinsic for both callee accessors.
+const strictArgumentsThrower = Object.getOwnPropertyDescriptor(Function.prototype, 'caller')!.get!
+
 const is_not_defined = ' is not defined'
 const is_a_constant = ' is a constant'
 const vmOwnedObjects = new WeakSet<object>()
@@ -764,6 +767,7 @@ export {
     TDZ_VALUE,
     privateFieldBrands,
     toReferencePropertyKey,
+    strictArgumentsThrower,
     staticInitializers,
     instanceInitializers,
     initializeInstanceFields,
