@@ -7,6 +7,7 @@ import {
     FrameType,
     FunctionFrame,
     GeneratorResumeKind,
+    generatorResult,
     GeneratorState,
     HOST_FUNCTION,
     initializeInstanceFields,
@@ -29,6 +30,7 @@ import {
     isAsyncGeneratorType,
     isAsyncType,
     isGeneratorType,
+    realmFunction,
     RealmField,
     getRealmIntrinsics,
     getRealmObject,
@@ -252,9 +254,11 @@ export const handleFunctionOpcode = (command: OpCode, ctx: RuntimeOpcodeContext)
                 if (strict) {
                     const realm = getRealmIntrinsics(ctx[OpcodeContextField.currentFrame][Fields.globalThis])
                     const TypeErrorCtor = realm[RealmField.ErrorConstructors].get(TypeError) ?? TypeError
-                    const throwTypeError = TypeErrorCtor === TypeError ? strictArgumentsThrower : () => {
-                        throw new TypeErrorCtor('Invalid arguments object callee access')
-                    }
+                    const throwTypeError = TypeErrorCtor === TypeError && realm.Function === Function
+                        ? strictArgumentsThrower
+                        : realmFunction(ctx[OpcodeContextField.currentFrame][Fields.globalThis], () => {
+                            throw new TypeErrorCtor('Invalid arguments object callee access')
+                        })
                     Object.defineProperty(obj, 'callee', {
                         enumerable: false,
                         configurable: false,
@@ -857,7 +861,7 @@ export const handleFunctionOpcode = (command: OpCode, ctx: RuntimeOpcodeContext)
                             if (fnTarget === state[Fields.gen].throw) {
                                 throw value
                             }
-                            ctx[OpcodeContextField.pushCurrentFrameStack]({ value: undefined, done: true })
+                            ctx[OpcodeContextField.pushCurrentFrameStack](generatorResult(state, fnTarget === state[Fields.gen].return ? value : undefined, true))
                             return BREAK_COMMAND
                         }
 
@@ -870,7 +874,7 @@ export const handleFunctionOpcode = (command: OpCode, ctx: RuntimeOpcodeContext)
                             if (fnTarget === state[Fields.gen].return) {
                                 state[Fields.completed] = true
                                 state[Fields.stack] = []
-                                ctx[OpcodeContextField.pushCurrentFrameStack]({ value, done: true })
+                                ctx[OpcodeContextField.pushCurrentFrameStack](generatorResult(state, value, true))
                                 return BREAK_COMMAND
                             }
                         }
@@ -899,7 +903,7 @@ export const handleFunctionOpcode = (command: OpCode, ctx: RuntimeOpcodeContext)
                         return { [Fields.done]: false }
                     }
 
-                    ctx[OpcodeContextField.pushCurrentFrameStack](Reflect.apply(fnTarget, self, parameters))
+                    ctx[OpcodeContextField.pushCurrentFrameStack](intrinsics.apply(fnTarget, self, parameters))
                 }
             } else if (isAsyncGeneratorType(descriptor[Fields.type])) {
                 const iterator = ctx[OpcodeContextField.createAsyncGeneratorFromExecution](
@@ -976,7 +980,7 @@ export const handleFunctionOpcode = (command: OpCode, ctx: RuntimeOpcodeContext)
             }
 
             if (!functionDescriptors.has(fn)) {
-                const instance = Reflect.construct(fn, parameters, newTarget)
+                const instance = getRealmIntrinsics(ctx[OpcodeContextField.currentFrame][Fields.globalThis]).construct(fn, parameters, newTarget)
                 ctx[OpcodeContextField.pushCurrentFrameStack](instance)
             } else {
                 const descriptor = functionDescriptors.get(fn)!
@@ -1034,7 +1038,7 @@ export const handleFunctionOpcode = (command: OpCode, ctx: RuntimeOpcodeContext)
                 if (typeof fn === 'function' && (fn === getRealmIntrinsics(vmGlobal).Function || fn === HOST_FUNCTION)) {
                     ctx[OpcodeContextField.pushCurrentFrameStack](ctx[OpcodeContextField.emulateFunctionConstructor](parameters))
                 } else {
-                    ctx[OpcodeContextField.pushCurrentFrameStack](Reflect.construct(fn, parameters, fn))
+                    ctx[OpcodeContextField.pushCurrentFrameStack](getRealmIntrinsics(vmGlobal).construct(fn, parameters, fn))
                 }
             } else {
                 const descriptor = functionDescriptors.get(fn)!

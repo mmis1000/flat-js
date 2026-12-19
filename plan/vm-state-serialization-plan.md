@@ -84,6 +84,7 @@ Follow-up stages:
 5. **Function-family expansion**
    - Implemented class restore for explicit/default constructors, derived default constructors, methods, accessors, and `super` home-object metadata.
    - Implemented bound VM function metadata restore after host-overlay rules were clear.
+   - Restored generator methods and iterator results inherit from the registered VM realm. A host caller can resume a generator after VM stepping without retaining the previous caller’s return address.
    - Implemented synchronous generator state records, generator method side-table records, active generator frame links, and VM `yield*` delegate state.
 
 6. **Async/promise state**

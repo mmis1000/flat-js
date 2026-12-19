@@ -4,6 +4,7 @@ import {
     FrameType,
     GeneratorDelegateState,
     GeneratorResumeKind,
+    generatorResult,
     GeneratorState,
     assertIteratorResult,
     generatorStates,
@@ -54,7 +55,7 @@ export const handleGeneratorOpcode = (command: OpCode, ctx: RuntimeOpcodeContext
                 ctx[OpcodeContextField.ptr] = (genFrames[0] as any)[Fields.return]
                 const callerFrame = ctx[OpcodeContextField.peak](ctx[OpcodeContextField.stack])
                 ctx[OpcodeContextField.currentProgram] = callerFrame[Fields.programSection]
-                callerFrame[Fields.valueStack].push({ value, done: false })
+                callerFrame[Fields.valueStack].push(generatorResult(state, value, false))
                 return { [Fields.done]: false }
             }
 
@@ -128,7 +129,7 @@ export const handleGeneratorOpcode = (command: OpCode, ctx: RuntimeOpcodeContext
                     ctx[OpcodeContextField.ptr] = (genFrames[0] as any)[Fields.return]
                     const callerFrame = ctx[OpcodeContextField.peak](ctx[OpcodeContextField.stack])
                     ctx[OpcodeContextField.currentProgram] = callerFrame[Fields.programSection]
-                    callerFrame[Fields.valueStack].push(rawResult ? value : { value, done: false })
+                    callerFrame[Fields.valueStack].push(rawResult ? value : generatorResult(outerState, value, false))
                     return { [Fields.done]: false }
                 }
 

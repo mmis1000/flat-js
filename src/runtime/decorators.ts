@@ -1,8 +1,9 @@
-import { instanceInitializers, staticInitializers, privateFieldBrands } from './shared'
+import { getRealmIntrinsics, realmFunction, realmRecord, instanceInitializers, staticInitializers, privateFieldBrands } from './shared'
 
 export type Decorators = [unknown, Function][]
 type ElementKind = 'method' | 'getter' | 'setter' | 'field' | 'accessor'
 type Decoration = {
+    global: object
     pending: Decorators
     elements: Array<Array<() => void>>
     methods: Function[][]
@@ -17,22 +18,24 @@ const callableDecoratorResult = (value: unknown): Function => {
     return value
 }
 
-const invokeDecorator = ([receiver, decorator]: [unknown, Function], value: unknown, context: object, extras: Function[]) => {
+const invokeDecorator = (global: object, [receiver, decorator]: [unknown, Function], value: unknown, context: object, extras: Function[]) => {
     let active = true
     try {
-        return Reflect.apply(decorator, receiver, [value, {
+        const argument = realmRecord(global, {
             ...context,
             addInitializer(fn: Function) {
                 if (!active) throw new TypeError('Decorator has already returned')
                 extras.push(callableDecoratorResult(fn))
             },
-        }])
+        })
+        realmFunction(global, argument.addInitializer)
+        return getRealmIntrinsics(global).apply(decorator, receiver, [value, argument])
     } finally {
         active = false
     }
 }
 
-export const beginDecorators = (ctor: Function, decorators: Decorators) => {
+export const beginDecorators = (global: object, ctor: Function, decorators: Decorators) => {
     let result = ctor
     const name = ctor.name
     const extras: Function[] = []
@@ -46,11 +49,11 @@ export const beginDecorators = (ctor: Function, decorators: Decorators) => {
         }])
     }
     decorations.set(ctor, {
-        metadata, methods, elements, pending: [],
+        global, metadata, methods, elements, pending: [],
         apply() {
             for (const group of elements) for (const apply of group) apply()
             for (const decorator of decorators) {
-                const next = invokeDecorator(decorator, result, { kind: 'class', name, metadata }, extras)
+                const next = invokeDecorator(global, decorator, result, { kind: 'class', name, metadata }, extras)
                 if (next !== undefined) result = callableDecoratorResult(next)
             }
             if (metadata) Object.defineProperty(result, Symbol.metadata, { value: metadata, writable: true, configurable: true })
@@ -97,13 +100,15 @@ export const decorateElement = (ctor: Function, name: PropertyKey, kind: Element
             }
         } : {}),
     }
+    const global = state.global
+    for (const key of Object.keys(access)) realmFunction(global, Reflect.get(access, key))
     // Static and instance methods precede static and instance fields.
     state.elements[(field ? 2 : 0) + (isStatic ? 0 : 1)].push(() => {
         const key = kind === 'getter' ? 'get' : kind === 'setter' ? 'set' : 'value'
         for (const decorator of decorators) {
-            const input = kind === 'accessor' ? { get: descriptor.get, set: descriptor.set } : descriptor[key]
-            const next = invokeDecorator(decorator, input, {
-                kind, name, static: isStatic, private: !!brand, access: { ...access }, metadata: state.metadata,
+            const input = kind === 'accessor' ? realmRecord(global, { get: descriptor.get, set: descriptor.set }) : descriptor[key]
+            const next = invokeDecorator(global, decorator, input, {
+                kind, name, static: isStatic, private: !!brand, access: realmRecord(global, { ...access }), metadata: state.metadata,
             }, extras)
             if (next === undefined) continue
             if (kind === 'accessor') {

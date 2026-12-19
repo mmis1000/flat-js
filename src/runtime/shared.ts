@@ -90,6 +90,7 @@ export const enum RealmField {
 
 const hostErrors = { Error, EvalError, RangeError, ReferenceError, SyntaxError, TypeError, URIError }
 const captureRealmIntrinsics = (global: object) => {
+    const objectCtor = intrinsicValue(global, 'Object', Object)
     const functionCtor = intrinsicValue(global, 'Function', Function)
     registerFunctionMethods(functionCtor.prototype)
     const array = intrinsicValue(global, 'Array', Array)
@@ -101,13 +102,16 @@ const captureRealmIntrinsics = (global: object) => {
         errors.set(ctor, intrinsicValue(global, name, ctor))
     }
     return {
-        Object: intrinsicValue(global, 'Object', Object),
+        Object: objectCtor,
         JSON: intrinsicValue(global, 'JSON', JSON),
         Array: array,
         [RealmField.ArrayIterator]: intrinsicValue(array.prototype, Symbol.iterator, Array.prototype[Symbol.iterator]),
         RegExp: intrinsicValue(global, 'RegExp', RegExp),
         Function: functionCtor,
         eval: intrinsicValue(global, 'eval', eval),
+        apply: intrinsicValue(reflect, 'apply', Reflect.apply),
+        set: intrinsicValue(reflect, 'set', Reflect.set),
+        defineProperty: intrinsicValue(objectCtor, 'defineProperty', Object.defineProperty),
         construct: intrinsicValue(reflect, 'construct', Reflect.construct),
         Promise: promise,
         [RealmField.PromiseResolve]: intrinsicValue(promise, 'resolve', Promise.resolve),
@@ -396,6 +400,42 @@ const markVmOwned = <T extends object>(value: T): T => {
     vmOwnedObjects.add(value)
     return value
 }
+
+// Only use these helpers for fresh VM allocations, never values from guest or host code.
+const realmRecord = <T extends object>(global: object, record: T): T => {
+    const prototype = getRealmObject(global).prototype
+    if (prototype !== Object.prototype) Object.setPrototypeOf(record, prototype)
+    return markVmOwned(record)
+}
+
+const realmFunction = <T extends Function>(global: object, fn: T): T => {
+    const prototype = getRealmIntrinsics(global).Function.prototype
+    if (prototype !== Function.prototype) Object.setPrototypeOf(fn, prototype)
+    return markVmOwned(fn)
+}
+
+const resumeGeneratorFromHost = (state: GeneratorState, method: GeneratorResumeKind, value: unknown) => {
+    // A previous VM caller may have left its own return address on the suspended frame.
+    const base = state[Fields.baseFrame]
+    if (base && Fields.return in base) base[Fields.return] = -1
+    const execution = state[Fields.execution]
+    const stack = execution[Fields.stack]
+    stack.length = 0
+    stack.push(...state[Fields.stack])
+    execution[Fields.ptr] = state[Fields.ptr]
+    const wasStarted = state[Fields.started]
+    state[Fields.started] = true
+    if (wasStarted && method === GeneratorResumeKind.Next) execution[Fields.pushValue](value)
+    return execution
+}
+
+const generatorResult = (state: GeneratorState, value: unknown, done: boolean): IteratorResult<unknown> =>
+    realmRecord(state[Fields.baseFrame]![Fields.globalThis], { value, done })
+
+const setGeneratorMethodPrototypes = (global: object, gen: any, iterator: symbol) => {
+    for (const method of [gen.next, gen.return, gen.throw, gen[iterator]]) realmFunction(global, method)
+}
+
 const createRealmArray = (global: object, values: any[] = []) => {
     const array = markVmOwned([...values])
     const prototype = getRealmIntrinsics(global).Array.prototype
@@ -582,6 +622,13 @@ const registerRealmAwait = (global: object, operation: typeof nativeAwait) => {
     realmAwait.set(global, operation)
 }
 const getRealmAwait = (global: object) => realmAwait.get(global) ?? nativeAwait
+const getAsyncFunctionPrototype = (global: object) => {
+    const operation = realmAwait.get(global)
+    const prototype = getRealmIntrinsics(global).Function.prototype
+    // Without a foreign await helper only the realm's ordinary function prototype is available.
+    if (!operation && prototype !== Function.prototype) return prototype
+    return Object.getPrototypeOf(operation ?? nativeAwait)
+}
 
 const asyncIteratorRecordNext = (
     record: IteratorRecord,
@@ -793,6 +840,7 @@ export {
     asyncIteratorRecordNext,
     nativeAwait,
     registerRealmAwait,
+    getAsyncFunctionPrototype,
     getRealmAwait,
     getRealmObject,
     assertIteratorResult,
@@ -807,6 +855,11 @@ export {
     generatorObjectStates,
     generatorSelfMethods,
     generatorStates,
+    realmRecord,
+    realmFunction,
+    resumeGeneratorFromHost,
+    generatorResult,
+    setGeneratorMethodPrototypes,
     createRealmArray,
     getEmptyObject,
     getScopeInternal,

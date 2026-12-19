@@ -3,6 +3,7 @@ import {
     Fields,
     FrameType,
     FunctionFrame,
+    generatorResult,
     GeneratorState,
     TryFrame,
     environments,
@@ -45,12 +46,12 @@ export const handleControlOpcode = (command: OpCode, ctx: RuntimeOpcodeContext):
 
                 if (returnAddr < 0) {
                     ctx[OpcodeContextField.returnsExternal] = true
-                    ctx[OpcodeContextField.returnValue] = { value: result, done: true }
+                    ctx[OpcodeContextField.returnValue] = generatorResult(genState!, result, true)
                     return BREAK_COMMAND
                 }
 
                 const prevFrame = ctx[OpcodeContextField.peak](ctx[OpcodeContextField.stack])
-                prevFrame[Fields.valueStack].push({ value: result, done: true })
+                prevFrame[Fields.valueStack].push(generatorResult(genState!, result, true))
                 ctx[OpcodeContextField.ptr] = returnAddr
                 ctx[OpcodeContextField.currentProgram] = prevFrame[Fields.programSection]
                 return BREAK_COMMAND

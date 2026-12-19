@@ -1,6 +1,6 @@
 import { beginDecorators, decorateElement, decorations, type Decorators } from '../decorators'
 import { FunctionTypes, OpCode } from "../../compiler"
-import { privateFieldBrands, staticInitializers, instanceInitializers, initializeInstanceFields, bindInfo, defaultClassConstructors, Fields, formatFunctionName, functionDescriptors, getRealmIntrinsics, getRealmObject, markVmOwned } from "../shared"
+import { privateFieldBrands, staticInitializers, instanceInitializers, initializeInstanceFields, bindInfo, defaultClassConstructors, Fields, formatFunctionName, functionDescriptors, getRealmIntrinsics, getRealmObject, realmFunction, markVmOwned } from "../shared"
 import { OpcodeContextField, type RuntimeOpcodeContext } from "./types"
 
 const isClassVmConstructible = (fn: any) => {
@@ -76,7 +76,7 @@ export const handleClassOpcode = (command: OpCode, ctx: RuntimeOpcodeContext): v
             const named = ctx[OpcodeContextField.popCurrentFrameStack]()
             const ctor = ctx[OpcodeContextField.popCurrentFrameStack]<Function>()
             const key = named && ctx[OpcodeContextField.popCurrentFrameStack]()
-            beginDecorators(ctor, ctx[OpcodeContextField.popCurrentFrameStack]())
+            beginDecorators(ctx[OpcodeContextField.currentFrame][Fields.globalThis], ctor, ctx[OpcodeContextField.popCurrentFrameStack]())
             if (named) ctx[OpcodeContextField.pushCurrentFrameStack](key)
             ctx[OpcodeContextField.pushCurrentFrameStack](ctor)
             break
@@ -138,6 +138,7 @@ export const handleClassOpcode = (command: OpCode, ctx: RuntimeOpcodeContext): v
                 ? ctx[OpcodeContextField.getValue](ctx[OpcodeContextField.currentFrame], name)
                 : null
             functionDescriptors.get(initializer)![Fields.homeObject] = isStatic ? ctor : ctor.prototype
+            const global = ctx[OpcodeContextField.currentFrame][Fields.globalThis]
             const fieldName = isPrivate ? String(name).slice(1, -1) : name
             let storage = brand
             let accessors: PropertyDescriptor | undefined
@@ -153,6 +154,8 @@ export const handleClassOpcode = (command: OpCode, ctx: RuntimeOpcodeContext): v
                         slots.set(this, value)
                     }
                 }, fieldName)!
+                realmFunction(global, accessors.get!)
+                realmFunction(global, accessors.set!)
                 accessors.enumerable = false
                 if (brand) installPrivateMember(ctor, isStatic, brand, accessors)
                 else Object.defineProperty(isStatic ? ctor : ctor.prototype, name, accessors)
@@ -165,7 +168,7 @@ export const handleClassOpcode = (command: OpCode, ctx: RuntimeOpcodeContext): v
                     if (storage.has(instance) || !Object.isExtensible(instance)) throw new TypeError('Cannot add private field')
                     storage.set(instance, value)
                 } else {
-                    Object.defineProperty(instance, name, { value, writable: true, enumerable: true, configurable: true })
+                    getRealmIntrinsics(global).defineProperty(instance, name, { value, writable: true, enumerable: true, configurable: true })
                 }
                 if (hooks) for (const fn of hooks.extras) Reflect.apply(fn, instance, [])
             }
@@ -208,7 +211,7 @@ export const handleClassOpcode = (command: OpCode, ctx: RuntimeOpcodeContext): v
                         if (!new.target) {
                             throw new TypeError('Class constructor cannot be invoked without new')
                         }
-                        const instance = Reflect.construct(superClass, args, new.target)
+                        const instance = getRealmIntrinsics(vmGlobal).construct(superClass, args, new.target)
                         initializeInstanceFields(classFn, instance)
                         return instance
                     }

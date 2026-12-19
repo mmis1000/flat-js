@@ -6,6 +6,8 @@ import {
     functionDescriptors,
     isAsyncType,
     getRealmIntrinsics,
+    realmFunction,
+    RealmField,
     getRealmObject,
     markVmOwned,
     type Execution,
@@ -159,11 +161,11 @@ const haveSameDescriptor = (left: PropertyDescriptor, right: PropertyDescriptor)
     return left.get === right.get && left.set === right.set
 }
 
-const strictHostPromisePolicy: VmAsyncSessionHostPromisePolicy = {
+const strictHostPromisePolicy = (TypeErrorCtor: ErrorConstructor): VmAsyncSessionHostPromisePolicy => ({
     createHostThenableRejection(_value, cause) {
-        return cause ?? new TypeError('Host thenables are unsupported in VM async sessions')
+        return cause ?? new TypeErrorCtor('Host thenables are unsupported in VM async sessions')
     },
-}
+})
 
 export type VmAsyncSessionRunResult = {
     paused: boolean
@@ -204,6 +206,7 @@ export class VmAsyncSession implements RuntimeAsyncHost {
     private readonly compileFunction: typeof import('../compiler').compile
     private readonly functionRedirects: WeakMap<Function, Function>
     private readonly admitValue: RuntimeAdmitValue
+    private readonly TypeErrorCtor: ErrorConstructor
     private readonly hostPromisePolicy: VmAsyncSessionHostPromisePolicy
     private readonly onPause?: (info: VmAsyncSessionPauseInfo) => void
     private readonly promisePrototype: object
@@ -238,11 +241,12 @@ export class VmAsyncSession implements RuntimeAsyncHost {
         this.compileFunction = options.compileFunction ?? ((..._args: any[]) => { throw new Error('not supported') })
         this.functionRedirects = options.functionRedirects ?? new WeakMap()
         this.admitValue = options.admitValue ?? (() => {})
-        this.hostPromisePolicy = options.hostPromisePolicy ?? strictHostPromisePolicy
+        this.TypeErrorCtor = getRealmIntrinsics(this.globalThisValue)[RealmField.ErrorConstructors].get(TypeError) ?? TypeError
+        this.hostPromisePolicy = options.hostPromisePolicy ?? strictHostPromisePolicy(this.TypeErrorCtor)
         this.onPause = options.onPause
         this.promisePrototype = markVmOwned(Object.create(getRealmObject(this.globalThisValue).prototype))
         this.Promise = this.createPromiseConstructor()
-        this.vmSleep = markVmOwned((ticks?: unknown, value?: unknown) => this.sleep(ticks, value))
+        this.vmSleep = realmFunction(this.globalThisValue, (ticks?: unknown, value?: unknown) => this.sleep(ticks, value))
         this.registerSerializationBuiltin('vmSleep', this.vmSleep)
         this.installGlobals()
         this.captureSerializationBuiltinBaselines()
@@ -543,44 +547,47 @@ export class VmAsyncSession implements RuntimeAsyncHost {
 
     private createPromiseConstructor(): Function {
         const session = this
-        const then = markVmOwned(function then(this: object, onFulfilled?: unknown, onRejected?: unknown) {
-            return session.then(this, onFulfilled, onRejected)
-        })
-        const catchMethod = markVmOwned(function catchMethod(this: object, onRejected?: unknown) {
-            return session.then(this, undefined, onRejected)
-        })
+        const global = this.globalThisValue
+        const methods = {
+            then(this: object, onFulfilled?: unknown, onRejected?: unknown) {
+                return session.then(this, onFulfilled, onRejected)
+            },
+            catch(this: object, onRejected?: unknown) {
+                return session.then(this, undefined, onRejected)
+            },
+            resolve(value: unknown) { return session.resolve(value) },
+            reject(reason: unknown) { return session.reject(reason) },
+        }
+        const then = realmFunction(global, methods.then)
+        const catchMethod = realmFunction(global, methods.catch)
+        const resolveMethod = realmFunction(global, methods.resolve)
+        const rejectMethod = realmFunction(global, methods.reject)
 
         let PromiseCtor: any
         PromiseCtor = markVmOwned(function VmPromise(this: object, executor: unknown) {
             if (!(this instanceof PromiseCtor)) {
-                throw new TypeError('Promise constructor requires new')
+                throw new session.TypeErrorCtor('Promise constructor requires new')
             }
             if (typeof executor !== 'function') {
-                throw new TypeError('Promise resolver is not a function')
+                throw new session.TypeErrorCtor('Promise resolver is not a function')
             }
             const record = session.initializePromiseObject(this)
             let settled = false
-            const resolve = markVmOwned(function resolve(value: unknown) {
+            const resolve = realmFunction(global, (value: unknown) => {
                 if (settled) return
                 settled = true
                 session.resolveRecord(record, value)
             })
-            const reject = markVmOwned(function reject(reason: unknown) {
+            const reject = realmFunction(global, (reason: unknown) => {
                 if (settled) return
                 settled = true
                 session.rejectRecord(record, reason)
             })
             try {
-                Reflect.apply(executor, undefined, [resolve, reject])
+                getRealmIntrinsics(global).apply(executor, undefined, [resolve, reject])
             } catch (error) {
                 reject(error)
             }
-        })
-        const resolveMethod = markVmOwned(function resolve(value: unknown) {
-            return session.resolve(value)
-        })
-        const rejectMethod = markVmOwned(function reject(reason: unknown) {
-            return session.reject(reason)
         })
 
         Object.defineProperties(this.promisePrototype, {
@@ -658,7 +665,7 @@ export class VmAsyncSession implements RuntimeAsyncHost {
     private then(promise: object, onFulfilled: unknown, onRejected: unknown): object {
         const record = this.promiseRecords.get(promise)
         if (!record) {
-            throw new TypeError('Promise.prototype.then called on incompatible receiver')
+            throw new this.TypeErrorCtor('Promise.prototype.then called on incompatible receiver')
         }
         const result = this.createPromiseRecord()
         this.addReaction(record, {
@@ -707,7 +714,7 @@ export class VmAsyncSession implements RuntimeAsyncHost {
             return
         }
         if (value === record.promise) {
-            this.rejectRecord(record, new TypeError('Cannot resolve promise with itself'))
+            this.rejectRecord(record, new this.TypeErrorCtor('Cannot resolve promise with itself'))
             return
         }
         const adopted = this.promiseRecordFor(value)
@@ -840,7 +847,7 @@ export class VmAsyncSession implements RuntimeAsyncHost {
             return {
                 done: true,
                 rejected: false,
-                value: Reflect.apply(reaction.handler as Function, undefined, [job.argument]),
+                value: getRealmIntrinsics(this.globalThisValue).apply(reaction.handler as Function, undefined, [job.argument]),
             }
         }
 

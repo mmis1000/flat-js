@@ -31,6 +31,9 @@ import {
     FunctionDescriptor,
     functionDescriptors,
     GeneratorResumeKind,
+    setGeneratorMethodPrototypes,
+    resumeGeneratorFromHost,
+    generatorResult,
     GeneratorState,
     generatorMethodKinds,
     generatorObjectStates,
@@ -2473,10 +2476,7 @@ const runRestoredGeneratorMethod = (
         if (method === GeneratorResumeKind.Throw) {
             throw value
         }
-        return {
-            value: method === GeneratorResumeKind.Return ? value : undefined,
-            done: true,
-        }
+        return generatorResult(state, method === GeneratorResumeKind.Return ? value : undefined, true)
     }
 
     if (!state[Fields.started]) {
@@ -2488,7 +2488,7 @@ const runRestoredGeneratorMethod = (
         if (method === GeneratorResumeKind.Return) {
             state[Fields.completed] = true
             state[Fields.stack] = []
-            return { value, done: true }
+            return generatorResult(state, value, true)
         }
     }
 
@@ -2503,36 +2503,24 @@ const runRestoredGeneratorMethod = (
     if (!state[Fields.execution]) {
         state[Fields.execution] = createGeneratorExecution(state, options)
     }
-    const execution = state[Fields.execution]
-    const stack = execution[Fields.stack]
-    stack.length = 0
-    stack.push(...state[Fields.stack])
-    execution[Fields.ptr] = state[Fields.ptr]
-
-    const wasStarted = state[Fields.started]
-    state[Fields.started] = true
-
-    if (wasStarted && method === GeneratorResumeKind.Next) {
-        execution[Fields.pushValue](value)
-    }
-
+    const execution = resumeGeneratorFromHost(state, method, value)
     const result = runRestoredGeneratorUntilYieldOrDone(execution)
     if (isResultYield(result)) {
         if (result[Fields.delegate] !== undefined) {
             return result[Fields.value] as IteratorResult<unknown>
         }
-        return { value: result[Fields.value], done: false }
+        return generatorResult(state, result[Fields.value], false)
     }
     if (isResultDone(result)) {
         state[Fields.completed] = true
         state[Fields.stack] = []
         const out = result[Fields.value]
         if (isIteratorYieldDone(out)) {
-            return { value: out.value, done: out.done }
+            return out
         }
-        return { value: out, done: true }
+        return generatorResult(state, out, true)
     }
-    return { value: undefined, done: true }
+    return generatorResult(state, undefined, true)
 }
 
 const createRestoredGeneratorObject = (
@@ -2551,6 +2539,7 @@ const createRestoredGeneratorObject = (
         },
         [Symbol.iterator]() { return gen },
     })
+    setGeneratorMethodPrototypes(state[Fields.baseFrame]![Fields.globalThis], gen, Symbol.iterator)
     state[Fields.gen] = gen
     generatorObjectStates.set(gen, state)
     generatorSelfMethods.set(gen[Symbol.iterator], state)

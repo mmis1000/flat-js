@@ -16,6 +16,10 @@ import {
     generatorObjectStates,
     generatorSelfMethods,
     generatorStates,
+    setGeneratorMethodPrototypes,
+    resumeGeneratorFromHost,
+    generatorResult,
+    getAsyncFunctionPrototype,
     GeneratorState,
     getEmptyObject,
     getScopeInternal,
@@ -112,7 +116,7 @@ const createGeneratorFunctionIntrinsics = (
     Object.defineProperty(iteratorPrototype, asyncGenerator ? Symbol.asyncIterator : Symbol.iterator, {
         configurable: true,
         writable: true,
-        value() { return this },
+        value: Object.setPrototypeOf({ iterator(this: unknown) { return this } }.iterator, functionPrototype),
     })
 
     const prototype = Object.create(iteratorPrototype)
@@ -137,6 +141,7 @@ const createGeneratorFunctionIntrinsics = (
             return Reflect.construct(nativeCtor, args, new.target ?? generatorFunctionConstructor)
         }
     }[constructorName]
+    Object.setPrototypeOf(generatorFunctionConstructor, functionPrototype)
     Object.defineProperty(generatorFunctionConstructor, 'prototype', {
         configurable: false,
         enumerable: false,
@@ -462,7 +467,7 @@ export const getExecution = (
 
     const writeBindingValue = (scope: Scope, name: string, value: any) => {
         if (isWithScope(scope)) {
-            const success = Reflect.set(getWithScopeObject(scope), name, value)
+            const success = getRealmIntrinsics(getCurrentFrame()[Fields.globalThis]).set(getWithScopeObject(scope), name, value)
             if (!success && currentFrame[Fields.strict]) {
                 throw new TypeError(`Cannot assign to read only property '${name}'`)
             }
@@ -486,7 +491,7 @@ export const getExecution = (
             return value
         }
 
-        const success = Reflect.set(scope, name, value)
+        const success = getRealmIntrinsics(getCurrentFrame()[Fields.globalThis]).set(scope, name, value)
         if (!success && currentFrame[Fields.strict]) {
             throw new TypeError(`Cannot assign to read only property '${name}'`)
         }
@@ -824,9 +829,6 @@ export const getExecution = (
             method: GeneratorResumeKind,
             val?: unknown
         ): IteratorResult<unknown> => {
-            const exec = state[Fields.execution]
-            const stk = exec[Fields.stack]
-
             if (!state[Fields.started]) {
                 if (method === GeneratorResumeKind.Throw) {
                     state[Fields.completed] = true
@@ -836,7 +838,7 @@ export const getExecution = (
                 if (method === GeneratorResumeKind.Return) {
                     state[Fields.completed] = true
                     state[Fields.stack] = []
-                    return { value: val, done: true }
+                    return generatorResult(state, val, true)
                 }
             }
 
@@ -848,40 +850,30 @@ export const getExecution = (
                 state[Fields.pendingAction] = null
             }
 
-            stk.length = 0
-            stk.push(...state[Fields.stack])
-            exec[Fields.ptr] = state[Fields.ptr]
-
-            const wasStarted = state[Fields.started]
-            state[Fields.started] = true
-
-            if (wasStarted && method === GeneratorResumeKind.Next) {
-                exec[Fields.pushValue](val)
-            }
-
+            const exec = resumeGeneratorFromHost(state, method, val)
             const res = runUntilYieldOrDone(exec)
 
             if (isResultYield(res)) {
                 if (res[Fields.delegate] !== undefined) {
                     return res[Fields.value] as IteratorResult<unknown>
                 }
-                return { value: res[Fields.value], done: false }
+                return generatorResult(state, res[Fields.value], false)
             }
             if (isResultDone(res)) {
                 state[Fields.completed] = true
                 state[Fields.stack] = []
                 const out = res[Fields.value]
                 if (isIteratorYieldDone(out)) {
-                    return { value: out.value, done: out.done }
+                    return out
                 }
-                return { value: out, done: true }
+                return generatorResult(state, out, true)
             }
-            return { value: undefined, done: true }
+            return generatorResult(state, undefined, true)
         }
 
         const gen: any = markVmOwned({
             next(_value?: unknown): IteratorResult<unknown> {
-                if (state[Fields.completed]) return { value: undefined, done: true }
+                if (state[Fields.completed]) return generatorResult(state, undefined, true)
                 return runHost(GeneratorResumeKind.Next, _value)
             },
             throw(error?: unknown): IteratorResult<unknown> {
@@ -889,11 +881,12 @@ export const getExecution = (
                 return runHost(GeneratorResumeKind.Throw, error)
             },
             return(value?: unknown): IteratorResult<unknown> {
-                if (state[Fields.completed]) return { value, done: true }
+                if (state[Fields.completed]) return generatorResult(state, value, true)
                 return runHost(GeneratorResumeKind.Return, value)
             },
             [Symbol.iterator]() { return gen }
         })
+        setGeneratorMethodPrototypes(gt, gen, Symbol.iterator)
         Object.setPrototypeOf(gen, getGeneratorInstancePrototype(gt, invokeData[Fields.function], false))
 
         state[Fields.gen] = gen
@@ -993,17 +986,14 @@ export const getExecution = (
             method: GeneratorResumeKind,
             value?: unknown
         ): AsyncGeneratorRequestResult => {
-            const exec = state[Fields.execution]
-            const stk = exec[Fields.stack]
-
             if (state[Fields.completed]) {
                 if (method === GeneratorResumeKind.Throw) {
                     throw value
                 }
                 if (method === GeneratorResumeKind.Return) {
-                    return { value, done: true }
+                    return generatorResult(state, value, true)
                 }
-                return { value: undefined, done: true }
+                return generatorResult(state, undefined, true)
             }
 
             if (!state[Fields.started]) {
@@ -1015,7 +1005,7 @@ export const getExecution = (
                 if (method === GeneratorResumeKind.Return) {
                     state[Fields.completed] = true
                     state[Fields.stack] = []
-                    return { value, done: true }
+                    return generatorResult(state, value, true)
                 }
             }
 
@@ -1027,27 +1017,17 @@ export const getExecution = (
                 state[Fields.pendingAction] = null
             }
 
-            stk.length = 0
-            stk.push(...state[Fields.stack])
-            exec[Fields.ptr] = state[Fields.ptr]
-
-            const wasStarted = state[Fields.started]
-            state[Fields.started] = true
-
-            if (wasStarted && method === GeneratorResumeKind.Next) {
-                exec[Fields.pushValue](value)
-            }
-
+            const exec = resumeGeneratorFromHost(state, method, value)
             const runLoop = (): AsyncGeneratorRequestResult => {
                 while (true) {
                     const res = exec[Fields.step]()
                     if (isResultYield(res)) {
                         if (res[Fields.delegate] !== undefined) {
-                            return { value: res[Fields.value], done: false }
+                            return generatorResult(state, res[Fields.value], false)
                         }
                         return continueWith(
                             res[Fields.value],
-                            (yieldedValue) => ({ value: yieldedValue, done: false }),
+                            (yieldedValue) => generatorResult(state, yieldedValue, false),
                             (error) => {
                                 state[Fields.completed] = true
                                 state[Fields.stack] = []
@@ -1060,9 +1040,9 @@ export const getExecution = (
                         state[Fields.stack] = []
                         const out = res[Fields.value]
                         if (isIteratorYieldDone(out)) {
-                            return { value: out.value, done: out.done }
+                            return out
                         }
-                        return { value: out, done: true }
+                        return generatorResult(state, out, true)
                     }
                     if (res[Fields.await]) {
                         const awaited = res as ResultAwait
@@ -1143,6 +1123,7 @@ export const getExecution = (
             },
             [Symbol.asyncIterator]() { return gen }
         })
+        setGeneratorMethodPrototypes(gt, gen, Symbol.asyncIterator)
         Object.setPrototypeOf(gen, getGeneratorInstancePrototype(gt, invokeData[Fields.function], true))
 
         state[Fields.gen] = gen
@@ -1309,7 +1290,7 @@ export const getExecution = (
             Object.setPrototypeOf(fn, intrinsics.functionPrototype)
         } else {
             const functionPrototype = isAsyncType(type)
-                ? Object.getPrototypeOf(getRealmAwait(globalThis))
+                ? getAsyncFunctionPrototype(globalThis)
                 : getRealmIntrinsics(globalThis).Function.prototype
             if (functionPrototype && Object.getPrototypeOf(fn) !== functionPrototype) {
                 Object.setPrototypeOf(fn, functionPrototype)
@@ -1446,7 +1427,7 @@ export const getExecution = (
             if (isSuperReference(ctx)) {
                 try {
                     const propertyKey = toPropertyKey(name)
-                    const success = Reflect.set(
+                    const success = getRealmIntrinsics(getCurrentFrame()[Fields.globalThis]).set(
                         toSuperReferenceBaseObject(ctx[SUPER_REFERENCE_BASE]),
                         propertyKey,
                         value,
@@ -1465,7 +1446,7 @@ export const getExecution = (
                     throw new TypeError('Cannot convert undefined or null to object')
                 }
                 const propertyKey = toPropertyKey(name)
-                const success = Reflect.set(toObjectInCurrentRealm(ctx), propertyKey, value, ctx)
+                const success = getRealmIntrinsics(getCurrentFrame()[Fields.globalThis]).set(toObjectInCurrentRealm(ctx), propertyKey, value, ctx)
                 if (!success && currentFrame[Fields.strict]) {
                     throw new TypeError(`Cannot assign to read only property '${String(propertyKey)}'`)
                 }
@@ -1643,12 +1624,12 @@ export const getExecution = (
                     stack.pop()
                     if (returnAddr < 0) {
                         returnsExternal = true
-                        returnValue = { value, done: true }
+                        returnValue = generatorResult(genState!, value, true)
                         return value
                     }
                     ptr = returnAddr
                     currentProgram = peak(stack)[Fields.programSection]
-                    peak(stack)[Fields.valueStack].push({ value, done: true })
+                    peak(stack)[Fields.valueStack].push(generatorResult(genState!, value, true))
                     return value
                 }
 
