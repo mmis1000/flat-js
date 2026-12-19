@@ -167,6 +167,14 @@ const context = vm.createContext(vm.constants.DONT_CONTEXTIFY)
 registerRealmAwait(context, vm.runInContext('(' + nativeAwait.toString() + ')', context))
 ```
 
+## Cross-realm limitation
+
+Flat JS creates some function wrappers in the host realm and sets their `[[Prototype]]` to the VM realm's `Function.prototype`. Their internal `[[Realm]]` remains the host realm, even when `fn instanceof vmGlobal.Function` is true.
+
+For example, on V8 a native stack overflow can throw a host-realm `RangeError` before the wrapper body starts. Flat JS remaps some errors caught by its execution loop, but a direct host caller can still receive the original error. Stack overflow behavior varies by engine.
+
+**Flat JS does not provide a security sandbox.** Use a separate isolation boundary for untrusted code.
+
 ## Testing
 
 ```sh
