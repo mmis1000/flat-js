@@ -992,7 +992,7 @@
     });
 
     // --- JSON.rawJSON / JSON.isRawJSON / JSON.parse(reviver) / JSON.stringify(replacer, space) ---
-    const rawJsonSet = new WeakSet();
+    const rawJsonSet = new WeakMap();
     const nativeJsonParse = JSON.parse;
     const nativeJsonStringify = JSON.stringify;
 
@@ -1010,7 +1010,7 @@
         const obj = Object.create(null);
         defineProperty(obj, "rawJSON", { value: jsonString, writable: false, enumerable: true, configurable: false });
         Object.freeze(obj);
-        rawJsonSet.add(obj);
+        rawJsonSet.set(obj, true);
         return obj;
     });
 

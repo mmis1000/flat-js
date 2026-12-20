@@ -103,7 +103,7 @@ if (parentPort) {
             }
             let compileCount = 0
             let totalFuel = 0
-            const maxFuel = 2_000_000
+            const maxFuel = 20_000_000
             let asyncDoneCalled = false
             let asyncFailed = false
             let draining = false
