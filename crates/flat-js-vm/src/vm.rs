@@ -187,6 +187,7 @@ pub(crate) enum FrameType {
 #[derive(Clone, Debug)]
 pub(crate) struct YieldStarCont {
     pub gen_ref: GcRef,
+    pub getting_iter: bool,
     pub op_pc: usize,
     pub next_pc: usize,
     pub slot: usize,
@@ -2071,7 +2072,8 @@ impl Vm {
                             self.sp += 1;
                             return true;
                         }
-                        return false;
+                        self.pc = usize::MAX;
+                        return true;
                     }
                     continue;
                 }
@@ -2403,6 +2405,20 @@ impl Vm {
         self.try_base = ys.caller_try_base;
         self.sp = ys.slot;
 
+        if ys.getting_iter {
+            let Some(ir) = iter_res.as_obj() else {
+                let err = make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Iterator result is not an object");
+                self.pc = ys.next_pc;
+                if !self.throw_value(err) { self.last_error = err; }
+                return;
+            };
+            if let HeapObj::Generator(g) = self.heap.get_mut(ys.gen_ref) {
+                g.delegate = Some(ir);
+            }
+            self.pc = ys.op_pc;
+            return;
+        }
+
         let done = match self.get_property_or_env(iter_res, JsValue::from_str(self.wk.done)) {
             Ok(PropGet::Value(v)) => self.is_truthy(v),
             Err(err) => {
@@ -2436,16 +2452,26 @@ impl Vm {
                 tf.saved_sp = tf.saved_sp.saturating_sub(gc.gen_sp_base);
                 tf
             }).collect();
-            if let HeapObj::Generator(g) = self.heap.get_mut(gc.gen_ref) {
-                g.state = GEN_SUSPENDED_YIELD;
-                g.prog_id = self.prog_id;
-                g.pc = ys.op_pc;
-                g.scope = self.scope;
-                g.strict = self.strict;
-                g.saved_stack = saved_stack;
-                g.saved_try_frames = saved_try_frames;
-            }
+            let async_p = match self.heap.get_mut(gc.gen_ref) {
+                HeapObj::Generator(g) => {
+                    g.state = GEN_SUSPENDED_YIELD;
+                    g.prog_id = self.prog_id;
+                    g.pc = ys.op_pc;
+                    g.scope = self.scope;
+                    g.strict = self.strict;
+                    g.saved_stack = saved_stack;
+                    g.saved_try_frames = saved_try_frames;
+                    if g.is_async_gen { g.async_promise.take() } else { None }
+                }
+                _ => None,
+            };
             let res_obj = self.make_iter_result(val, false);
+            let out_val = if let Some(ap) = async_p {
+                self.settle_promise(ap, false, res_obj);
+                JsValue::from_obj(ap)
+            } else {
+                res_obj
+            };
             self.prog_id = gc.caller_prog_id;
             self.pc = gc.caller_pc;
             self.scope = gc.caller_scope;
@@ -2459,12 +2485,12 @@ impl Vm {
             self.strict = gc.caller_strict;
             self.try_base = gc.caller_try_base;
             if let Some(cidx) = gc.cont_idx {
-                self.resume_native_continuation(cidx, res_obj);
+                self.resume_native_continuation(cidx, out_val);
                 return;
             }
             self.sp = gc.ret_dst;
             self.ensure_stack(self.sp + 1);
-            self.stack[self.sp] = res_obj;
+            self.stack[self.sp] = out_val;
             self.sp += 1;
         }
     }
@@ -4646,7 +4672,7 @@ impl Vm {
                         CallOutcome::EnteredFrame => {
                             if mt.is_rejected {
                                 self.sp -= 1;
-                                if !self.throw_value(mt.value) {
+                                if !self.throw_value(mt.value) || self.pc == usize::MAX {
                                     continue;
                                 }
                             }
@@ -7827,15 +7853,41 @@ impl Vm {
                                         let err = make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Value is not iterable");
                                         handle_throw!(err);
                                     }
-                                    // Re-run op_pc after getting iterator via normal call
+                                    // Call custom `[Symbol.asyncIterator]()` / `[Symbol.iterator]()` via YieldStarCont(getting_iter=true)
                                     let slot = sp;
                                     self.ensure_stack(slot + 1);
-                                    self.stack[slot] = iterable;
-                                    sp = slot + 1;
-                                    pc = op_pc;
+                                    let ys = YieldStarCont {
+                                        gen_ref: gc.gen_ref,
+                                        getting_iter: true,
+                                        op_pc,
+                                        next_pc: pc,
+                                        slot,
+                                        caller_prog_id: self.prog_id,
+                                        caller_scope: scope,
+                                        caller_arg_base: self.arg_base,
+                                        caller_arg_count: self.arg_count,
+                                        caller_is_top_level: self.is_top_level,
+                                        caller_is_eval: self.is_eval,
+                                        caller_this_val: self.this_val,
+                                        caller_callee: self.callee,
+                                        caller_invoke_type: self.invoke_type,
+                                        caller_strict: self.strict,
+                                        caller_try_base: self.try_base,
+                                    };
                                     sync_to_self!();
-                                    match self.invoke_callable(im, iterable, sp, 0, slot, INVOKE_APPLY, false) {
-                                        CallOutcome::EnteredFrame | CallOutcome::Returned => {
+                                    let saved_flen = self.frames.len();
+                                    let saved_glen = self.gen_callers.len();
+                                    match self.invoke_callable(im, iterable, slot, 0, slot, INVOKE_APPLY, false) {
+                                        CallOutcome::EnteredFrame => {
+                                            let cidx = self.continuations.len();
+                                            self.continuations.push(NativeContinuation::YieldStarNext(ys));
+                                            self.attach_continuation(saved_flen, saved_glen, cidx);
+                                            sync_from_self!();
+                                            continue;
+                                        }
+                                        CallOutcome::Returned => {
+                                            let iter_res = self.stack[slot];
+                                            self.finish_yield_star_step(ys, iter_res);
                                             sync_from_self!();
                                             continue;
                                         }
@@ -7909,6 +7961,7 @@ impl Vm {
                         self.ensure_stack(slot + 2);
                         let ys = YieldStarCont {
                             gen_ref: gc.gen_ref,
+                            getting_iter: false,
                             op_pc,
                             next_pc: pc,
                             slot,
