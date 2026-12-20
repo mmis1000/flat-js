@@ -304,6 +304,7 @@ impl Vm {
                 | Some(HeapObj::ProxyRevoker(_))
                 | Some(HeapObj::PrivateBrand(_))
                 | Some(HeapObj::AutoAccessorFn(_))
+                | Some(HeapObj::DecoratorList(_))
                 | Some(HeapObj::DataView(_)) => w.u8(0),
                 Some(HeapObj::SuperRef(sr)) => {
                     w.u8(12);

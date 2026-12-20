@@ -29,6 +29,7 @@ pub const SYM_SEARCH: u32 = 10;
 pub const SYM_SPLIT: u32 = 11;
 pub const SYM_DISPOSE: u32 = 12;
 pub const SYM_ASYNC_DISPOSE: u32 = 13;
+pub const SYM_METADATA: u32 = 14;
 
 pub struct SymbolTable {
     pub(crate) descriptions: Vec<Option<StrRef>>,
@@ -56,6 +57,7 @@ impl SymbolTable {
             "Symbol.split",
             "Symbol.dispose",
             "Symbol.asyncDispose",
+            "Symbol.metadata",
         ];
         for name in well_known {
             let sr = strings.intern_str(name);
@@ -985,6 +987,7 @@ pub enum HeapObj {
     ProxyRevoker(GcRef),
     PrivateBrand(JsPrivateBrand),
     AutoAccessorFn(JsAutoAccessorFn),
+    DecoratorList(Vec<(JsValue, GcRef)>),
     SuperRef(JsSuperRef),
     Native(NativeFinalizer),
 }
@@ -1493,6 +1496,12 @@ impl Heap {
                 Some(HeapObj::AutoAccessorFn(af)) => {
                     child_refs.push(af.storage);
                     if let Some(p) = af.proto { child_refs.push(p); }
+                }
+                Some(HeapObj::DecoratorList(dl)) => {
+                    for &(recv, fn_ref) in dl {
+                        if let Some(r) = recv.as_gc_ref() { child_refs.push(r); }
+                        child_refs.push(fn_ref);
+                    }
                 }
                 Some(HeapObj::SuperRef(sr)) => {
                     if let Some(cr) = sr.receiver.as_obj() {

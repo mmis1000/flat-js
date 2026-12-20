@@ -630,6 +630,29 @@ describe('Rust linear-memory Wasm VM conformance', () => {
         expect(evalRustVm(`Math.sumPrecise([1e20, 1, -1e20])`)).toBe(1)
     })
 
+    test('TC39 Decorators (class decorator, method decorator, Symbol.metadata)', () => {
+        const res = evalRustVm(`
+            function tag(target, ctx) {
+                ctx.metadata.tagged = ctx.kind + ":" + ctx.name;
+            }
+            function doubleResult(fn, ctx) {
+                return function(...args) {
+                    return fn.apply(this, args) * 2;
+                };
+            }
+            @tag
+            class Calc {
+                @doubleResult
+                add(a, b) {
+                    return a + b;
+                }
+            }
+            const c = new Calc();
+            c.add(3, 4) + "|" + Calc[Symbol.metadata].tagged
+        `)
+        expect(res).toBe('14|class:Calc')
+    })
+
     test('GC reclaims short-lived allocations under loop pressure', () => {
         const sess = new RustVmSession()
         try {

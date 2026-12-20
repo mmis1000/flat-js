@@ -6,8 +6,8 @@ use crate::heap::{
     JsArrayBuffer, JsBoundFn, JsDataView, JsIterKind, JsIterator, JsMap, JsNativeFn, JsObject,
     JsRegExp, JsSet, JsTypedArray, JsWeakMap, PropDesc, PropKey, PropKind, StringPool, SymbolTable,
     TypedArrayKind, SYM_ASYNC_DISPOSE, SYM_ASYNC_ITERATOR, SYM_DISPOSE, SYM_HAS_INSTANCE,
-    SYM_IS_CONCAT_SPREADABLE, SYM_ITERATOR, SYM_MATCH, SYM_REPLACE, SYM_SEARCH, SYM_SPECIES,
-    SYM_SPLIT, SYM_TO_PRIMITIVE, SYM_TO_STRING_TAG, SYM_UNSCOPABLES,
+    SYM_IS_CONCAT_SPREADABLE, SYM_ITERATOR, SYM_MATCH, SYM_METADATA, SYM_REPLACE, SYM_SEARCH,
+    SYM_SPECIES, SYM_SPLIT, SYM_TO_PRIMITIVE, SYM_TO_STRING_TAG, SYM_UNSCOPABLES,
 };
 use crate::value::{
     js_number_to_string, js_string_to_number, to_int32_f64, GcRef, JsValue, StrRef,
@@ -815,6 +815,7 @@ pub fn init_realm(
         ("split", SYM_SPLIT),
         ("dispose", SYM_DISPOSE),
         ("asyncDispose", SYM_ASYNC_DISPOSE),
+        ("metadata", SYM_METADATA),
     ] {
         let ks = strings.intern_str(name);
         heap.define_own_str_prop(symbol_ctor, ks, PropDesc::readonly(JsValue::from_sym(id), false, false));
