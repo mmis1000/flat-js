@@ -554,6 +554,15 @@ impl JsArray {
         }
     }
 
+    #[inline]
+    pub fn from_vec(elements: Vec<JsValue>, proto: Option<GcRef>) -> Self {
+        Self {
+            elements,
+            proto,
+            props: None,
+        }
+    }
+
     #[inline(always)]
     pub fn get(&self, idx: usize) -> JsValue {
         self.elements.get(idx).copied().unwrap_or(JsValue::UNDEFINED)
@@ -721,9 +730,47 @@ pub const GEN_RESUME_NEXT: u8 = 0;
 pub const GEN_RESUME_THROW: u8 = 1;
 pub const GEN_RESUME_RETURN: u8 = 2;
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum TryState {
+    Try = 0,
+    Catch = 1,
+    Finally = 2,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ResolveKind {
+    Normal = 0,
+    Throw = 1,
+    Return = 2,
+    Break = 3,
+}
+
+#[derive(Copy, Clone, Debug)]
+pub struct TryFrame {
+    pub saved_scope: GcRef,
+    pub saved_sp: usize,
+    pub state: TryState,
+    pub resolve_kind: ResolveKind,
+    pub value: JsValue,
+    pub exit_addr: usize,
+    pub catch_addr: i32,
+    pub finally_addr: i32,
+    pub catch_var: Option<StrRef>,
+    pub break_addr: usize,
+    pub break_depth: i32,
+    pub saved_eval_result: JsValue,
+}
+
 pub const PROMISE_PENDING: u8 = 0;
 pub const PROMISE_FULFILLED: u8 = 1;
 pub const PROMISE_REJECTED: u8 = 2;
+
+pub const COMB_ALL: u8 = 0;
+pub const COMB_ALL_SETTLED: u8 = 1;
+pub const COMB_RACE: u8 = 2;
+pub const COMB_ANY: u8 = 3;
 
 #[derive(Copy, Clone, Debug)]
 pub enum PromiseReaction {
@@ -735,6 +782,23 @@ pub enum PromiseReaction {
     ResumeAsync {
         gen_ref: GcRef,
     },
+    ResolveThenable {
+        target_promise: GcRef,
+        thenable: GcRef,
+        then_fn: GcRef,
+    },
+    Combinator {
+        combinator: GcRef,
+        index: usize,
+    },
+}
+
+pub struct JsPromiseCombinator {
+    pub kind: u8,
+    pub target_promise: GcRef,
+    pub results: Vec<JsValue>,
+    pub remaining: usize,
+    pub settled: bool,
 }
 
 pub struct JsPromise {
@@ -762,6 +826,7 @@ pub struct JsGenerator {
     pub strict: bool,
     pub saved_args: Vec<JsValue>,
     pub saved_stack: Vec<JsValue>,
+    pub saved_try_frames: Vec<TryFrame>,
     pub pending_resume_kind: u8,
     pub pending_resume_val: JsValue,
     pub async_promise: Option<GcRef>,
@@ -873,6 +938,7 @@ pub enum HeapObj {
     Generator(JsGenerator),
     Promise(JsPromise),
     PromiseResolver(JsPromiseResolver),
+    PromiseCombinator(JsPromiseCombinator),
     SuperRef(JsSuperRef),
     Native(NativeFinalizer),
 }
@@ -1313,6 +1379,11 @@ impl Heap {
                     for &v in &g.saved_stack {
                         if let Some(r) = v.as_gc_ref() { child_refs.push(r); }
                     }
+                    for tf in &g.saved_try_frames {
+                        child_refs.push(tf.saved_scope);
+                        if let Some(r) = tf.value.as_gc_ref() { child_refs.push(r); }
+                        if let Some(r) = tf.saved_eval_result.as_gc_ref() { child_refs.push(r); }
+                    }
                 }
                 Some(HeapObj::Promise(p)) => {
                     if let Some(pr) = p.proto { child_refs.push(pr); }
@@ -1327,12 +1398,26 @@ impl Heap {
                             PromiseReaction::ResumeAsync { gen_ref } => {
                                 child_refs.push(gen_ref);
                             }
+                            PromiseReaction::ResolveThenable { target_promise, thenable, then_fn } => {
+                                child_refs.push(target_promise);
+                                child_refs.push(thenable);
+                                child_refs.push(then_fn);
+                            }
+                            PromiseReaction::Combinator { combinator, .. } => {
+                                child_refs.push(combinator);
+                            }
                         }
                     }
                 }
                 Some(HeapObj::PromiseResolver(pr)) => {
                     child_refs.push(pr.promise);
                     if let Some(p) = pr.proto { child_refs.push(p); }
+                }
+                Some(HeapObj::PromiseCombinator(pc)) => {
+                    child_refs.push(pc.target_promise);
+                    for &v in &pc.results {
+                        if let Some(r) = v.as_gc_ref() { child_refs.push(r); }
+                    }
                 }
                 Some(HeapObj::SuperRef(sr)) => {
                     if let Some(cr) = sr.receiver.as_obj() {

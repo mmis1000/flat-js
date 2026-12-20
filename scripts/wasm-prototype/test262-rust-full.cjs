@@ -179,6 +179,7 @@ async function main() {
     let passed = 0
     let failed = 0
     const reasons = new Map()
+    const reasonExample = new Map()
     const t0 = Date.now()
 
     async function workerLoop() {
@@ -219,6 +220,7 @@ async function main() {
                     failed++
                     const key = String(result.error || 'Unknown').split('\n')[0].slice(0, 96)
                     reasons.set(key, (reasons.get(key) || 0) + 1)
+                    if (!reasonExample.has(key)) reasonExample.set(key, `${test.file} (${test.scenario})`)
                 }
                 const total = passed + failed
                 if (total % 2000 === 0) {
@@ -239,7 +241,7 @@ async function main() {
     if (top.length > 0) {
         console.log('Top 25 failure reasons:')
         for (const [k, v] of top) {
-            console.log(`  ${String(v).padStart(6)}  ${k}`)
+            console.log(`  ${String(v).padStart(6)}  ${k}  [${reasonExample.get(k)}]`)
         }
     }
     if (failed > 0) process.exitCode = 1

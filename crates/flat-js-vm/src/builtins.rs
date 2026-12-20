@@ -126,6 +126,7 @@ pub struct Realm {
     pub generator_proto: GcRef,
     pub regexp_proto: GcRef,
     pub promise_proto: GcRef,
+    pub date_proto: GcRef,
 }
 
 impl Realm {
@@ -157,6 +158,7 @@ impl Realm {
             self.generator_proto,
             self.regexp_proto,
             self.promise_proto,
+            self.date_proto,
         ]);
     }
 }
@@ -345,6 +347,26 @@ pub const B_PROMISE_THEN: u16 = 196;
 pub const B_PROMISE_CATCH: u16 = 197;
 pub const B_PROMISE_FINALLY: u16 = 198;
 pub const B_PROMISE_WITH_RESOLVERS: u16 = 199;
+pub const B_PROMISE_ALL: u16 = 200;
+pub const B_PROMISE_ALL_SETTLED: u16 = 201;
+pub const B_PROMISE_RACE: u16 = 202;
+pub const B_PROMISE_ANY: u16 = 203;
+
+pub const B_DATE_NOW: u16 = 204;
+pub const B_DATE_UTC: u16 = 205;
+pub const B_DATE_PARSE: u16 = 206;
+pub const B_DATE_TO_ISO_STRING: u16 = 207;
+pub const B_DATE_TO_UTC_STRING: u16 = 208;
+pub const B_DATE_GET_YEAR: u16 = 209;
+pub const B_DATE_GET_MONTH: u16 = 210;
+pub const B_DATE_GET_DATE: u16 = 211;
+pub const B_DATE_GET_DAY: u16 = 212;
+pub const B_DATE_GET_HOURS: u16 = 213;
+pub const B_DATE_GET_MINUTES: u16 = 214;
+pub const B_DATE_GET_SECONDS: u16 = 215;
+pub const B_DATE_GET_MS: u16 = 216;
+pub const B_DATE_GET_TZ_OFFSET: u16 = 217;
+pub const B_DATE_SET_TIME: u16 = 218;
 
 pub const B_JSON_STRINGIFY: u16 = 160;
 pub const B_JSON_PARSE: u16 = 161;
@@ -430,6 +452,10 @@ pub fn init_realm(
     def_method(heap, strings, function_proto, promise_ctor, "resolve", B_PROMISE_RESOLVE, 1);
     def_method(heap, strings, function_proto, promise_ctor, "reject", B_PROMISE_REJECT, 1);
     def_method(heap, strings, function_proto, promise_ctor, "withResolvers", B_PROMISE_WITH_RESOLVERS, 0);
+    def_method(heap, strings, function_proto, promise_ctor, "all", B_PROMISE_ALL, 1);
+    def_method(heap, strings, function_proto, promise_ctor, "allSettled", B_PROMISE_ALL_SETTLED, 1);
+    def_method(heap, strings, function_proto, promise_ctor, "race", B_PROMISE_RACE, 1);
+    def_method(heap, strings, function_proto, promise_ctor, "any", B_PROMISE_ANY, 1);
     def_method(heap, strings, function_proto, promise_proto, "then", B_PROMISE_THEN, 2);
     def_method(heap, strings, function_proto, promise_proto, "catch", B_PROMISE_CATCH, 1);
     def_method(heap, strings, function_proto, promise_proto, "finally", B_PROMISE_FINALLY, 1);
@@ -637,8 +663,33 @@ pub fn init_realm(
     let date_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
     let date_ctor = make_native_fn(heap, strings, function_proto, B_DATE_CTOR, "Date", 7);
     wire_ctor(heap, wk, date_ctor, date_proto);
+    def_method(heap, strings, function_proto, date_ctor, "now", B_DATE_NOW, 0);
+    def_method(heap, strings, function_proto, date_ctor, "UTC", B_DATE_UTC, 7);
+    def_method(heap, strings, function_proto, date_ctor, "parse", B_DATE_PARSE, 1);
     def_method(heap, strings, function_proto, date_proto, "valueOf", B_DATE_VALUE_OF, 0);
     def_method(heap, strings, function_proto, date_proto, "getTime", B_DATE_VALUE_OF, 0);
+    def_method(heap, strings, function_proto, date_proto, "toISOString", B_DATE_TO_ISO_STRING, 0);
+    def_method(heap, strings, function_proto, date_proto, "toJSON", B_DATE_TO_ISO_STRING, 1);
+    def_method(heap, strings, function_proto, date_proto, "toUTCString", B_DATE_TO_UTC_STRING, 0);
+    def_method(heap, strings, function_proto, date_proto, "toString", B_DATE_TO_UTC_STRING, 0);
+    def_method(heap, strings, function_proto, date_proto, "getUTCFullYear", B_DATE_GET_YEAR, 0);
+    def_method(heap, strings, function_proto, date_proto, "getFullYear", B_DATE_GET_YEAR, 0);
+    def_method(heap, strings, function_proto, date_proto, "getUTCMonth", B_DATE_GET_MONTH, 0);
+    def_method(heap, strings, function_proto, date_proto, "getMonth", B_DATE_GET_MONTH, 0);
+    def_method(heap, strings, function_proto, date_proto, "getUTCDate", B_DATE_GET_DATE, 0);
+    def_method(heap, strings, function_proto, date_proto, "getDate", B_DATE_GET_DATE, 0);
+    def_method(heap, strings, function_proto, date_proto, "getUTCDay", B_DATE_GET_DAY, 0);
+    def_method(heap, strings, function_proto, date_proto, "getDay", B_DATE_GET_DAY, 0);
+    def_method(heap, strings, function_proto, date_proto, "getUTCHours", B_DATE_GET_HOURS, 0);
+    def_method(heap, strings, function_proto, date_proto, "getHours", B_DATE_GET_HOURS, 0);
+    def_method(heap, strings, function_proto, date_proto, "getUTCMinutes", B_DATE_GET_MINUTES, 0);
+    def_method(heap, strings, function_proto, date_proto, "getMinutes", B_DATE_GET_MINUTES, 0);
+    def_method(heap, strings, function_proto, date_proto, "getUTCSeconds", B_DATE_GET_SECONDS, 0);
+    def_method(heap, strings, function_proto, date_proto, "getSeconds", B_DATE_GET_SECONDS, 0);
+    def_method(heap, strings, function_proto, date_proto, "getUTCMilliseconds", B_DATE_GET_MS, 0);
+    def_method(heap, strings, function_proto, date_proto, "getMilliseconds", B_DATE_GET_MS, 0);
+    def_method(heap, strings, function_proto, date_proto, "getTimezoneOffset", B_DATE_GET_TZ_OFFSET, 0);
+    def_method(heap, strings, function_proto, date_proto, "setTime", B_DATE_SET_TIME, 1);
 
     // Math
     let math_obj = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
@@ -788,7 +839,6 @@ pub fn init_realm(
     ];
     for (name, val) in globals {
         let k = strings.intern_str(name);
-        heap.get_env_mut(root_env).push_binding(k, val, 0);
         heap.define_own_str_prop(global_obj, k, PropDesc::method(val, false));
     }
     for (name, val) in [
@@ -813,9 +863,9 @@ pub fn init_realm(
         ("Reflect", JsValue::from_obj(reflect_obj)),
     ] {
         let k = strings.intern_str(name);
-        heap.get_env_mut(root_env).push_binding(k, val, 0);
         heap.define_own_str_prop(global_obj, k, PropDesc::method(val, false));
     }
+    let _ = root_env;
 
     Realm {
         global_obj,
@@ -844,6 +894,7 @@ pub fn init_realm(
         generator_proto,
         regexp_proto,
         promise_proto,
+        date_proto,
     }
 }
 
@@ -1184,21 +1235,95 @@ pub fn call_leaf_builtin(
             Ok(JsValue::from_obj(bf))
         }
         B_DATE_CTOR => {
-            let ms = if args.is_empty() { 0.0 } else { value_to_f64(arg(0), strings) };
+            let ms = if args.is_empty() {
+                0.0
+            } else if args.len() == 1 {
+                if let Some(sr) = arg(0).as_str() {
+                    let s = strings.get(sr).to_rust_string();
+                    parse_date_string(&s)
+                } else {
+                    time_clip(value_to_f64(arg(0), strings))
+                }
+            } else {
+                make_date_from_args(args, strings)
+            };
             Ok(JsValue::from_obj(heap.alloc(HeapObj::Object(JsObject::new_boxed(
-                Some(realm.object_proto),
+                Some(realm.date_proto),
                 JsValue::from_number(ms),
             )))))
         }
+        B_DATE_NOW => Ok(JsValue::from_number(0.0)),
+        B_DATE_UTC => Ok(JsValue::from_number(make_date_from_args(args, strings))),
+        B_DATE_PARSE => {
+            let sr = value_to_string(arg(0), heap, strings, wk);
+            let s = strings.get(sr).to_rust_string();
+            Ok(JsValue::from_number(parse_date_string(&s)))
+        }
         B_DATE_VALUE_OF => {
+            let ms = date_this_ms(this_val, heap, strings, wk, realm)?;
+            Ok(JsValue::from_number(ms))
+        }
+        B_DATE_SET_TIME => {
+            let ms = time_clip(value_to_f64(arg(0), strings));
             if let Some(r) = this_val.as_obj() {
-                if let HeapObj::Object(o) = heap.get(r) {
-                    if let Some(pv) = o.primitive {
-                        return Ok(pv);
+                if let HeapObj::Object(o) = heap.get_mut(r) {
+                    if o.primitive.is_some() {
+                        o.primitive = Some(JsValue::from_number(ms));
+                        return Ok(JsValue::from_number(ms));
                     }
                 }
             }
-            Ok(JsValue::NAN)
+            Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "this is not a Date object"))
+        }
+        B_DATE_GET_TZ_OFFSET => {
+            let ms = date_this_ms(this_val, heap, strings, wk, realm)?;
+            if ms.is_nan() { Ok(JsValue::NAN) } else { Ok(JsValue::from_i32(0)) }
+        }
+        B_DATE_GET_YEAR | B_DATE_GET_MONTH | B_DATE_GET_DATE | B_DATE_GET_DAY
+        | B_DATE_GET_HOURS | B_DATE_GET_MINUTES | B_DATE_GET_SECONDS | B_DATE_GET_MS => {
+            let ms = date_this_ms(this_val, heap, strings, wk, realm)?;
+            if !ms.is_finite() {
+                return Ok(JsValue::NAN);
+            }
+            let (y, m, d, dow, h, min, sec, milli) = split_utc_ms(ms);
+            let out = match id {
+                B_DATE_GET_YEAR => y as f64,
+                B_DATE_GET_MONTH => m as f64,
+                B_DATE_GET_DATE => d as f64,
+                B_DATE_GET_DAY => dow as f64,
+                B_DATE_GET_HOURS => h as f64,
+                B_DATE_GET_MINUTES => min as f64,
+                B_DATE_GET_SECONDS => sec as f64,
+                _ => milli as f64,
+            };
+            Ok(JsValue::from_number(out))
+        }
+        B_DATE_TO_ISO_STRING => {
+            let ms = date_this_ms(this_val, heap, strings, wk, realm)?;
+            if !ms.is_finite() {
+                return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Invalid time value"));
+            }
+            let (y, m, d, _, h, min, sec, milli) = split_utc_ms(ms);
+            let ystr = if (0..=9999).contains(&y) {
+                format!("{:04}", y)
+            } else if y < 0 {
+                format!("-{:06}", -y)
+            } else {
+                format!("+{:06}", y)
+            };
+            let s = format!("{}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z", ystr, m + 1, d, h, min, sec, milli);
+            Ok(JsValue::from_str(strings.intern_str(&s)))
+        }
+        B_DATE_TO_UTC_STRING => {
+            let ms = date_this_ms(this_val, heap, strings, wk, realm)?;
+            if !ms.is_finite() {
+                return Ok(JsValue::from_str(strings.intern_str("Invalid Date")));
+            }
+            let (y, m, d, dow, h, min, sec, _) = split_utc_ms(ms);
+            const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+            const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+            let s = format!("{}, {:02} {} {:04} {:02}:{:02}:{:02} GMT", DAYS[dow as usize], d, MONTHS[m as usize], y, h, min, sec);
+            Ok(JsValue::from_str(strings.intern_str(&s)))
         }
         B_OBJECT_KEYS | B_OBJECT_VALUES | B_OBJECT_ENTRIES => {
             let target = arg(0);
@@ -2978,4 +3103,172 @@ impl<'a> JsonParser<'a> {
         }
         Err("Unterminated string")
     }
+}
+
+fn time_clip(t: f64) -> f64 {
+    if !t.is_finite() || t.abs() > 8.64e15 {
+        return f64::NAN;
+    }
+    let tr = t.trunc();
+    if tr == 0.0 { 0.0 } else { tr }
+}
+
+fn date_this_ms(
+    this_val: JsValue,
+    heap: &mut Heap,
+    strings: &mut StringPool,
+    wk: &WellKnownStrings,
+    realm: &Realm,
+) -> Result<f64, JsValue> {
+    if let Some(r) = this_val.as_obj() {
+        if let HeapObj::Object(o) = heap.get(r) {
+            if let Some(pv) = o.primitive {
+                return Ok(pv.to_f64());
+            }
+        }
+    }
+    Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "this is not a Date object"))
+}
+
+/// Howard Hinnant's civil-to-days algorithm (days since 1970-01-01).
+fn days_from_civil(y: i64, m_1based: i64, d: i64) -> i64 {
+    let y = y - if m_1based <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (m_1based + if m_1based > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+/// Split UTC epoch milliseconds into (year, month_0based, day_1based, dow_0sun, hour, min, sec, ms).
+fn split_utc_ms(ms: f64) -> (i64, i64, i64, i64, i64, i64, i64, i64) {
+    let total_ms = ms.trunc() as i64;
+    let day = total_ms.div_euclid(86_400_000);
+    let rem = total_ms.rem_euclid(86_400_000);
+    let h = rem / 3_600_000;
+    let rem = rem % 3_600_000;
+    let min = rem / 60_000;
+    let rem = rem % 60_000;
+    let sec = rem / 1_000;
+    let milli = rem % 1_000;
+    let dow = (day + 4).rem_euclid(7);
+    let z = day + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    let y = y + if m <= 2 { 1 } else { 0 };
+    (y, m - 1, d, dow, h, min, sec, milli)
+}
+
+fn make_date_from_args(args: &[JsValue], strings: &StringPool) -> f64 {
+    if args.is_empty() {
+        return f64::NAN;
+    }
+    let y_raw = value_to_f64(args[0], strings);
+    let m_raw = if args.len() >= 2 { value_to_f64(args[1], strings) } else { 0.0 };
+    let d_raw = if args.len() >= 3 { value_to_f64(args[2], strings) } else { 1.0 };
+    let h_raw = if args.len() >= 4 { value_to_f64(args[3], strings) } else { 0.0 };
+    let min_raw = if args.len() >= 5 { value_to_f64(args[4], strings) } else { 0.0 };
+    let s_raw = if args.len() >= 6 { value_to_f64(args[5], strings) } else { 0.0 };
+    let ms_raw = if args.len() >= 7 { value_to_f64(args[6], strings) } else { 0.0 };
+    if !(y_raw.is_finite() && m_raw.is_finite() && d_raw.is_finite() && h_raw.is_finite() && min_raw.is_finite() && s_raw.is_finite() && ms_raw.is_finite()) {
+        return f64::NAN;
+    }
+    let yi = y_raw.trunc();
+    let yr = if (0.0..=99.0).contains(&yi) { 1900.0 + yi } else { yi };
+    let mn = m_raw.trunc();
+    let ym = yr + (mn / 12.0).floor();
+    let m0 = mn.rem_euclid(12.0) as i64;
+    let day = days_from_civil(ym as i64, m0 + 1, 1) as f64 + (d_raw.trunc() - 1.0);
+    let time = h_raw.trunc() * 3_600_000.0 + min_raw.trunc() * 60_000.0 + s_raw.trunc() * 1_000.0 + ms_raw.trunc();
+    time_clip(day * 86_400_000.0 + time)
+}
+
+fn parse_date_string(s: &str) -> f64 {
+    let s = s.trim();
+    if s.is_empty() { return f64::NAN; }
+    // Parse ISO 8601: YYYY[-MM[-DD]][THH:mm[:ss[.sss]][Z|±HH:mm]]
+    let bytes = s.as_bytes();
+    let mut pos = 0usize;
+    let sign = if bytes[0] == b'+' { pos = 1; 1i64 } else if bytes[0] == b'-' { pos = 1; -1i64 } else { 1i64 };
+    let y_digits = if pos == 1 { 6 } else { 4 };
+    if bytes.len() < pos + y_digits { return f64::NAN; }
+    let Ok(y_abs) = s[pos..pos + y_digits].parse::<i64>() else { return f64::NAN; };
+    let year = sign * y_abs;
+    pos += y_digits;
+    let mut month = 1i64;
+    let mut day = 1i64;
+    let mut hour = 0i64;
+    let mut min = 0i64;
+    let mut sec = 0i64;
+    let mut ms = 0i64;
+    let mut tz_offset_min = 0i64;
+    if pos < bytes.len() && bytes[pos] == b'-' {
+        pos += 1;
+        if pos + 2 > bytes.len() { return f64::NAN; }
+        let Ok(m) = s[pos..pos + 2].parse::<i64>() else { return f64::NAN; };
+        if !(1..=12).contains(&m) { return f64::NAN; }
+        month = m;
+        pos += 2;
+        if pos < bytes.len() && bytes[pos] == b'-' {
+            pos += 1;
+            if pos + 2 > bytes.len() { return f64::NAN; }
+            let Ok(d) = s[pos..pos + 2].parse::<i64>() else { return f64::NAN; };
+            if !(1..=31).contains(&d) { return f64::NAN; }
+            day = d;
+            pos += 2;
+        }
+    }
+    if pos < bytes.len() && (bytes[pos] == b'T' || bytes[pos] == b' ') {
+        pos += 1;
+        if pos + 5 > bytes.len() || bytes[pos + 2] != b':' { return f64::NAN; }
+        let Ok(h) = s[pos..pos + 2].parse::<i64>() else { return f64::NAN; };
+        let Ok(mi) = s[pos + 3..pos + 5].parse::<i64>() else { return f64::NAN; };
+        if h > 24 || mi > 59 { return f64::NAN; }
+        hour = h; min = mi; pos += 5;
+        if pos < bytes.len() && bytes[pos] == b':' {
+            pos += 1;
+            if pos + 2 > bytes.len() { return f64::NAN; }
+            let Ok(sc) = s[pos..pos + 2].parse::<i64>() else { return f64::NAN; };
+            if sc > 59 { return f64::NAN; }
+            sec = sc; pos += 2;
+            if pos < bytes.len() && bytes[pos] == b'.' {
+                pos += 1;
+                let start = pos;
+                while pos < bytes.len() && bytes[pos].is_ascii_digit() { pos += 1; }
+                let frac = &s[start..pos];
+                if !frac.is_empty() {
+                    let mut v = 0i64;
+                    for (i, b) in frac.bytes().take(3).enumerate() {
+                        v += ((b - b'0') as i64) * match i { 0 => 100, 1 => 10, _ => 1 };
+                    }
+                    ms = v;
+                }
+            }
+        }
+        if pos < bytes.len() {
+            if bytes[pos] == b'Z' || bytes[pos] == b'z' {
+                pos += 1;
+            } else if bytes[pos] == b'+' || bytes[pos] == b'-' {
+                let tz_sign = if bytes[pos] == b'-' { -1i64 } else { 1i64 };
+                pos += 1;
+                if pos + 5 <= bytes.len() && bytes[pos + 2] == b':' {
+                    let Ok(th) = s[pos..pos + 2].parse::<i64>() else { return f64::NAN; };
+                    let Ok(tm) = s[pos + 3..pos + 5].parse::<i64>() else { return f64::NAN; };
+                    tz_offset_min = tz_sign * (th * 60 + tm);
+                    pos += 5;
+                }
+            }
+        }
+    }
+    if pos != bytes.len() { return f64::NAN; }
+    let days = days_from_civil(year, month, day) as f64;
+    let total_ms = days * 86_400_000.0
+        + (hour * 3_600_000 + min * 60_000 + sec * 1_000 + ms - tz_offset_min * 60_000) as f64;
+    time_clip(total_ms)
 }

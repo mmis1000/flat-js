@@ -297,7 +297,9 @@ impl Vm {
                     w.u32(re.last_index as u32);
                     w.opt_ref(re.proto);
                 }
-                Some(HeapObj::Promise(_)) | Some(HeapObj::PromiseResolver(_)) => w.u8(0),
+                Some(HeapObj::Promise(_))
+                | Some(HeapObj::PromiseResolver(_))
+                | Some(HeapObj::PromiseCombinator(_)) => w.u8(0),
                 Some(HeapObj::SuperRef(sr)) => {
                     w.u8(12);
                     w.val(sr.receiver);
@@ -590,7 +592,8 @@ impl Vm {
                     let proto = r.opt_ref()?;
                     Some(HeapObj::Generator(JsGenerator {
                         state, prog_id, pc, scope, this_val, callee, strict,
-                        saved_args, saved_stack, pending_resume_kind, pending_resume_val,
+                        saved_args, saved_stack, saved_try_frames: Vec::new(),
+                        pending_resume_kind, pending_resume_val,
                         async_promise: None, proto,
                     }))
                 }

@@ -463,6 +463,51 @@ describe('Rust linear-memory Wasm VM conformance', () => {
         }
     })
 
+    test('Promise combinators, thenables, async try/catch, Date, and globalThis sync', () => {
+        const sess = new RustVmSession()
+        try {
+            const log: unknown[] = []
+            sess.defineHostCapability('record', (v) => {
+                log.push(v)
+                return undefined
+            })
+            sess.loadSource(`
+                globalThis.sharedVal = 10;
+                sharedVal += 5;
+                record(globalThis.sharedVal);
+
+                const d = new Date(Date.UTC(2024, 0, 15, 12, 30, 45, 500));
+                record(d.getUTCFullYear() * 100 + d.getUTCMonth() + 1);
+                record(d.toISOString() === "2024-01-15T12:30:45.500Z" ? 1 : 0);
+
+                Promise.all([Promise.resolve(1), 2, { then(res) { res(3); } }]).then(arr => {
+                    record(arr[0] + arr[1] + arr[2]);
+                });
+                Promise.race([Promise.resolve(77), Promise.reject("no")]).then(v => record(v));
+                Promise.any([Promise.reject("a"), Promise.resolve(88)]).then(v => record(v));
+
+                async function withTry() {
+                    let caught = 0;
+                    try {
+                        await Promise.reject(42);
+                    } catch (e) {
+                        caught = e;
+                    } finally {
+                        caught += 1;
+                    }
+                    return caught;
+                }
+                withTry().then(v => record(v));
+                0
+            `)
+            sess.runToCompletion()
+            sess.drainMicrotasks()
+            expect(log).toEqual([15, 202401, 1, 77, 88, 43, 6])
+        } finally {
+            sess.dispose()
+        }
+    })
+
     test('GC reclaims short-lived allocations under loop pressure', () => {
         const sess = new RustVmSession()
         try {

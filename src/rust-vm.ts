@@ -274,8 +274,6 @@ export class RustVmSession {
                 }
                 const ret = fn(...args)
                 this.exp.vm_host_return_bits(this.handle, encodeNanBoxedPrimitive(ret))
-                // Finish the in-progress microtask step before draining remaining microtasks
-                this.runToCompletion(fuel)
                 continue
             }
             return status
