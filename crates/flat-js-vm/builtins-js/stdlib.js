@@ -390,6 +390,79 @@
             })();
         });
 
+        // Iterator.zip (iterables, options)
+        def(Iterator, "zip", function zip(iterables, options) {
+            if (iterables == null || typeof iterables !== "object") {
+                throw new TypeErrorCtor("Iterator.zip requires an iterable of iterables");
+            }
+            let mode = "shortest";
+            let padding = undefined;
+            if (options !== undefined) {
+                if (options == null || typeof options !== "object") {
+                    throw new TypeErrorCtor("options must be an object");
+                }
+                if (options.mode !== undefined) {
+                    mode = options.mode;
+                    if (mode !== "shortest" && mode !== "longest" && mode !== "strict") {
+                        throw new TypeErrorCtor("Invalid mode for Iterator.zip");
+                    }
+                }
+                if (mode === "longest" && options.padding !== undefined) {
+                    padding = options.padding;
+                }
+            }
+            const iters = [];
+            for (const item of iterables) {
+                iters.push(Iterator.from(item));
+            }
+            const padValues = [];
+            if (mode === "longest") {
+                if (padding !== undefined) {
+                    const pIter = Iterator.from(padding);
+                    for (let i = 0; i < iters.length; i++) {
+                        const s = pIter.next();
+                        padValues.push(s.done ? undefined : s.value);
+                    }
+                } else {
+                    for (let i = 0; i < iters.length; i++) padValues.push(undefined);
+                }
+            }
+            return (function* () {
+                if (iters.length === 0) return;
+                const doneFlags = new ArrayCtor(iters.length);
+                for (let i = 0; i < iters.length; i++) doneFlags[i] = false;
+                while (true) {
+                    const row = new ArrayCtor(iters.length);
+                    let doneCount = 0;
+                    for (let i = 0; i < iters.length; i++) {
+                        if (doneFlags[i]) {
+                            doneCount++;
+                            row[i] = padValues[i];
+                            continue;
+                        }
+                        const s = iters[i].next();
+                        if (s.done) {
+                            doneFlags[i] = true;
+                            doneCount++;
+                            if (mode === "shortest") {
+                                for (let j = 0; j < iters.length; j++) if (!doneFlags[j]) closeIter(iters[j]);
+                                return;
+                            }
+                            row[i] = padValues[i];
+                        } else {
+                            row[i] = s.value;
+                        }
+                    }
+                    if (doneCount === iters.length) return;
+                    if (mode === "strict" && doneCount > 0) {
+                        for (let j = 0; j < iters.length; j++) if (!doneFlags[j]) closeIter(iters[j]);
+                        throw new TypeErrorCtor("Iterator.zip strict mode length mismatch");
+                    }
+                    yield row;
+                }
+            })();
+        });
+
         // Iterator.prototype[Symbol.dispose]
         if (typeof Symbol.dispose !== "undefined") {
             def(iterProto, Symbol.dispose, function dispose() {
@@ -668,7 +741,8 @@
     }
 
     // --- TypedArray.prototype callback & ES2023 methods ---
-    const taProto = Object.getPrototypeOf(Uint8Array.prototype);
+    const taProtoParent = Object.getPrototypeOf(Uint8Array.prototype);
+    const taProto = (taProtoParent && taProtoParent !== Object.prototype) ? taProtoParent : Uint8Array.prototype;
     if (taProto && taProto !== Object.prototype) {
         def(taProto, "forEach", function forEach(cb) {
             if (typeof cb !== "function") throw new TypeErrorCtor("Callback is not a function");

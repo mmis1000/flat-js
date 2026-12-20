@@ -10,7 +10,7 @@ use crate::heap::{
     SYM_SPECIES, SYM_SPLIT, SYM_TO_PRIMITIVE, SYM_TO_STRING_TAG, SYM_UNSCOPABLES,
 };
 use crate::value::{
-    js_number_to_string, js_string_to_number, to_int32_f64, GcRef, JsValue, StrRef,
+    js_number_to_string, js_string_to_number, to_int32_f64, to_uint32_f64, GcRef, JsValue, StrRef,
 };
 
 #[derive(Copy, Clone, Debug)]
@@ -4700,20 +4700,116 @@ pub fn call_leaf_builtin(
             };
             let esize = kind.elem_size();
             if let Some(br) = arg(0).as_obj() {
-                if let HeapObj::ArrayBuffer(ab) = heap.get(br) {
-                    let byte_offset = if args.len() >= 2 { value_to_f64(arg(1), strings) as usize } else { 0 };
-                    let length = if args.len() >= 3 {
-                        value_to_f64(arg(2), strings) as usize
-                    } else {
-                        (ab.data.len().saturating_sub(byte_offset)) / esize
-                    };
-                    return Ok(JsValue::from_obj(heap.alloc(HeapObj::TypedArray(JsTypedArray {
-                        buffer: br,
-                        kind,
-                        byte_offset,
-                        length,
-                        proto: Some(realm.typed_array_proto),
-                    }))));
+                match heap.get(br) {
+                    HeapObj::ArrayBuffer(ab) => {
+                        let byte_offset = if args.len() >= 2 && !arg(1).is_undefined() { value_to_f64(arg(1), strings) as usize } else { 0 };
+                        let length = if args.len() >= 3 && !arg(2).is_undefined() {
+                            value_to_f64(arg(2), strings) as usize
+                        } else {
+                            (ab.data.len().saturating_sub(byte_offset)) / esize
+                        };
+                        return Ok(JsValue::from_obj(heap.alloc(HeapObj::TypedArray(JsTypedArray {
+                            buffer: br,
+                            kind,
+                            byte_offset,
+                            length,
+                            proto: Some(realm.typed_array_proto),
+                        }))));
+                    }
+                    HeapObj::Array(a) => {
+                        let elems = a.elements.clone();
+                        let length = elems.len();
+                        let mut data = vec![0u8; length * esize];
+                        for (i, v) in elems.into_iter().enumerate() {
+                            let off = i * esize;
+                            let bi_i64 = v.as_bigint().and_then(|r| match heap.get(r) {
+                                HeapObj::BigInt(bi) => Some(bi.to_i64_wrapping()),
+                                _ => None,
+                            });
+                            let f = value_to_f64(v, strings);
+                            match kind {
+                                TypedArrayKind::Int8 => data[off] = to_int32_f64(f) as i8 as u8,
+                                TypedArrayKind::Uint8 => data[off] = to_int32_f64(f) as u8,
+                                TypedArrayKind::Uint8Clamped => {
+                                    data[off] = if f.is_nan() || f <= 0.0 { 0 } else if f >= 255.0 { 255 } else { f.round() as u8 };
+                                }
+                                TypedArrayKind::Int16 => data[off..off + 2].copy_from_slice(&(to_int32_f64(f) as i16).to_le_bytes()),
+                                TypedArrayKind::Uint16 => data[off..off + 2].copy_from_slice(&(to_int32_f64(f) as u16).to_le_bytes()),
+                                TypedArrayKind::Int32 => data[off..off + 4].copy_from_slice(&to_int32_f64(f).to_le_bytes()),
+                                TypedArrayKind::Uint32 => data[off..off + 4].copy_from_slice(&to_uint32_f64(f).to_le_bytes()),
+                                TypedArrayKind::Float32 => data[off..off + 4].copy_from_slice(&(f as f32).to_le_bytes()),
+                                TypedArrayKind::Float64 => data[off..off + 8].copy_from_slice(&f.to_le_bytes()),
+                                TypedArrayKind::BigInt64 => data[off..off + 8].copy_from_slice(&bi_i64.unwrap_or(f as i64).to_le_bytes()),
+                                TypedArrayKind::BigUint64 => data[off..off + 8].copy_from_slice(&bi_i64.map_or(f as u64, |x| x as u64).to_le_bytes()),
+                            }
+                        }
+                        let buf = heap.alloc(HeapObj::ArrayBuffer(JsArrayBuffer {
+                            data,
+                            detached: false,
+                            proto: Some(realm.array_buffer_proto),
+                        }));
+                        return Ok(JsValue::from_obj(heap.alloc(HeapObj::TypedArray(JsTypedArray {
+                            buffer: buf,
+                            kind,
+                            byte_offset: 0,
+                            length,
+                            proto: Some(realm.typed_array_proto),
+                        }))));
+                    }
+                    HeapObj::TypedArray(src) => {
+                        let (sbuf, skind, sbo, slen) = (src.buffer, src.kind, src.byte_offset, src.length);
+                        let sesize = skind.elem_size();
+                        let sdata = match heap.get(sbuf) {
+                            HeapObj::ArrayBuffer(ab) if !ab.detached => ab.data.clone(),
+                            _ => Vec::new(),
+                        };
+                        let mut data = vec![0u8; slen * esize];
+                        for i in 0..slen {
+                            let soff = sbo + i * sesize;
+                            if soff + sesize > sdata.len() { break; }
+                            let f: f64 = match skind {
+                                TypedArrayKind::Int8 => (sdata[soff] as i8) as f64,
+                                TypedArrayKind::Uint8 | TypedArrayKind::Uint8Clamped => sdata[soff] as f64,
+                                TypedArrayKind::Int16 => i16::from_le_bytes([sdata[soff], sdata[soff + 1]]) as f64,
+                                TypedArrayKind::Uint16 => u16::from_le_bytes([sdata[soff], sdata[soff + 1]]) as f64,
+                                TypedArrayKind::Int32 => i32::from_le_bytes(sdata[soff..soff + 4].try_into().unwrap()) as f64,
+                                TypedArrayKind::Uint32 => u32::from_le_bytes(sdata[soff..soff + 4].try_into().unwrap()) as f64,
+                                TypedArrayKind::Float32 => f32::from_le_bytes(sdata[soff..soff + 4].try_into().unwrap()) as f64,
+                                TypedArrayKind::Float64 => f64::from_le_bytes(sdata[soff..soff + 8].try_into().unwrap()),
+                                TypedArrayKind::BigInt64 => i64::from_le_bytes(sdata[soff..soff + 8].try_into().unwrap()) as f64,
+                                TypedArrayKind::BigUint64 => u64::from_le_bytes(sdata[soff..soff + 8].try_into().unwrap()) as f64,
+                            };
+                            let off = i * esize;
+                            match kind {
+                                TypedArrayKind::Int8 => data[off] = to_int32_f64(f) as i8 as u8,
+                                TypedArrayKind::Uint8 => data[off] = to_int32_f64(f) as u8,
+                                TypedArrayKind::Uint8Clamped => {
+                                    data[off] = if f.is_nan() || f <= 0.0 { 0 } else if f >= 255.0 { 255 } else { f.round() as u8 };
+                                }
+                                TypedArrayKind::Int16 => data[off..off + 2].copy_from_slice(&(to_int32_f64(f) as i16).to_le_bytes()),
+                                TypedArrayKind::Uint16 => data[off..off + 2].copy_from_slice(&(to_int32_f64(f) as u16).to_le_bytes()),
+                                TypedArrayKind::Int32 => data[off..off + 4].copy_from_slice(&to_int32_f64(f).to_le_bytes()),
+                                TypedArrayKind::Uint32 => data[off..off + 4].copy_from_slice(&to_uint32_f64(f).to_le_bytes()),
+                                TypedArrayKind::Float32 => data[off..off + 4].copy_from_slice(&(f as f32).to_le_bytes()),
+                                TypedArrayKind::Float64 => data[off..off + 8].copy_from_slice(&f.to_le_bytes()),
+                                TypedArrayKind::BigInt64 => data[off..off + 8].copy_from_slice(&(f as i64).to_le_bytes()),
+                                TypedArrayKind::BigUint64 => data[off..off + 8].copy_from_slice(&(f as u64).to_le_bytes()),
+                            }
+                        }
+                        let buf = heap.alloc(HeapObj::ArrayBuffer(JsArrayBuffer {
+                            data,
+                            detached: false,
+                            proto: Some(realm.array_buffer_proto),
+                        }));
+                        return Ok(JsValue::from_obj(heap.alloc(HeapObj::TypedArray(JsTypedArray {
+                            buffer: buf,
+                            kind,
+                            byte_offset: 0,
+                            length: slen,
+                            proto: Some(realm.typed_array_proto),
+                        }))));
+                    }
+                    _ => {}
                 }
             }
             let length = value_to_f64(arg(0), strings).max(0.0) as usize;

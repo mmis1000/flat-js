@@ -1166,10 +1166,14 @@ impl Vm {
             return JsValue::UNDEFINED;
         }
         let data = match self.heap.get(buf_ref) {
-            HeapObj::ArrayBuffer(ab) => &ab.data,
+            HeapObj::ArrayBuffer(ab) if !ab.detached => &ab.data,
             _ => return JsValue::UNDEFINED,
         };
-        let off = byte_offset + idx * kind.elem_size();
+        let esize = kind.elem_size();
+        let off = byte_offset + idx * esize;
+        if off + esize > data.len() {
+            return JsValue::UNDEFINED;
+        }
         match kind {
             TypedArrayKind::Int8 => JsValue::from_i32(data[off] as i8 as i32),
             TypedArrayKind::Uint8 | TypedArrayKind::Uint8Clamped => JsValue::from_i32(data[off] as i32),
@@ -1216,9 +1220,21 @@ impl Vm {
         if idx >= len {
             return;
         }
+        let bi_i64 = if let Some(br) = val.as_bigint() {
+            match self.heap.get(br) {
+                HeapObj::BigInt(bi) => Some(bi.to_i64_wrapping()),
+                _ => None,
+            }
+        } else {
+            None
+        };
         let f = value_to_f64(val, &self.strings);
-        let off = byte_offset + idx * kind.elem_size();
+        let esize = kind.elem_size();
+        let off = byte_offset + idx * esize;
         if let HeapObj::ArrayBuffer(ab) = self.heap.get_mut(buf_ref) {
+            if ab.detached || off + esize > ab.data.len() {
+                return;
+            }
             match kind {
                 TypedArrayKind::Int8 => ab.data[off] = to_int32_f64(f) as i8 as u8,
                 TypedArrayKind::Uint8 => ab.data[off] = to_int32_f64(f) as u8,
@@ -1231,8 +1247,14 @@ impl Vm {
                 TypedArrayKind::Uint32 => ab.data[off..off + 4].copy_from_slice(&to_uint32_f64(f).to_le_bytes()),
                 TypedArrayKind::Float32 => ab.data[off..off + 4].copy_from_slice(&(f as f32).to_le_bytes()),
                 TypedArrayKind::Float64 => ab.data[off..off + 8].copy_from_slice(&f.to_le_bytes()),
-                TypedArrayKind::BigInt64 => ab.data[off..off + 8].copy_from_slice(&(f as i64).to_le_bytes()),
-                TypedArrayKind::BigUint64 => ab.data[off..off + 8].copy_from_slice(&(f as u64).to_le_bytes()),
+                TypedArrayKind::BigInt64 => {
+                    let v = bi_i64.unwrap_or(f as i64);
+                    ab.data[off..off + 8].copy_from_slice(&v.to_le_bytes());
+                }
+                TypedArrayKind::BigUint64 => {
+                    let v = bi_i64.map_or(f as u64, |x| x as u64);
+                    ab.data[off..off + 8].copy_from_slice(&v.to_le_bytes());
+                }
             }
         }
     }
