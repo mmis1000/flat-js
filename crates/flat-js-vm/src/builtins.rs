@@ -2223,33 +2223,64 @@ pub fn call_leaf_builtin(
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Object.defineProperty called on non-object"));
             };
             let (mut val, mut writable, mut enumerable, mut configurable) = (JsValue::UNDEFINED, false, false, false);
-            let (mut get_fn, mut set_fn, mut is_accessor) = (None, None, false);
+            let (mut get_fn, mut set_fn) = (None, None);
+            let (mut has_val, mut has_w, mut has_e, mut has_c, mut has_g, mut has_s) = (false, false, false, false, false, false);
             let k_val = PropKey::Str(wk.value);
             let k_w = PropKey::Str(strings.intern_str("writable"));
             let k_e = PropKey::Str(strings.intern_str("enumerable"));
             let k_c = PropKey::Str(strings.intern_str("configurable"));
             let k_g = PropKey::Str(strings.intern_str("get"));
             let k_s = PropKey::Str(strings.intern_str("set"));
-            if let Some(dprops) = heap.own_props(dr).cloned() {
-                for (k, d) in dprops {
-                    if let PropKind::Data { value: pv, .. } = d.kind {
-                        if k == k_val { val = pv; }
-                        else if k == k_w { writable = pv.is_bool() && pv.as_bool_unchecked(); }
-                        else if k == k_e { enumerable = pv.is_bool() && pv.as_bool_unchecked(); }
-                        else if k == k_c { configurable = pv.is_bool() && pv.as_bool_unchecked(); }
-                        else if k == k_g { is_accessor = true; get_fn = pv.as_obj(); }
-                        else if k == k_s { is_accessor = true; set_fn = pv.as_obj(); }
+            let is_truthy_val = |v: JsValue, strings: &StringPool| -> bool {
+                if v.is_bool() { v.as_bool_unchecked() }
+                else if v.is_nullish() { false }
+                else if v.is_int32() { v.as_i32_unchecked() != 0 }
+                else if v.is_f64() { let f = v.as_f64_unchecked(); f != 0.0 && !f.is_nan() }
+                else if v.is_str() { !strings.get(v.as_str_unchecked()).is_empty() }
+                else { true }
+            };
+            let is_callable_obj = |r: GcRef, heap: &Heap| -> bool {
+                matches!(heap.get(r), HeapObj::Fn(_) | HeapObj::NativeFn(_) | HeapObj::BoundFn(_) | HeapObj::PromiseResolver(_) | HeapObj::Proxy(_) | HeapObj::AutoAccessorFn(_))
+            };
+            for (k_probe, slot_id) in [(k_val, 0u8), (k_w, 1), (k_e, 2), (k_c, 3), (k_g, 4), (k_s, 5)] {
+                if let Some(pv) = lookup_data_prop_chain(heap, dr, k_probe) {
+                    match slot_id {
+                        0 => { has_val = true; val = pv; }
+                        1 => { has_w = true; writable = is_truthy_val(pv, strings); }
+                        2 => { has_e = true; enumerable = is_truthy_val(pv, strings); }
+                        3 => { has_c = true; configurable = is_truthy_val(pv, strings); }
+                        4 => {
+                            has_g = true;
+                            if !pv.is_undefined() {
+                                let Some(gr) = pv.as_obj().filter(|&r| is_callable_obj(r, heap)) else {
+                                    return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Getter must be a function"));
+                                };
+                                get_fn = Some(gr);
+                            }
+                        }
+                        _ => {
+                            has_s = true;
+                            if !pv.is_undefined() {
+                                let Some(sr) = pv.as_obj().filter(|&r| is_callable_obj(r, heap)) else {
+                                    return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Setter must be a function"));
+                                };
+                                set_fn = Some(sr);
+                            }
+                        }
                     }
                 }
             }
-            let desc = if is_accessor {
-                PropDesc { kind: PropKind::Accessor { get: get_fn, set: set_fn }, enumerable, configurable }
-            } else {
-                PropDesc { kind: PropKind::Data { value: val, writable }, enumerable, configurable }
-            };
+            let is_accessor = has_g || has_s;
+            let is_data = has_val || has_w;
+            if is_accessor && is_data {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute"));
+            }
             if key == PropKey::Str(wk.length) && matches!(heap.get(tr), HeapObj::Array(_)) {
-                if let PropKind::Data { value: lv, .. } = desc.kind {
-                    let f = to_number_checked(lv, heap, strings, wk, realm)?;
+                if is_accessor {
+                    return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot redefine property: length"));
+                }
+                if has_val {
+                    let f = to_number_checked(val, heap, strings, wk, realm)?;
                     if !f.is_finite() || f < 0.0 || f > 4294967295.0 || f.trunc() != f {
                         return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Invalid array length"));
                     }
@@ -2259,9 +2290,69 @@ pub fn call_leaf_builtin(
                             a.elements.resize(new_len, JsValue::UNDEFINED);
                         }
                     }
-                    return Ok(target);
                 }
+                return Ok(target);
             }
+            let existing = heap.own_props(tr).and_then(|p| prop_list_get(p, key).copied());
+            let desc = if let Some(cur) = existing {
+                let cur_is_acc = matches!(cur.kind, PropKind::Accessor { .. });
+                if !cur.configurable {
+                    if has_c && configurable {
+                        return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot redefine non-configurable property"));
+                    }
+                    if has_e && enumerable != cur.enumerable {
+                        return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot redefine non-configurable property"));
+                    }
+                    if (is_accessor && !cur_is_acc) || (is_data && cur_is_acc) {
+                        return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot redefine non-configurable property"));
+                    }
+                    match cur.kind {
+                        PropKind::Data { value: cv, writable: cw } => {
+                            if !cw {
+                                if has_w && writable {
+                                    return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot redefine non-writable property"));
+                                }
+                                if has_val && !same_value_heap(val, cv, heap) {
+                                    return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot redefine non-writable property"));
+                                }
+                            }
+                        }
+                        PropKind::Accessor { get: cg, set: cs } => {
+                            if (has_g && get_fn != cg) || (has_s && set_fn != cs) {
+                                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot redefine non-configurable accessor"));
+                            }
+                        }
+                    }
+                }
+                let final_e = if has_e { enumerable } else { cur.enumerable };
+                let final_c = if has_c { configurable } else { cur.configurable };
+                if is_accessor || (!is_data && cur_is_acc) {
+                    let (cg, cs) = match cur.kind { PropKind::Accessor { get, set } => (get, set), _ => (None, None) };
+                    PropDesc {
+                        kind: PropKind::Accessor { get: if has_g { get_fn } else { cg }, set: if has_s { set_fn } else { cs } },
+                        enumerable: final_e,
+                        configurable: final_c,
+                    }
+                } else {
+                    let (cv, cw) = match cur.kind { PropKind::Data { value, writable } => (value, writable), _ => (JsValue::UNDEFINED, false) };
+                    PropDesc {
+                        kind: PropKind::Data { value: if has_val { val } else { cv }, writable: if has_w { writable } else { cw } },
+                        enumerable: final_e,
+                        configurable: final_c,
+                    }
+                }
+            } else {
+                if let HeapObj::Object(o) = heap.get(tr) {
+                    if !o.extensible {
+                        return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot define property, object is not extensible"));
+                    }
+                }
+                if is_accessor {
+                    PropDesc { kind: PropKind::Accessor { get: get_fn, set: set_fn }, enumerable, configurable }
+                } else {
+                    PropDesc { kind: PropKind::Data { value: val, writable }, enumerable, configurable }
+                }
+            };
             heap.define_own_prop(tr, key, desc);
             Ok(target)
         }
@@ -4334,7 +4425,16 @@ pub fn call_leaf_builtin(
 
         // --- ArrayBuffer & TypedArrays ---
         B_ARRAY_BUFFER_CTOR | B_SAB_CTOR => {
-            let len = value_to_f64(arg(0), strings).max(0.0) as usize;
+            let f = if args.is_empty() || arg(0).is_undefined() {
+                0.0
+            } else {
+                let n = to_number_checked(arg(0), heap, strings, wk, realm)?;
+                if n.is_nan() { 0.0 } else { n.trunc() }
+            };
+            if !f.is_finite() || f < 0.0 || f > 64.0 * 1024.0 * 1024.0 {
+                return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Invalid array buffer length"));
+            }
+            let len = f as usize;
             Ok(JsValue::from_obj(heap.alloc(HeapObj::ArrayBuffer(JsArrayBuffer {
                 data: vec![0u8; len],
                 detached: false,
@@ -5954,6 +6054,15 @@ fn this_number_value(
         }
     }
     Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Number.prototype method requires that 'this' be a Number"))
+}
+
+fn same_value_heap(a: JsValue, b: JsValue, heap: &Heap) -> bool {
+    if a.is_number() && b.is_number() {
+        let fa = a.to_f64();
+        let fb = b.to_f64();
+        return (fa.is_nan() && fb.is_nan()) || fa.to_bits() == fb.to_bits();
+    }
+    same_value_zero_heap(a, b, heap)
 }
 
 fn same_value_zero_heap(a: JsValue, b: JsValue, heap: &Heap) -> bool {

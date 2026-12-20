@@ -1366,4 +1366,135 @@
             return m === null ? -1 : m.index;
         });
     }
+
+    // --- Object.create(proto, props), Object.defineProperties, Object.assign, legacy __defineGetter__/__defineSetter__/__lookupGetter__/__lookupSetter__ ---
+    const nativeObjectCreate = Object.create;
+    const nativeGetOwnPropDesc = Object.getOwnPropertyDescriptor;
+    const nativeGetOwnPropNames = Object.getOwnPropertyNames;
+    const nativeGetOwnPropSyms = Object.getOwnPropertySymbols;
+
+    def(Object, "defineProperties", function defineProperties(O, Properties) {
+        if (O === null || (typeof O !== "object" && typeof O !== "function")) {
+            throw new TypeErrorCtor("Object.defineProperties called on non-object");
+        }
+        if (Properties === null || Properties === undefined) {
+            throw new TypeErrorCtor("Cannot convert undefined or null to object");
+        }
+        const props = Object(Properties);
+        const names = nativeGetOwnPropNames(props);
+        const syms = nativeGetOwnPropSyms(props);
+        const descriptors = [];
+        for (let i = 0; i < names.length; i++) {
+            const k = names[i];
+            const d = nativeGetOwnPropDesc(props, k);
+            if (d !== undefined && d.enumerable) {
+                descriptors.push([k, props[k]]);
+            }
+        }
+        for (let i = 0; i < syms.length; i++) {
+            const k = syms[i];
+            const d = nativeGetOwnPropDesc(props, k);
+            if (d !== undefined && d.enumerable) {
+                descriptors.push([k, props[k]]);
+            }
+        }
+        for (let i = 0; i < descriptors.length; i++) {
+            defineProperty(O, descriptors[i][0], descriptors[i][1]);
+        }
+        return O;
+    });
+
+    def(Object, "create", function create(O, Properties) {
+        if (O !== null && typeof O !== "object" && typeof O !== "function") {
+            throw new TypeErrorCtor("Object prototype may only be an Object or null");
+        }
+        const obj = nativeObjectCreate(O);
+        if (Properties !== undefined) {
+            return Object.defineProperties(obj, Properties);
+        }
+        return obj;
+    });
+
+    def(Object, "assign", function assign(target) {
+        if (target === null || target === undefined) {
+            throw new TypeErrorCtor("Cannot convert undefined or null to object");
+        }
+        const to = Object(target);
+        for (let i = 1; i < arguments.length; i++) {
+            const nextSource = arguments[i];
+            if (nextSource === null || nextSource === undefined) continue;
+            const from = Object(nextSource);
+            const names = nativeGetOwnPropNames(from);
+            for (let j = 0; j < names.length; j++) {
+                const k = names[j];
+                const d = nativeGetOwnPropDesc(from, k);
+                if (d !== undefined && d.enumerable) {
+                    to[k] = from[k];
+                }
+            }
+            const syms = nativeGetOwnPropSyms(from);
+            for (let j = 0; j < syms.length; j++) {
+                const k = syms[j];
+                const d = nativeGetOwnPropDesc(from, k);
+                if (d !== undefined && d.enumerable) {
+                    to[k] = from[k];
+                }
+            }
+        }
+        return to;
+    });
+
+    def(Object.prototype, "__defineGetter__", function __defineGetter__(P, getter) {
+        if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
+        if (typeof getter !== "function") throw new TypeErrorCtor("Getter must be a function");
+        defineProperty(Object(this), P, { get: getter, enumerable: true, configurable: true });
+    });
+
+    def(Object.prototype, "__defineSetter__", function __defineSetter__(P, setter) {
+        if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
+        if (typeof setter !== "function") throw new TypeErrorCtor("Setter must be a function");
+        defineProperty(Object(this), P, { set: setter, enumerable: true, configurable: true });
+    });
+
+    def(Object.prototype, "__lookupGetter__", function __lookupGetter__(P) {
+        if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
+        let cur = Object(this);
+        while (cur !== null) {
+            const d = nativeGetOwnPropDesc(cur, P);
+            if (d !== undefined) return d.get;
+            cur = Object.getPrototypeOf(cur);
+        }
+        return undefined;
+    });
+
+    def(Object.prototype, "__lookupSetter__", function __lookupSetter__(P) {
+        if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
+        let cur = Object(this);
+        while (cur !== null) {
+            const d = nativeGetOwnPropDesc(cur, P);
+            if (d !== undefined) return d.set;
+            cur = Object.getPrototypeOf(cur);
+        }
+        return undefined;
+    });
+
+    // --- Atomics.waitAsync ---
+    if (typeof Atomics !== "undefined") {
+        def(Atomics, "waitAsync", function waitAsync(typedArray, index, value, timeout) {
+            if (!(typedArray instanceof Int32Array) && !(typedArray instanceof BigInt64Array)) {
+                throw new TypeErrorCtor("Atomics.waitAsync requires Int32Array or BigInt64Array");
+            }
+            const idx = Number(index);
+            if (!(idx >= 0 && idx < typedArray.length) || idx !== Math.trunc(idx)) {
+                throw new RangeErrorCtor("Index out of range");
+            }
+            if (typedArray[idx] !== value) {
+                return { async: false, value: "not-equal" };
+            }
+            if (timeout !== undefined && Number(timeout) <= 0) {
+                return { async: false, value: "timed-out" };
+            }
+            return { async: true, value: PromiseCtor.resolve("timed-out") };
+        });
+    }
 })();
