@@ -1844,6 +1844,45 @@ pub fn call_leaf_builtin(
     realm: &Realm,
 ) -> Result<JsValue, JsValue> {
     let arg = |i: usize| args.get(i).copied().unwrap_or(JsValue::UNDEFINED);
+    if matches!(
+        id,
+        B_STRING_CHAR_AT
+            | B_STRING_CHAR_CODE_AT
+            | B_STRING_SLICE
+            | B_STRING_SUBSTRING
+            | B_STRING_INDEX_OF
+            | B_STRING_LAST_INDEX_OF
+            | B_STRING_INCLUDES
+            | B_STRING_STARTS_WITH
+            | B_STRING_ENDS_WITH
+            | B_STRING_SPLIT
+            | B_STRING_TRIM
+            | B_STRING_TRIM_START
+            | B_STRING_TRIM_END
+            | B_STRING_TO_LOWER
+            | B_STRING_TO_UPPER
+            | B_STRING_REPEAT
+            | B_STRING_REPLACE
+            | B_STRING_REPLACE_ALL
+            | B_STRING_PAD_START
+            | B_STRING_PAD_END
+            | B_STRING_CODE_POINT_AT
+            | B_STRING_AT
+            | B_STRING_CONCAT
+            | B_STRING_MATCH
+            | B_STRING_SEARCH
+            | B_STRING_LOCALE_COMPARE
+    ) && this_val.is_nullish()
+    {
+        return Err(make_error_obj(
+            heap,
+            strings,
+            wk,
+            realm.type_error_proto,
+            "TypeError",
+            "String.prototype method called on null or undefined",
+        ));
+    }
 
     match id {
         B_GLOBAL_IS_NAN => Ok(JsValue::from_bool(value_to_f64(arg(0), strings).is_nan())),

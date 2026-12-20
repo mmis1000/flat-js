@@ -1655,7 +1655,7 @@
     // --- String.prototype.isWellFormed & toWellFormed ---
     def(strProto, "isWellFormed", function isWellFormed() {
         if (this === null || this === undefined) throw new TypeErrorCtor("String.prototype.isWellFormed called on null or undefined");
-        const s = String(this);
+        const s = "" + this;
         const len = s.length;
         for (let i = 0; i < len; i++) {
             const c = s.charCodeAt(i);
@@ -1673,7 +1673,7 @@
 
     def(strProto, "toWellFormed", function toWellFormed() {
         if (this === null || this === undefined) throw new TypeErrorCtor("String.prototype.toWellFormed called on null or undefined");
-        const s = String(this);
+        const s = "" + this;
         const len = s.length;
         let out = "";
         for (let i = 0; i < len; i++) {
@@ -1827,5 +1827,153 @@
             }
         }
         return true;
+    }, 1);
+
+    // --- Generic ES2023+ Array.prototype methods (ToObject, ToLength, ToIntegerOrInfinity, Proxy-safe) ---
+    function toIntOrInf(v) {
+        const n = Number(v);
+        if (n !== n || n === 0) return 0;
+        if (n === Infinity || n === -Infinity) return n;
+        return n - (n % 1);
+    }
+
+    def(arrProto, "copyWithin", function copyWithin(target, start, end) {
+        if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
+        const O = Object(this);
+        const len = toLength(O.length);
+        const relTarget = toIntOrInf(target);
+        let to = relTarget === -Infinity ? 0 : relTarget < 0 ? Math.max(len + relTarget, 0) : Math.min(relTarget, len);
+        const relStart = toIntOrInf(start);
+        let from = relStart === -Infinity ? 0 : relStart < 0 ? Math.max(len + relStart, 0) : Math.min(relStart, len);
+        const relEnd = end === undefined ? len : toIntOrInf(end);
+        const fin = relEnd === -Infinity ? 0 : relEnd < 0 ? Math.max(len + relEnd, 0) : Math.min(relEnd, len);
+        let count = Math.min(fin - from, len - to);
+        let dir = 1;
+        if (from < to && to < from + count) {
+            dir = -1;
+            from += count - 1;
+            to += count - 1;
+        }
+        while (count > 0) {
+            if (from in O) {
+                O[to] = O[from];
+            } else {
+                delete O[to];
+            }
+            from += dir;
+            to += dir;
+            count--;
+        }
+        return O;
+    }, 2);
+
+    def(arrProto, "with", function withMethod(index, value) {
+        if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
+        const O = Object(this);
+        const len = toLength(O.length);
+        const rel = toIntOrInf(index);
+        const actual = rel >= 0 ? rel : len + rel;
+        if (actual < 0 || actual >= len) throw new RangeErrorCtor("Invalid index");
+        const A = new ArrayCtor(len);
+        for (let k = 0; k < len; k++) {
+            A[k] = k === actual ? value : O[k];
+        }
+        return A;
+    }, 2);
+
+    def(arrProto, "toReversed", function toReversed() {
+        if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
+        const O = Object(this);
+        const len = toLength(O.length);
+        const A = new ArrayCtor(len);
+        for (let k = 0; k < len; k++) A[k] = O[len - 1 - k];
+        return A;
+    }, 0);
+
+    def(arrProto, "toSpliced", function toSpliced(start, skipCount) {
+        if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
+        const O = Object(this);
+        const len = toLength(O.length);
+        const relStart = toIntOrInf(start);
+        const actualStart = relStart === -Infinity ? 0 : relStart < 0 ? Math.max(len + relStart, 0) : Math.min(relStart, len);
+        const insertCount = arguments.length > 2 ? arguments.length - 2 : 0;
+        let actualSkip;
+        if (arguments.length === 0) actualSkip = 0;
+        else if (arguments.length === 1) actualSkip = len - actualStart;
+        else actualSkip = Math.min(Math.max(toIntOrInf(skipCount), 0), len - actualStart);
+        const newLen = len + insertCount - actualSkip;
+        if (newLen > 9007199254740991) throw new TypeErrorCtor("Invalid array length");
+        const A = new ArrayCtor(newLen);
+        let i = 0;
+        for (; i < actualStart; i++) A[i] = O[i];
+        for (let j = 0; j < insertCount; j++) A[i++] = arguments[2 + j];
+        for (let r = actualStart + actualSkip; r < len; r++) A[i++] = O[r];
+        return A;
+    }, 2);
+
+    def(arrProto, "at", function at(index) {
+        if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
+        const O = Object(this);
+        const len = toLength(O.length);
+        const rel = toIntOrInf(index);
+        const k = rel >= 0 ? rel : len + rel;
+        if (k < 0 || k >= len) return undefined;
+        return O[k];
+    }, 1);
+
+    def(arrProto, "fill", function fill(value, start, end) {
+        if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
+        const O = Object(this);
+        const len = toLength(O.length);
+        const relStart = toIntOrInf(start);
+        let k = relStart === -Infinity ? 0 : relStart < 0 ? Math.max(len + relStart, 0) : Math.min(relStart, len);
+        const relEnd = end === undefined ? len : toIntOrInf(end);
+        const fin = relEnd === -Infinity ? 0 : relEnd < 0 ? Math.max(len + relEnd, 0) : Math.min(relEnd, len);
+        for (; k < fin; k++) O[k] = value;
+        return O;
+    }, 1);
+
+    def(arrProto, "indexOf", function indexOf(searchElement, fromIndex) {
+        if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
+        const O = Object(this);
+        const len = toLength(O.length);
+        if (len === 0) return -1;
+        const n = arguments.length >= 2 ? toIntOrInf(fromIndex) : 0;
+        if (n >= len) return -1;
+        let k = n >= 0 ? n : len + n;
+        if (k < 0) k = 0;
+        for (; k < len; k++) {
+            if (k in O && O[k] === searchElement) return k;
+        }
+        return -1;
+    }, 1);
+
+    def(arrProto, "lastIndexOf", function lastIndexOf(searchElement, fromIndex) {
+        if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
+        const O = Object(this);
+        const len = toLength(O.length);
+        if (len === 0) return -1;
+        const n = arguments.length >= 2 ? toIntOrInf(fromIndex) : len - 1;
+        let k = n >= 0 ? Math.min(n, len - 1) : len + n;
+        for (; k >= 0; k--) {
+            if (k in O && O[k] === searchElement) return k;
+        }
+        return -1;
+    }, 1);
+
+    def(arrProto, "includes", function includes(searchElement, fromIndex) {
+        if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
+        const O = Object(this);
+        const len = toLength(O.length);
+        if (len === 0) return false;
+        const n = toIntOrInf(fromIndex);
+        if (n === Infinity) return false;
+        let k = n >= 0 ? n : len + n;
+        if (k < 0) k = 0;
+        for (; k < len; k++) {
+            const v = O[k];
+            if (v === searchElement || (v !== v && searchElement !== searchElement)) return true;
+        }
+        return false;
     }, 1);
 })();
