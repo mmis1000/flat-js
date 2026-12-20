@@ -2900,6 +2900,15 @@ impl Vm {
                                 PropKey::Sym(SYM_TO_STRING_TAG),
                                 PropDesc::readonly(JsValue::from_str(tag_s), false, true),
                             );
+                            if let Some(iter_fn) = self.lookup_proto_prop(Some(self.realm.array_proto), PropKey::Sym(SYM_ITERATOR)) {
+                                if let PropKind::Data { value: iv, .. } = iter_fn.kind {
+                                    prop_list_define(
+                                        &mut args_obj.props,
+                                        PropKey::Sym(SYM_ITERATOR),
+                                        PropDesc::method(iv, false),
+                                    );
+                                }
+                            }
                             if !strict {
                                 let callee_k = self.strings.intern_str("callee");
                                 prop_list_define(

@@ -8,14 +8,11 @@ description = "Linear-memory WebAssembly / Rust execution backend for flat-js"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-regress = "0.10"
+regress = { version = "0.10", default-features = false, features = ["std"] }
 
 [features]
 default = []
-# Future Phase 2/3 opt-in features to keep core .wasm small:
-# bigint = []
-# intl = []
-# unicode-full = []
+unicode-full = ["regress/utf16"]
 
 [profile.release]
 opt-level = 3

@@ -2506,6 +2506,29 @@ pub fn advance_builtin_iterator(
         }
         Action::Array(ar) => match heap.get(ar) {
             HeapObj::Array(a) if idx < a.elements.len() => (false, a.elements[idx]),
+            HeapObj::Object(o) => {
+                let len = prop_list_get(&o.props, PropKey::Str(strings.intern_str("length")))
+                    .and_then(|d| match d.kind {
+                        PropKind::Data { value, .. } => Some(value.to_f64() as usize),
+                        _ => None,
+                    })
+                    .unwrap_or(0);
+                if idx < len {
+                    let k = PropKey::Str(strings.intern_str(&idx.to_string()));
+                    let v = match heap.get(ar) {
+                        HeapObj::Object(o2) => prop_list_get(&o2.props, k)
+                            .and_then(|d| match d.kind {
+                                PropKind::Data { value, .. } => Some(value),
+                                _ => None,
+                            })
+                            .unwrap_or(JsValue::UNDEFINED),
+                        _ => JsValue::UNDEFINED,
+                    };
+                    (false, v)
+                } else {
+                    (true, JsValue::UNDEFINED)
+                }
+            }
             _ => (true, JsValue::UNDEFINED),
         },
         Action::ArrayKeys(ar) => match heap.get(ar) {
