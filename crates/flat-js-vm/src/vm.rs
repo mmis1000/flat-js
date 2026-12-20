@@ -92,7 +92,7 @@ pub(crate) struct ClassInitFrame {
 }
 
 #[derive(Clone, Debug)]
-struct DecoratedElement {
+pub(crate) struct DecoratedElement {
     name: JsValue,
     kind: u8, // 0=method, 1=getter, 2=setter, 3=field
     is_static: bool,
@@ -135,6 +135,7 @@ struct GenCallerFrame {
     caller_strict: bool,
     caller_try_base: usize,
     stop_at_pc: usize,
+    cont_idx: Option<usize>,
 }
 
 const VAR_TYPE_LET: i32 = 2;
@@ -184,9 +185,80 @@ pub(crate) enum FrameType {
 }
 
 #[derive(Clone, Debug)]
+pub(crate) struct YieldStarCont {
+    pub gen_ref: GcRef,
+    pub op_pc: usize,
+    pub next_pc: usize,
+    pub slot: usize,
+    pub caller_prog_id: usize,
+    pub caller_scope: GcRef,
+    pub caller_arg_base: usize,
+    pub caller_arg_count: usize,
+    pub caller_is_top_level: bool,
+    pub caller_is_eval: bool,
+    pub caller_this_val: JsValue,
+    pub caller_callee: JsValue,
+    pub caller_invoke_type: u8,
+    pub caller_strict: bool,
+    pub caller_try_base: usize,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ArraySpreadCont {
+    pub dst_arr: GcRef,
+    pub iter_obj: JsValue,
+    pub getting_iter: bool,
+    pub slot: usize,
+    pub next_pc: usize,
+    pub saved_sp: usize,
+    pub caller_prog_id: usize,
+    pub caller_scope: GcRef,
+    pub caller_arg_base: usize,
+    pub caller_arg_count: usize,
+    pub caller_is_top_level: bool,
+    pub caller_is_eval: bool,
+    pub caller_this_val: JsValue,
+    pub caller_callee: JsValue,
+    pub caller_invoke_type: u8,
+    pub caller_strict: bool,
+    pub caller_try_base: usize,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ApplyDecoratorsCont {
+    pub ctor_ref: GcRef,
+    pub result_ctor: GcRef,
+    pub metadata: GcRef,
+    pub elements: Vec<DecoratedElement>,
+    pub el_idx: usize,
+    pub el_dec_idx: usize,
+    pub cur_el_fn: GcRef,
+    pub class_decorators: Vec<(JsValue, GcRef)>,
+    pub cls_dec_idx: usize,
+    pub cname: JsValue,
+    pub slot: usize,
+    pub next_pc: usize,
+    pub saved_sp: usize,
+    pub caller_prog_id: usize,
+    pub caller_scope: GcRef,
+    pub caller_arg_base: usize,
+    pub caller_arg_count: usize,
+    pub caller_is_top_level: bool,
+    pub caller_is_eval: bool,
+    pub caller_this_val: JsValue,
+    pub caller_callee: JsValue,
+    pub caller_invoke_type: u8,
+    pub caller_strict: bool,
+    pub caller_try_base: usize,
+}
+
+#[derive(Clone, Debug)]
 pub(crate) enum NativeContinuation {
     ArrayCallback(ArrayCallbackFrame),
     ClassInit(ClassInitFrame),
+    YieldStarNext(YieldStarCont),
+    ArraySpread(ArraySpreadCont),
+    ApplyDecorators(ApplyDecoratorsCont),
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -699,6 +771,41 @@ impl Vm {
                             }
                             ClassInitItem::PrivateBrandInstall { brand } => self.root_refs_scratch.push(*brand),
                             ClassInitItem::StaticBlock { block_fn } => self.root_refs_scratch.push(*block_fn),
+                        }
+                    }
+                }
+                NativeContinuation::YieldStarNext(ys) => {
+                    self.root_refs_scratch.push(ys.gen_ref);
+                    self.root_refs_scratch.push(ys.caller_scope);
+                    if let Some(r) = ys.caller_this_val.as_gc_ref() { self.root_refs_scratch.push(r); }
+                    if let Some(r) = ys.caller_callee.as_gc_ref() { self.root_refs_scratch.push(r); }
+                }
+                NativeContinuation::ArraySpread(sc) => {
+                    self.root_refs_scratch.push(sc.dst_arr);
+                    self.root_refs_scratch.push(sc.caller_scope);
+                    if let Some(r) = sc.iter_obj.as_gc_ref() { self.root_refs_scratch.push(r); }
+                    if let Some(r) = sc.caller_this_val.as_gc_ref() { self.root_refs_scratch.push(r); }
+                    if let Some(r) = sc.caller_callee.as_gc_ref() { self.root_refs_scratch.push(r); }
+                }
+                NativeContinuation::ApplyDecorators(dc) => {
+                    self.root_refs_scratch.push(dc.ctor_ref);
+                    self.root_refs_scratch.push(dc.result_ctor);
+                    self.root_refs_scratch.push(dc.metadata);
+                    self.root_refs_scratch.push(dc.cur_el_fn);
+                    self.root_refs_scratch.push(dc.caller_scope);
+                    if let Some(r) = dc.cname.as_gc_ref() { self.root_refs_scratch.push(r); }
+                    if let Some(r) = dc.caller_this_val.as_gc_ref() { self.root_refs_scratch.push(r); }
+                    if let Some(r) = dc.caller_callee.as_gc_ref() { self.root_refs_scratch.push(r); }
+                    for &(recv, f) in &dc.class_decorators {
+                        if let Some(r) = recv.as_gc_ref() { self.root_refs_scratch.push(r); }
+                        self.root_refs_scratch.push(f);
+                    }
+                    for el in &dc.elements {
+                        if let Some(r) = el.name.as_gc_ref() { self.root_refs_scratch.push(r); }
+                        self.root_refs_scratch.push(el.fn_ref);
+                        for &(recv, f) in &el.decorators {
+                            if let Some(r) = recv.as_gc_ref() { self.root_refs_scratch.push(r); }
+                            self.root_refs_scratch.push(f);
                         }
                     }
                 }
@@ -1776,6 +1883,51 @@ impl Vm {
                                 self.try_base = cif.caller_try_base;
                                 self.sp = cif.ret_dst;
                             }
+                            NativeContinuation::YieldStarNext(ys) => {
+                                self.prog_id = ys.caller_prog_id;
+                                self.pc = ys.next_pc;
+                                self.scope = ys.caller_scope;
+                                self.arg_base = ys.caller_arg_base;
+                                self.arg_count = ys.caller_arg_count;
+                                self.is_top_level = ys.caller_is_top_level;
+                                self.is_eval = ys.caller_is_eval;
+                                self.this_val = ys.caller_this_val;
+                                self.callee = ys.caller_callee;
+                                self.invoke_type = ys.caller_invoke_type;
+                                self.strict = ys.caller_strict;
+                                self.try_base = ys.caller_try_base;
+                                self.sp = ys.slot;
+                            }
+                            NativeContinuation::ArraySpread(sc) => {
+                                self.prog_id = sc.caller_prog_id;
+                                self.pc = sc.next_pc;
+                                self.scope = sc.caller_scope;
+                                self.arg_base = sc.caller_arg_base;
+                                self.arg_count = sc.caller_arg_count;
+                                self.is_top_level = sc.caller_is_top_level;
+                                self.is_eval = sc.caller_is_eval;
+                                self.this_val = sc.caller_this_val;
+                                self.callee = sc.caller_callee;
+                                self.invoke_type = sc.caller_invoke_type;
+                                self.strict = sc.caller_strict;
+                                self.try_base = sc.caller_try_base;
+                                self.sp = sc.saved_sp;
+                            }
+                            NativeContinuation::ApplyDecorators(dc) => {
+                                self.prog_id = dc.caller_prog_id;
+                                self.pc = dc.next_pc;
+                                self.scope = dc.caller_scope;
+                                self.arg_base = dc.caller_arg_base;
+                                self.arg_count = dc.caller_arg_count;
+                                self.is_top_level = dc.caller_is_top_level;
+                                self.is_eval = dc.caller_is_eval;
+                                self.this_val = dc.caller_this_val;
+                                self.callee = dc.caller_callee;
+                                self.invoke_type = dc.caller_invoke_type;
+                                self.strict = dc.caller_strict;
+                                self.try_base = dc.caller_try_base;
+                                self.sp = dc.saved_sp;
+                            }
                         }
                     }
                     continue;
@@ -1881,6 +2033,10 @@ impl Vm {
                     return None;
                 }
                 let res_obj = self.make_iter_result(effective, true);
+                if let Some(cidx) = gc.cont_idx {
+                    self.resume_native_continuation(cidx, res_obj);
+                    return None;
+                }
                 self.sp = gc.ret_dst;
                 self.ensure_stack(self.sp + 1);
                 self.stack[self.sp] = res_obj;
@@ -1945,11 +2101,366 @@ impl Vm {
         None
     }
 
+    fn attach_continuation(&mut self, saved_frames_len: usize, saved_gen_len: usize, cont_idx: usize) {
+        if self.gen_callers.len() > saved_gen_len {
+            self.gen_callers[saved_gen_len].cont_idx = Some(cont_idx);
+        } else if let Some(f) = self.frames.get_mut(saved_frames_len) {
+            f.kind = FrameType::NativeContinuation(cont_idx);
+        }
+    }
+
     fn resume_native_continuation(&mut self, cont_idx: usize, ret_val: JsValue) {
         let cont = self.continuations.remove(cont_idx);
         match cont {
             NativeContinuation::ArrayCallback(cf) => self.advance_callback_frame(cf, ret_val),
             NativeContinuation::ClassInit(cif) => self.advance_class_init_frame(cif, ret_val),
+            NativeContinuation::YieldStarNext(ys) => self.finish_yield_star_step(ys, ret_val),
+            NativeContinuation::ArraySpread(mut sc) => {
+                if sc.getting_iter {
+                    sc.iter_obj = ret_val;
+                    sc.getting_iter = false;
+                    self.drive_array_spread(sc);
+                } else {
+                    self.advance_array_spread_step(sc, ret_val);
+                }
+            }
+            NativeContinuation::ApplyDecorators(dc) => self.advance_apply_decorators(dc, ret_val),
+        }
+    }
+
+    fn finish_yield_star_step(&mut self, ys: YieldStarCont, iter_res: JsValue) {
+        self.prog_id = ys.caller_prog_id;
+        self.scope = ys.caller_scope;
+        self.arg_base = ys.caller_arg_base;
+        self.arg_count = ys.caller_arg_count;
+        self.is_top_level = ys.caller_is_top_level;
+        self.is_eval = ys.caller_is_eval;
+        self.this_val = ys.caller_this_val;
+        self.callee = ys.caller_callee;
+        self.invoke_type = ys.caller_invoke_type;
+        self.strict = ys.caller_strict;
+        self.try_base = ys.caller_try_base;
+        self.sp = ys.slot;
+
+        let done = match self.get_property_or_env(iter_res, JsValue::from_str(self.wk.done)) {
+            Ok(PropGet::Value(v)) => self.is_truthy(v),
+            Err(err) => {
+                self.pc = ys.next_pc;
+                if !self.throw_value(err) { self.last_error = err; }
+                return;
+            }
+            _ => true,
+        };
+        let val = match self.get_property_or_env(iter_res, JsValue::from_str(self.wk.value)) {
+            Ok(PropGet::Value(v)) => v,
+            Err(err) => {
+                self.pc = ys.next_pc;
+                if !self.throw_value(err) { self.last_error = err; }
+                return;
+            }
+            _ => JsValue::UNDEFINED,
+        };
+        if done {
+            if let HeapObj::Generator(g) = self.heap.get_mut(ys.gen_ref) {
+                g.delegate = None;
+            }
+            self.pc = ys.next_pc;
+            self.ensure_stack(self.sp + 1);
+            self.stack[self.sp] = val;
+            self.sp += 1;
+        } else {
+            let gc = self.gen_callers.pop().unwrap();
+            let saved_stack = self.stack[gc.gen_sp_base..self.sp].to_vec();
+            let saved_try_frames: Vec<TryFrame> = self.try_frames.drain(gc.gen_try_base..).map(|mut tf| {
+                tf.saved_sp = tf.saved_sp.saturating_sub(gc.gen_sp_base);
+                tf
+            }).collect();
+            if let HeapObj::Generator(g) = self.heap.get_mut(gc.gen_ref) {
+                g.state = GEN_SUSPENDED_YIELD;
+                g.prog_id = self.prog_id;
+                g.pc = ys.op_pc;
+                g.scope = self.scope;
+                g.strict = self.strict;
+                g.saved_stack = saved_stack;
+                g.saved_try_frames = saved_try_frames;
+            }
+            let res_obj = self.make_iter_result(val, false);
+            self.prog_id = gc.caller_prog_id;
+            self.pc = gc.caller_pc;
+            self.scope = gc.caller_scope;
+            self.arg_base = gc.caller_arg_base;
+            self.arg_count = gc.caller_arg_count;
+            self.is_top_level = gc.caller_is_top_level;
+            self.is_eval = gc.caller_is_eval;
+            self.this_val = gc.caller_this_val;
+            self.callee = gc.caller_callee;
+            self.invoke_type = gc.caller_invoke_type;
+            self.strict = gc.caller_strict;
+            self.try_base = gc.caller_try_base;
+            if let Some(cidx) = gc.cont_idx {
+                self.resume_native_continuation(cidx, res_obj);
+                return;
+            }
+            self.sp = gc.ret_dst;
+            self.ensure_stack(self.sp + 1);
+            self.stack[self.sp] = res_obj;
+            self.sp += 1;
+        }
+    }
+
+    fn restore_array_spread_caller(&mut self, sc: &ArraySpreadCont) {
+        self.prog_id = sc.caller_prog_id;
+        self.pc = sc.next_pc;
+        self.scope = sc.caller_scope;
+        self.arg_base = sc.caller_arg_base;
+        self.arg_count = sc.caller_arg_count;
+        self.is_top_level = sc.caller_is_top_level;
+        self.is_eval = sc.caller_is_eval;
+        self.this_val = sc.caller_this_val;
+        self.callee = sc.caller_callee;
+        self.invoke_type = sc.caller_invoke_type;
+        self.strict = sc.caller_strict;
+        self.try_base = sc.caller_try_base;
+        self.sp = sc.saved_sp;
+    }
+
+    fn advance_array_spread_step(&mut self, sc: ArraySpreadCont, step_res: JsValue) {
+        let done = match self.get_property_or_env(step_res, JsValue::from_str(self.wk.done)) {
+            Ok(PropGet::Value(v)) => self.is_truthy(v),
+            Err(err) => {
+                self.restore_array_spread_caller(&sc);
+                if !self.throw_value(err) { self.last_error = err; }
+                return;
+            }
+            _ => true,
+        };
+        if done {
+            self.restore_array_spread_caller(&sc);
+            return;
+        }
+        let val = match self.get_property_or_env(step_res, JsValue::from_str(self.wk.value)) {
+            Ok(PropGet::Value(v)) => v,
+            Err(err) => {
+                self.restore_array_spread_caller(&sc);
+                if !self.throw_value(err) { self.last_error = err; }
+                return;
+            }
+            _ => JsValue::UNDEFINED,
+        };
+        if let HeapObj::Array(dst) = self.heap.get_mut(sc.dst_arr) {
+            dst.elements.push(val);
+        }
+        self.drive_array_spread(sc);
+    }
+
+    fn drive_array_spread(&mut self, sc: ArraySpreadCont) {
+        loop {
+            if let Some(it_ref) = sc.iter_obj.as_obj() {
+                if matches!(self.heap.get(it_ref), HeapObj::Iterator(_)) {
+                    let (done, val) = advance_builtin_iterator(it_ref, &mut self.heap, &mut self.strings, &self.realm);
+                    if done {
+                        self.restore_array_spread_caller(&sc);
+                        return;
+                    }
+                    if let HeapObj::Array(dst) = self.heap.get_mut(sc.dst_arr) {
+                        dst.elements.push(val);
+                    }
+                    continue;
+                }
+            }
+            let next_fn = match self.get_property_or_env(sc.iter_obj, JsValue::from_str(self.wk.next)) {
+                Ok(PropGet::Value(v)) => v,
+                Err(err) => {
+                    self.restore_array_spread_caller(&sc);
+                    if !self.throw_value(err) { self.last_error = err; }
+                    return;
+                }
+                _ => JsValue::UNDEFINED,
+            };
+            let slot = sc.slot;
+            self.ensure_stack(slot + 2);
+            self.sp = slot;
+            let saved_flen = self.frames.len();
+            let saved_glen = self.gen_callers.len();
+            match self.invoke_callable(next_fn, sc.iter_obj, slot, 0, slot, INVOKE_APPLY, false) {
+                CallOutcome::EnteredFrame => {
+                    let cidx = self.continuations.len();
+                    self.continuations.push(NativeContinuation::ArraySpread(sc));
+                    self.attach_continuation(saved_flen, saved_glen, cidx);
+                    return;
+                }
+                CallOutcome::Returned => {
+                    let step_res = self.stack[slot];
+                    self.advance_array_spread_step(sc, step_res);
+                    return;
+                }
+                CallOutcome::Throw(err) => {
+                    self.restore_array_spread_caller(&sc);
+                    if !self.throw_value(err) { self.last_error = err; }
+                    return;
+                }
+                _ => return,
+            }
+        }
+    }
+
+    fn restore_apply_decorators_caller(&mut self, dc: &ApplyDecoratorsCont) {
+        self.prog_id = dc.caller_prog_id;
+        self.pc = dc.next_pc;
+        self.scope = dc.caller_scope;
+        self.arg_base = dc.caller_arg_base;
+        self.arg_count = dc.caller_arg_count;
+        self.is_top_level = dc.caller_is_top_level;
+        self.is_eval = dc.caller_is_eval;
+        self.this_val = dc.caller_this_val;
+        self.callee = dc.caller_callee;
+        self.invoke_type = dc.caller_invoke_type;
+        self.strict = dc.caller_strict;
+        self.try_base = dc.caller_try_base;
+        self.sp = dc.saved_sp;
+    }
+
+    fn advance_apply_decorators(&mut self, mut dc: ApplyDecoratorsCont, ret: JsValue) {
+        if dc.el_idx < dc.elements.len() {
+            if !ret.is_undefined() {
+                if let Some(nr) = ret.as_obj() { dc.cur_el_fn = nr; }
+            }
+            dc.el_dec_idx += 1;
+            if dc.el_dec_idx >= dc.elements[dc.el_idx].decorators.len() {
+                let el = &dc.elements[dc.el_idx];
+                let target_obj = if el.is_static {
+                    Some(dc.ctor_ref)
+                } else {
+                    self.lookup_proto_prop(Some(dc.ctor_ref), PropKey::Str(self.wk.prototype))
+                        .and_then(|d| match d.kind { PropKind::Data { value, .. } => value.as_obj(), _ => None })
+                };
+                if let Some(to) = target_obj {
+                    let pk = self.to_property_key(el.name);
+                    let cur_fn = dc.cur_el_fn;
+                    let desc = match el.kind {
+                        1 => PropDesc { kind: PropKind::Accessor { get: Some(cur_fn), set: None }, enumerable: false, configurable: true },
+                        2 => PropDesc { kind: PropKind::Accessor { get: None, set: Some(cur_fn) }, enumerable: false, configurable: true },
+                        _ => PropDesc::method(JsValue::from_obj(cur_fn), false),
+                    };
+                    self.heap.define_own_prop(to, pk, desc);
+                }
+                dc.el_idx += 1;
+                dc.el_dec_idx = 0;
+                if dc.el_idx < dc.elements.len() {
+                    dc.cur_el_fn = dc.elements[dc.el_idx].fn_ref;
+                }
+            }
+        } else {
+            if !ret.is_undefined() {
+                if let Some(nr) = ret.as_obj() { dc.result_ctor = nr; }
+            }
+            dc.cls_dec_idx += 1;
+        }
+        self.drive_apply_decorators(dc);
+    }
+
+    fn drive_apply_decorators(&mut self, mut dc: ApplyDecoratorsCont) {
+        loop {
+            while dc.el_idx < dc.elements.len() {
+                if dc.el_dec_idx >= dc.elements[dc.el_idx].decorators.len() {
+                    dc.el_idx += 1;
+                    dc.el_dec_idx = 0;
+                    if dc.el_idx < dc.elements.len() {
+                        dc.cur_el_fn = dc.elements[dc.el_idx].fn_ref;
+                    }
+                    continue;
+                }
+                let (recv, dec_fn) = dc.elements[dc.el_idx].decorators[dc.el_dec_idx];
+                let el_kind = dc.elements[dc.el_idx].kind;
+                let el_name = dc.elements[dc.el_idx].name;
+                let el_is_static = dc.elements[dc.el_idx].is_static;
+                let kind_str = match el_kind { 1 => "getter", 2 => "setter", _ => "method" };
+                let mut ctx = JsObject::new(Some(self.realm.object_proto));
+                let kk = PropKey::Str(self.strings.intern_str("kind"));
+                let ks = PropKey::Str(self.strings.intern_str("static"));
+                let kp = PropKey::Str(self.strings.intern_str("private"));
+                let km = PropKey::Str(self.strings.intern_str("metadata"));
+                let kv = JsValue::from_str(self.strings.intern_str(kind_str));
+                prop_list_define(&mut ctx.props, kk, PropDesc::data(kv));
+                prop_list_define(&mut ctx.props, PropKey::Str(self.wk.name), PropDesc::data(el_name));
+                prop_list_define(&mut ctx.props, ks, PropDesc::data(JsValue::from_bool(el_is_static)));
+                prop_list_define(&mut ctx.props, kp, PropDesc::data(JsValue::FALSE));
+                prop_list_define(&mut ctx.props, km, PropDesc::data(JsValue::from_obj(dc.metadata)));
+                let ctx_ref = self.heap.alloc(HeapObj::Object(ctx));
+                let slot = dc.slot;
+                self.ensure_stack(slot + 3);
+                self.stack[slot] = JsValue::from_obj(dc.cur_el_fn);
+                self.stack[slot + 1] = JsValue::from_obj(ctx_ref);
+                self.sp = slot + 2;
+                let saved_flen = self.frames.len();
+                let saved_glen = self.gen_callers.len();
+                match self.invoke_callable(JsValue::from_obj(dec_fn), recv, slot, 2, slot, INVOKE_APPLY, false) {
+                    CallOutcome::EnteredFrame => {
+                        let cidx = self.continuations.len();
+                        self.continuations.push(NativeContinuation::ApplyDecorators(dc));
+                        self.attach_continuation(saved_flen, saved_glen, cidx);
+                        return;
+                    }
+                    CallOutcome::Returned => {
+                        let ret = self.stack[slot];
+                        self.advance_apply_decorators(dc, ret);
+                        return;
+                    }
+                    CallOutcome::Throw(err) => {
+                        self.restore_apply_decorators_caller(&dc);
+                        if !self.throw_value(err) { self.last_error = err; }
+                        return;
+                    }
+                    _ => return,
+                }
+            }
+            if dc.cls_dec_idx < dc.class_decorators.len() {
+                let (recv, dec_fn) = dc.class_decorators[dc.cls_dec_idx];
+                let mut ctx = JsObject::new(Some(self.realm.object_proto));
+                let kk = PropKey::Str(self.strings.intern_str("kind"));
+                let km = PropKey::Str(self.strings.intern_str("metadata"));
+                let kv = JsValue::from_str(self.strings.intern_str("class"));
+                prop_list_define(&mut ctx.props, kk, PropDesc::data(kv));
+                prop_list_define(&mut ctx.props, PropKey::Str(self.wk.name), PropDesc::data(dc.cname));
+                prop_list_define(&mut ctx.props, km, PropDesc::data(JsValue::from_obj(dc.metadata)));
+                let ctx_ref = self.heap.alloc(HeapObj::Object(ctx));
+                let slot = dc.slot;
+                self.ensure_stack(slot + 3);
+                self.stack[slot] = JsValue::from_obj(dc.result_ctor);
+                self.stack[slot + 1] = JsValue::from_obj(ctx_ref);
+                self.sp = slot + 2;
+                let saved_flen = self.frames.len();
+                let saved_glen = self.gen_callers.len();
+                match self.invoke_callable(JsValue::from_obj(dec_fn), recv, slot, 2, slot, INVOKE_APPLY, false) {
+                    CallOutcome::EnteredFrame => {
+                        let cidx = self.continuations.len();
+                        self.continuations.push(NativeContinuation::ApplyDecorators(dc));
+                        self.attach_continuation(saved_flen, saved_glen, cidx);
+                        return;
+                    }
+                    CallOutcome::Returned => {
+                        let ret = self.stack[slot];
+                        self.advance_apply_decorators(dc, ret);
+                        return;
+                    }
+                    CallOutcome::Throw(err) => {
+                        self.restore_apply_decorators_caller(&dc);
+                        if !self.throw_value(err) { self.last_error = err; }
+                        return;
+                    }
+                    _ => return,
+                }
+            }
+            // All decorators finished!
+            self.heap.define_own_prop(dc.result_ctor, PropKey::Sym(SYM_METADATA), PropDesc::data(JsValue::from_obj(dc.metadata)));
+            if let Some((_, st)) = self.decorations.iter_mut().find(|(c, _)| *c == dc.ctor_ref) {
+                st.result_ctor = dc.result_ctor;
+            }
+            self.restore_apply_decorators_caller(&dc);
+            self.ensure_stack(self.sp + 1);
+            self.stack[self.sp] = JsValue::from_obj(dc.result_ctor);
+            self.sp += 1;
+            return;
         }
     }
 
@@ -2651,6 +3162,7 @@ impl Vm {
                             caller_strict: self.strict,
                             caller_try_base: self.try_base,
                             stop_at_pc: body_offset,
+                            cont_idx: None,
                         });
                         if let HeapObj::Generator(g) = self.heap.get_mut(gen_ref) {
                             g.state = GEN_EXECUTING;
@@ -3921,6 +4433,7 @@ impl Vm {
             caller_strict: self.strict,
             caller_try_base: self.try_base,
             stop_at_pc: usize::MAX,
+            cont_idx: None,
         });
 
         if let HeapObj::Generator(g) = self.heap.get_mut(gen_ref) {
@@ -6733,6 +7246,12 @@ impl Vm {
                     self.invoke_type = gc.caller_invoke_type;
                     self.strict = gc.caller_strict;
                     self.try_base = gc.caller_try_base;
+                    if let Some(cidx) = gc.cont_idx {
+                        sync_to_self!();
+                        self.resume_native_continuation(cidx, ret_val);
+                        sync_from_self!();
+                        continue;
+                    }
                     sp = gc.ret_dst;
                     self.ensure_stack(sp + 1);
                     self.stack[sp] = ret_val;
@@ -6910,84 +7429,43 @@ impl Vm {
                         };
                         let slot = sp;
                         self.ensure_stack(slot + 2);
-                        // Push inner call; we'll inspect `{value, done}` right after by using a tiny helper?
-                        // Actually, for nested Generator we can synchronously advance if it returns immediately,
-                        // or if it enters a frame, we save `op_pc` — wait: if we run `step()` inside? No, non-reentrant!
-                        // For nested Generator, calling `next_fn` returns to `pc`: if we set `pc = op_pc`, we need to know
-                        // that `stack[slot]` holds the IterResult! So let's push a marker or handle `done` cleanly.
-                        let saved_next_pc = pc;
-                        let saved_frames_len = self.frames.len();
+                        let ys = YieldStarCont {
+                            gen_ref: gc.gen_ref,
+                            op_pc,
+                            next_pc: pc,
+                            slot,
+                            caller_prog_id: self.prog_id,
+                            caller_scope: scope,
+                            caller_arg_base: self.arg_base,
+                            caller_arg_count: self.arg_count,
+                            caller_is_top_level: self.is_top_level,
+                            caller_is_eval: self.is_eval,
+                            caller_this_val: self.this_val,
+                            caller_callee: self.callee,
+                            caller_invoke_type: self.invoke_type,
+                            caller_strict: self.strict,
+                            caller_try_base: self.try_base,
+                        };
                         sync_to_self!();
-                        self.pc = usize::MAX;
-                        let res_call = self.invoke_callable(next_fn, JsValue::from_obj(del_ref), slot, 0, slot, INVOKE_APPLY, false);
-                        match res_call {
+                        let saved_flen = self.frames.len();
+                        let saved_glen = self.gen_callers.len();
+                        match self.invoke_callable(next_fn, JsValue::from_obj(del_ref), slot, 0, slot, INVOKE_APPLY, false) {
                             CallOutcome::EnteredFrame => {
-                                if self.frames.len() > saved_frames_len {
-                                    if let Some(f) = self.frames.get_mut(saved_frames_len) {
-                                        f.is_top_level = true;
-                                    }
-                                }
-                                match self.step(fuel) {
-                                    StepResult::Done(_) => {}
-                                    other => return other,
-                                }
+                                let cidx = self.continuations.len();
+                                self.continuations.push(NativeContinuation::YieldStarNext(ys));
+                                self.attach_continuation(saved_flen, saved_glen, cidx);
                                 sync_from_self!();
+                                continue;
                             }
-                            CallOutcome::Returned => sync_from_self!(),
+                            CallOutcome::Returned => {
+                                let iter_res = self.stack[slot];
+                                self.finish_yield_star_step(ys, iter_res);
+                                sync_from_self!();
+                                continue;
+                            }
                             CallOutcome::HostCall(id) => return StepResult::HostCall(id),
                             CallOutcome::CompileRequest => return StepResult::CompileRequest,
                             CallOutcome::Throw(err) => handle_throw!(err),
-                        }
-                        pc = saved_next_pc;
-                        let iter_res = self.stack[slot];
-                        sp = slot;
-                        let done = match self.get_property_or_env(iter_res, JsValue::from_str(self.wk.done)) {
-                            Ok(PropGet::Value(v)) => self.is_truthy(v),
-                            _ => true,
-                        };
-                        let val = match self.get_property_or_env(iter_res, JsValue::from_str(self.wk.value)) {
-                            Ok(PropGet::Value(v)) => v,
-                            _ => JsValue::UNDEFINED,
-                        };
-                        if done {
-                            if let HeapObj::Generator(g) = self.heap.get_mut(gc.gen_ref) {
-                                g.delegate = None;
-                            }
-                            self.stack[sp] = val;
-                            sp += 1;
-                        } else {
-                            let gc = self.gen_callers.pop().unwrap();
-                            let saved_stack = self.stack[gc.gen_sp_base..sp].to_vec();
-                            let saved_try_frames: Vec<TryFrame> = self.try_frames.drain(gc.gen_try_base..).map(|mut tf| {
-                                tf.saved_sp = tf.saved_sp.saturating_sub(gc.gen_sp_base);
-                                tf
-                            }).collect();
-                            if let HeapObj::Generator(g) = self.heap.get_mut(gc.gen_ref) {
-                                g.state = GEN_SUSPENDED_YIELD;
-                                g.prog_id = self.prog_id;
-                                g.pc = op_pc;
-                                g.scope = scope;
-                                g.strict = self.strict;
-                                g.saved_stack = saved_stack;
-                                g.saved_try_frames = saved_try_frames;
-                            }
-                            let res_obj = self.make_iter_result(val, false);
-                            sp = gc.ret_dst;
-                            self.ensure_stack(sp + 1);
-                            self.stack[sp] = res_obj;
-                            sp += 1;
-                            self.prog_id = gc.caller_prog_id;
-                            pc = gc.caller_pc;
-                            scope = gc.caller_scope;
-                            self.arg_base = gc.caller_arg_base;
-                            self.arg_count = gc.caller_arg_count;
-                            self.is_top_level = gc.caller_is_top_level;
-                            self.is_eval = gc.caller_is_eval;
-                            self.this_val = gc.caller_this_val;
-                            self.callee = gc.caller_callee;
-                            self.invoke_type = gc.caller_invoke_type;
-                            self.strict = gc.caller_strict;
-                            self.try_base = gc.caller_try_base;
                         }
                     }
                 }
@@ -7147,79 +7625,49 @@ impl Vm {
                                     let err = make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Value is not iterable");
                                     handle_throw!(err);
                                 }
-                                let saved_next_pc = pc;
-                                let saved_sp = sp;
-                                let saved_scope = scope;
+                                let slot = sp;
+                                let sc = ArraySpreadCont {
+                                    dst_arr: ar,
+                                    iter_obj: JsValue::UNDEFINED,
+                                    getting_iter: true,
+                                    slot,
+                                    next_pc: pc,
+                                    saved_sp: sp,
+                                    caller_prog_id: self.prog_id,
+                                    caller_scope: scope,
+                                    caller_arg_base: self.arg_base,
+                                    caller_arg_count: self.arg_count,
+                                    caller_is_top_level: self.is_top_level,
+                                    caller_is_eval: self.is_eval,
+                                    caller_this_val: self.this_val,
+                                    caller_callee: self.callee,
+                                    caller_invoke_type: self.invoke_type,
+                                    caller_strict: self.strict,
+                                    caller_try_base: self.try_base,
+                                };
                                 sync_to_self!();
-                                let slot = self.sp;
                                 self.ensure_stack(slot + 2);
                                 let saved_flen = self.frames.len();
-                                self.pc = usize::MAX;
-                                let iter_obj = match self.invoke_callable(im, iterable, slot, 0, slot, INVOKE_APPLY, false) {
+                                let saved_glen = self.gen_callers.len();
+                                match self.invoke_callable(im, iterable, slot, 0, slot, INVOKE_APPLY, false) {
                                     CallOutcome::EnteredFrame => {
-                                        if let Some(f) = self.frames.get_mut(saved_flen) { f.is_top_level = true; }
-                                        match self.step(fuel) {
-                                            StepResult::Done(v) => v,
-                                            StepResult::Thrown(err) => { self.pc = saved_next_pc; self.sp = saved_sp; self.scope = saved_scope; sync_from_self!(); handle_throw!(err); }
-                                            other => return other,
-                                        }
+                                        let cidx = self.continuations.len();
+                                        self.continuations.push(NativeContinuation::ArraySpread(sc));
+                                        self.attach_continuation(saved_flen, saved_glen, cidx);
+                                        sync_from_self!();
+                                        continue;
                                     }
-                                    CallOutcome::Returned => self.stack[slot],
-                                    CallOutcome::Throw(err) => { self.pc = saved_next_pc; self.sp = saved_sp; self.scope = saved_scope; sync_from_self!(); handle_throw!(err); }
+                                    CallOutcome::Returned => {
+                                        let mut sc = sc;
+                                        sc.iter_obj = self.stack[slot];
+                                        sc.getting_iter = false;
+                                        self.drive_array_spread(sc);
+                                        sync_from_self!();
+                                        continue;
+                                    }
+                                    CallOutcome::Throw(err) => handle_throw!(err),
                                     CallOutcome::HostCall(id) => return StepResult::HostCall(id),
                                     CallOutcome::CompileRequest => return StepResult::CompileRequest,
-                                };
-                                self.sp = slot;
-                                let mut collected = Vec::new();
-                                for _ in 0..100_000 {
-                                    if let Some(it_ref) = iter_obj.as_obj() {
-                                        if matches!(self.heap.get(it_ref), HeapObj::Iterator(_)) {
-                                            let (done, val) = advance_builtin_iterator(it_ref, &mut self.heap, &mut self.strings, &self.realm);
-                                            if done { break; }
-                                            collected.push(val);
-                                            continue;
-                                        }
-                                    }
-                                    let next_fn = match self.get_property_or_env(iter_obj, JsValue::from_str(self.wk.next)) {
-                                        Ok(PropGet::Value(v)) => v,
-                                        Err(err) => { self.pc = saved_next_pc; self.sp = saved_sp; self.scope = saved_scope; sync_from_self!(); handle_throw!(err); }
-                                        _ => JsValue::UNDEFINED,
-                                    };
-                                    let saved_flen2 = self.frames.len();
-                                    self.pc = usize::MAX;
-                                    let step_res = match self.invoke_callable(next_fn, iter_obj, slot, 0, slot, INVOKE_APPLY, false) {
-                                        CallOutcome::EnteredFrame => {
-                                            if let Some(f) = self.frames.get_mut(saved_flen2) { f.is_top_level = true; }
-                                            match self.step(fuel) {
-                                                StepResult::Done(v) => v,
-                                                StepResult::Thrown(err) => { self.pc = saved_next_pc; self.sp = saved_sp; self.scope = saved_scope; sync_from_self!(); handle_throw!(err); }
-                                                other => return other,
-                                            }
-                                        }
-                                        CallOutcome::Returned => self.stack[slot],
-                                        CallOutcome::Throw(err) => { self.pc = saved_next_pc; self.sp = saved_sp; self.scope = saved_scope; sync_from_self!(); handle_throw!(err); }
-                                        CallOutcome::HostCall(id) => return StepResult::HostCall(id),
-                                        CallOutcome::CompileRequest => return StepResult::CompileRequest,
-                                    };
-                                    self.sp = slot;
-                                    let done = match self.get_property_or_env(step_res, JsValue::from_str(self.wk.done)) {
-                                        Ok(PropGet::Value(v)) => self.is_truthy(v),
-                                        Err(err) => { self.pc = saved_next_pc; self.sp = saved_sp; self.scope = saved_scope; sync_from_self!(); handle_throw!(err); }
-                                        _ => true,
-                                    };
-                                    if done { break; }
-                                    let val = match self.get_property_or_env(step_res, JsValue::from_str(self.wk.value)) {
-                                        Ok(PropGet::Value(v)) => v,
-                                        Err(err) => { self.pc = saved_next_pc; self.sp = saved_sp; self.scope = saved_scope; sync_from_self!(); handle_throw!(err); }
-                                        _ => JsValue::UNDEFINED,
-                                    };
-                                    collected.push(val);
-                                }
-                                pc = saved_next_pc;
-                                sp = saved_sp;
-                                scope = saved_scope;
-                                if let HeapObj::Array(dst) = self.heap.get_mut(ar) {
-                                    dst.elements.extend(collected);
                                 }
                             }
                         } else {
@@ -7711,121 +8159,44 @@ impl Vm {
                         sp += 1;
                         continue;
                     };
-                    let saved_next_pc = pc;
-                    let saved_sp = sp;
-                    let saved_scope = scope;
-                    sync_to_self!();
-                    let mut result_ctor = ctor_ref;
+                    let result_ctor = ctor_ref;
                     // 1. Apply element decorators
-                    for el in &ds.elements {
-                        let mut cur_fn = el.fn_ref;
-                        let target_obj = if el.is_static {
-                            Some(ctor_ref)
-                        } else {
-                            self.lookup_proto_prop(Some(ctor_ref), PropKey::Str(self.wk.prototype))
-                                .and_then(|d| match d.kind { PropKind::Data { value, .. } => value.as_obj(), _ => None })
-                        };
-                        let kind_str = match el.kind { 1 => "getter", 2 => "setter", _ => "method" };
-                        for &(recv, dec_fn) in &el.decorators {
-                            let mut ctx = JsObject::new(Some(self.realm.object_proto));
-                            let kk = PropKey::Str(self.strings.intern_str("kind"));
-                            let ks = PropKey::Str(self.strings.intern_str("static"));
-                            let kp = PropKey::Str(self.strings.intern_str("private"));
-                            let km = PropKey::Str(self.strings.intern_str("metadata"));
-                            let kv = JsValue::from_str(self.strings.intern_str(kind_str));
-                            prop_list_define(&mut ctx.props, kk, PropDesc::data(kv));
-                            prop_list_define(&mut ctx.props, PropKey::Str(self.wk.name), PropDesc::data(el.name));
-                            prop_list_define(&mut ctx.props, ks, PropDesc::data(JsValue::from_bool(el.is_static)));
-                            prop_list_define(&mut ctx.props, kp, PropDesc::data(JsValue::FALSE));
-                            prop_list_define(&mut ctx.props, km, PropDesc::data(JsValue::from_obj(ds.metadata)));
-                            let ctx_ref = self.heap.alloc(HeapObj::Object(ctx));
-                            let slot = self.sp;
-                            self.ensure_stack(slot + 3);
-                            self.stack[slot] = JsValue::from_obj(cur_fn);
-                            self.stack[slot + 1] = JsValue::from_obj(ctx_ref);
-                            self.sp = slot + 2;
-                            let saved_flen = self.frames.len();
-                            self.pc = usize::MAX;
-                            let ret = match self.invoke_callable(JsValue::from_obj(dec_fn), recv, slot, 2, slot, INVOKE_APPLY, false) {
-                                CallOutcome::EnteredFrame => {
-                                    if let Some(f) = self.frames.get_mut(saved_flen) { f.is_top_level = true; }
-                                    match self.step(fuel) {
-                                        StepResult::Done(v) => v,
-                                        StepResult::Thrown(err) => { self.pc = saved_next_pc; self.sp = saved_sp; self.scope = saved_scope; sync_from_self!(); handle_throw!(err); }
-                                        other => return other,
-                                    }
-                                }
-                                CallOutcome::Returned => self.stack[slot],
-                                CallOutcome::Throw(err) => { self.pc = saved_next_pc; self.sp = saved_sp; self.scope = saved_scope; sync_from_self!(); handle_throw!(err); }
-                                CallOutcome::HostCall(id) => return StepResult::HostCall(id),
-                                CallOutcome::CompileRequest => return StepResult::CompileRequest,
-                            };
-                            self.sp = slot;
-                            if !ret.is_undefined() {
-                                if let Some(nr) = ret.as_obj() { cur_fn = nr; }
-                            }
-                        }
-                        if let Some(to) = target_obj {
-                            let pk = self.to_property_key(el.name);
-                            let desc = match el.kind {
-                                1 => PropDesc { kind: PropKind::Accessor { get: Some(cur_fn), set: None }, enumerable: false, configurable: true },
-                                2 => PropDesc { kind: PropKind::Accessor { get: None, set: Some(cur_fn) }, enumerable: false, configurable: true },
-                                _ => PropDesc::method(JsValue::from_obj(cur_fn), false),
-                            };
-                            self.heap.define_own_prop(to, pk, desc);
-                        }
-                    }
-                    // 2. Apply class decorators
                     let cname = match self.heap.get(ctor_ref) {
                         HeapObj::Fn(f) => JsValue::from_str(f.name),
                         HeapObj::NativeFn(f) => JsValue::from_str(f.name),
                         _ => JsValue::UNDEFINED,
                     };
-                    for &(recv, dec_fn) in &ds.class_decorators {
-                        let mut ctx = JsObject::new(Some(self.realm.object_proto));
-                        let kk = PropKey::Str(self.strings.intern_str("kind"));
-                        let km = PropKey::Str(self.strings.intern_str("metadata"));
-                        let kv = JsValue::from_str(self.strings.intern_str("class"));
-                        prop_list_define(&mut ctx.props, kk, PropDesc::data(kv));
-                        prop_list_define(&mut ctx.props, PropKey::Str(self.wk.name), PropDesc::data(cname));
-                        prop_list_define(&mut ctx.props, km, PropDesc::data(JsValue::from_obj(ds.metadata)));
-                        let ctx_ref = self.heap.alloc(HeapObj::Object(ctx));
-                        let slot = self.sp;
-                        self.ensure_stack(slot + 3);
-                        self.stack[slot] = JsValue::from_obj(result_ctor);
-                        self.stack[slot + 1] = JsValue::from_obj(ctx_ref);
-                        self.sp = slot + 2;
-                        let saved_flen = self.frames.len();
-                        self.pc = usize::MAX;
-                        let ret = match self.invoke_callable(JsValue::from_obj(dec_fn), recv, slot, 2, slot, INVOKE_APPLY, false) {
-                            CallOutcome::EnteredFrame => {
-                                if let Some(f) = self.frames.get_mut(saved_flen) { f.is_top_level = true; }
-                                match self.step(fuel) {
-                                    StepResult::Done(v) => v,
-                                    StepResult::Thrown(err) => { self.pc = saved_next_pc; self.sp = saved_sp; self.scope = saved_scope; sync_from_self!(); handle_throw!(err); }
-                                    other => return other,
-                                }
-                            }
-                            CallOutcome::Returned => self.stack[slot],
-                            CallOutcome::Throw(err) => { self.pc = saved_next_pc; self.sp = saved_sp; self.scope = saved_scope; sync_from_self!(); handle_throw!(err); }
-                            CallOutcome::HostCall(id) => return StepResult::HostCall(id),
-                            CallOutcome::CompileRequest => return StepResult::CompileRequest,
-                        };
-                        self.sp = slot;
-                        if !ret.is_undefined() {
-                            if let Some(nr) = ret.as_obj() { result_ctor = nr; }
-                        }
-                    }
-                    self.heap.define_own_prop(result_ctor, PropKey::Sym(SYM_METADATA), PropDesc::data(JsValue::from_obj(ds.metadata)));
-                    if let Some((_, st)) = self.decorations.iter_mut().find(|(c, _)| *c == ctor_ref) {
-                        st.result_ctor = result_ctor;
-                    }
-                    pc = saved_next_pc;
-                    sp = saved_sp;
-                    scope = saved_scope;
-                    self.ensure_stack(sp + 1);
-                    self.stack[sp] = JsValue::from_obj(result_ctor);
-                    sp += 1;
+                    let cur_el_fn = ds.elements.first().map_or(ctor_ref, |e| e.fn_ref);
+                    let dc = ApplyDecoratorsCont {
+                        ctor_ref,
+                        result_ctor,
+                        metadata: ds.metadata,
+                        elements: ds.elements,
+                        el_idx: 0,
+                        el_dec_idx: 0,
+                        cur_el_fn,
+                        class_decorators: ds.class_decorators,
+                        cls_dec_idx: 0,
+                        cname,
+                        slot: sp,
+                        next_pc: pc,
+                        saved_sp: sp,
+                        caller_prog_id: self.prog_id,
+                        caller_scope: scope,
+                        caller_arg_base: self.arg_base,
+                        caller_arg_count: self.arg_count,
+                        caller_is_top_level: self.is_top_level,
+                        caller_is_eval: self.is_eval,
+                        caller_this_val: self.this_val,
+                        caller_callee: self.callee,
+                        caller_invoke_type: self.invoke_type,
+                        caller_strict: self.strict,
+                        caller_try_base: self.try_base,
+                    };
+                    sync_to_self!();
+                    self.drive_apply_decorators(dc);
+                    sync_from_self!();
+                    continue;
                 }
                 // 158: FinishDecorators
                 158 => {

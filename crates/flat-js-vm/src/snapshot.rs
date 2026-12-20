@@ -407,7 +407,7 @@ impl Vm {
                     w.bool(cf.caller_strict);
                     w.u32(cf.caller_try_base as u32);
                 }
-                NativeContinuation::ClassInit(_) => {
+                _ => {
                     w.u8(1);
                 }
             }
