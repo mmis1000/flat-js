@@ -1,0 +1,1959 @@
+//! Realm intrinsics and leaf native Rust builtins (100% non-reentrant).
+
+use crate::heap::{
+    prop_list_define, prop_list_get, prop_list_set_data, Heap, HeapObj, JsArray, JsArrayBuffer,
+    JsMap, JsNativeFn, JsObject, JsSet, JsTypedArray, JsWeakMap, PropDesc, PropKind,
+    StringPool, TypedArrayKind,
+};
+use crate::value::{
+    js_number_to_string, js_string_to_number, to_int32_f64, GcRef, JsValue, StrRef,
+};
+
+#[derive(Copy, Clone, Debug)]
+pub struct WellKnownStrings {
+    pub empty: StrRef,
+    pub length: StrRef,
+    pub prototype: StrRef,
+    pub constructor: StrRef,
+    pub name: StrRef,
+    pub message: StrRef,
+    pub to_string: StrRef,
+    pub value_of: StrRef,
+    pub value: StrRef,
+    pub done: StrRef,
+    pub next: StrRef,
+    pub size: StrRef,
+    pub byte_length: StrRef,
+    pub byte_offset: StrRef,
+    pub buffer: StrRef,
+    pub arguments: StrRef,
+    pub special_this: StrRef,
+    pub special_new_target: StrRef,
+    pub special_super: StrRef,
+    pub special_super_home: StrRef,
+    pub typeof_undefined: StrRef,
+    pub typeof_object: StrRef,
+    pub typeof_boolean: StrRef,
+    pub typeof_number: StrRef,
+    pub typeof_string: StrRef,
+    pub typeof_symbol: StrRef,
+    pub typeof_bigint: StrRef,
+    pub typeof_function: StrRef,
+    pub str_true: StrRef,
+    pub str_false: StrRef,
+    pub str_null: StrRef,
+    pub str_undefined: StrRef,
+    pub str_nan: StrRef,
+    pub str_infinity: StrRef,
+    pub str_neg_infinity: StrRef,
+    pub str_object_object: StrRef,
+    pub str_comma: StrRef,
+}
+
+impl WellKnownStrings {
+    pub fn new(strings: &mut StringPool) -> Self {
+        Self {
+            empty: strings.intern_str(""),
+            length: strings.intern_str("length"),
+            prototype: strings.intern_str("prototype"),
+            constructor: strings.intern_str("constructor"),
+            name: strings.intern_str("name"),
+            message: strings.intern_str("message"),
+            to_string: strings.intern_str("toString"),
+            value_of: strings.intern_str("valueOf"),
+            value: strings.intern_str("value"),
+            done: strings.intern_str("done"),
+            next: strings.intern_str("next"),
+            size: strings.intern_str("size"),
+            byte_length: strings.intern_str("byteLength"),
+            byte_offset: strings.intern_str("byteOffset"),
+            buffer: strings.intern_str("buffer"),
+            arguments: strings.intern_str("arguments"),
+            special_this: strings.intern_str("[this]"),
+            special_new_target: strings.intern_str("[newTarget]"),
+            special_super: strings.intern_str("[super]"),
+            special_super_home: strings.intern_str("[superHome]"),
+            typeof_undefined: strings.intern_str("undefined"),
+            typeof_object: strings.intern_str("object"),
+            typeof_boolean: strings.intern_str("boolean"),
+            typeof_number: strings.intern_str("number"),
+            typeof_string: strings.intern_str("string"),
+            typeof_symbol: strings.intern_str("symbol"),
+            typeof_bigint: strings.intern_str("bigint"),
+            typeof_function: strings.intern_str("function"),
+            str_true: strings.intern_str("true"),
+            str_false: strings.intern_str("false"),
+            str_null: strings.intern_str("null"),
+            str_undefined: strings.intern_str("undefined"),
+            str_nan: strings.intern_str("NaN"),
+            str_infinity: strings.intern_str("Infinity"),
+            str_neg_infinity: strings.intern_str("-Infinity"),
+            str_object_object: strings.intern_str("[object Object]"),
+            str_comma: strings.intern_str(","),
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug)]
+pub struct Realm {
+    pub global_obj: GcRef,
+    pub object_proto: GcRef,
+    pub function_proto: GcRef,
+    pub array_proto: GcRef,
+    pub string_proto: GcRef,
+    pub number_proto: GcRef,
+    pub boolean_proto: GcRef,
+    pub error_proto: GcRef,
+    pub type_error_proto: GcRef,
+    pub reference_error_proto: GcRef,
+    pub range_error_proto: GcRef,
+    pub syntax_error_proto: GcRef,
+    pub map_proto: GcRef,
+    pub set_proto: GcRef,
+    pub weakmap_proto: GcRef,
+    pub array_buffer_proto: GcRef,
+    pub typed_array_proto: GcRef,
+}
+
+impl Realm {
+    pub fn push_roots(&self, out: &mut Vec<GcRef>) {
+        out.extend_from_slice(&[
+            self.global_obj,
+            self.object_proto,
+            self.function_proto,
+            self.array_proto,
+            self.string_proto,
+            self.number_proto,
+            self.boolean_proto,
+            self.error_proto,
+            self.type_error_proto,
+            self.reference_error_proto,
+            self.range_error_proto,
+            self.syntax_error_proto,
+            self.map_proto,
+            self.set_proto,
+            self.weakmap_proto,
+            self.array_buffer_proto,
+            self.typed_array_proto,
+        ]);
+    }
+}
+
+// Builtin numeric IDs (leaf native functions)
+pub const B_GLOBAL_IS_NAN: u16 = 1;
+pub const B_GLOBAL_IS_FINITE: u16 = 2;
+pub const B_GLOBAL_PARSE_INT: u16 = 3;
+pub const B_GLOBAL_PARSE_FLOAT: u16 = 4;
+
+pub const B_OBJECT_CTOR: u16 = 10;
+pub const B_OBJECT_KEYS: u16 = 11;
+pub const B_OBJECT_VALUES: u16 = 12;
+pub const B_OBJECT_ENTRIES: u16 = 13;
+pub const B_OBJECT_ASSIGN: u16 = 14;
+pub const B_OBJECT_CREATE: u16 = 15;
+pub const B_OBJECT_GET_PROTO: u16 = 16;
+pub const B_OBJECT_SET_PROTO: u16 = 17;
+pub const B_OBJECT_HAS_OWN: u16 = 18;
+pub const B_OBJECT_IS: u16 = 19;
+pub const B_OBJECT_FREEZE: u16 = 20;
+pub const B_OBJECT_DEFINE_PROP: u16 = 21;
+pub const B_OBJECT_PROTO_HAS_OWN: u16 = 22;
+pub const B_OBJECT_PROTO_TO_STRING: u16 = 23;
+
+pub const B_ARRAY_CTOR: u16 = 30;
+pub const B_ARRAY_IS_ARRAY: u16 = 31;
+pub const B_ARRAY_OF: u16 = 32;
+pub const B_ARRAY_PUSH: u16 = 33;
+pub const B_ARRAY_POP: u16 = 34;
+pub const B_ARRAY_SHIFT: u16 = 35;
+pub const B_ARRAY_UNSHIFT: u16 = 36;
+pub const B_ARRAY_SLICE: u16 = 37;
+pub const B_ARRAY_SPLICE: u16 = 38;
+pub const B_ARRAY_CONCAT: u16 = 39;
+pub const B_ARRAY_JOIN: u16 = 40;
+pub const B_ARRAY_INDEX_OF: u16 = 41;
+pub const B_ARRAY_INCLUDES: u16 = 42;
+pub const B_ARRAY_REVERSE: u16 = 43;
+pub const B_ARRAY_FILL: u16 = 44;
+
+// VM-handled callback builtins (non-reentrant continuations in `vm.rs`)
+pub const B_ARRAY_MAP: u16 = 45;
+pub const B_ARRAY_FILTER: u16 = 46;
+pub const B_ARRAY_REDUCE: u16 = 47;
+pub const B_ARRAY_FOR_EACH: u16 = 48;
+pub const B_ARRAY_SOME: u16 = 49;
+pub const B_ARRAY_EVERY: u16 = 50;
+pub const B_ARRAY_FIND: u16 = 51;
+pub const B_ARRAY_FIND_INDEX: u16 = 52;
+pub const B_FN_CALL: u16 = 53;
+pub const B_FN_APPLY: u16 = 54;
+
+pub const B_STRING_CTOR: u16 = 60;
+pub const B_STRING_FROM_CHAR_CODE: u16 = 61;
+pub const B_STRING_CHAR_AT: u16 = 62;
+pub const B_STRING_CHAR_CODE_AT: u16 = 63;
+pub const B_STRING_SLICE: u16 = 64;
+pub const B_STRING_SUBSTRING: u16 = 65;
+pub const B_STRING_INDEX_OF: u16 = 66;
+pub const B_STRING_INCLUDES: u16 = 67;
+pub const B_STRING_STARTS_WITH: u16 = 68;
+pub const B_STRING_ENDS_WITH: u16 = 69;
+pub const B_STRING_SPLIT: u16 = 70;
+pub const B_STRING_TRIM: u16 = 71;
+pub const B_STRING_TO_LOWER: u16 = 72;
+pub const B_STRING_TO_UPPER: u16 = 73;
+pub const B_STRING_REPEAT: u16 = 74;
+pub const B_STRING_REPLACE: u16 = 75;
+
+pub const B_NUMBER_CTOR: u16 = 80;
+pub const B_NUMBER_IS_NAN: u16 = 81;
+pub const B_NUMBER_IS_FINITE: u16 = 82;
+pub const B_NUMBER_IS_INTEGER: u16 = 83;
+pub const B_NUMBER_TO_FIXED: u16 = 84;
+pub const B_NUMBER_TO_STRING: u16 = 85;
+pub const B_BOOLEAN_CTOR: u16 = 86;
+
+pub const B_MATH_ABS: u16 = 90;
+pub const B_MATH_FLOOR: u16 = 91;
+pub const B_MATH_CEIL: u16 = 92;
+pub const B_MATH_ROUND: u16 = 93;
+pub const B_MATH_TRUNC: u16 = 94;
+pub const B_MATH_MAX: u16 = 95;
+pub const B_MATH_MIN: u16 = 96;
+pub const B_MATH_SQRT: u16 = 97;
+pub const B_MATH_POW: u16 = 98;
+pub const B_MATH_SIN: u16 = 99;
+pub const B_MATH_COS: u16 = 100;
+pub const B_MATH_TAN: u16 = 101;
+pub const B_MATH_LOG: u16 = 102;
+pub const B_MATH_EXP: u16 = 103;
+pub const B_MATH_SIGN: u16 = 104;
+pub const B_MATH_CLZ32: u16 = 105;
+pub const B_MATH_IMUL: u16 = 106;
+
+pub const B_ERROR_CTOR: u16 = 110;
+pub const B_TYPE_ERROR_CTOR: u16 = 111;
+pub const B_REF_ERROR_CTOR: u16 = 112;
+pub const B_RANGE_ERROR_CTOR: u16 = 113;
+pub const B_SYNTAX_ERROR_CTOR: u16 = 114;
+
+pub const B_MAP_CTOR: u16 = 120;
+pub const B_MAP_GET: u16 = 121;
+pub const B_MAP_SET: u16 = 122;
+pub const B_MAP_HAS: u16 = 123;
+pub const B_MAP_DELETE: u16 = 124;
+pub const B_MAP_CLEAR: u16 = 125;
+
+pub const B_SET_CTOR: u16 = 130;
+pub const B_SET_ADD: u16 = 131;
+pub const B_SET_HAS: u16 = 132;
+pub const B_SET_DELETE: u16 = 133;
+pub const B_SET_CLEAR: u16 = 134;
+
+pub const B_WEAKMAP_CTOR: u16 = 140;
+pub const B_WEAKMAP_GET: u16 = 141;
+pub const B_WEAKMAP_SET: u16 = 142;
+pub const B_WEAKMAP_HAS: u16 = 143;
+pub const B_WEAKMAP_DELETE: u16 = 144;
+
+pub const B_ARRAY_BUFFER_CTOR: u16 = 150;
+pub const B_INT8_ARRAY_CTOR: u16 = 151;
+pub const B_UINT8_ARRAY_CTOR: u16 = 152;
+pub const B_INT32_ARRAY_CTOR: u16 = 153;
+pub const B_UINT32_ARRAY_CTOR: u16 = 154;
+pub const B_FLOAT64_ARRAY_CTOR: u16 = 155;
+
+pub const B_JSON_STRINGIFY: u16 = 160;
+pub const B_JSON_PARSE: u16 = 161;
+
+fn make_native_fn(
+    heap: &mut Heap,
+    strings: &mut StringPool,
+    function_proto: GcRef,
+    id: u16,
+    name: &str,
+    length: u32,
+) -> GcRef {
+    let n = strings.intern_str(name);
+    heap.alloc(HeapObj::NativeFn(JsNativeFn {
+        id,
+        name: n,
+        length,
+        proto: Some(function_proto),
+        props: None,
+    }))
+}
+
+fn def_method(
+    heap: &mut Heap,
+    strings: &mut StringPool,
+    function_proto: GcRef,
+    target: GcRef,
+    name: &str,
+    id: u16,
+    length: u32,
+) {
+    let f = make_native_fn(heap, strings, function_proto, id, name, length);
+    let k = strings.intern_str(name);
+    heap.define_own_prop(target, k, PropDesc::method(JsValue::from_obj(f), false));
+}
+
+fn wire_ctor(
+    heap: &mut Heap,
+    wk: &WellKnownStrings,
+    ctor: GcRef,
+    proto: GcRef,
+) {
+    heap.define_own_prop(ctor, wk.prototype, PropDesc::readonly(JsValue::from_obj(proto), false, false));
+    heap.define_own_prop(proto, wk.constructor, PropDesc::method(JsValue::from_obj(ctor), false));
+}
+
+pub fn init_realm(
+    heap: &mut Heap,
+    strings: &mut StringPool,
+    wk: &WellKnownStrings,
+    root_env: GcRef,
+) -> Realm {
+    let object_proto = heap.alloc(HeapObj::Object(JsObject::new(None)));
+    let function_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
+    let array_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
+    let string_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
+    let number_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
+    let boolean_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
+    let error_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
+    let type_error_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(error_proto))));
+    let reference_error_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(error_proto))));
+    let range_error_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(error_proto))));
+    let syntax_error_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(error_proto))));
+    let map_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
+    let set_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
+    let weakmap_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
+    let array_buffer_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
+    let typed_array_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
+    let global_obj = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
+
+    // Error prototype names
+    for (p, n) in [
+        (error_proto, "Error"),
+        (type_error_proto, "TypeError"),
+        (reference_error_proto, "ReferenceError"),
+        (range_error_proto, "RangeError"),
+        (syntax_error_proto, "SyntaxError"),
+    ] {
+        let ns = strings.intern_str(n);
+        heap.define_own_prop(p, wk.name, PropDesc::method(JsValue::from_str(ns), false));
+        heap.define_own_prop(p, wk.message, PropDesc::method(JsValue::from_str(wk.empty), false));
+    }
+
+    // Object.prototype & Object
+    def_method(heap, strings, function_proto, object_proto, "hasOwnProperty", B_OBJECT_PROTO_HAS_OWN, 1);
+    def_method(heap, strings, function_proto, object_proto, "toString", B_OBJECT_PROTO_TO_STRING, 0);
+
+    let object_ctor = make_native_fn(heap, strings, function_proto, B_OBJECT_CTOR, "Object", 1);
+    wire_ctor(heap, wk, object_ctor, object_proto);
+    def_method(heap, strings, function_proto, object_ctor, "keys", B_OBJECT_KEYS, 1);
+    def_method(heap, strings, function_proto, object_ctor, "values", B_OBJECT_VALUES, 1);
+    def_method(heap, strings, function_proto, object_ctor, "entries", B_OBJECT_ENTRIES, 1);
+    def_method(heap, strings, function_proto, object_ctor, "assign", B_OBJECT_ASSIGN, 2);
+    def_method(heap, strings, function_proto, object_ctor, "create", B_OBJECT_CREATE, 2);
+    def_method(heap, strings, function_proto, object_ctor, "getPrototypeOf", B_OBJECT_GET_PROTO, 1);
+    def_method(heap, strings, function_proto, object_ctor, "setPrototypeOf", B_OBJECT_SET_PROTO, 2);
+    def_method(heap, strings, function_proto, object_ctor, "hasOwn", B_OBJECT_HAS_OWN, 2);
+    def_method(heap, strings, function_proto, object_ctor, "is", B_OBJECT_IS, 2);
+    def_method(heap, strings, function_proto, object_ctor, "freeze", B_OBJECT_FREEZE, 1);
+    def_method(heap, strings, function_proto, object_ctor, "defineProperty", B_OBJECT_DEFINE_PROP, 3);
+
+    // Function.prototype
+    def_method(heap, strings, function_proto, function_proto, "call", B_FN_CALL, 1);
+    def_method(heap, strings, function_proto, function_proto, "apply", B_FN_APPLY, 2);
+
+    // Array.prototype & Array
+    let array_ctor = make_native_fn(heap, strings, function_proto, B_ARRAY_CTOR, "Array", 1);
+    wire_ctor(heap, wk, array_ctor, array_proto);
+    def_method(heap, strings, function_proto, array_ctor, "isArray", B_ARRAY_IS_ARRAY, 1);
+    def_method(heap, strings, function_proto, array_ctor, "of", B_ARRAY_OF, 0);
+    for (name, id, len) in [
+        ("push", B_ARRAY_PUSH, 1),
+        ("pop", B_ARRAY_POP, 0),
+        ("shift", B_ARRAY_SHIFT, 0),
+        ("unshift", B_ARRAY_UNSHIFT, 1),
+        ("slice", B_ARRAY_SLICE, 2),
+        ("splice", B_ARRAY_SPLICE, 2),
+        ("concat", B_ARRAY_CONCAT, 1),
+        ("join", B_ARRAY_JOIN, 1),
+        ("indexOf", B_ARRAY_INDEX_OF, 1),
+        ("includes", B_ARRAY_INCLUDES, 1),
+        ("reverse", B_ARRAY_REVERSE, 0),
+        ("fill", B_ARRAY_FILL, 1),
+        ("map", B_ARRAY_MAP, 1),
+        ("filter", B_ARRAY_FILTER, 1),
+        ("reduce", B_ARRAY_REDUCE, 1),
+        ("forEach", B_ARRAY_FOR_EACH, 1),
+        ("some", B_ARRAY_SOME, 1),
+        ("every", B_ARRAY_EVERY, 1),
+        ("find", B_ARRAY_FIND, 1),
+        ("findIndex", B_ARRAY_FIND_INDEX, 1),
+    ] {
+        def_method(heap, strings, function_proto, array_proto, name, id, len);
+    }
+
+    // String.prototype & String
+    let string_ctor = make_native_fn(heap, strings, function_proto, B_STRING_CTOR, "String", 1);
+    wire_ctor(heap, wk, string_ctor, string_proto);
+    def_method(heap, strings, function_proto, string_ctor, "fromCharCode", B_STRING_FROM_CHAR_CODE, 1);
+    for (name, id, len) in [
+        ("charAt", B_STRING_CHAR_AT, 1),
+        ("charCodeAt", B_STRING_CHAR_CODE_AT, 1),
+        ("slice", B_STRING_SLICE, 2),
+        ("substring", B_STRING_SUBSTRING, 2),
+        ("indexOf", B_STRING_INDEX_OF, 1),
+        ("includes", B_STRING_INCLUDES, 1),
+        ("startsWith", B_STRING_STARTS_WITH, 1),
+        ("endsWith", B_STRING_ENDS_WITH, 1),
+        ("split", B_STRING_SPLIT, 2),
+        ("trim", B_STRING_TRIM, 0),
+        ("toLowerCase", B_STRING_TO_LOWER, 0),
+        ("toUpperCase", B_STRING_TO_UPPER, 0),
+        ("repeat", B_STRING_REPEAT, 1),
+        ("replace", B_STRING_REPLACE, 2),
+    ] {
+        def_method(heap, strings, function_proto, string_proto, name, id, len);
+    }
+
+    // Number & Boolean
+    let number_ctor = make_native_fn(heap, strings, function_proto, B_NUMBER_CTOR, "Number", 1);
+    wire_ctor(heap, wk, number_ctor, number_proto);
+    def_method(heap, strings, function_proto, number_ctor, "isNaN", B_NUMBER_IS_NAN, 1);
+    def_method(heap, strings, function_proto, number_ctor, "isFinite", B_NUMBER_IS_FINITE, 1);
+    def_method(heap, strings, function_proto, number_ctor, "isInteger", B_NUMBER_IS_INTEGER, 1);
+    def_method(heap, strings, function_proto, number_proto, "toFixed", B_NUMBER_TO_FIXED, 1);
+    def_method(heap, strings, function_proto, number_proto, "toString", B_NUMBER_TO_STRING, 1);
+    for (k, v) in [
+        ("MAX_SAFE_INTEGER", 9007199254740991.0),
+        ("MIN_SAFE_INTEGER", -9007199254740991.0),
+        ("POSITIVE_INFINITY", f64::INFINITY),
+        ("NEGATIVE_INFINITY", f64::NEG_INFINITY),
+        ("NaN", f64::NAN),
+    ] {
+        let ks = strings.intern_str(k);
+        heap.define_own_prop(number_ctor, ks, PropDesc::readonly(JsValue::from_f64(v), false, false));
+    }
+
+    let boolean_ctor = make_native_fn(heap, strings, function_proto, B_BOOLEAN_CTOR, "Boolean", 1);
+    wire_ctor(heap, wk, boolean_ctor, boolean_proto);
+
+    // Math
+    let math_obj = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
+    for (name, id, len) in [
+        ("abs", B_MATH_ABS, 1),
+        ("floor", B_MATH_FLOOR, 1),
+        ("ceil", B_MATH_CEIL, 1),
+        ("round", B_MATH_ROUND, 1),
+        ("trunc", B_MATH_TRUNC, 1),
+        ("max", B_MATH_MAX, 2),
+        ("min", B_MATH_MIN, 2),
+        ("sqrt", B_MATH_SQRT, 1),
+        ("pow", B_MATH_POW, 2),
+        ("sin", B_MATH_SIN, 1),
+        ("cos", B_MATH_COS, 1),
+        ("tan", B_MATH_TAN, 1),
+        ("log", B_MATH_LOG, 1),
+        ("exp", B_MATH_EXP, 1),
+        ("sign", B_MATH_SIGN, 1),
+        ("clz32", B_MATH_CLZ32, 1),
+        ("imul", B_MATH_IMUL, 2),
+    ] {
+        def_method(heap, strings, function_proto, math_obj, name, id, len);
+    }
+    for (k, v) in [
+        ("PI", core::f64::consts::PI),
+        ("E", core::f64::consts::E),
+        ("LN2", core::f64::consts::LN_2),
+        ("LN10", core::f64::consts::LN_10),
+        ("SQRT2", core::f64::consts::SQRT_2),
+    ] {
+        let ks = strings.intern_str(k);
+        heap.define_own_prop(math_obj, ks, PropDesc::readonly(JsValue::from_f64(v), false, false));
+    }
+
+    // Error constructors
+    let error_ctor = make_native_fn(heap, strings, function_proto, B_ERROR_CTOR, "Error", 1);
+    wire_ctor(heap, wk, error_ctor, error_proto);
+    let type_error_ctor = make_native_fn(heap, strings, function_proto, B_TYPE_ERROR_CTOR, "TypeError", 1);
+    wire_ctor(heap, wk, type_error_ctor, type_error_proto);
+    let ref_error_ctor = make_native_fn(heap, strings, function_proto, B_REF_ERROR_CTOR, "ReferenceError", 1);
+    wire_ctor(heap, wk, ref_error_ctor, reference_error_proto);
+    let range_error_ctor = make_native_fn(heap, strings, function_proto, B_RANGE_ERROR_CTOR, "RangeError", 1);
+    wire_ctor(heap, wk, range_error_ctor, range_error_proto);
+    let syntax_error_ctor = make_native_fn(heap, strings, function_proto, B_SYNTAX_ERROR_CTOR, "SyntaxError", 1);
+    wire_ctor(heap, wk, syntax_error_ctor, syntax_error_proto);
+
+    // Map / Set / WeakMap
+    let map_ctor = make_native_fn(heap, strings, function_proto, B_MAP_CTOR, "Map", 0);
+    wire_ctor(heap, wk, map_ctor, map_proto);
+    def_method(heap, strings, function_proto, map_proto, "get", B_MAP_GET, 1);
+    def_method(heap, strings, function_proto, map_proto, "set", B_MAP_SET, 2);
+    def_method(heap, strings, function_proto, map_proto, "has", B_MAP_HAS, 1);
+    def_method(heap, strings, function_proto, map_proto, "delete", B_MAP_DELETE, 1);
+    def_method(heap, strings, function_proto, map_proto, "clear", B_MAP_CLEAR, 0);
+
+    let set_ctor = make_native_fn(heap, strings, function_proto, B_SET_CTOR, "Set", 0);
+    wire_ctor(heap, wk, set_ctor, set_proto);
+    def_method(heap, strings, function_proto, set_proto, "add", B_SET_ADD, 1);
+    def_method(heap, strings, function_proto, set_proto, "has", B_SET_HAS, 1);
+    def_method(heap, strings, function_proto, set_proto, "delete", B_SET_DELETE, 1);
+    def_method(heap, strings, function_proto, set_proto, "clear", B_SET_CLEAR, 0);
+
+    let weakmap_ctor = make_native_fn(heap, strings, function_proto, B_WEAKMAP_CTOR, "WeakMap", 0);
+    wire_ctor(heap, wk, weakmap_ctor, weakmap_proto);
+    def_method(heap, strings, function_proto, weakmap_proto, "get", B_WEAKMAP_GET, 1);
+    def_method(heap, strings, function_proto, weakmap_proto, "set", B_WEAKMAP_SET, 2);
+    def_method(heap, strings, function_proto, weakmap_proto, "has", B_WEAKMAP_HAS, 1);
+    def_method(heap, strings, function_proto, weakmap_proto, "delete", B_WEAKMAP_DELETE, 1);
+
+    // ArrayBuffer & TypedArrays
+    let ab_ctor = make_native_fn(heap, strings, function_proto, B_ARRAY_BUFFER_CTOR, "ArrayBuffer", 1);
+    wire_ctor(heap, wk, ab_ctor, array_buffer_proto);
+    let i8_ctor = make_native_fn(heap, strings, function_proto, B_INT8_ARRAY_CTOR, "Int8Array", 1);
+    let u8_ctor = make_native_fn(heap, strings, function_proto, B_UINT8_ARRAY_CTOR, "Uint8Array", 1);
+    let i32_ctor = make_native_fn(heap, strings, function_proto, B_INT32_ARRAY_CTOR, "Int32Array", 1);
+    let u32_ctor = make_native_fn(heap, strings, function_proto, B_UINT32_ARRAY_CTOR, "Uint32Array", 1);
+    let f64_ctor = make_native_fn(heap, strings, function_proto, B_FLOAT64_ARRAY_CTOR, "Float64Array", 1);
+    for c in [i8_ctor, u8_ctor, i32_ctor, u32_ctor, f64_ctor] {
+        heap.define_own_prop(c, wk.prototype, PropDesc::readonly(JsValue::from_obj(typed_array_proto), false, false));
+    }
+
+    // JSON
+    let json_obj = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
+    def_method(heap, strings, function_proto, json_obj, "stringify", B_JSON_STRINGIFY, 3);
+    def_method(heap, strings, function_proto, json_obj, "parse", B_JSON_PARSE, 2);
+
+    // Global functions
+    let is_nan_fn = make_native_fn(heap, strings, function_proto, B_GLOBAL_IS_NAN, "isNaN", 1);
+    let is_finite_fn = make_native_fn(heap, strings, function_proto, B_GLOBAL_IS_FINITE, "isFinite", 1);
+    let parse_int_fn = make_native_fn(heap, strings, function_proto, B_GLOBAL_PARSE_INT, "parseInt", 2);
+    let parse_float_fn = make_native_fn(heap, strings, function_proto, B_GLOBAL_PARSE_FLOAT, "parseFloat", 1);
+
+    // Bind globals on both `root_env` and `global_obj` (`globalThis`)
+    let globals: [(&str, JsValue); 27] = [
+        ("globalThis", JsValue::from_obj(global_obj)),
+        ("undefined", JsValue::UNDEFINED),
+        ("NaN", JsValue::NAN),
+        ("Infinity", JsValue::from_f64(f64::INFINITY)),
+        ("isNaN", JsValue::from_obj(is_nan_fn)),
+        ("isFinite", JsValue::from_obj(is_finite_fn)),
+        ("parseInt", JsValue::from_obj(parse_int_fn)),
+        ("parseFloat", JsValue::from_obj(parse_float_fn)),
+        ("Object", JsValue::from_obj(object_ctor)),
+        ("Array", JsValue::from_obj(array_ctor)),
+        ("String", JsValue::from_obj(string_ctor)),
+        ("Number", JsValue::from_obj(number_ctor)),
+        ("Boolean", JsValue::from_obj(boolean_ctor)),
+        ("Math", JsValue::from_obj(math_obj)),
+        ("Error", JsValue::from_obj(error_ctor)),
+        ("TypeError", JsValue::from_obj(type_error_ctor)),
+        ("ReferenceError", JsValue::from_obj(ref_error_ctor)),
+        ("RangeError", JsValue::from_obj(range_error_ctor)),
+        ("SyntaxError", JsValue::from_obj(syntax_error_ctor)),
+        ("Map", JsValue::from_obj(map_ctor)),
+        ("Set", JsValue::from_obj(set_ctor)),
+        ("WeakMap", JsValue::from_obj(weakmap_ctor)),
+        ("ArrayBuffer", JsValue::from_obj(ab_ctor)),
+        ("Int8Array", JsValue::from_obj(i8_ctor)),
+        ("Uint8Array", JsValue::from_obj(u8_ctor)),
+        ("Int32Array", JsValue::from_obj(i32_ctor)),
+        ("Uint32Array", JsValue::from_obj(u32_ctor)),
+    ];
+    for (name, val) in globals {
+        let k = strings.intern_str(name);
+        heap.get_env_mut(root_env).push_binding(k, val, 0);
+        heap.define_own_prop(global_obj, k, PropDesc::method(val, false));
+    }
+    for (name, val) in [
+        ("Float64Array", JsValue::from_obj(f64_ctor)),
+        ("JSON", JsValue::from_obj(json_obj)),
+    ] {
+        let k = strings.intern_str(name);
+        heap.get_env_mut(root_env).push_binding(k, val, 0);
+        heap.define_own_prop(global_obj, k, PropDesc::method(val, false));
+    }
+
+    Realm {
+        global_obj,
+        object_proto,
+        function_proto,
+        array_proto,
+        string_proto,
+        number_proto,
+        boolean_proto,
+        error_proto,
+        type_error_proto,
+        reference_error_proto,
+        range_error_proto,
+        syntax_error_proto,
+        map_proto,
+        set_proto,
+        weakmap_proto,
+        array_buffer_proto,
+        typed_array_proto,
+    }
+}
+
+/// Convert any `JsValue` to its ES262 `String` representation (leaf, non-reentrant).
+pub fn value_to_string(
+    v: JsValue,
+    heap: &Heap,
+    strings: &mut StringPool,
+    wk: &WellKnownStrings,
+) -> StrRef {
+    if v.is_str() {
+        return v.as_str_unchecked();
+    }
+    if v.is_int32() {
+        let s = v.as_i32_unchecked().to_string();
+        return strings.intern_str(&s);
+    }
+    if v.is_f64() {
+        let s = js_number_to_string(v.as_f64_unchecked());
+        return strings.intern_str(&s);
+    }
+    if v.is_bool() {
+        return if v.as_bool_unchecked() { wk.str_true } else { wk.str_false };
+    }
+    if v.is_null() {
+        return wk.str_null;
+    }
+    if v.is_undefined() || v.is_empty() {
+        return wk.str_undefined;
+    }
+    if let Some(r) = v.as_obj() {
+        match heap.get(r) {
+            HeapObj::Array(arr) => {
+                let elems = arr.elements.clone();
+                let mut out = String::new();
+                for (i, elem) in elems.into_iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    if !elem.is_nullish() {
+                        let s = value_to_string(elem, heap, strings, wk);
+                        out.push_str(&strings.get(s).to_rust_string());
+                    }
+                }
+                return strings.intern_str(&out);
+            }
+            HeapObj::Object(o) => {
+                // Error objects format as "Name: message"
+                if let (Some(nd), Some(md)) = (prop_list_get(&o.props, wk.name), prop_list_get(&o.props, wk.message)) {
+                    if let (PropKind::Data { value: nv, .. }, PropKind::Data { value: mv, .. }) = (nd.kind, md.kind) {
+                        let ns = value_to_string(nv, heap, strings, wk);
+                        let ms = value_to_string(mv, heap, strings, wk);
+                        let nstr = strings.get(ns).to_rust_string();
+                        let mstr = strings.get(ms).to_rust_string();
+                        let full = if mstr.is_empty() { nstr } else { format!("{nstr}: {mstr}") };
+                        return strings.intern_str(&full);
+                    }
+                }
+                return wk.str_object_object;
+            }
+            _ => return wk.str_object_object,
+        }
+    }
+    wk.str_undefined
+}
+
+pub fn value_to_f64(v: JsValue, strings: &StringPool) -> f64 {
+    if v.is_int32() {
+        v.as_i32_unchecked() as f64
+    } else if v.is_f64() {
+        v.as_f64_unchecked()
+    } else if v.is_bool() {
+        if v.as_bool_unchecked() { 1.0 } else { 0.0 }
+    } else if v.is_null() {
+        0.0
+    } else if v.is_str() {
+        let s = strings.get(v.as_str_unchecked()).to_rust_string();
+        js_string_to_number(&s)
+    } else {
+        f64::NAN
+    }
+}
+
+pub fn make_error_obj(
+    heap: &mut Heap,
+    strings: &mut StringPool,
+    wk: &WellKnownStrings,
+    proto: GcRef,
+    name: &str,
+    msg: &str,
+) -> JsValue {
+    let mut obj = JsObject::new(Some(proto));
+    let ns = strings.intern_str(name);
+    let ms = strings.intern_str(msg);
+    prop_list_define(&mut obj.props, wk.name, PropDesc::method(JsValue::from_str(ns), false));
+    prop_list_define(&mut obj.props, wk.message, PropDesc::method(JsValue::from_str(ms), false));
+    JsValue::from_obj(heap.alloc(HeapObj::Object(obj)))
+}
+
+fn same_value_zero(a: JsValue, b: JsValue) -> bool {
+    if a.is_number() && b.is_number() {
+        let af = a.to_f64();
+        let bf = b.to_f64();
+        (af.is_nan() && bf.is_nan()) || af == bf
+    } else {
+        a.0 == b.0
+    }
+}
+
+fn resolve_slice_index(idx: i64, len: usize) -> usize {
+    if idx < 0 {
+        (len as i64 + idx).max(0) as usize
+    } else {
+        (idx as usize).min(len)
+    }
+}
+
+/// Execute a leaf native builtin. Returns `Ok(return_value)` or `Err(thrown_js_error)`.
+pub fn call_leaf_builtin(
+    id: u16,
+    this_val: JsValue,
+    args: &[JsValue],
+    heap: &mut Heap,
+    strings: &mut StringPool,
+    wk: &WellKnownStrings,
+    realm: &Realm,
+) -> Result<JsValue, JsValue> {
+    let arg = |i: usize| args.get(i).copied().unwrap_or(JsValue::UNDEFINED);
+
+    match id {
+        B_GLOBAL_IS_NAN => Ok(JsValue::from_bool(value_to_f64(arg(0), strings).is_nan())),
+        B_GLOBAL_IS_FINITE => Ok(JsValue::from_bool(value_to_f64(arg(0), strings).is_finite())),
+        B_GLOBAL_PARSE_FLOAT => {
+            let sr = value_to_string(arg(0), heap, strings, wk);
+            let s = strings.get(sr).to_rust_string();
+            let t = s.trim_start();
+            // Parse longest valid numeric prefix
+            let mut end = 0;
+            let bytes = t.as_bytes();
+            if end < bytes.len() && (bytes[end] == b'+' || bytes[end] == b'-') {
+                end += 1;
+            }
+            if t[end..].starts_with("Infinity") {
+                return Ok(JsValue::from_f64(if t.starts_with('-') { f64::NEG_INFINITY } else { f64::INFINITY }));
+            }
+            let mut has_digit = false;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                has_digit = true;
+                end += 1;
+            }
+            if end < bytes.len() && bytes[end] == b'.' {
+                end += 1;
+                while end < bytes.len() && bytes[end].is_ascii_digit() {
+                    has_digit = true;
+                    end += 1;
+                }
+            }
+            if has_digit && end < bytes.len() && (bytes[end] == b'e' || bytes[end] == b'E') {
+                let exp_start = end;
+                end += 1;
+                if end < bytes.len() && (bytes[end] == b'+' || bytes[end] == b'-') {
+                    end += 1;
+                }
+                let mut exp_digits = false;
+                while end < bytes.len() && bytes[end].is_ascii_digit() {
+                    exp_digits = true;
+                    end += 1;
+                }
+                if !exp_digits {
+                    end = exp_start;
+                }
+            }
+            if !has_digit {
+                Ok(JsValue::NAN)
+            } else {
+                Ok(JsValue::from_number(t[..end].parse::<f64>().unwrap_or(f64::NAN)))
+            }
+        }
+        B_GLOBAL_PARSE_INT => {
+            let sr = value_to_string(arg(0), heap, strings, wk);
+            let s = strings.get(sr).to_rust_string();
+            let mut t = s.trim_start();
+            let mut sign = 1.0f64;
+            if let Some(rest) = t.strip_prefix('-') {
+                sign = -1.0;
+                t = rest;
+            } else if let Some(rest) = t.strip_prefix('+') {
+                t = rest;
+            }
+            let mut radix = if args.len() >= 2 && !arg(1).is_undefined() {
+                to_int32_f64(value_to_f64(arg(1), strings))
+            } else {
+                0
+            };
+            if radix == 0 {
+                if t.starts_with("0x") || t.starts_with("0X") {
+                    radix = 16;
+                    t = &t[2..];
+                } else {
+                    radix = 10;
+                }
+            } else if radix == 16 && (t.starts_with("0x") || t.starts_with("0X")) {
+                t = &t[2..];
+            }
+            if !(2..=36).contains(&radix) {
+                return Ok(JsValue::NAN);
+            }
+            let r = radix as u32;
+            let mut acc = 0.0f64;
+            let mut any = false;
+            for ch in t.chars() {
+                if let Some(d) = ch.to_digit(r) {
+                    acc = acc * (r as f64) + (d as f64);
+                    any = true;
+                } else {
+                    break;
+                }
+            }
+            if !any {
+                Ok(JsValue::NAN)
+            } else {
+                Ok(JsValue::from_number(sign * acc))
+            }
+        }
+
+        // --- Object ---
+        B_OBJECT_CTOR => {
+            let v = arg(0);
+            if v.is_obj() {
+                Ok(v)
+            } else {
+                Ok(JsValue::from_obj(heap.alloc(HeapObj::Object(JsObject::new(Some(realm.object_proto))))))
+            }
+        }
+        B_OBJECT_KEYS | B_OBJECT_VALUES | B_OBJECT_ENTRIES => {
+            let target = arg(0);
+            let mut out = JsArray::new(Some(realm.array_proto));
+            if let Some(r) = target.as_obj() {
+                let items: Vec<(StrRef, JsValue)> = match heap.get(r) {
+                    HeapObj::Object(o) => o
+                        .props
+                        .iter()
+                        .filter(|(_, d)| d.enumerable)
+                        .filter_map(|(k, d)| match d.kind {
+                            PropKind::Data { value, .. } => Some((*k, value)),
+                            _ => None,
+                        })
+                        .collect(),
+                    HeapObj::Array(a) => a
+                        .elements
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &v)| (strings.intern_str(&i.to_string()), v))
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                for (k, v) in items {
+                    match id {
+                        B_OBJECT_KEYS => out.elements.push(JsValue::from_str(k)),
+                        B_OBJECT_VALUES => out.elements.push(v),
+                        B_OBJECT_ENTRIES => {
+                            let mut pair = JsArray::new(Some(realm.array_proto));
+                            pair.elements.push(JsValue::from_str(k));
+                            pair.elements.push(v);
+                            let pr = heap.alloc(HeapObj::Array(pair));
+                            out.elements.push(JsValue::from_obj(pr));
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+            }
+            Ok(JsValue::from_obj(heap.alloc(HeapObj::Array(out))))
+        }
+        B_OBJECT_ASSIGN => {
+            let target = arg(0);
+            let Some(tr) = target.as_obj() else {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot convert undefined or null to object"));
+            };
+            for &src in args.iter().skip(1) {
+                if let Some(sr) = src.as_obj() {
+                    let copied: Vec<(StrRef, JsValue)> = match heap.get(sr) {
+                        HeapObj::Object(o) => o
+                            .props
+                            .iter()
+                            .filter(|(_, d)| d.enumerable)
+                            .filter_map(|(k, d)| match d.kind {
+                                PropKind::Data { value, .. } => Some((*k, value)),
+                                _ => None,
+                            })
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    if let Some(props) = heap.own_props_mut(tr) {
+                        for (k, v) in copied {
+                            prop_list_set_data(props, k, v);
+                        }
+                    }
+                }
+            }
+            Ok(target)
+        }
+        B_OBJECT_CREATE => {
+            let p = arg(0);
+            let proto = if p.is_null() {
+                None
+            } else if let Some(r) = p.as_obj() {
+                Some(r)
+            } else {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Object prototype may only be an Object or null"));
+            };
+            Ok(JsValue::from_obj(heap.alloc(HeapObj::Object(JsObject::new(proto)))))
+        }
+        B_OBJECT_GET_PROTO => {
+            if let Some(r) = arg(0).as_obj() {
+                Ok(heap.proto_of(r).map_or(JsValue::NULL, JsValue::from_obj))
+            } else {
+                Ok(JsValue::NULL)
+            }
+        }
+        B_OBJECT_SET_PROTO => {
+            let target = arg(0);
+            let p = arg(1);
+            if let Some(r) = target.as_obj() {
+                let proto = if p.is_null() { None } else { p.as_obj() };
+                heap.set_proto(r, proto);
+            }
+            Ok(target)
+        }
+        B_OBJECT_HAS_OWN | B_OBJECT_PROTO_HAS_OWN => {
+            let (obj_v, key_v) = if id == B_OBJECT_HAS_OWN {
+                (arg(0), arg(1))
+            } else {
+                (this_val, arg(0))
+            };
+            let key = value_to_string(key_v, heap, strings, wk);
+            let has = if let Some(r) = obj_v.as_obj() {
+                match heap.get(r) {
+                    HeapObj::Array(a) => {
+                        if key == wk.length {
+                            true
+                        } else if let Ok(idx) = strings.get(key).to_rust_string().parse::<usize>() {
+                            idx < a.elements.len()
+                        } else {
+                            a.props.as_deref().map_or(false, |p| prop_list_get(p, key).is_some())
+                        }
+                    }
+                    _ => heap.own_props(r).map_or(false, |p| prop_list_get(p, key).is_some()),
+                }
+            } else {
+                false
+            };
+            Ok(JsValue::from_bool(has))
+        }
+        B_OBJECT_IS => Ok(JsValue::from_bool(JsValue::same_value(arg(0), arg(1)))),
+        B_OBJECT_FREEZE => {
+            let target = arg(0);
+            if let Some(r) = target.as_obj() {
+                if let HeapObj::Object(o) = heap.get_mut(r) {
+                    o.extensible = false;
+                    for (_, d) in &mut o.props {
+                        d.configurable = false;
+                        if let PropKind::Data { writable, .. } = &mut d.kind {
+                            *writable = false;
+                        }
+                    }
+                }
+            }
+            Ok(target)
+        }
+        B_OBJECT_DEFINE_PROP => {
+            let target = arg(0);
+            let key = value_to_string(arg(1), heap, strings, wk);
+            let desc_v = arg(2);
+            let (Some(tr), Some(dr)) = (target.as_obj(), desc_v.as_obj()) else {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Object.defineProperty called on non-object"));
+            };
+            let (mut val, mut writable, mut enumerable, mut configurable) = (JsValue::UNDEFINED, false, false, false);
+            let (mut get_fn, mut set_fn, mut is_accessor) = (None, None, false);
+            let k_val = wk.value;
+            let k_w = strings.intern_str("writable");
+            let k_e = strings.intern_str("enumerable");
+            let k_c = strings.intern_str("configurable");
+            let k_g = strings.intern_str("get");
+            let k_s = strings.intern_str("set");
+            if let Some(dprops) = heap.own_props(dr).cloned() {
+                for (k, d) in dprops {
+                    if let PropKind::Data { value: pv, .. } = d.kind {
+                        if k == k_val { val = pv; }
+                        else if k == k_w { writable = pv.is_bool() && pv.as_bool_unchecked(); }
+                        else if k == k_e { enumerable = pv.is_bool() && pv.as_bool_unchecked(); }
+                        else if k == k_c { configurable = pv.is_bool() && pv.as_bool_unchecked(); }
+                        else if k == k_g { is_accessor = true; get_fn = pv.as_obj(); }
+                        else if k == k_s { is_accessor = true; set_fn = pv.as_obj(); }
+                    }
+                }
+            }
+            let desc = if is_accessor {
+                PropDesc { kind: PropKind::Accessor { get: get_fn, set: set_fn }, enumerable, configurable }
+            } else {
+                PropDesc { kind: PropKind::Data { value: val, writable }, enumerable, configurable }
+            };
+            heap.define_own_prop(tr, key, desc);
+            Ok(target)
+        }
+        B_OBJECT_PROTO_TO_STRING => {
+            let tag = if this_val.is_undefined() {
+                "[object Undefined]"
+            } else if this_val.is_null() {
+                "[object Null]"
+            } else if this_val.is_bool() {
+                "[object Boolean]"
+            } else if this_val.is_number() {
+                "[object Number]"
+            } else if this_val.is_str() {
+                "[object String]"
+            } else if let Some(r) = this_val.as_obj() {
+                match heap.get(r) {
+                    HeapObj::Array(_) => "[object Array]",
+                    HeapObj::Fn(_) | HeapObj::NativeFn(_) => "[object Function]",
+                    HeapObj::Map(_) => "[object Map]",
+                    HeapObj::Set(_) => "[object Set]",
+                    HeapObj::WeakMap(_) => "[object WeakMap]",
+                    HeapObj::ArrayBuffer(_) => "[object ArrayBuffer]",
+                    _ => "[object Object]",
+                }
+            } else {
+                "[object Object]"
+            };
+            Ok(JsValue::from_str(strings.intern_str(tag)))
+        }
+
+        // --- Array ---
+        B_ARRAY_CTOR => {
+            let mut arr = JsArray::new(Some(realm.array_proto));
+            if args.len() == 1 && args[0].is_number() {
+                let n = args[0].to_f64();
+                if n >= 0.0 && (n as usize as f64) == n {
+                    arr.elements.resize(n as usize, JsValue::UNDEFINED);
+                } else {
+                    return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Invalid array length"));
+                }
+            } else {
+                arr.elements.extend_from_slice(args);
+            }
+            Ok(JsValue::from_obj(heap.alloc(HeapObj::Array(arr))))
+        }
+        B_ARRAY_IS_ARRAY => {
+            let is_arr = arg(0).as_obj().map_or(false, |r| matches!(heap.get(r), HeapObj::Array(_)));
+            Ok(JsValue::from_bool(is_arr))
+        }
+        B_ARRAY_OF => {
+            let mut arr = JsArray::new(Some(realm.array_proto));
+            arr.elements.extend_from_slice(args);
+            Ok(JsValue::from_obj(heap.alloc(HeapObj::Array(arr))))
+        }
+        B_ARRAY_PUSH => {
+            if let Some(r) = this_val.as_obj() {
+                if let HeapObj::Array(arr) = heap.get_mut(r) {
+                    arr.elements.extend_from_slice(args);
+                    return Ok(JsValue::from_i32(arr.elements.len() as i32));
+                }
+            }
+            Ok(JsValue::ZERO)
+        }
+        B_ARRAY_POP => {
+            if let Some(r) = this_val.as_obj() {
+                if let HeapObj::Array(arr) = heap.get_mut(r) {
+                    return Ok(arr.elements.pop().unwrap_or(JsValue::UNDEFINED));
+                }
+            }
+            Ok(JsValue::UNDEFINED)
+        }
+        B_ARRAY_SHIFT => {
+            if let Some(r) = this_val.as_obj() {
+                if let HeapObj::Array(arr) = heap.get_mut(r) {
+                    if arr.elements.is_empty() {
+                        return Ok(JsValue::UNDEFINED);
+                    }
+                    return Ok(arr.elements.remove(0));
+                }
+            }
+            Ok(JsValue::UNDEFINED)
+        }
+        B_ARRAY_UNSHIFT => {
+            if let Some(r) = this_val.as_obj() {
+                if let HeapObj::Array(arr) = heap.get_mut(r) {
+                    arr.elements.splice(0..0, args.iter().copied());
+                    return Ok(JsValue::from_i32(arr.elements.len() as i32));
+                }
+            }
+            Ok(JsValue::ZERO)
+        }
+        B_ARRAY_SLICE => {
+            let mut out = JsArray::new(Some(realm.array_proto));
+            if let Some(r) = this_val.as_obj() {
+                if let HeapObj::Array(arr) = heap.get(r) {
+                    let len = arr.elements.len();
+                    let start = if args.is_empty() || arg(0).is_undefined() {
+                        0
+                    } else {
+                        resolve_slice_index(value_to_f64(arg(0), strings) as i64, len)
+                    };
+                    let end = if args.len() < 2 || arg(1).is_undefined() {
+                        len
+                    } else {
+                        resolve_slice_index(value_to_f64(arg(1), strings) as i64, len)
+                    };
+                    if start < end {
+                        out.elements.extend_from_slice(&arr.elements[start..end]);
+                    }
+                }
+            }
+            Ok(JsValue::from_obj(heap.alloc(HeapObj::Array(out))))
+        }
+        B_ARRAY_SPLICE => {
+            let mut removed = JsArray::new(Some(realm.array_proto));
+            if let Some(r) = this_val.as_obj() {
+                let start_f = if args.is_empty() { 0.0 } else { value_to_f64(arg(0), strings) };
+                let del_opt = if args.len() >= 2 { Some(value_to_f64(arg(1), strings)) } else { None };
+                if let HeapObj::Array(arr) = heap.get_mut(r) {
+                    let len = arr.elements.len();
+                    let start = resolve_slice_index(start_f as i64, len);
+                    let del_count = match del_opt {
+                        Some(d) => (d.max(0.0) as usize).min(len - start),
+                        None => if args.is_empty() { 0 } else { len - start },
+                    };
+                    let insert = if args.len() > 2 { &args[2..] } else { &[] };
+                    let drained: Vec<JsValue> = arr.elements.splice(start..start + del_count, insert.iter().copied()).collect();
+                    removed.elements = drained;
+                }
+            }
+            Ok(JsValue::from_obj(heap.alloc(HeapObj::Array(removed))))
+        }
+        B_ARRAY_CONCAT => {
+            let mut out = JsArray::new(Some(realm.array_proto));
+            if let Some(r) = this_val.as_obj() {
+                if let HeapObj::Array(arr) = heap.get(r) {
+                    out.elements.extend_from_slice(&arr.elements);
+                } else {
+                    out.elements.push(this_val);
+                }
+            }
+            for &a in args {
+                if let Some(ar) = a.as_obj() {
+                    if let HeapObj::Array(arr) = heap.get(ar) {
+                        out.elements.extend_from_slice(&arr.elements);
+                        continue;
+                    }
+                }
+                out.elements.push(a);
+            }
+            Ok(JsValue::from_obj(heap.alloc(HeapObj::Array(out))))
+        }
+        B_ARRAY_JOIN => {
+            let sep_sr = if args.is_empty() || arg(0).is_undefined() {
+                wk.str_comma
+            } else {
+                value_to_string(arg(0), heap, strings, wk)
+            };
+            let sep = strings.get(sep_sr).to_rust_string();
+            let mut out = String::new();
+            if let Some(r) = this_val.as_obj() {
+                let elems = match heap.get(r) {
+                    HeapObj::Array(arr) => arr.elements.clone(),
+                    _ => Vec::new(),
+                };
+                for (i, el) in elems.into_iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(&sep);
+                    }
+                    if !el.is_nullish() {
+                        let s = value_to_string(el, heap, strings, wk);
+                        out.push_str(&strings.get(s).to_rust_string());
+                    }
+                }
+            }
+            Ok(JsValue::from_str(strings.intern_str(&out)))
+        }
+        B_ARRAY_INDEX_OF => {
+            let search = arg(0);
+            if let Some(r) = this_val.as_obj() {
+                if let HeapObj::Array(arr) = heap.get(r) {
+                    let from = if args.len() >= 2 {
+                        resolve_slice_index(value_to_f64(arg(1), strings) as i64, arr.elements.len())
+                    } else {
+                        0
+                    };
+                    for i in from..arr.elements.len() {
+                        if JsValue::strict_eq(arr.elements[i], search) {
+                            return Ok(JsValue::from_i32(i as i32));
+                        }
+                    }
+                }
+            }
+            Ok(JsValue::from_i32(-1))
+        }
+        B_ARRAY_INCLUDES => {
+            let search = arg(0);
+            if let Some(r) = this_val.as_obj() {
+                if let HeapObj::Array(arr) = heap.get(r) {
+                    let from = if args.len() >= 2 {
+                        resolve_slice_index(value_to_f64(arg(1), strings) as i64, arr.elements.len())
+                    } else {
+                        0
+                    };
+                    for i in from..arr.elements.len() {
+                        if same_value_zero(arr.elements[i], search) {
+                            return Ok(JsValue::TRUE);
+                        }
+                    }
+                }
+            }
+            Ok(JsValue::FALSE)
+        }
+        B_ARRAY_REVERSE => {
+            if let Some(r) = this_val.as_obj() {
+                if let HeapObj::Array(arr) = heap.get_mut(r) {
+                    arr.elements.reverse();
+                }
+            }
+            Ok(this_val)
+        }
+        B_ARRAY_FILL => {
+            let val = arg(0);
+            let start_opt = if args.len() >= 2 && !arg(1).is_undefined() { Some(value_to_f64(arg(1), strings) as i64) } else { None };
+            let end_opt = if args.len() >= 3 && !arg(2).is_undefined() { Some(value_to_f64(arg(2), strings) as i64) } else { None };
+            if let Some(r) = this_val.as_obj() {
+                if let HeapObj::Array(arr) = heap.get_mut(r) {
+                    let len = arr.elements.len();
+                    let s = start_opt.map_or(0, |i| resolve_slice_index(i, len));
+                    let e = end_opt.map_or(len, |i| resolve_slice_index(i, len));
+                    for i in s..e {
+                        arr.elements[i] = val;
+                    }
+                }
+            }
+            Ok(this_val)
+        }
+
+        // --- String ---
+        B_STRING_CTOR => {
+            if args.is_empty() {
+                Ok(JsValue::from_str(wk.empty))
+            } else {
+                Ok(JsValue::from_str(value_to_string(arg(0), heap, strings, wk)))
+            }
+        }
+        B_STRING_FROM_CHAR_CODE => {
+            let units: Vec<u16> = args
+                .iter()
+                .map(|&a| (to_int32_f64(value_to_f64(a, strings)) & 0xFFFF) as u16)
+                .collect();
+            Ok(JsValue::from_str(strings.intern_utf16(&units)))
+        }
+        B_STRING_CHAR_AT => {
+            let sr = value_to_string(this_val, heap, strings, wk);
+            let idx = value_to_f64(arg(0), strings) as isize;
+            let unit = if idx >= 0 { strings.get(sr).code_unit_at(idx as usize) } else { None };
+            match unit {
+                Some(u) => Ok(JsValue::from_str(strings.intern_utf16(&[u]))),
+                None => Ok(JsValue::from_str(wk.empty)),
+            }
+        }
+        B_STRING_CHAR_CODE_AT => {
+            let sr = value_to_string(this_val, heap, strings, wk);
+            let idx = value_to_f64(arg(0), strings) as isize;
+            let unit = if idx >= 0 { strings.get(sr).code_unit_at(idx as usize) } else { None };
+            match unit {
+                Some(u) => Ok(JsValue::from_i32(u as i32)),
+                None => Ok(JsValue::NAN),
+            }
+        }
+        B_STRING_SLICE => {
+            let sr = value_to_string(this_val, heap, strings, wk);
+            let units = strings.get(sr).to_utf16();
+            let len = units.len();
+            let s = if args.is_empty() || arg(0).is_undefined() { 0 } else { resolve_slice_index(value_to_f64(arg(0), strings) as i64, len) };
+            let e = if args.len() < 2 || arg(1).is_undefined() { len } else { resolve_slice_index(value_to_f64(arg(1), strings) as i64, len) };
+            let slice = if s < e { &units[s..e] } else { &[] };
+            Ok(JsValue::from_str(strings.intern_utf16(slice)))
+        }
+        B_STRING_SUBSTRING => {
+            let sr = value_to_string(this_val, heap, strings, wk);
+            let units = strings.get(sr).to_utf16();
+            let len = units.len();
+            let clamp = |v: JsValue, def: usize| {
+                if v.is_undefined() { def } else {
+                    let f = value_to_f64(v, strings);
+                    if f.is_nan() || f < 0.0 { 0 } else { (f as usize).min(len) }
+                }
+            };
+            let mut s = clamp(arg(0), 0);
+            let mut e = clamp(arg(1), len);
+            if s > e { core::mem::swap(&mut s, &mut e); }
+            Ok(JsValue::from_str(strings.intern_utf16(&units[s..e])))
+        }
+        B_STRING_INDEX_OF => {
+            let sr = value_to_string(this_val, heap, strings, wk);
+            let needle_sr = value_to_string(arg(0), heap, strings, wk);
+            let hay = strings.get(sr).to_rust_string();
+            let needle = strings.get(needle_sr).to_rust_string();
+            let from = if args.len() >= 2 {
+                (value_to_f64(arg(1), strings).max(0.0) as usize).min(hay.len())
+            } else { 0 };
+            let res = hay.get(from..).and_then(|sub| sub.find(&needle)).map_or(-1, |p| (from + p) as i32);
+            Ok(JsValue::from_i32(res))
+        }
+        B_STRING_INCLUDES => {
+            let sr = value_to_string(this_val, heap, strings, wk);
+            let needle_sr = value_to_string(arg(0), heap, strings, wk);
+            let hay = strings.get(sr).to_rust_string();
+            let needle = strings.get(needle_sr).to_rust_string();
+            Ok(JsValue::from_bool(hay.contains(&needle)))
+        }
+        B_STRING_STARTS_WITH => {
+            let sr = value_to_string(this_val, heap, strings, wk);
+            let needle_sr = value_to_string(arg(0), heap, strings, wk);
+            let hay = strings.get(sr).to_rust_string();
+            let needle = strings.get(needle_sr).to_rust_string();
+            Ok(JsValue::from_bool(hay.starts_with(&needle)))
+        }
+        B_STRING_ENDS_WITH => {
+            let sr = value_to_string(this_val, heap, strings, wk);
+            let needle_sr = value_to_string(arg(0), heap, strings, wk);
+            let hay = strings.get(sr).to_rust_string();
+            let needle = strings.get(needle_sr).to_rust_string();
+            Ok(JsValue::from_bool(hay.ends_with(&needle)))
+        }
+        B_STRING_SPLIT => {
+            let sr = value_to_string(this_val, heap, strings, wk);
+            let hay = strings.get(sr).to_rust_string();
+            let mut arr = JsArray::new(Some(realm.array_proto));
+            if args.is_empty() || arg(0).is_undefined() {
+                arr.elements.push(JsValue::from_str(sr));
+            } else {
+                let sep_sr = value_to_string(arg(0), heap, strings, wk);
+                let sep = strings.get(sep_sr).to_rust_string();
+                if sep.is_empty() {
+                    for ch in hay.chars() {
+                        let mut buf = [0u8; 4];
+                        arr.elements.push(JsValue::from_str(strings.intern_str(ch.encode_utf8(&mut buf))));
+                    }
+                } else {
+                    for part in hay.split(&sep) {
+                        arr.elements.push(JsValue::from_str(strings.intern_str(part)));
+                    }
+                }
+            }
+            Ok(JsValue::from_obj(heap.alloc(HeapObj::Array(arr))))
+        }
+        B_STRING_TRIM => {
+            let sr = value_to_string(this_val, heap, strings, wk);
+            let trimmed = strings.get(sr).to_rust_string().trim().to_string();
+            Ok(JsValue::from_str(strings.intern_str(&trimmed)))
+        }
+        B_STRING_TO_LOWER => {
+            let sr = value_to_string(this_val, heap, strings, wk);
+            let s = strings.get(sr).to_rust_string().to_lowercase();
+            Ok(JsValue::from_str(strings.intern_str(&s)))
+        }
+        B_STRING_TO_UPPER => {
+            let sr = value_to_string(this_val, heap, strings, wk);
+            let s = strings.get(sr).to_rust_string().to_uppercase();
+            Ok(JsValue::from_str(strings.intern_str(&s)))
+        }
+        B_STRING_REPEAT => {
+            let sr = value_to_string(this_val, heap, strings, wk);
+            let n = value_to_f64(arg(0), strings);
+            if n < 0.0 || !n.is_finite() {
+                return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Invalid count value"));
+            }
+            let s = strings.get(sr).to_rust_string().repeat(n as usize);
+            Ok(JsValue::from_str(strings.intern_str(&s)))
+        }
+        B_STRING_REPLACE => {
+            let sr = value_to_string(this_val, heap, strings, wk);
+            let find_sr = value_to_string(arg(0), heap, strings, wk);
+            let repl_sr = value_to_string(arg(1), heap, strings, wk);
+            let hay = strings.get(sr).to_rust_string();
+            let find = strings.get(find_sr).to_rust_string();
+            let repl = strings.get(repl_sr).to_rust_string();
+            let out = hay.replacen(&find, &repl, 1);
+            Ok(JsValue::from_str(strings.intern_str(&out)))
+        }
+
+        // --- Number & Boolean ---
+        B_NUMBER_CTOR => {
+            if args.is_empty() {
+                Ok(JsValue::ZERO)
+            } else {
+                Ok(JsValue::from_number(value_to_f64(arg(0), strings)))
+            }
+        }
+        B_NUMBER_IS_NAN => Ok(JsValue::from_bool(arg(0).is_f64() && arg(0).as_f64_unchecked().is_nan())),
+        B_NUMBER_IS_FINITE => Ok(JsValue::from_bool(arg(0).is_int32() || (arg(0).is_f64() && arg(0).as_f64_unchecked().is_finite()))),
+        B_NUMBER_IS_INTEGER => {
+            let v = arg(0);
+            let ok = if v.is_int32() {
+                true
+            } else if v.is_f64() {
+                let f = v.as_f64_unchecked();
+                f.is_finite() && f.trunc() == f
+            } else {
+                false
+            };
+            Ok(JsValue::from_bool(ok))
+        }
+        B_NUMBER_TO_FIXED => {
+            let n = value_to_f64(this_val, strings);
+            let digits = if args.is_empty() || arg(0).is_undefined() { 0 } else { value_to_f64(arg(0), strings) as usize };
+            let s = format!("{:.*}", digits.min(100), n);
+            Ok(JsValue::from_str(strings.intern_str(&s)))
+        }
+        B_NUMBER_TO_STRING => {
+            let n = value_to_f64(this_val, strings);
+            let radix = if args.is_empty() || arg(0).is_undefined() { 10 } else { value_to_f64(arg(0), strings) as u32 };
+            if radix == 10 {
+                Ok(JsValue::from_str(strings.intern_str(&js_number_to_string(n))))
+            } else if (2..=36).contains(&radix) && n.is_finite() && n.trunc() == n {
+                let neg = n < 0.0;
+                let mut v = n.abs() as u64;
+                if v == 0 {
+                    return Ok(JsValue::from_str(strings.intern_str("0")));
+                }
+                const DIGITS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+                let mut buf = Vec::new();
+                while v > 0 {
+                    buf.push(DIGITS[(v % radix as u64) as usize]);
+                    v /= radix as u64;
+                }
+                if neg { buf.push(b'-'); }
+                buf.reverse();
+                let s = String::from_utf8(buf).unwrap();
+                Ok(JsValue::from_str(strings.intern_str(&s)))
+            } else {
+                Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "toString() radix argument must be between 2 and 36"))
+            }
+        }
+        B_BOOLEAN_CTOR => {
+            let v = arg(0);
+            let b = if v.is_bool() { v.as_bool_unchecked() }
+                else if v.is_int32() { v.as_i32_unchecked() != 0 }
+                else if v.is_f64() { let d = v.as_f64_unchecked(); d != 0.0 && !d.is_nan() }
+                else if v.is_nullish() { false }
+                else if v.is_str() { !strings.is_empty(v.as_str_unchecked()) }
+                else { true };
+            Ok(JsValue::from_bool(b))
+        }
+
+        // --- Math ---
+        B_MATH_ABS => Ok(JsValue::from_number(value_to_f64(arg(0), strings).abs())),
+        B_MATH_FLOOR => Ok(JsValue::from_number(value_to_f64(arg(0), strings).floor())),
+        B_MATH_CEIL => Ok(JsValue::from_number(value_to_f64(arg(0), strings).ceil())),
+        B_MATH_ROUND => {
+            let x = value_to_f64(arg(0), strings);
+            let r = if x.is_nan() || x.is_infinite() || x == 0.0 { x } else { (x + 0.5).floor() };
+            Ok(JsValue::from_number(r))
+        }
+        B_MATH_TRUNC => Ok(JsValue::from_number(value_to_f64(arg(0), strings).trunc())),
+        B_MATH_SQRT => Ok(JsValue::from_number(value_to_f64(arg(0), strings).sqrt())),
+        B_MATH_POW => Ok(JsValue::from_number(value_to_f64(arg(0), strings).powf(value_to_f64(arg(1), strings)))),
+        B_MATH_SIN => Ok(JsValue::from_number(value_to_f64(arg(0), strings).sin())),
+        B_MATH_COS => Ok(JsValue::from_number(value_to_f64(arg(0), strings).cos())),
+        B_MATH_TAN => Ok(JsValue::from_number(value_to_f64(arg(0), strings).tan())),
+        B_MATH_LOG => Ok(JsValue::from_number(value_to_f64(arg(0), strings).ln())),
+        B_MATH_EXP => Ok(JsValue::from_number(value_to_f64(arg(0), strings).exp())),
+        B_MATH_SIGN => {
+            let x = value_to_f64(arg(0), strings);
+            let r = if x.is_nan() || x == 0.0 { x } else if x > 0.0 { 1.0 } else { -1.0 };
+            Ok(JsValue::from_number(r))
+        }
+        B_MATH_CLZ32 => {
+            let u = to_int32_f64(value_to_f64(arg(0), strings)) as u32;
+            Ok(JsValue::from_i32(u.leading_zeros() as i32))
+        }
+        B_MATH_IMUL => {
+            let a = to_int32_f64(value_to_f64(arg(0), strings));
+            let b = to_int32_f64(value_to_f64(arg(1), strings));
+            Ok(JsValue::from_i32(a.wrapping_mul(b)))
+        }
+        B_MATH_MAX => {
+            let mut best = f64::NEG_INFINITY;
+            for &a in args {
+                let x = value_to_f64(a, strings);
+                if x.is_nan() { return Ok(JsValue::NAN); }
+                if x > best || (x == 0.0 && best == 0.0 && !x.is_sign_negative()) { best = x; }
+            }
+            Ok(JsValue::from_number(best))
+        }
+        B_MATH_MIN => {
+            let mut best = f64::INFINITY;
+            for &a in args {
+                let x = value_to_f64(a, strings);
+                if x.is_nan() { return Ok(JsValue::NAN); }
+                if x < best || (x == 0.0 && best == 0.0 && x.is_sign_negative()) { best = x; }
+            }
+            Ok(JsValue::from_number(best))
+        }
+
+        // --- Errors ---
+        B_ERROR_CTOR | B_TYPE_ERROR_CTOR | B_REF_ERROR_CTOR | B_RANGE_ERROR_CTOR | B_SYNTAX_ERROR_CTOR => {
+            let (proto, name) = match id {
+                B_ERROR_CTOR => (realm.error_proto, "Error"),
+                B_TYPE_ERROR_CTOR => (realm.type_error_proto, "TypeError"),
+                B_REF_ERROR_CTOR => (realm.reference_error_proto, "ReferenceError"),
+                B_RANGE_ERROR_CTOR => (realm.range_error_proto, "RangeError"),
+                _ => (realm.syntax_error_proto, "SyntaxError"),
+            };
+            let msg = if args.is_empty() || arg(0).is_undefined() {
+                String::new()
+            } else {
+                let sr = value_to_string(arg(0), heap, strings, wk);
+                strings.get(sr).to_rust_string()
+            };
+            Ok(make_error_obj(heap, strings, wk, proto, name, &msg))
+        }
+
+        // --- Map ---
+        B_MAP_CTOR => Ok(JsValue::from_obj(heap.alloc(HeapObj::Map(JsMap { entries: Vec::new(), proto: Some(realm.map_proto) })))),
+        B_MAP_GET => {
+            if let Some(r) = this_val.as_obj() {
+                if let HeapObj::Map(m) = heap.get(r) {
+                    let k = arg(0);
+                    for &(ek, ev) in &m.entries {
+                        if same_value_zero(ek, k) { return Ok(ev); }
+                    }
+                }
+            }
+            Ok(JsValue::UNDEFINED)
+        }
+        B_MAP_SET => {
+            if let Some(r) = this_val.as_obj() {
+                if let HeapObj::Map(m) = heap.get_mut(r) {
+                    let k = arg(0);
+                    let v = arg(1);
+                    for (ek, ev) in &mut m.entries {
+                        if same_value_zero(*ek, k) {
+                            *ev = v;
+                            return Ok(this_val);
+                        }
+                    }
+                    m.entries.push((k, v));
+                }
+            }
+            Ok(this_val)
+        }
+        B_MAP_HAS => {
+            if let Some(r) = this_val.as_obj() {
+                if let HeapObj::Map(m) = heap.get(r) {
+                    let k = arg(0);
+                    return Ok(JsValue::from_bool(m.entries.iter().any(|&(ek, _)| same_value_zero(ek, k))));
+                }
+            }
+            Ok(JsValue::FALSE)
+        }
+        B_MAP_DELETE => {
+            if let Some(r) = this_val.as_obj() {
+                if let HeapObj::Map(m) = heap.get_mut(r) {
+                    let k = arg(0);
+                    if let Some(pos) = m.entries.iter().position(|&(ek, _)| same_value_zero(ek, k)) {
+                        m.entries.remove(pos);
+                        return Ok(JsValue::TRUE);
+                    }
+                }
+            }
+            Ok(JsValue::FALSE)
+        }
+        B_MAP_CLEAR => {
+            if let Some(r) = this_val.as_obj() {
+                if let HeapObj::Map(m) = heap.get_mut(r) {
+                    m.entries.clear();
+                }
+            }
+            Ok(JsValue::UNDEFINED)
+        }
+
+        // --- Set ---
+        B_SET_CTOR => Ok(JsValue::from_obj(heap.alloc(HeapObj::Set(JsSet { entries: Vec::new(), proto: Some(realm.set_proto) })))),
+        B_SET_ADD => {
+            if let Some(r) = this_val.as_obj() {
+                if let HeapObj::Set(s) = heap.get_mut(r) {
+                    let v = arg(0);
+                    if !s.entries.iter().any(|&ev| same_value_zero(ev, v)) {
+                        s.entries.push(v);
+                    }
+                }
+            }
+            Ok(this_val)
+        }
+        B_SET_HAS => {
+            if let Some(r) = this_val.as_obj() {
+                if let HeapObj::Set(s) = heap.get(r) {
+                    let v = arg(0);
+                    return Ok(JsValue::from_bool(s.entries.iter().any(|&ev| same_value_zero(ev, v))));
+                }
+            }
+            Ok(JsValue::FALSE)
+        }
+        B_SET_DELETE => {
+            if let Some(r) = this_val.as_obj() {
+                if let HeapObj::Set(s) = heap.get_mut(r) {
+                    let v = arg(0);
+                    if let Some(pos) = s.entries.iter().position(|&ev| same_value_zero(ev, v)) {
+                        s.entries.remove(pos);
+                        return Ok(JsValue::TRUE);
+                    }
+                }
+            }
+            Ok(JsValue::FALSE)
+        }
+        B_SET_CLEAR => {
+            if let Some(r) = this_val.as_obj() {
+                if let HeapObj::Set(s) = heap.get_mut(r) {
+                    s.entries.clear();
+                }
+            }
+            Ok(JsValue::UNDEFINED)
+        }
+
+        // --- WeakMap ---
+        B_WEAKMAP_CTOR => Ok(JsValue::from_obj(heap.alloc(HeapObj::WeakMap(JsWeakMap::new(Some(realm.weakmap_proto)))))),
+        B_WEAKMAP_GET => {
+            if let (Some(r), Some(kr)) = (this_val.as_obj(), arg(0).as_obj()) {
+                if let HeapObj::WeakMap(wm) = heap.get(r) {
+                    return Ok(wm.get(kr));
+                }
+            }
+            Ok(JsValue::UNDEFINED)
+        }
+        B_WEAKMAP_SET => {
+            let Some(kr) = arg(0).as_obj() else {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Invalid value used as weak map key"));
+            };
+            if let Some(r) = this_val.as_obj() {
+                if let HeapObj::WeakMap(wm) = heap.get_mut(r) {
+                    wm.set(kr, arg(1));
+                }
+            }
+            Ok(this_val)
+        }
+        B_WEAKMAP_HAS => {
+            if let (Some(r), Some(kr)) = (this_val.as_obj(), arg(0).as_obj()) {
+                if let HeapObj::WeakMap(wm) = heap.get(r) {
+                    return Ok(JsValue::from_bool(wm.has(kr)));
+                }
+            }
+            Ok(JsValue::FALSE)
+        }
+        B_WEAKMAP_DELETE => {
+            if let (Some(r), Some(kr)) = (this_val.as_obj(), arg(0).as_obj()) {
+                if let HeapObj::WeakMap(wm) = heap.get_mut(r) {
+                    return Ok(JsValue::from_bool(wm.delete(kr)));
+                }
+            }
+            Ok(JsValue::FALSE)
+        }
+
+        // --- ArrayBuffer & TypedArrays ---
+        B_ARRAY_BUFFER_CTOR => {
+            let len = value_to_f64(arg(0), strings).max(0.0) as usize;
+            Ok(JsValue::from_obj(heap.alloc(HeapObj::ArrayBuffer(JsArrayBuffer {
+                data: vec![0u8; len],
+                proto: Some(realm.array_buffer_proto),
+            }))))
+        }
+        B_INT8_ARRAY_CTOR | B_UINT8_ARRAY_CTOR | B_INT32_ARRAY_CTOR | B_UINT32_ARRAY_CTOR | B_FLOAT64_ARRAY_CTOR => {
+            let kind = match id {
+                B_INT8_ARRAY_CTOR => TypedArrayKind::Int8,
+                B_UINT8_ARRAY_CTOR => TypedArrayKind::Uint8,
+                B_INT32_ARRAY_CTOR => TypedArrayKind::Int32,
+                B_UINT32_ARRAY_CTOR => TypedArrayKind::Uint32,
+                _ => TypedArrayKind::Float64,
+            };
+            let esize = kind.elem_size();
+            if let Some(br) = arg(0).as_obj() {
+                if let HeapObj::ArrayBuffer(ab) = heap.get(br) {
+                    let byte_offset = if args.len() >= 2 { value_to_f64(arg(1), strings) as usize } else { 0 };
+                    let length = if args.len() >= 3 {
+                        value_to_f64(arg(2), strings) as usize
+                    } else {
+                        (ab.data.len().saturating_sub(byte_offset)) / esize
+                    };
+                    return Ok(JsValue::from_obj(heap.alloc(HeapObj::TypedArray(JsTypedArray {
+                        buffer: br,
+                        kind,
+                        byte_offset,
+                        length,
+                        proto: Some(realm.typed_array_proto),
+                    }))));
+                }
+            }
+            let length = value_to_f64(arg(0), strings).max(0.0) as usize;
+            let buf = heap.alloc(HeapObj::ArrayBuffer(JsArrayBuffer {
+                data: vec![0u8; length * esize],
+                proto: Some(realm.array_buffer_proto),
+            }));
+            Ok(JsValue::from_obj(heap.alloc(HeapObj::TypedArray(JsTypedArray {
+                buffer: buf,
+                kind,
+                byte_offset: 0,
+                length,
+                proto: Some(realm.typed_array_proto),
+            }))))
+        }
+
+        // --- JSON ---
+        B_JSON_STRINGIFY => {
+            let mut out = String::new();
+            if json_stringify_val(arg(0), heap, strings, &mut out) {
+                Ok(JsValue::from_str(strings.intern_str(&out)))
+            } else {
+                Ok(JsValue::UNDEFINED)
+            }
+        }
+        B_JSON_PARSE => {
+            let sr = value_to_string(arg(0), heap, strings, wk);
+            let s = strings.get(sr).to_rust_string();
+            let mut parser = JsonParser { bytes: s.as_bytes(), pos: 0 };
+            match parser.parse_value(heap, strings, realm) {
+                Ok(v) => {
+                    parser.skip_ws();
+                    if parser.pos != parser.bytes.len() {
+                        Err(make_error_obj(heap, strings, wk, realm.syntax_error_proto, "SyntaxError", "Unexpected token in JSON"))
+                    } else {
+                        Ok(v)
+                    }
+                }
+                Err(msg) => Err(make_error_obj(heap, strings, wk, realm.syntax_error_proto, "SyntaxError", msg)),
+            }
+        }
+
+        _ => Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Unknown native builtin")),
+    }
+}
+
+fn json_stringify_val(v: JsValue, heap: &Heap, strings: &StringPool, out: &mut String) -> bool {
+    if v.is_null() {
+        out.push_str("null");
+        true
+    } else if v.is_bool() {
+        out.push_str(if v.as_bool_unchecked() { "true" } else { "false" });
+        true
+    } else if v.is_int32() {
+        out.push_str(&v.as_i32_unchecked().to_string());
+        true
+    } else if v.is_f64() {
+        let f = v.as_f64_unchecked();
+        if f.is_finite() {
+            out.push_str(&js_number_to_string(f));
+        } else {
+            out.push_str("null");
+        }
+        true
+    } else if v.is_str() {
+        json_escape_str(&strings.get(v.as_str_unchecked()).to_rust_string(), out);
+        true
+    } else if let Some(r) = v.as_obj() {
+        match heap.get(r) {
+            HeapObj::Array(arr) => {
+                out.push('[');
+                for (i, &el) in arr.elements.iter().enumerate() {
+                    if i > 0 { out.push(','); }
+                    if !json_stringify_val(el, heap, strings, out) {
+                        out.push_str("null");
+                    }
+                }
+                out.push(']');
+                true
+            }
+            HeapObj::Object(o) => {
+                out.push('{');
+                let mut first = true;
+                for (k, d) in &o.props {
+                    if !d.enumerable { continue; }
+                    if let PropKind::Data { value, .. } = d.kind {
+                        let mut tmp = String::new();
+                        if json_stringify_val(value, heap, strings, &mut tmp) {
+                            if !first { out.push(','); }
+                            first = false;
+                            json_escape_str(&strings.get(*k).to_rust_string(), out);
+                            out.push(':');
+                            out.push_str(&tmp);
+                        }
+                    }
+                }
+                out.push('}');
+                true
+            }
+            _ => false,
+        }
+    } else {
+        false
+    }
+}
+
+fn json_escape_str(s: &str, out: &mut String) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len() && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\n' | b'\r') {
+            self.pos += 1;
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn parse_value(&mut self, heap: &mut Heap, strings: &mut StringPool, realm: &Realm) -> Result<JsValue, &'static str> {
+        self.skip_ws();
+        match self.peek() {
+            Some(b'n') => {
+                if self.bytes[self.pos..].starts_with(b"null") { self.pos += 4; Ok(JsValue::NULL) }
+                else { Err("Unexpected token") }
+            }
+            Some(b't') => {
+                if self.bytes[self.pos..].starts_with(b"true") { self.pos += 4; Ok(JsValue::TRUE) }
+                else { Err("Unexpected token") }
+            }
+            Some(b'f') => {
+                if self.bytes[self.pos..].starts_with(b"false") { self.pos += 5; Ok(JsValue::FALSE) }
+                else { Err("Unexpected token") }
+            }
+            Some(b'"') => {
+                let s = self.parse_string()?;
+                Ok(JsValue::from_str(strings.intern_str(&s)))
+            }
+            Some(b'[') => {
+                self.pos += 1;
+                let mut elems = Vec::new();
+                self.skip_ws();
+                if self.peek() == Some(b']') {
+                    self.pos += 1;
+                } else {
+                    loop {
+                        elems.push(self.parse_value(heap, strings, realm)?);
+                        self.skip_ws();
+                        match self.peek() {
+                            Some(b',') => { self.pos += 1; }
+                            Some(b']') => { self.pos += 1; break; }
+                            _ => return Err("Expected ',' or ']'"),
+                        }
+                    }
+                }
+                let mut arr = JsArray::new(Some(realm.array_proto));
+                arr.elements = elems;
+                Ok(JsValue::from_obj(heap.alloc(HeapObj::Array(arr))))
+            }
+            Some(b'{') => {
+                self.pos += 1;
+                let mut obj = JsObject::new(Some(realm.object_proto));
+                self.skip_ws();
+                if self.peek() == Some(b'}') {
+                    self.pos += 1;
+                } else {
+                    loop {
+                        self.skip_ws();
+                        if self.peek() != Some(b'"') { return Err("Expected string key"); }
+                        let k = self.parse_string()?;
+                        self.skip_ws();
+                        if self.peek() != Some(b':') { return Err("Expected ':'"); }
+                        self.pos += 1;
+                        let v = self.parse_value(heap, strings, realm)?;
+                        let ks = strings.intern_str(&k);
+                        prop_list_set_data(&mut obj.props, ks, v);
+                        self.skip_ws();
+                        match self.peek() {
+                            Some(b',') => { self.pos += 1; }
+                            Some(b'}') => { self.pos += 1; break; }
+                            _ => return Err("Expected ',' or '}'"),
+                        }
+                    }
+                }
+                Ok(JsValue::from_obj(heap.alloc(HeapObj::Object(obj))))
+            }
+            Some(b'-' | b'0'..=b'9') => {
+                let start = self.pos;
+                if self.peek() == Some(b'-') { self.pos += 1; }
+                while matches!(self.peek(), Some(b'0'..=b'9')) { self.pos += 1; }
+                if self.peek() == Some(b'.') {
+                    self.pos += 1;
+                    while matches!(self.peek(), Some(b'0'..=b'9')) { self.pos += 1; }
+                }
+                if matches!(self.peek(), Some(b'e' | b'E')) {
+                    self.pos += 1;
+                    if matches!(self.peek(), Some(b'+' | b'-')) { self.pos += 1; }
+                    while matches!(self.peek(), Some(b'0'..=b'9')) { self.pos += 1; }
+                }
+                let s = core::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| "Invalid UTF-8")?;
+                let n = s.parse::<f64>().map_err(|_| "Invalid number")?;
+                Ok(JsValue::from_number(n))
+            }
+            _ => Err("Unexpected end of JSON input"),
+        }
+    }
+
+    fn parse_string(&mut self) -> Result<String, &'static str> {
+        self.pos += 1; // skip '"'
+        let mut out = String::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            self.pos += 1;
+            if b == b'"' {
+                return Ok(out);
+            }
+            if b == b'\\' {
+                if self.pos >= self.bytes.len() { return Err("Unterminated escape"); }
+                let esc = self.bytes[self.pos];
+                self.pos += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\u{0008}'),
+                    b'f' => out.push('\u{000C}'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        if self.pos + 4 > self.bytes.len() { return Err("Invalid unicode escape"); }
+                        let hex = core::str::from_utf8(&self.bytes[self.pos..self.pos + 4]).map_err(|_| "Invalid hex")?;
+                        let code = u32::from_str_radix(hex, 16).map_err(|_| "Invalid hex")?;
+                        self.pos += 4;
+                        if let Some(c) = char::from_u32(code) { out.push(c); }
+                    }
+                    _ => return Err("Invalid escape sequence"),
+                }
+            } else {
+                let start = self.pos - 1;
+                if b < 0x80 {
+                    out.push(b as char);
+                } else {
+                    let s = core::str::from_utf8(&self.bytes[start..]).map_err(|_| "Invalid UTF-8")?;
+                    let ch = s.chars().next().ok_or("Invalid UTF-8")?;
+                    out.push(ch);
+                    self.pos = start + ch.len_utf8();
+                }
+            }
+        }
+        Err("Unterminated string")
+    }
+}

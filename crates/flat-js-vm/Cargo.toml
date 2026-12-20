@@ -1,0 +1,22 @@
+[package]
+name = "flat-js-vm"
+version = "0.1.0"
+edition = "2021"
+description = "Linear-memory WebAssembly / Rust execution backend for flat-js"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+# Future Phase 2/3 opt-in features to keep core .wasm small:
+# bigint = []
+# intl = []
+# unicode-full = []
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -1,0 +1,511 @@
+//! Linear-memory WebAssembly / Rust execution backend for `flat-js`.
+
+pub mod builtins;
+pub mod heap;
+pub mod snapshot;
+pub mod value;
+pub mod vm;
+
+use std::cell::UnsafeCell;
+
+use value::JsValue;
+use vm::{StepResult, Vm};
+
+// Status codes returned by `vm_step` across the Wasm ABI.
+pub const STATUS_DONE: i32 = 0;
+pub const STATUS_YIELD_FUEL: i32 = 1;
+pub const STATUS_HOST_CALL: i32 = 2;
+pub const STATUS_THROWN: i32 = 3;
+pub const STATUS_ERROR: i32 = -1;
+
+// --- Single-instance Benchmark ABI (matches `scripts/wasm-prototype/bench-core.mjs`) ---
+
+struct GlobalVm(UnsafeCell<Option<Vm>>);
+
+// SAFETY: wasm32-unknown-unknown without atomics is single-threaded.
+unsafe impl Sync for GlobalVm {}
+
+static GLOBAL_VM: GlobalVm = GlobalVm(UnsafeCell::new(None));
+
+#[inline(always)]
+unsafe fn global_vm_mut() -> &'static mut Vm {
+    let slot = &mut *GLOBAL_VM.0.get();
+    slot.get_or_insert_with(Vm::new)
+}
+
+#[no_mangle]
+pub extern "C" fn put(i: i32, word: f64) {
+    unsafe {
+        global_vm_mut().put_word(i as usize, word);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn prepare(end: i32) {
+    unsafe {
+        global_vm_mut()
+            .prepare(end as usize)
+            .expect("prepare failed");
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn run(count: i32) -> f64 {
+    unsafe { global_vm_mut().run_bench(count) }
+}
+
+// --- Multi-VM Session, Host Trampoline, & Snapshot ABI ---
+
+struct VmSlot {
+    vm: Vm,
+    io_buf: Vec<u8>,
+    snap_buf: Vec<u8>,
+}
+
+struct VmTable(UnsafeCell<Vec<Option<VmSlot>>>);
+unsafe impl Sync for VmTable {}
+
+static VM_TABLE: VmTable = VmTable(UnsafeCell::new(Vec::new()));
+
+unsafe fn get_slot_mut(handle: u32) -> Option<&'static mut VmSlot> {
+    let table = &mut *VM_TABLE.0.get();
+    table.get_mut(handle as usize).and_then(|s| s.as_mut())
+}
+
+#[no_mangle]
+pub extern "C" fn vm_new() -> u32 {
+    unsafe {
+        let table = &mut *VM_TABLE.0.get();
+        let entry = VmSlot {
+            vm: Vm::new(),
+            io_buf: Vec::new(),
+            snap_buf: Vec::new(),
+        };
+        for (i, slot) in table.iter_mut().enumerate() {
+            if slot.is_none() {
+                *slot = Some(entry);
+                return i as u32;
+            }
+        }
+        let id = table.len() as u32;
+        table.push(Some(entry));
+        id
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn vm_free(handle: u32) {
+    unsafe {
+        let table = &mut *VM_TABLE.0.get();
+        if let Some(slot) = table.get_mut(handle as usize) {
+            *slot = None;
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn vm_put_word(handle: u32, idx: u32, word: f64) {
+    unsafe {
+        if let Some(slot) = get_slot_mut(handle) {
+            slot.vm.put_word(idx as usize, word);
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn vm_prepare(handle: u32, end: u32) -> i32 {
+    unsafe {
+        match get_slot_mut(handle) {
+            Some(slot) => match slot.vm.prepare(end as usize) {
+                Ok(()) => 0,
+                Err(_) => -1,
+            },
+            None => -1,
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn vm_step(handle: u32, fuel: u32) -> i32 {
+    unsafe {
+        match get_slot_mut(handle) {
+            Some(slot) => match slot.vm.step(fuel) {
+                StepResult::Done(v) => {
+                    slot.vm.last_result = v;
+                    STATUS_DONE
+                }
+                StepResult::Yielded => STATUS_YIELD_FUEL,
+                StepResult::HostCall(_) => STATUS_HOST_CALL,
+                StepResult::Thrown(_) => STATUS_THROWN,
+                StepResult::Error(_) => STATUS_ERROR,
+            },
+            None => STATUS_ERROR,
+        }
+    }
+}
+
+/// Return the raw NaN-boxed 64-bit bits of the last `Done` result.
+#[no_mangle]
+pub extern "C" fn vm_result_bits(handle: u32) -> u64 {
+    unsafe {
+        get_slot_mut(handle).map_or(JsValue::UNDEFINED.0, |s| s.vm.last_result().0)
+    }
+}
+
+/// Return the last `Done` result as `f64` (convenience for numeric results).
+#[no_mangle]
+pub extern "C" fn vm_result_f64(handle: u32) -> f64 {
+    unsafe {
+        get_slot_mut(handle).map_or(f64::NAN, |s| s.vm.last_result().to_f64())
+    }
+}
+
+/// Format the last `Done` result as UTF-8 into the VM's I/O buffer and return its byte length.
+#[no_mangle]
+pub extern "C" fn vm_format_result(handle: u32) -> u32 {
+    unsafe {
+        let Some(slot) = get_slot_mut(handle) else { return 0; };
+        let val = slot.vm.last_result();
+        let s = slot.vm.format_value(val);
+        slot.io_buf.clear();
+        slot.io_buf.extend_from_slice(s.as_bytes());
+        slot.io_buf.len() as u32
+    }
+}
+
+/// Format the last uncaught thrown value as UTF-8 into the VM's I/O buffer and return its byte length.
+#[no_mangle]
+pub extern "C" fn vm_format_error(handle: u32) -> u32 {
+    unsafe {
+        let Some(slot) = get_slot_mut(handle) else { return 0; };
+        let val = slot.vm.last_error();
+        let s = slot.vm.format_value(val);
+        slot.io_buf.clear();
+        slot.io_buf.extend_from_slice(s.as_bytes());
+        slot.io_buf.len() as u32
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn vm_io_buf_ptr(handle: u32) -> *const u8 {
+    unsafe {
+        get_slot_mut(handle).map_or(core::ptr::null(), |s| s.io_buf.as_ptr())
+    }
+}
+
+/// Allocate/resize the VM's I/O buffer so the host can write UTF-8 or binary bytes into it.
+#[no_mangle]
+pub extern "C" fn vm_io_buf_alloc(handle: u32, len: u32) -> *mut u8 {
+    unsafe {
+        let Some(slot) = get_slot_mut(handle) else { return core::ptr::null_mut(); };
+        slot.io_buf.resize(len as usize, 0);
+        slot.io_buf.as_mut_ptr()
+    }
+}
+
+/// Register a host capability global whose UTF-8 name is in `io_buf[0..name_len]`.
+#[no_mangle]
+pub extern "C" fn vm_define_host_global(handle: u32, name_len: u32, host_id: u32) {
+    unsafe {
+        let Some(slot) = get_slot_mut(handle) else { return; };
+        if let Ok(name) = core::str::from_utf8(&slot.io_buf[..name_len as usize]) {
+            let owned = name.to_string();
+            slot.vm.define_global(&owned, JsValue::from_host(host_id));
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn vm_host_call_id(handle: u32) -> u32 {
+    unsafe {
+        get_slot_mut(handle)
+            .and_then(|s| s.vm.pending_host_call())
+            .map_or(u32::MAX, |hc| hc.host_id)
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn vm_host_call_argc(handle: u32) -> u32 {
+    unsafe {
+        get_slot_mut(handle)
+            .and_then(|s| s.vm.pending_host_call())
+            .map_or(0, |hc| hc.args.len() as u32)
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn vm_host_call_arg_bits(handle: u32, idx: u32) -> u64 {
+    unsafe {
+        get_slot_mut(handle)
+            .and_then(|s| s.vm.pending_host_call())
+            .and_then(|hc| hc.args.get(idx as usize))
+            .map_or(JsValue::UNDEFINED.0, |v| v.0)
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn vm_host_return_bits(handle: u32, bits: u64) -> i32 {
+    unsafe {
+        match get_slot_mut(handle) {
+            Some(slot) => match slot.vm.resume_host_return(JsValue(bits)) {
+                Ok(()) => 0,
+                Err(_) => -1,
+            },
+            None => -1,
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn vm_host_return_f64(handle: u32, v: f64) -> i32 {
+    vm_host_return_bits(handle, JsValue::from_number(v).0)
+}
+
+/// Capture a binary snapshot of `handle` into its `snap_buf` and return the byte length.
+#[no_mangle]
+pub extern "C" fn vm_snapshot(handle: u32) -> u32 {
+    unsafe {
+        let Some(slot) = get_slot_mut(handle) else { return 0; };
+        slot.snap_buf = slot.vm.snapshot();
+        slot.snap_buf.len() as u32
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn vm_snapshot_ptr(handle: u32) -> *const u8 {
+    unsafe {
+        get_slot_mut(handle).map_or(core::ptr::null(), |s| s.snap_buf.as_ptr())
+    }
+}
+
+/// Restore a new VM from `io_buf[0..len]` of `scratch_handle`, returning the new VM handle (or `u32::MAX` on error).
+#[no_mangle]
+pub extern "C" fn vm_restore_from_io_buf(scratch_handle: u32, len: u32) -> u32 {
+    unsafe {
+        let bytes = match get_slot_mut(scratch_handle) {
+            Some(slot) => slot.io_buf[..len as usize].to_vec(),
+            None => return u32::MAX,
+        };
+        let Ok(restored) = Vm::restore(&bytes) else {
+            return u32::MAX;
+        };
+        let table = &mut *VM_TABLE.0.get();
+        let entry = VmSlot {
+            vm: restored,
+            io_buf: Vec::new(),
+            snap_buf: Vec::new(),
+        };
+        for (i, slot) in table.iter_mut().enumerate() {
+            if slot.is_none() {
+                *slot = Some(entry);
+                return i as u32;
+            }
+        }
+        let id = table.len() as u32;
+        table.push(Some(entry));
+        id
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn vm_gc_live_count(handle: u32) -> u32 {
+    unsafe {
+        get_slot_mut(handle).map_or(0, |s| s.vm.heap.live_count() as u32)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use crate::heap::{Heap, HeapObj, JsArray, JsWeakMap, NativeFinalizer};
+    use crate::value::{GcRef, JsValue, StrRef, CANONICAL_NAN_BITS, QNAN_TAG_BASE};
+    use crate::vm::{StepResult, Vm};
+
+    #[test]
+    fn nan_boxing_bit_layout_is_disjoint() {
+        for f in [0.0, -0.0, 1.5, -1.5, f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            let v = JsValue::from_f64(f);
+            assert!(v.is_f64(), "expected f64 for {f}");
+            assert!(v.0 < QNAN_TAG_BASE);
+            assert!(!v.is_int32());
+            assert!(!v.is_obj());
+        }
+        assert_eq!(JsValue::from_f64(f64::NAN).0, CANONICAL_NAN_BITS);
+
+        let tagged = [
+            JsValue::from_i32(0),
+            JsValue::from_i32(-1),
+            JsValue::from_i32(i32::MAX),
+            JsValue::from_i32(i32::MIN),
+            JsValue::FALSE,
+            JsValue::TRUE,
+            JsValue::NULL,
+            JsValue::UNDEFINED,
+            JsValue::EMPTY,
+            JsValue::from_obj(GcRef(42)),
+            JsValue::from_str(StrRef(7)),
+            JsValue::from_sym(3),
+            JsValue::from_bigint(GcRef(9)),
+            JsValue::from_host(11),
+        ];
+        for (i, &a) in tagged.iter().enumerate() {
+            assert!(!a.is_f64());
+            assert!(a.0 >= QNAN_TAG_BASE);
+            for (j, &b) in tagged.iter().enumerate() {
+                if i != j {
+                    assert_ne!(a.0, b.0, "tag collision between index {i} and {j}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nan_boxing_strict_equality_and_both_int32() {
+        assert!(JsValue::both_int32(JsValue::from_i32(1), JsValue::from_i32(-99)));
+        assert!(!JsValue::both_int32(JsValue::from_i32(1), JsValue::from_f64(1.0)));
+        assert!(!JsValue::both_int32(JsValue::NULL, JsValue::from_i32(0)));
+
+        assert!(JsValue::strict_eq(JsValue::from_f64(-0.0), JsValue::from_f64(0.0)));
+        assert!(JsValue::strict_eq(JsValue::from_i32(0), JsValue::from_f64(-0.0)));
+        assert!(JsValue::strict_eq(JsValue::from_i32(5), JsValue::from_f64(5.0)));
+        assert!(!JsValue::strict_eq(JsValue::from_f64(f64::NAN), JsValue::from_f64(f64::NAN)));
+        assert!(!JsValue::strict_eq(JsValue::NULL, JsValue::UNDEFINED));
+        assert!(JsValue::strict_eq(JsValue::NULL, JsValue::NULL));
+    }
+
+    #[test]
+    fn gc_sweeps_unreachable_and_runs_native_finalizer() {
+        let mut heap = Heap::new();
+        let dropped = Rc::new(Cell::new(false));
+        let dropped_flag = dropped.clone();
+
+        let kept = heap.alloc(HeapObj::Array(JsArray::new(None)));
+        let dead = heap.alloc(HeapObj::Native(NativeFinalizer {
+            on_drop: Some(Box::new(move || dropped_flag.set(true))),
+        }));
+        assert_eq!(heap.live_count(), 2);
+        assert!(!dropped.get());
+
+        heap.collect(&[kept], &[]);
+        assert_eq!(heap.live_count(), 1);
+        assert!(heap.is_live(kept));
+        assert!(!heap.is_live(dead));
+        assert!(dropped.get(), "native finalizer must run on sweep");
+    }
+
+    #[test]
+    fn gc_weakmap_ephemeron_fixpoint() {
+        let mut heap = Heap::new();
+        let key_live = heap.alloc(HeapObj::Array(JsArray::new(None)));
+        let val_chained_key = heap.alloc(HeapObj::Array(JsArray::new(None)));
+        let val_leaf = heap.alloc(HeapObj::Array(JsArray::new(None)));
+        let key_dead = heap.alloc(HeapObj::Array(JsArray::new(None)));
+        let val_dead = heap.alloc(HeapObj::Array(JsArray::new(None)));
+
+        let mut wm = JsWeakMap::new(None);
+        wm.set(key_live, JsValue::from_obj(val_chained_key));
+        wm.set(val_chained_key, JsValue::from_obj(val_leaf));
+        wm.set(key_dead, JsValue::from_obj(val_dead));
+        let wm_ref = heap.alloc(HeapObj::WeakMap(wm));
+
+        heap.collect(&[wm_ref, key_live], &[]);
+
+        assert!(heap.is_live(wm_ref));
+        assert!(heap.is_live(key_live));
+        assert!(heap.is_live(val_chained_key));
+        assert!(heap.is_live(val_leaf));
+        assert!(!heap.is_live(key_dead));
+        assert!(!heap.is_live(val_dead));
+
+        match heap.get(wm_ref) {
+            HeapObj::WeakMap(wm) => assert_eq!(wm.entries.len(), 2),
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn vm_fuel_stepping_and_binary_snapshot_restore() {
+        let mut vm = Vm::new();
+        let prog: [f64; 8] = [
+            1.0, 10.0, // push 10
+            1.0, 32.0, // push 32
+            79.0,      // add -> 42
+            17.0,      // save eval
+            44.0,      // return
+            8.0,       // code[7] = end
+        ];
+        vm.load_words(&prog).unwrap();
+
+        assert_eq!(vm.step(2), StepResult::Yielded);
+
+        // Snapshot mid-execution, restore into a brand new VM, and finish!
+        let snap = vm.snapshot();
+        let mut restored = Vm::restore(&snap).expect("snapshot restore failed");
+
+        match restored.step(10) {
+            StepResult::Done(v) => assert_eq!(v.to_f64(), 42.0),
+            other => panic!("expected Done(42), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn vm_host_call_trampoline_roundtrip() {
+        let mut vm = Vm::new();
+        vm.define_global("hostAdd", JsValue::from_host(77));
+        // Push host function directly via CallValue:
+        // We'll push a host capability via global lookup:
+        // Simpler: construct a tiny bytecode calling global `hostAdd(20, 22)`:
+        // Put literal pool at offset 12: string "hostAdd"
+        let mut prog: Vec<f64> = vec![
+            21.0, // 0: GetRecord
+            1.0,  // 1: Literal (pool idx 12 -> -2147483636)
+            (12u32 | 0x8000_0000) as i32 as f64, // 2
+            1.0, 20.0, // 3,4: arg0 = 20
+            1.0, 22.0, // 5,6: arg1 = 22
+            // code[7] must hold literal pool start! Let's jump over code[7] or place pool at 16
+            16.0, // 7: literal pool start
+        ];
+        // Wait: execution starts at pc=0, so code[7] is executed if we don't jump!
+        // Let's put Jump(8) at 0..2, Nops, code[7]=18, then actual program at 8..18:
+        prog = vec![
+            1.0, 8.0, 8.0, // 0..3: push 8, Jump(8)
+            0.0, 0.0, 0.0, 0.0, // 3..7: Nop padding
+            20.0, // 7: literal pool offset = 20
+            // 8..20:
+            21.0, // 8: GetRecord
+            1.0, (20u32 | 0x8000_0000) as i32 as f64, // 9,10: push "hostAdd"
+            1.0, 20.0, // 11,12: arg0 = 20
+            1.0, 22.0, // 13,14: arg1 = 22
+            1.0, 2.0,  // 15,16: argc = 2
+            51.0,      // 17: Call
+            17.0,      // 18: SetEvalResult
+            44.0,      // 19: Return
+        ];
+        // Append encoded string literal "hostAdd" at index 20:
+        let encode = |idx: usize, val: i32| -> f64 {
+            let iu = idx as u32;
+            let x = iu.wrapping_mul(0x9e37_79b9) ^ (iu >> 1) ^ (iu << 3);
+            ((val as u32) ^ x ^ (x >> 15) ^ (x << 15)) as i32 as f64
+        };
+        let name = b"hostAdd";
+        prog.push(encode(20, 3)); // tag = String
+        prog.push(encode(21, name.len() as i32));
+        for (i, &b) in name.iter().enumerate() {
+            prog.push(encode(22 + i, b as i32));
+        }
+
+        vm.load_words(&prog).unwrap();
+        assert_eq!(vm.step(100), StepResult::HostCall(77));
+        let hc = vm.pending_host_call().unwrap();
+        assert_eq!(hc.host_id, 77);
+        assert_eq!(hc.args.len(), 2);
+        let sum = hc.args[0].to_f64() + hc.args[1].to_f64();
+        vm.resume_host_return(JsValue::from_number(sum)).unwrap();
+        match vm.step(100) {
+            StepResult::Done(v) => assert_eq!(v.to_f64(), 42.0),
+            other => panic!("expected Done(42), got {other:?}"),
+        }
+    }
+}

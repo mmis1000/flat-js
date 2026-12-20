@@ -1,0 +1,343 @@
+import { runInNewContext } from 'node:vm'
+import {
+    evalRustVm,
+    RustVmSession,
+    RUST_VM_STATUS_DONE,
+    RUST_VM_STATUS_YIELD_FUEL,
+} from '../rust-vm'
+
+function expectSameAsNode(source: string) {
+    const expected = runInNewContext(source)
+    const actual = evalRustVm(source)
+    if (typeof expected === 'number' && Number.isNaN(expected)) {
+        expect(Number.isNaN(actual as number)).toBe(true)
+    } else if (Object.is(expected, -0)) {
+        expect(Object.is(actual, -0)).toBe(true)
+    } else {
+        expect(actual).toEqual(expected)
+    }
+}
+
+describe('Rust linear-memory Wasm VM conformance', () => {
+    test('arithmetic, bitwise, shifts, exponentiation, and equality', () => {
+        expectSameAsNode('1 + 2 * 3 - 4 / 2')
+        expectSameAsNode('(10 % 3) + (2 ** 10)')
+        expectSameAsNode('(-1 >>> 0) + (0x1234 & 0xff) + (1 << 5) + (-16 >> 2) + (~5) + (3 ^ 6) + (4 | 2)')
+        expectSameAsNode('(-0) === 0 && Object.is(-0, -0) && !Object.is(-0, 0) && Object.is(NaN, NaN)')
+        expectSameAsNode('(null == undefined) && !(null === undefined) && ("42" == 42) && !("42" === 42)')
+        expectSameAsNode('typeof 1 + "," + typeof "a" + "," + typeof true + "," + typeof null + "," + typeof undefined + "," + typeof ({}) + "," + typeof (() => {})')
+        expectSameAsNode('typeof undeclaredIdentifierShouldBeUndefined')
+        expectSameAsNode('let x = 5; let a = x++; let b = ++x; let c = x--; let d = --x; a * 1000 + b * 100 + c * 10 + d')
+        expectSameAsNode('let x = 10; x += 5; x -= 3; x *= 2; x /= 4; x')
+    })
+
+    test('control flow, short-circuiting, switch, and loops', () => {
+        expectSameAsNode(`
+            let out = 0;
+            for (let i = 0; i < 10; i++) {
+                if (i === 3) continue;
+                if (i === 8) break;
+                out += i;
+            }
+            out
+        `)
+        expectSameAsNode(`
+            function classify(n) {
+                switch (n) {
+                    case 1: return "one";
+                    case 2:
+                    case 3: return "two-or-three";
+                    default: return "other";
+                }
+            }
+            classify(1) + "|" + classify(2) + "|" + classify(3) + "|" + classify(9)
+        `)
+        expectSameAsNode('(0 || "fallback") + ":" + (1 && "ok") + ":" + (false ? "no" : "yes")')
+    })
+
+    test('closures, block scoping, TDZ, const, rest and default params', () => {
+        expectSameAsNode(`
+            const fns = [];
+            for (let i = 0; i < 5; i++) {
+                fns.push(() => i * i);
+            }
+            fns[0]() + fns[1]() + fns[2]() + fns[3]() + fns[4]()
+        `)
+        expectSameAsNode(`
+            function sum(first = 10, ...rest) {
+                let s = first;
+                for (let i = 0; i < rest.length; i++) s += rest[i];
+                return s;
+            }
+            sum() + sum(1, 2, 3, 4)
+        `)
+        expectSameAsNode(`
+            let caught = "";
+            try {
+                const c = 1;
+                c = 2;
+            } catch (e) {
+                caught = e.name;
+            }
+            caught
+        `)
+        expectSameAsNode(`
+            let caught = "";
+            try {
+                let x = y;
+                let y = 1;
+            } catch (e) {
+                caught = e.name;
+            }
+            caught
+        `)
+    })
+
+    test('try / catch / finally unwinding across functions and returns', () => {
+        expectSameAsNode(`
+            const log = [];
+            function inner() {
+                try {
+                    log.push("try");
+                    throw new RangeError("boom");
+                } finally {
+                    log.push("inner-finally");
+                }
+            }
+            try {
+                inner();
+            } catch (e) {
+                log.push("catch:" + e.name + ":" + e.message);
+            } finally {
+                log.push("outer-finally");
+            }
+            log.join("|")
+        `)
+        expectSameAsNode(`
+            let side = 0;
+            function f() {
+                try {
+                    return 42;
+                } finally {
+                    side = 99;
+                }
+            }
+            f() * 100 + side
+        `)
+        expectSameAsNode(`
+            function overrideReturn() {
+                try {
+                    return 1;
+                } finally {
+                    return 2;
+                }
+            }
+            overrideReturn()
+        `)
+    })
+
+    test('objects, prototypes, getters/setters, spread/rest, and Object builtins', () => {
+        expectSameAsNode(`
+            const base = { greet() { return "hi " + this.name; } };
+            const obj = Object.create(base);
+            obj.name = "flat";
+            obj.greet() + "|" + ("greet" in obj) + "|" + Object.hasOwn(obj, "name") + "|" + Object.hasOwn(obj, "greet")
+        `)
+        expectSameAsNode(`
+            const o = {
+                _v: 10,
+                get v() { return this._v * 2; },
+                set v(x) { this._v = x + 1; }
+            };
+            const before = o.v;
+            o.v = 20;
+            before + ":" + o.v
+        `)
+        expectSameAsNode(`
+            const a = { x: 1, y: 2, z: 3 };
+            const { y, ...rest } = a;
+            const b = { ...rest, w: y * 10 };
+            JSON.stringify(Object.keys(b)) + "|" + JSON.stringify(b)
+        `)
+        expectSameAsNode(`
+            const o = { a: 1, b: 2 };
+            delete o.a;
+            ("a" in o) + ":" + ("b" in o)
+        `)
+    })
+
+    test('classes, inheritance, super, and instanceof', () => {
+        expectSameAsNode(`
+            class Animal {
+                constructor(name) {
+                    this.name = name;
+                }
+                speak() {
+                    return this.name + " makes a noise";
+                }
+            }
+            class Dog extends Animal {
+                constructor(name, breed) {
+                    super(name);
+                    this.breed = breed;
+                }
+                speak() {
+                    return super.speak() + " (woof, " + this.breed + ")";
+                }
+            }
+            const d = new Dog("Rex", "Corgi");
+            d.speak() + "|" + (d instanceof Dog) + "|" + (d instanceof Animal)
+        `)
+    })
+
+    test('arrays, spread, destructuring, and non-reentrant callback builtins', () => {
+        expectSameAsNode(`
+            const a = [1, 2, 3];
+            a.push(4, 5);
+            const last = a.pop();
+            const first = a.shift();
+            a.unshift(0);
+            const b = [...a, last, first];
+            b.join("-")
+        `)
+        expectSameAsNode(`
+            const nums = [1, 2, 3, 4, 5, 6];
+            const mapped = nums.map(x => x * 2);
+            const evens = mapped.filter(x => x % 4 === 0);
+            const sum = evens.reduce((acc, x) => acc + x, 0);
+            const has8 = evens.some(x => x === 8);
+            const allPos = evens.every(x => x > 0);
+            const found = evens.find(x => x > 5);
+            const idx = evens.findIndex(x => x > 5);
+            JSON.stringify({ mapped, evens, sum, has8, allPos, found, idx })
+        `)
+        expectSameAsNode(`
+            function add(a, b) { return this.base + a + b; }
+            add.call({ base: 100 }, 20, 3) + add.apply({ base: 10 }, [4, 5])
+        `)
+    })
+
+    test('for..of, for..in, strings, Math, Map, Set, WeakMap, TypedArray, JSON', () => {
+        expectSameAsNode(`
+            let s = 0;
+            for (const x of [10, 20, 30]) s += x;
+            let chars = "";
+            for (const c of "abc") chars += c + ".";
+            const obj = { a: 1, b: 2 };
+            let keys = "";
+            for (const k in obj) keys += k;
+            s + "|" + chars + "|" + keys
+        `)
+        expectSameAsNode(`
+            const s = "  Hello, World!  ".trim().toLowerCase().replace("world", "rust");
+            s.startsWith("hello") + "|" + s.endsWith("rust!") + "|" + s.split(", ").join("::") + "|" + s.slice(0, 5)
+        `)
+        expectSameAsNode(`
+            Math.floor(3.9) + Math.ceil(3.1) + Math.round(2.5) + Math.abs(-7) + Math.max(1, 9, 3) + Math.min(4, 2, 8) + Math.imul(3, 4)
+        `)
+        expectSameAsNode(`
+            const m = new Map();
+            m.set("a", 1).set("b", 2);
+            const st = new Set();
+            st.add(10).add(20).add(10);
+            const wm = new WeakMap();
+            const k = {};
+            wm.set(k, 99);
+            m.size + m.get("b") + st.size + (st.has(20) ? 1 : 0) + wm.get(k)
+        `)
+        expectSameAsNode(`
+            const buf = new ArrayBuffer(16);
+            const i32 = new Int32Array(buf);
+            i32[0] = 42;
+            i32[1] = -7;
+            const f64 = new Float64Array(2);
+            f64[0] = 1.5;
+            f64[1] = 2.25;
+            i32.length + ":" + i32[0] + ":" + i32[1] + ":" + (f64[0] + f64[1])
+        `)
+        expectSameAsNode(`
+            const parsed = JSON.parse('{"a":[1,true,null,"hi"],"b":3.5}');
+            JSON.stringify(parsed)
+        `)
+    })
+
+    test('fuel-metered stepping and mid-execution binary snapshot/restore', () => {
+        const sess = new RustVmSession()
+        try {
+            sess.loadSource(`
+                const arr = [1, 2, 3, 4, 5];
+                const doubled = arr.map(x => x * 2 + 1);
+                let total = 0;
+                for (let i = 0; i < doubled.length; i++) total += doubled[i];
+                total
+            `)
+            // Step with small fuel so it yields mid-execution (inside Array.prototype.map!)
+            const st1 = sess.step(80)
+            expect(st1).toBe(RUST_VM_STATUS_YIELD_FUEL)
+
+            const snap = sess.snapshot()
+            expect(snap.byteLength).toBeGreaterThan(32)
+
+            // Restore into an independent VM and run both to completion
+            const restored = RustVmSession.restore(snap)
+            try {
+                const origRes = sess.runToCompletion()
+                const restRes = restored.runToCompletion()
+                expect(origRes).toBe(35)
+                expect(restRes).toBe(35)
+            } finally {
+                restored.dispose()
+            }
+        } finally {
+            sess.dispose()
+        }
+    })
+
+    test('non-reentrant host-call trampoline', () => {
+        const calls: unknown[][] = []
+        const result = evalRustVm(
+            `
+                let sum = 0;
+                for (let i = 1; i <= 5; i++) {
+                    sum += hostMul(i, 10);
+                }
+                sum
+            `,
+            {
+                hostMul: (a, b) => {
+                    calls.push([a, b])
+                    return (a as number) * (b as number)
+                },
+            },
+        )
+        expect(result).toBe(150)
+        expect(calls).toEqual([
+            [1, 10],
+            [2, 10],
+            [3, 10],
+            [4, 10],
+            [5, 10],
+        ])
+    })
+
+    test('GC reclaims short-lived allocations under loop pressure', () => {
+        const sess = new RustVmSession()
+        try {
+            sess.loadSource(`
+                let acc = 0;
+                for (let i = 0; i < 6000; i++) {
+                    const tmp = { x: i, arr: [i, i + 1] };
+                    acc += tmp.arr[0];
+                }
+                acc
+            `)
+            const status = sess.step(0x7fffffff)
+            expect(status).toBe(RUST_VM_STATUS_DONE)
+            expect(sess.readResult()).toBe((5999 * 6000) / 2)
+            // After GC runs during the 6000-iteration loop, live objects must be far below 12000!
+            expect(sess.gcLiveCount()).toBeLessThan(4000)
+        } finally {
+            sess.dispose()
+        }
+    })
+})

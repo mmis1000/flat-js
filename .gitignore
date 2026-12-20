@@ -135,3 +135,6 @@ example/*.ttf
 # Local Test262 scan snapshots.
 plan/test262-*-current.json
 plan/test262-dstr-*.json
+
+# Rust build artifacts
+crates/*/target/

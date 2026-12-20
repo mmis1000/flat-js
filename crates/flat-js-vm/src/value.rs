@@ -1,0 +1,384 @@
+//! NaN-boxed `JsValue(u64)` representation.
+//!
+//! Layout:
+//! - Any bit pattern `< 0xFFF8_0000_0000_0000` is an IEEE-754 `f64`
+//!   (including `-0.0`, `±Infinity`, and canonical positive `NaN = 0x7FF8_0000_0000_0000`).
+//! - Any bit pattern `>= 0xFFF8_0000_0000_0000` is a tagged value:
+//!   `0xFFF8_0000_0000_0000 | ((tag as u64) << 32) | (payload as u64)`
+//!   leaving 19 bits for tags (bits 32..50) and 32 bits for payload (bits 0..31).
+
+/// Typed handle into the VM's GC-managed object arena.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[repr(transparent)]
+pub struct GcRef(pub u32);
+
+/// Typed handle into the VM's interned string pool.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[repr(transparent)]
+pub struct StrRef(pub u32);
+
+/// NaN-boxed 64-bit JavaScript value.
+#[derive(Copy, Clone, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct JsValue(pub u64);
+
+pub const CANONICAL_NAN_BITS: u64 = 0x7FF8_0000_0000_0000;
+pub const QNAN_TAG_BASE: u64 = 0xFFF8_0000_0000_0000;
+
+pub const TAG_INT32: u32 = 0;
+pub const TAG_BOOL: u32 = 1;
+pub const TAG_NULL: u32 = 2;
+pub const TAG_UNDEFINED: u32 = 3;
+pub const TAG_EMPTY: u32 = 4;
+pub const TAG_OBJ: u32 = 5;
+pub const TAG_STR: u32 = 6;
+pub const TAG_SYM: u32 = 7;
+pub const TAG_BIGINT: u32 = 8;
+pub const TAG_HOST: u32 = 9;
+
+const INT32_PREFIX: u64 = QNAN_TAG_BASE | ((TAG_INT32 as u64) << 32);
+const BOOL_PREFIX: u64 = QNAN_TAG_BASE | ((TAG_BOOL as u64) << 32);
+const NULL_BITS: u64 = QNAN_TAG_BASE | ((TAG_NULL as u64) << 32);
+const UNDEFINED_BITS: u64 = QNAN_TAG_BASE | ((TAG_UNDEFINED as u64) << 32);
+const EMPTY_BITS: u64 = QNAN_TAG_BASE | ((TAG_EMPTY as u64) << 32);
+const OBJ_PREFIX: u64 = QNAN_TAG_BASE | ((TAG_OBJ as u64) << 32);
+const STR_PREFIX: u64 = QNAN_TAG_BASE | ((TAG_STR as u64) << 32);
+const SYM_PREFIX: u64 = QNAN_TAG_BASE | ((TAG_SYM as u64) << 32);
+const BIGINT_PREFIX: u64 = QNAN_TAG_BASE | ((TAG_BIGINT as u64) << 32);
+const HOST_PREFIX: u64 = QNAN_TAG_BASE | ((TAG_HOST as u64) << 32);
+
+impl JsValue {
+    pub const NULL: Self = Self(NULL_BITS);
+    pub const UNDEFINED: Self = Self(UNDEFINED_BITS);
+    pub const EMPTY: Self = Self(EMPTY_BITS);
+    pub const FALSE: Self = Self(BOOL_PREFIX);
+    pub const TRUE: Self = Self(BOOL_PREFIX | 1);
+    pub const ZERO: Self = Self(INT32_PREFIX);
+    pub const NAN: Self = Self(CANONICAL_NAN_BITS);
+
+    #[inline(always)]
+    pub const fn from_i32(v: i32) -> Self {
+        Self(INT32_PREFIX | (v as u32 as u64))
+    }
+
+    #[inline(always)]
+    pub fn from_f64(v: f64) -> Self {
+        if v.is_nan() {
+            Self(CANONICAL_NAN_BITS)
+        } else {
+            Self(v.to_bits())
+        }
+    }
+
+    /// Construct an `int32` fast-path value when `v` is an exact non-`-0.0` `i32`,
+    /// otherwise store as an unboxed `f64`.
+    #[inline(always)]
+    pub fn from_number(v: f64) -> Self {
+        let i = v as i32;
+        if (i as f64) == v && !(i == 0 && v.is_sign_negative()) {
+            Self::from_i32(i)
+        } else {
+            Self::from_f64(v)
+        }
+    }
+
+    #[inline(always)]
+    pub const fn from_bool(b: bool) -> Self {
+        Self(BOOL_PREFIX | (b as u64))
+    }
+
+    #[inline(always)]
+    pub const fn from_obj(r: GcRef) -> Self {
+        Self(OBJ_PREFIX | (r.0 as u64))
+    }
+
+    #[inline(always)]
+    pub const fn from_str(r: StrRef) -> Self {
+        Self(STR_PREFIX | (r.0 as u64))
+    }
+
+    #[inline(always)]
+    pub const fn from_sym(id: u32) -> Self {
+        Self(SYM_PREFIX | (id as u64))
+    }
+
+    #[inline(always)]
+    pub const fn from_bigint(r: GcRef) -> Self {
+        Self(BIGINT_PREFIX | (r.0 as u64))
+    }
+
+    #[inline(always)]
+    pub const fn from_host(id: u32) -> Self {
+        Self(HOST_PREFIX | (id as u64))
+    }
+
+    #[inline(always)]
+    pub const fn is_f64(self) -> bool {
+        self.0 < QNAN_TAG_BASE
+    }
+
+    #[inline(always)]
+    pub const fn is_int32(self) -> bool {
+        (self.0 >> 32) == (INT32_PREFIX >> 32)
+    }
+
+    #[inline(always)]
+    pub const fn both_int32(a: Self, b: Self) -> bool {
+        ((a.0 ^ INT32_PREFIX) | (b.0 ^ INT32_PREFIX)) < 0x1_0000_0000
+    }
+
+    #[inline(always)]
+    pub const fn is_number(self) -> bool {
+        self.is_f64() || self.is_int32()
+    }
+
+    #[inline(always)]
+    pub const fn is_bool(self) -> bool {
+        (self.0 >> 32) == (BOOL_PREFIX >> 32)
+    }
+
+    #[inline(always)]
+    pub const fn is_null(self) -> bool {
+        self.0 == NULL_BITS
+    }
+
+    #[inline(always)]
+    pub const fn is_undefined(self) -> bool {
+        self.0 == UNDEFINED_BITS
+    }
+
+    #[inline(always)]
+    pub const fn is_nullish(self) -> bool {
+        self.is_null() || self.is_undefined()
+    }
+
+    #[inline(always)]
+    pub const fn is_empty(self) -> bool {
+        self.0 == EMPTY_BITS
+    }
+
+    #[inline(always)]
+    pub const fn is_obj(self) -> bool {
+        (self.0 >> 32) == (OBJ_PREFIX >> 32)
+    }
+
+    #[inline(always)]
+    pub const fn is_str(self) -> bool {
+        (self.0 >> 32) == (STR_PREFIX >> 32)
+    }
+
+    #[inline(always)]
+    pub const fn is_sym(self) -> bool {
+        (self.0 >> 32) == (SYM_PREFIX >> 32)
+    }
+
+    #[inline(always)]
+    pub const fn is_bigint(self) -> bool {
+        (self.0 >> 32) == (BIGINT_PREFIX >> 32)
+    }
+
+    #[inline(always)]
+    pub const fn is_host(self) -> bool {
+        (self.0 >> 32) == (HOST_PREFIX >> 32)
+    }
+
+    #[inline(always)]
+    pub const fn as_i32_unchecked(self) -> i32 {
+        self.0 as u32 as i32
+    }
+
+    #[inline(always)]
+    pub fn as_f64_unchecked(self) -> f64 {
+        f64::from_bits(self.0)
+    }
+
+    #[inline(always)]
+    pub const fn as_bool_unchecked(self) -> bool {
+        (self.0 & 1) != 0
+    }
+
+    #[inline(always)]
+    pub const fn as_obj_unchecked(self) -> GcRef {
+        GcRef(self.0 as u32)
+    }
+
+    #[inline(always)]
+    pub const fn as_str_unchecked(self) -> StrRef {
+        StrRef(self.0 as u32)
+    }
+
+    #[inline(always)]
+    pub const fn as_host_unchecked(self) -> u32 {
+        self.0 as u32
+    }
+
+    #[inline(always)]
+    pub fn as_obj(self) -> Option<GcRef> {
+        if self.is_obj() {
+            Some(GcRef(self.0 as u32))
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    pub fn as_str(self) -> Option<StrRef> {
+        if self.is_str() {
+            Some(StrRef(self.0 as u32))
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    pub fn to_f64(self) -> f64 {
+        if self.is_int32() {
+            self.as_i32_unchecked() as f64
+        } else if self.is_f64() {
+            self.as_f64_unchecked()
+        } else if self.is_bool() {
+            if self.as_bool_unchecked() { 1.0 } else { 0.0 }
+        } else if self.is_null() {
+            0.0
+        } else {
+            f64::NAN
+        }
+    }
+
+    #[inline(always)]
+    pub fn to_i32_fast(self) -> i32 {
+        if self.is_int32() {
+            self.as_i32_unchecked()
+        } else if self.is_f64() {
+            to_int32_f64(self.as_f64_unchecked())
+        } else {
+            to_int32_f64(self.to_f64())
+        }
+    }
+
+    #[inline(always)]
+    pub fn to_u32_fast(self) -> u32 {
+        self.to_i32_fast() as u32
+    }
+
+    /// ES262 `===` strict equality (assumes strings are interned).
+    #[inline(always)]
+    pub fn strict_eq(a: Self, b: Self) -> bool {
+        if a.0 == b.0 {
+            return a.0 != CANONICAL_NAN_BITS;
+        }
+        if a.is_number() && b.is_number() {
+            a.to_f64() == b.to_f64()
+        } else {
+            false
+        }
+    }
+
+    /// ES262 `SameValue` (Object.is).
+    #[inline]
+    pub fn same_value(a: Self, b: Self) -> bool {
+        if a.is_number() && b.is_number() {
+            let af = a.to_f64();
+            let bf = b.to_f64();
+            if af.is_nan() && bf.is_nan() {
+                return true;
+            }
+            if af == 0.0 && bf == 0.0 {
+                return af.is_sign_negative() == bf.is_sign_negative();
+            }
+            af == bf
+        } else {
+            a.0 == b.0
+        }
+    }
+}
+
+/// ES262 `ToInt32` for `f64`.
+#[inline]
+pub fn to_int32_f64(x: f64) -> i32 {
+    if !x.is_finite() || x == 0.0 {
+        return 0;
+    }
+    let trunc = x.trunc();
+    let rem = trunc % 4294967296.0;
+    let u = if rem < 0.0 { rem + 4294967296.0 } else { rem };
+    (u as u64 as u32) as i32
+}
+
+/// ES262 `ToUint32` for `f64`.
+#[inline]
+pub fn to_uint32_f64(x: f64) -> u32 {
+    to_int32_f64(x) as u32
+}
+
+/// Format a JS `f64` to its ECMAScript string representation.
+pub fn js_number_to_string(n: f64) -> String {
+    if n.is_nan() {
+        return "NaN".to_string();
+    }
+    if n == 0.0 {
+        return "0".to_string();
+    }
+    if n.is_infinite() {
+        return if n.is_sign_negative() {
+            "-Infinity".to_string()
+        } else {
+            "Infinity".to_string()
+        };
+    }
+    let i = n as i64;
+    if (i as f64) == n && i.abs() < 1_000_000_000_000_000_000 {
+        return i.to_string();
+    }
+    format!("{n}")
+}
+
+/// Parse a JS string to `f64` per ES262 `StringNumericLiteral`.
+pub fn js_string_to_number(s: &str) -> f64 {
+    let t = s.trim();
+    if t.is_empty() {
+        return 0.0;
+    }
+    if t == "Infinity" || t == "+Infinity" {
+        return f64::INFINITY;
+    }
+    if t == "-Infinity" {
+        return f64::NEG_INFINITY;
+    }
+    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        return u64::from_str_radix(hex, 16).map_or(f64::NAN, |v| v as f64);
+    }
+    if let Some(bin) = t.strip_prefix("0b").or_else(|| t.strip_prefix("0B")) {
+        return u64::from_str_radix(bin, 2).map_or(f64::NAN, |v| v as f64);
+    }
+    if let Some(oct) = t.strip_prefix("0o").or_else(|| t.strip_prefix("0O")) {
+        return u64::from_str_radix(oct, 8).map_or(f64::NAN, |v| v as f64);
+    }
+    t.parse::<f64>().unwrap_or(f64::NAN)
+}
+
+impl core::fmt::Debug for JsValue {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        if self.is_f64() {
+            write!(f, "F64({})", self.as_f64_unchecked())
+        } else if self.is_int32() {
+            write!(f, "Int32({})", self.as_i32_unchecked())
+        } else if self.is_bool() {
+            write!(f, "Bool({})", self.as_bool_unchecked())
+        } else if self.is_null() {
+            write!(f, "Null")
+        } else if self.is_undefined() {
+            write!(f, "Undefined")
+        } else if self.is_empty() {
+            write!(f, "Empty")
+        } else if self.is_obj() {
+            write!(f, "Obj({})", self.as_obj_unchecked().0)
+        } else if self.is_str() {
+            write!(f, "Str({})", self.as_str_unchecked().0)
+        } else if self.is_host() {
+            write!(f, "Host({})", self.as_host_unchecked())
+        } else {
+            write!(f, "Tagged(0x{:016x})", self.0)
+        }
+    }
+}

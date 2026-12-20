@@ -1,0 +1,1125 @@
+//! Managed linear-memory heap with custom arena mark-and-sweep GC,
+//! ephemeron (`WeakMap`) fixpoint tracing, full JS objects/prototypes/accessors,
+//! and WTF-16 / Latin-1 interned strings.
+
+use std::collections::HashMap;
+
+use crate::value::{GcRef, JsValue, StrRef};
+
+/// WTF-16 string with a Latin-1 / ASCII compact fast path.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum JsString {
+    Latin1(Vec<u8>),
+    Utf16(Vec<u16>),
+}
+
+impl JsString {
+    pub fn from_utf16(units: &[u16]) -> Self {
+        if units.iter().all(|&u| u <= 0xFF) {
+            JsString::Latin1(units.iter().map(|&u| u as u8).collect())
+        } else {
+            JsString::Utf16(units.to_vec())
+        }
+    }
+
+    pub fn from_str_slice(s: &str) -> Self {
+        if s.is_ascii() {
+            JsString::Latin1(s.as_bytes().to_vec())
+        } else {
+            let units: Vec<u16> = s.encode_utf16().collect();
+            Self::from_utf16(&units)
+        }
+    }
+
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        match self {
+            JsString::Latin1(b) => b.is_empty(),
+            JsString::Utf16(u) => u.is_empty(),
+        }
+    }
+
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        match self {
+            JsString::Latin1(b) => b.len(),
+            JsString::Utf16(u) => u.len(),
+        }
+    }
+
+    pub fn code_unit_at(&self, idx: usize) -> Option<u16> {
+        match self {
+            JsString::Latin1(b) => b.get(idx).map(|&c| c as u16),
+            JsString::Utf16(u) => u.get(idx).copied(),
+        }
+    }
+
+    pub fn to_utf16(&self) -> Vec<u16> {
+        match self {
+            JsString::Latin1(b) => b.iter().map(|&c| c as u16).collect(),
+            JsString::Utf16(u) => u.clone(),
+        }
+    }
+
+    pub fn to_rust_string(&self) -> String {
+        match self {
+            JsString::Latin1(b) => {
+                if b.iter().all(|&c| c < 0x80) {
+                    String::from_utf8(b.clone()).unwrap()
+                } else {
+                    b.iter().map(|&c| c as char).collect()
+                }
+            }
+            JsString::Utf16(u) => String::from_utf16_lossy(u),
+        }
+    }
+
+    pub fn cmp_utf16(&self, other: &Self) -> core::cmp::Ordering {
+        let len = self.len().min(other.len());
+        for i in 0..len {
+            let a = self.code_unit_at(i).unwrap();
+            let b = other.code_unit_at(i).unwrap();
+            if a != b {
+                return a.cmp(&b);
+            }
+        }
+        self.len().cmp(&other.len())
+    }
+}
+
+/// Interned string pool. Identical strings map to the same `StrRef(u32)` so `===` is O(1).
+#[derive(Default)]
+pub struct StringPool {
+    pub(crate) strings: Vec<JsString>,
+    intern: HashMap<JsString, StrRef>,
+}
+
+impl StringPool {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clear(&mut self) {
+        self.strings.clear();
+        self.intern.clear();
+    }
+
+    pub fn intern_utf16(&mut self, units: &[u16]) -> StrRef {
+        let s = JsString::from_utf16(units);
+        if let Some(&id) = self.intern.get(&s) {
+            return id;
+        }
+        let id = StrRef(self.strings.len() as u32);
+        self.intern.insert(s.clone(), id);
+        self.strings.push(s);
+        id
+    }
+
+    pub fn intern_str(&mut self, s: &str) -> StrRef {
+        let js = JsString::from_str_slice(s);
+        if let Some(&id) = self.intern.get(&js) {
+            return id;
+        }
+        let id = StrRef(self.strings.len() as u32);
+        self.intern.insert(js.clone(), id);
+        self.strings.push(js);
+        id
+    }
+
+    pub fn concat(&mut self, a: StrRef, b: StrRef) -> StrRef {
+        match (&self.strings[a.0 as usize], &self.strings[b.0 as usize]) {
+            (JsString::Latin1(la), JsString::Latin1(lb)) => {
+                let mut out = Vec::with_capacity(la.len() + lb.len());
+                out.extend_from_slice(la);
+                out.extend_from_slice(lb);
+                let js = JsString::Latin1(out);
+                if let Some(&id) = self.intern.get(&js) {
+                    return id;
+                }
+                let id = StrRef(self.strings.len() as u32);
+                self.intern.insert(js.clone(), id);
+                self.strings.push(js);
+                id
+            }
+            (sa, sb) => {
+                let mut out = sa.to_utf16();
+                out.extend(sb.to_utf16());
+                self.intern_utf16(&out)
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub fn get(&self, r: StrRef) -> &JsString {
+        &self.strings[r.0 as usize]
+    }
+
+    #[inline(always)]
+    pub fn is_empty(&self, r: StrRef) -> bool {
+        self.strings[r.0 as usize].is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.strings.len()
+    }
+}
+
+// --- Lexical Environments ---
+
+pub const SLOT_TDZ: u8 = 1 << 0;
+pub const SLOT_FROZEN: u8 = 1 << 1;
+
+const INLINE_ENV_CAP: usize = 4;
+
+pub struct JsEnv {
+    pub parent: Option<GcRef>,
+    len: usize,
+    inline_names: [StrRef; INLINE_ENV_CAP],
+    inline_slots: [JsValue; INLINE_ENV_CAP],
+    inline_flags: [u8; INLINE_ENV_CAP],
+    spill_names: Vec<StrRef>,
+    spill_slots: Vec<JsValue>,
+    spill_flags: Vec<u8>,
+}
+
+impl JsEnv {
+    #[inline]
+    pub fn new(parent: Option<GcRef>, names: &[StrRef]) -> Self {
+        let len = names.len();
+        let mut inline_names = [StrRef(0); INLINE_ENV_CAP];
+        let inline_slots = [JsValue::UNDEFINED; INLINE_ENV_CAP];
+        let inline_flags = [0u8; INLINE_ENV_CAP];
+        if len <= INLINE_ENV_CAP {
+            inline_names[..len].copy_from_slice(names);
+            Self {
+                parent,
+                len,
+                inline_names,
+                inline_slots,
+                inline_flags,
+                spill_names: Vec::new(),
+                spill_slots: Vec::new(),
+                spill_flags: Vec::new(),
+            }
+        } else {
+            Self {
+                parent,
+                len,
+                inline_names,
+                inline_slots,
+                inline_flags,
+                spill_names: names.to_vec(),
+                spill_slots: vec![JsValue::UNDEFINED; len],
+                spill_flags: vec![0u8; len],
+            }
+        }
+    }
+
+    pub fn new_with_flags(parent: Option<GcRef>, names: &[StrRef], flags: &[u8]) -> Self {
+        let mut env = Self::new(parent, names);
+        if env.len <= INLINE_ENV_CAP {
+            env.inline_flags[..env.len].copy_from_slice(flags);
+        } else {
+            env.spill_flags.copy_from_slice(flags);
+        }
+        env
+    }
+
+    pub fn push_binding(&mut self, name: StrRef, value: JsValue, flag: u8) -> usize {
+        if let Some(idx) = self.resolve_index(name) {
+            self.set_slot(idx, value);
+            self.set_flag(idx, flag);
+            return idx;
+        }
+        if self.len < INLINE_ENV_CAP && self.spill_names.is_empty() {
+            let idx = self.len;
+            self.inline_names[idx] = name;
+            self.inline_slots[idx] = value;
+            self.inline_flags[idx] = flag;
+            self.len += 1;
+            idx
+        } else {
+            if self.spill_names.is_empty() && self.len > 0 {
+                self.spill_names.extend_from_slice(&self.inline_names[..self.len]);
+                self.spill_slots.extend_from_slice(&self.inline_slots[..self.len]);
+                self.spill_flags.extend_from_slice(&self.inline_flags[..self.len]);
+            }
+            let idx = self.len;
+            self.spill_names.push(name);
+            self.spill_slots.push(value);
+            self.spill_flags.push(flag);
+            self.len += 1;
+            idx
+        }
+    }
+
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline(always)]
+    pub fn slots(&self) -> &[JsValue] {
+        if self.spill_names.is_empty() {
+            &self.inline_slots[..self.len]
+        } else {
+            &self.spill_slots
+        }
+    }
+
+    #[inline(always)]
+    pub fn names(&self) -> &[StrRef] {
+        if self.spill_names.is_empty() {
+            &self.inline_names[..self.len]
+        } else {
+            &self.spill_names
+        }
+    }
+
+    #[inline(always)]
+    pub fn flags(&self) -> &[u8] {
+        if self.spill_names.is_empty() {
+            &self.inline_flags[..self.len]
+        } else {
+            &self.spill_flags
+        }
+    }
+
+    #[inline(always)]
+    pub fn get_slot(&self, idx: usize) -> JsValue {
+        if self.spill_names.is_empty() {
+            self.inline_slots[idx]
+        } else {
+            self.spill_slots[idx]
+        }
+    }
+
+    #[inline(always)]
+    pub fn set_slot(&mut self, idx: usize, v: JsValue) {
+        if self.spill_names.is_empty() {
+            self.inline_slots[idx] = v;
+        } else {
+            self.spill_slots[idx] = v;
+        }
+    }
+
+    #[inline(always)]
+    pub fn get_flag(&self, idx: usize) -> u8 {
+        if self.spill_names.is_empty() {
+            self.inline_flags[idx]
+        } else {
+            self.spill_flags[idx]
+        }
+    }
+
+    #[inline(always)]
+    pub fn set_flag(&mut self, idx: usize, f: u8) {
+        if self.spill_names.is_empty() {
+            self.inline_flags[idx] = f;
+        } else {
+            self.spill_flags[idx] = f;
+        }
+    }
+
+    #[inline]
+    pub fn resolve_index(&self, name: StrRef) -> Option<usize> {
+        let names = self.names();
+        for (i, &n) in names.iter().enumerate() {
+            if n == name {
+                return Some(i);
+            }
+        }
+        None
+    }
+}
+
+// --- Property Descriptors & Ordinary JS Objects ---
+
+#[derive(Copy, Clone, Debug)]
+pub enum PropKind {
+    Data { value: JsValue, writable: bool },
+    Accessor { get: Option<GcRef>, set: Option<GcRef> },
+}
+
+#[derive(Copy, Clone, Debug)]
+pub struct PropDesc {
+    pub kind: PropKind,
+    pub enumerable: bool,
+    pub configurable: bool,
+}
+
+impl PropDesc {
+    #[inline]
+    pub fn data(value: JsValue) -> Self {
+        Self {
+            kind: PropKind::Data { value, writable: true },
+            enumerable: true,
+            configurable: true,
+        }
+    }
+
+    #[inline]
+    pub fn method(value: JsValue, enumerable: bool) -> Self {
+        Self {
+            kind: PropKind::Data { value, writable: true },
+            enumerable,
+            configurable: true,
+        }
+    }
+
+    #[inline]
+    pub fn readonly(value: JsValue, enumerable: bool, configurable: bool) -> Self {
+        Self {
+            kind: PropKind::Data { value, writable: false },
+            enumerable,
+            configurable,
+        }
+    }
+}
+
+pub type PropList = Vec<(StrRef, PropDesc)>;
+
+pub fn prop_list_get(props: &PropList, key: StrRef) -> Option<&PropDesc> {
+    for (k, d) in props {
+        if *k == key {
+            return Some(d);
+        }
+    }
+    None
+}
+
+pub fn prop_list_set_data(props: &mut PropList, key: StrRef, value: JsValue) {
+    for (k, d) in props.iter_mut() {
+        if *k == key {
+            d.kind = PropKind::Data { value, writable: true };
+            return;
+        }
+    }
+    props.push((key, PropDesc::data(value)));
+}
+
+pub fn prop_list_define(props: &mut PropList, key: StrRef, desc: PropDesc) {
+    for (k, d) in props.iter_mut() {
+        if *k == key {
+            *d = desc;
+            return;
+        }
+    }
+    props.push((key, desc));
+}
+
+pub fn prop_list_delete(props: &mut PropList, key: StrRef) -> bool {
+    if let Some(pos) = props.iter().position(|(k, _)| *k == key) {
+        if !props[pos].1.configurable {
+            return false;
+        }
+        props.remove(pos);
+    }
+    true
+}
+
+pub struct JsObject {
+    pub proto: Option<GcRef>,
+    pub props: PropList,
+    pub extensible: bool,
+}
+
+impl JsObject {
+    pub fn new(proto: Option<GcRef>) -> Self {
+        Self {
+            proto,
+            props: Vec::new(),
+            extensible: true,
+        }
+    }
+}
+
+/// Dense JS array backed by a contiguous `Vec<JsValue>`.
+pub struct JsArray {
+    pub elements: Vec<JsValue>,
+    pub proto: Option<GcRef>,
+    pub props: Option<Box<PropList>>,
+}
+
+impl JsArray {
+    #[inline]
+    pub fn new(proto: Option<GcRef>) -> Self {
+        Self {
+            elements: Vec::with_capacity(8),
+            proto,
+            props: None,
+        }
+    }
+
+    #[inline(always)]
+    pub fn get(&self, idx: usize) -> JsValue {
+        self.elements.get(idx).copied().unwrap_or(JsValue::UNDEFINED)
+    }
+
+    #[inline(always)]
+    pub fn set(&mut self, idx: usize, v: JsValue) {
+        if idx >= self.elements.len() {
+            self.elements.resize(idx + 1, JsValue::UNDEFINED);
+        }
+        self.elements[idx] = v;
+    }
+}
+
+/// JS function closure capturing a bytecode entry point and lexical `Env`.
+#[derive(Clone)]
+pub struct JsFn {
+    pub entry: usize,
+    pub body_offset: usize,
+    pub capture: GcRef,
+    pub fn_type: u8,
+    pub name: StrRef,
+    pub length: u32,
+    pub proto: Option<GcRef>,
+    pub home_object: Option<GcRef>,
+    pub props: Option<Box<PropList>>,
+}
+
+/// Leaf native Rust builtin function.
+#[derive(Clone)]
+pub struct JsNativeFn {
+    pub id: u16,
+    pub name: StrRef,
+    pub length: u32,
+    pub proto: Option<GcRef>,
+    pub props: Option<Box<PropList>>,
+}
+
+/// ES262 `Map` (insertion-ordered SameValueZero key-value store).
+pub struct JsMap {
+    pub entries: Vec<(JsValue, JsValue)>,
+    pub proto: Option<GcRef>,
+}
+
+/// ES262 `Set` (insertion-ordered SameValueZero value store).
+pub struct JsSet {
+    pub entries: Vec<JsValue>,
+    pub proto: Option<GcRef>,
+}
+
+/// Ephemeron `WeakMap`: entries are retained only while their key `GcRef` is reachable.
+#[derive(Default)]
+pub struct JsWeakMap {
+    pub entries: Vec<(GcRef, JsValue)>,
+    pub proto: Option<GcRef>,
+}
+
+impl JsWeakMap {
+    pub fn new(proto: Option<GcRef>) -> Self {
+        Self {
+            entries: Vec::new(),
+            proto,
+        }
+    }
+
+    pub fn set(&mut self, key: GcRef, val: JsValue) {
+        for (k, v) in &mut self.entries {
+            if *k == key {
+                *v = val;
+                return;
+            }
+        }
+        self.entries.push((key, val));
+    }
+
+    pub fn get(&self, key: GcRef) -> JsValue {
+        for &(k, v) in &self.entries {
+            if k == key {
+                return v;
+            }
+        }
+        JsValue::UNDEFINED
+    }
+
+    pub fn has(&self, key: GcRef) -> bool {
+        self.entries.iter().any(|&(k, _)| k == key)
+    }
+
+    pub fn delete(&mut self, key: GcRef) -> bool {
+        if let Some(pos) = self.entries.iter().position(|&(k, _)| k == key) {
+            self.entries.remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Raw linear-memory `ArrayBuffer`.
+pub struct JsArrayBuffer {
+    pub data: Vec<u8>,
+    pub proto: Option<GcRef>,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum TypedArrayKind {
+    Int8 = 0,
+    Uint8 = 1,
+    Int32 = 2,
+    Uint32 = 3,
+    Float64 = 4,
+}
+
+impl TypedArrayKind {
+    pub fn elem_size(self) -> usize {
+        match self {
+            Self::Int8 | Self::Uint8 => 1,
+            Self::Int32 | Self::Uint32 => 4,
+            Self::Float64 => 8,
+        }
+    }
+}
+
+pub struct JsTypedArray {
+    pub buffer: GcRef,
+    pub kind: TypedArrayKind,
+    pub byte_offset: usize,
+    pub length: usize,
+    pub proto: Option<GcRef>,
+}
+
+/// Built-in iterator state for `for..in`, `for..of`, arrays, strings, maps, sets.
+pub enum JsIterKind {
+    Keys(Vec<StrRef>),
+    Array(GcRef),
+    String(StrRef),
+    Map(GcRef),
+    Set(GcRef),
+}
+
+pub struct JsIterator {
+    pub kind: JsIterKind,
+    pub index: usize,
+    pub done: bool,
+}
+
+/// `super` property reference carrier.
+#[derive(Copy, Clone, Debug)]
+pub struct JsSuperRef {
+    pub receiver: JsValue,
+    pub proto: Option<GcRef>,
+}
+
+/// Hookable native resource wrapper demonstrating immediate Rust `Drop` finalization on GC sweep.
+pub struct NativeFinalizer {
+    pub on_drop: Option<Box<dyn FnOnce()>>,
+}
+
+impl Drop for NativeFinalizer {
+    fn drop(&mut self) {
+        if let Some(f) = self.on_drop.take() {
+            f();
+        }
+    }
+}
+
+pub enum HeapObj {
+    Env(JsEnv),
+    Object(JsObject),
+    Array(JsArray),
+    Fn(JsFn),
+    NativeFn(JsNativeFn),
+    Map(JsMap),
+    Set(JsSet),
+    WeakMap(JsWeakMap),
+    ArrayBuffer(JsArrayBuffer),
+    TypedArray(JsTypedArray),
+    Iterator(JsIterator),
+    SuperRef(JsSuperRef),
+    Native(NativeFinalizer),
+}
+
+pub(crate) struct HeapSlot {
+    obj: Option<HeapObj>,
+    marked: bool,
+}
+
+/// Arena-based precise mark-and-sweep GC heap.
+pub struct Heap {
+    pub(crate) slots: Vec<HeapSlot>,
+    pub(crate) free_list: Vec<u32>,
+    live_count: usize,
+    gc_threshold: usize,
+    total_collections: usize,
+    mark_stack: Vec<GcRef>,
+    weak_maps: Vec<GcRef>,
+}
+
+impl Heap {
+    pub fn new() -> Self {
+        Self {
+            slots: Vec::with_capacity(256),
+            free_list: Vec::new(),
+            live_count: 0,
+            gc_threshold: 2048,
+            total_collections: 0,
+            mark_stack: Vec::with_capacity(128),
+            weak_maps: Vec::new(),
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.slots.clear();
+        self.free_list.clear();
+        self.live_count = 0;
+        self.gc_threshold = 2048;
+        self.mark_stack.clear();
+        self.weak_maps.clear();
+    }
+
+    #[inline(always)]
+    pub fn should_collect(&self) -> bool {
+        self.live_count >= self.gc_threshold
+    }
+
+    #[inline(always)]
+    pub fn live_count(&self) -> usize {
+        self.live_count
+    }
+
+    #[inline(always)]
+    pub fn slot_capacity(&self) -> usize {
+        self.slots.len()
+    }
+
+    #[inline(always)]
+    pub fn total_collections(&self) -> usize {
+        self.total_collections
+    }
+
+    pub fn set_gc_threshold(&mut self, threshold: usize) {
+        self.gc_threshold = threshold.max(1);
+    }
+
+    #[inline(always)]
+    pub fn alloc(&mut self, obj: HeapObj) -> GcRef {
+        self.live_count += 1;
+        if let Some(idx) = self.free_list.pop() {
+            let slot = &mut self.slots[idx as usize];
+            slot.obj = Some(obj);
+            slot.marked = false;
+            GcRef(idx)
+        } else {
+            let idx = self.slots.len() as u32;
+            self.slots.push(HeapSlot {
+                obj: Some(obj),
+                marked: false,
+            });
+            GcRef(idx)
+        }
+    }
+
+    pub(crate) fn alloc_at_raw(&mut self, obj: Option<HeapObj>) {
+        if obj.is_some() {
+            self.live_count += 1;
+        } else {
+            self.free_list.push(self.slots.len() as u32);
+        }
+        self.slots.push(HeapSlot { obj, marked: false });
+    }
+
+    #[inline(always)]
+    pub fn get(&self, r: GcRef) -> &HeapObj {
+        self.slots[r.0 as usize]
+            .obj
+            .as_ref()
+            .expect("dangling GcRef")
+    }
+
+    #[inline(always)]
+    pub fn get_opt(&self, idx: usize) -> Option<&HeapObj> {
+        self.slots.get(idx).and_then(|s| s.obj.as_ref())
+    }
+
+    #[inline(always)]
+    pub fn get_mut(&mut self, r: GcRef) -> &mut HeapObj {
+        self.slots[r.0 as usize]
+            .obj
+            .as_mut()
+            .expect("dangling GcRef")
+    }
+
+    #[inline(always)]
+    pub fn is_live(&self, r: GcRef) -> bool {
+        self.slots
+            .get(r.0 as usize)
+            .map_or(false, |s| s.obj.is_some())
+    }
+
+    #[inline(always)]
+    pub fn get_env(&self, r: GcRef) -> &JsEnv {
+        match self.get(r) {
+            HeapObj::Env(e) => e,
+            _ => panic!("expected Env"),
+        }
+    }
+
+    #[inline(always)]
+    pub fn get_env_mut(&mut self, r: GcRef) -> &mut JsEnv {
+        match self.get_mut(r) {
+            HeapObj::Env(e) => e,
+            _ => panic!("expected Env"),
+        }
+    }
+
+    /// Walk `depth` parent links from `scope`.
+    #[inline(always)]
+    pub fn env_outer(&self, mut scope: GcRef, mut depth: u32) -> GcRef {
+        while depth > 0 {
+            scope = self.get_env(scope).parent.expect("missing parent env");
+            depth -= 1;
+        }
+        scope
+    }
+
+    /// Resolve a variable name dynamically up the scope chain.
+    #[inline]
+    pub fn env_resolve_opt(&self, start: GcRef, name: StrRef) -> Option<(GcRef, usize)> {
+        let mut cur = Some(start);
+        while let Some(c) = cur {
+            let env = self.get_env(c);
+            if let Some(idx) = env.resolve_index(name) {
+                return Some((c, idx));
+            }
+            cur = env.parent;
+        }
+        None
+    }
+
+    /// Get prototype of any heap object.
+    pub fn proto_of(&self, r: GcRef) -> Option<GcRef> {
+        match self.get(r) {
+            HeapObj::Object(o) => o.proto,
+            HeapObj::Array(a) => a.proto,
+            HeapObj::Fn(f) => f.proto,
+            HeapObj::NativeFn(f) => f.proto,
+            HeapObj::Map(m) => m.proto,
+            HeapObj::Set(s) => s.proto,
+            HeapObj::WeakMap(w) => w.proto,
+            HeapObj::ArrayBuffer(b) => b.proto,
+            HeapObj::TypedArray(t) => t.proto,
+            _ => None,
+        }
+    }
+
+    pub fn set_proto(&mut self, r: GcRef, proto: Option<GcRef>) {
+        match self.get_mut(r) {
+            HeapObj::Object(o) => o.proto = proto,
+            HeapObj::Array(a) => a.proto = proto,
+            HeapObj::Fn(f) => f.proto = proto,
+            HeapObj::NativeFn(f) => f.proto = proto,
+            HeapObj::Map(m) => m.proto = proto,
+            HeapObj::Set(s) => s.proto = proto,
+            HeapObj::WeakMap(w) => w.proto = proto,
+            HeapObj::ArrayBuffer(b) => b.proto = proto,
+            HeapObj::TypedArray(t) => t.proto = proto,
+            _ => {}
+        }
+    }
+
+    pub fn own_props(&self, r: GcRef) -> Option<&PropList> {
+        match self.get(r) {
+            HeapObj::Object(o) => Some(&o.props),
+            HeapObj::Array(a) => a.props.as_deref(),
+            HeapObj::Fn(f) => f.props.as_deref(),
+            HeapObj::NativeFn(f) => f.props.as_deref(),
+            _ => None,
+        }
+    }
+
+    pub fn own_props_mut(&mut self, r: GcRef) -> Option<&mut PropList> {
+        match self.get_mut(r) {
+            HeapObj::Object(o) => Some(&mut o.props),
+            HeapObj::Array(a) => Some(a.props.get_or_insert_with(|| Box::new(Vec::new()))),
+            HeapObj::Fn(f) => Some(f.props.get_or_insert_with(|| Box::new(Vec::new()))),
+            HeapObj::NativeFn(f) => Some(f.props.get_or_insert_with(|| Box::new(Vec::new()))),
+            _ => None,
+        }
+    }
+
+    pub fn define_own_prop(&mut self, r: GcRef, key: StrRef, desc: PropDesc) {
+        if let Some(props) = self.own_props_mut(r) {
+            prop_list_define(props, key, desc);
+        }
+    }
+
+    #[inline(always)]
+    fn mark_ref(&mut self, r: GcRef) {
+        let slot = &mut self.slots[r.0 as usize];
+        if !slot.marked && slot.obj.is_some() {
+            slot.marked = true;
+            self.mark_stack.push(r);
+        }
+    }
+
+    #[inline(always)]
+    fn mark_value(&mut self, v: JsValue) {
+        if let Some(r) = v.as_obj() {
+            self.mark_ref(r);
+        }
+    }
+
+    fn drain_mark_stack(&mut self) {
+        let mut child_refs: Vec<GcRef> = Vec::new();
+        while let Some(r) = self.mark_stack.pop() {
+            child_refs.clear();
+            match self.slots[r.0 as usize].obj.as_ref() {
+                Some(HeapObj::Env(env)) => {
+                    if let Some(p) = env.parent {
+                        child_refs.push(p);
+                    }
+                    for &v in env.slots() {
+                        if let Some(cr) = v.as_obj() {
+                            child_refs.push(cr);
+                        }
+                    }
+                }
+                Some(HeapObj::Object(o)) => {
+                    if let Some(p) = o.proto {
+                        child_refs.push(p);
+                    }
+                    for (_, d) in &o.props {
+                        match d.kind {
+                            PropKind::Data { value, .. } => {
+                                if let Some(cr) = value.as_obj() {
+                                    child_refs.push(cr);
+                                }
+                            }
+                            PropKind::Accessor { get, set } => {
+                                if let Some(g) = get {
+                                    child_refs.push(g);
+                                }
+                                if let Some(s) = set {
+                                    child_refs.push(s);
+                                }
+                            }
+                        }
+                    }
+                }
+                Some(HeapObj::Array(arr)) => {
+                    if let Some(p) = arr.proto {
+                        child_refs.push(p);
+                    }
+                    for &v in &arr.elements {
+                        if let Some(cr) = v.as_obj() {
+                            child_refs.push(cr);
+                        }
+                    }
+                    if let Some(props) = &arr.props {
+                        for (_, d) in props.iter() {
+                            match d.kind {
+                                PropKind::Data { value, .. } => {
+                                    if let Some(cr) = value.as_obj() {
+                                        child_refs.push(cr);
+                                    }
+                                }
+                                PropKind::Accessor { get, set } => {
+                                    if let Some(g) = get {
+                                        child_refs.push(g);
+                                    }
+                                    if let Some(s) = set {
+                                        child_refs.push(s);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Some(HeapObj::Fn(f)) => {
+                    child_refs.push(f.capture);
+                    if let Some(p) = f.proto {
+                        child_refs.push(p);
+                    }
+                    if let Some(h) = f.home_object {
+                        child_refs.push(h);
+                    }
+                    if let Some(props) = &f.props {
+                        for (_, d) in props.iter() {
+                            match d.kind {
+                                PropKind::Data { value, .. } => {
+                                    if let Some(cr) = value.as_obj() {
+                                        child_refs.push(cr);
+                                    }
+                                }
+                                PropKind::Accessor { get, set } => {
+                                    if let Some(g) = get {
+                                        child_refs.push(g);
+                                    }
+                                    if let Some(s) = set {
+                                        child_refs.push(s);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Some(HeapObj::NativeFn(f)) => {
+                    if let Some(p) = f.proto {
+                        child_refs.push(p);
+                    }
+                    if let Some(props) = &f.props {
+                        for (_, d) in props.iter() {
+                            if let PropKind::Data { value, .. } = d.kind {
+                                if let Some(cr) = value.as_obj() {
+                                    child_refs.push(cr);
+                                }
+                            }
+                        }
+                    }
+                }
+                Some(HeapObj::Map(m)) => {
+                    if let Some(p) = m.proto {
+                        child_refs.push(p);
+                    }
+                    for &(k, v) in &m.entries {
+                        if let Some(cr) = k.as_obj() {
+                            child_refs.push(cr);
+                        }
+                        if let Some(cr) = v.as_obj() {
+                            child_refs.push(cr);
+                        }
+                    }
+                }
+                Some(HeapObj::Set(s)) => {
+                    if let Some(p) = s.proto {
+                        child_refs.push(p);
+                    }
+                    for &v in &s.entries {
+                        if let Some(cr) = v.as_obj() {
+                            child_refs.push(cr);
+                        }
+                    }
+                }
+                Some(HeapObj::WeakMap(w)) => {
+                    if let Some(p) = w.proto {
+                        child_refs.push(p);
+                    }
+                    self.weak_maps.push(r);
+                }
+                Some(HeapObj::ArrayBuffer(b)) => {
+                    if let Some(p) = b.proto {
+                        child_refs.push(p);
+                    }
+                }
+                Some(HeapObj::TypedArray(t)) => {
+                    child_refs.push(t.buffer);
+                    if let Some(p) = t.proto {
+                        child_refs.push(p);
+                    }
+                }
+                Some(HeapObj::Iterator(it)) => match it.kind {
+                    JsIterKind::Array(a) | JsIterKind::Map(a) | JsIterKind::Set(a) => {
+                        child_refs.push(a);
+                    }
+                    JsIterKind::Keys(_) | JsIterKind::String(_) => {}
+                },
+                Some(HeapObj::SuperRef(sr)) => {
+                    if let Some(cr) = sr.receiver.as_obj() {
+                        child_refs.push(cr);
+                    }
+                    if let Some(p) = sr.proto {
+                        child_refs.push(p);
+                    }
+                }
+                Some(HeapObj::Native(_)) | None => {}
+            }
+            for cr in &child_refs {
+                self.mark_ref(*cr);
+            }
+        }
+    }
+
+    /// Run a full precise mark-and-sweep collection from the explicit root set.
+    pub fn collect(&mut self, root_refs: &[GcRef], root_values: &[JsValue]) {
+        self.mark_stack.clear();
+        self.weak_maps.clear();
+
+        for &r in root_refs {
+            self.mark_ref(r);
+        }
+        for &v in root_values {
+            self.mark_value(v);
+        }
+        self.drain_mark_stack();
+
+        // Ephemeron fixpoint loop for reachable WeakMaps.
+        if !self.weak_maps.is_empty() {
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for i in 0..self.weak_maps.len() {
+                    let wm_ref = self.weak_maps[i];
+                    let entries_len = match self.slots[wm_ref.0 as usize].obj.as_ref() {
+                        Some(HeapObj::WeakMap(wm)) => wm.entries.len(),
+                        _ => 0,
+                    };
+                    for j in 0..entries_len {
+                        let (k, v) = match self.slots[wm_ref.0 as usize].obj.as_ref() {
+                            Some(HeapObj::WeakMap(wm)) => wm.entries[j],
+                            _ => unreachable!(),
+                        };
+                        if self.slots[k.0 as usize].marked {
+                            if let Some(vr) = v.as_obj() {
+                                if !self.slots[vr.0 as usize].marked {
+                                    self.mark_ref(vr);
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if changed {
+                    self.drain_mark_stack();
+                }
+            }
+
+            // Prune unmarked keys from all reachable WeakMaps.
+            let weak_maps = core::mem::take(&mut self.weak_maps);
+            for wm_ref in weak_maps {
+                let mut keep = Vec::new();
+                if let Some(HeapObj::WeakMap(wm)) = self.slots[wm_ref.0 as usize].obj.as_ref() {
+                    keep.reserve(wm.entries.len());
+                    for &(k, _) in &wm.entries {
+                        keep.push(self.slots[k.0 as usize].marked);
+                    }
+                }
+                if let Some(HeapObj::WeakMap(wm)) = self.slots[wm_ref.0 as usize].obj.as_mut() {
+                    let mut idx = 0;
+                    wm.entries.retain(|_| {
+                        let k = keep[idx];
+                        idx += 1;
+                        k
+                    });
+                }
+            }
+        }
+
+        // Sweep: drop unmarked objects (running Rust Drop finalizers immediately).
+        let mut live = 0usize;
+        for (i, slot) in self.slots.iter_mut().enumerate() {
+            if slot.obj.is_some() {
+                if slot.marked {
+                    slot.marked = false;
+                    live += 1;
+                } else {
+                    slot.obj = None;
+                    self.free_list.push(i as u32);
+                }
+            }
+        }
+        self.live_count = live;
+        self.gc_threshold = (live * 2).max(2048);
+        self.total_collections += 1;
+    }
+}
+
+impl Default for Heap {
+    fn default() -> Self {
+        Self::new()
+    }
+}

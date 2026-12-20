@@ -1,0 +1,612 @@
+//! Deterministic binary snapshot & restore for `Vm`.
+//!
+//! Serializes the complete linear-memory VM state (bytecode, string pool, GC arena
+//! slots, operand stack, call/try/callback frames, realm handles, and registers)
+//! into a compact byte buffer that can be restored identically at any safepoint.
+
+use crate::heap::{
+    HeapObj, JsArray, JsArrayBuffer, JsEnv, JsFn, JsIterKind, JsIterator, JsMap, JsNativeFn,
+    JsObject, JsSet, JsString, JsSuperRef, JsTypedArray, JsWeakMap, PropDesc, PropKind, PropList,
+    TypedArrayKind,
+};
+use crate::value::{GcRef, JsValue, StrRef};
+use crate::vm::{ArrayCallbackFrame, CallFrame, ResolveKind, TryFrame, TryState, Vm, VmError};
+
+const MAGIC: [u8; 4] = *b"FJVM";
+const VERSION: u32 = 1;
+
+struct Writer {
+    buf: Vec<u8>,
+}
+
+impl Writer {
+    fn new() -> Self {
+        Self { buf: Vec::with_capacity(4096) }
+    }
+    fn u8(&mut self, v: u8) { self.buf.push(v); }
+    fn bool(&mut self, v: bool) { self.u8(v as u8); }
+    fn u16(&mut self, v: u16) { self.buf.extend_from_slice(&v.to_le_bytes()); }
+    fn u32(&mut self, v: u32) { self.buf.extend_from_slice(&v.to_le_bytes()); }
+    fn i32(&mut self, v: i32) { self.buf.extend_from_slice(&v.to_le_bytes()); }
+    fn u64(&mut self, v: u64) { self.buf.extend_from_slice(&v.to_le_bytes()); }
+    fn val(&mut self, v: JsValue) { self.u64(v.0); }
+    fn opt_ref(&mut self, r: Option<GcRef>) {
+        match r {
+            Some(g) => { self.u8(1); self.u32(g.0); }
+            None => self.u8(0),
+        }
+    }
+    fn opt_str(&mut self, r: Option<StrRef>) {
+        match r {
+            Some(s) => { self.u8(1); self.u32(s.0); }
+            None => self.u8(0),
+        }
+    }
+    fn props(&mut self, props: &PropList) {
+        self.u32(props.len() as u32);
+        for (k, d) in props {
+            self.u32(k.0);
+            self.bool(d.enumerable);
+            self.bool(d.configurable);
+            match d.kind {
+                PropKind::Data { value, writable } => {
+                    self.u8(0);
+                    self.val(value);
+                    self.bool(writable);
+                }
+                PropKind::Accessor { get, set } => {
+                    self.u8(1);
+                    self.opt_ref(get);
+                    self.opt_ref(set);
+                }
+            }
+        }
+    }
+    fn opt_props(&mut self, props: &Option<Box<PropList>>) {
+        match props {
+            Some(p) => { self.u8(1); self.props(p); }
+            None => self.u8(0),
+        }
+    }
+}
+
+struct Reader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn new(data: &'a [u8]) -> Self { Self { data, pos: 0 } }
+    fn take(&mut self, n: usize) -> Result<&'a [u8], VmError> {
+        if self.pos + n > self.data.len() {
+            return Err(VmError::SnapshotError);
+        }
+        let s = &self.data[self.pos..self.pos + n];
+        self.pos += n;
+        Ok(s)
+    }
+    fn u8(&mut self) -> Result<u8, VmError> { Ok(self.take(1)?[0]) }
+    fn bool(&mut self) -> Result<bool, VmError> { Ok(self.u8()? != 0) }
+    fn u16(&mut self) -> Result<u16, VmError> { Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap())) }
+    fn u32(&mut self) -> Result<u32, VmError> { Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap())) }
+    fn i32(&mut self) -> Result<i32, VmError> { Ok(i32::from_le_bytes(self.take(4)?.try_into().unwrap())) }
+    fn u64(&mut self) -> Result<u64, VmError> { Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap())) }
+    fn val(&mut self) -> Result<JsValue, VmError> { Ok(JsValue(self.u64()?)) }
+    fn opt_ref(&mut self) -> Result<Option<GcRef>, VmError> {
+        Ok(if self.u8()? != 0 { Some(GcRef(self.u32()?)) } else { None })
+    }
+    fn opt_str(&mut self) -> Result<Option<StrRef>, VmError> {
+        Ok(if self.u8()? != 0 { Some(StrRef(self.u32()?)) } else { None })
+    }
+    fn props(&mut self) -> Result<PropList, VmError> {
+        let len = self.u32()? as usize;
+        let mut out = Vec::with_capacity(len);
+        for _ in 0..len {
+            let k = StrRef(self.u32()?);
+            let enumerable = self.bool()?;
+            let configurable = self.bool()?;
+            let kind = match self.u8()? {
+                0 => PropKind::Data { value: self.val()?, writable: self.bool()? },
+                1 => PropKind::Accessor { get: self.opt_ref()?, set: self.opt_ref()? },
+                _ => return Err(VmError::SnapshotError),
+            };
+            out.push((k, PropDesc { kind, enumerable, configurable }));
+        }
+        Ok(out)
+    }
+    fn opt_props(&mut self) -> Result<Option<Box<PropList>>, VmError> {
+        Ok(if self.u8()? != 0 { Some(Box::new(self.props()?)) } else { None })
+    }
+}
+
+impl Vm {
+    /// Capture a compact binary snapshot of the entire VM state.
+    pub fn snapshot(&mut self) -> Vec<u8> {
+        // Reclaim dead objects first so snapshots stay minimal.
+        self.collect_garbage();
+        let mut w = Writer::new();
+        w.buf.extend_from_slice(&MAGIC);
+        w.u32(VERSION);
+
+        // 1. Bytecode & literal pool
+        w.u32(self.code_len as u32);
+        for i in 0..self.code_len {
+            w.i32(self.code[i]);
+            w.bool(self.negative_zero[i]);
+        }
+        w.u32(self.pool.len() as u32);
+        for &v in &self.pool {
+            w.val(v);
+        }
+
+        // 2. Interned string pool
+        w.u32(self.strings.strings.len() as u32);
+        for s in &self.strings.strings {
+            match s {
+                JsString::Latin1(bytes) => {
+                    w.u8(0);
+                    w.u32(bytes.len() as u32);
+                    w.buf.extend_from_slice(bytes);
+                }
+                JsString::Utf16(units) => {
+                    w.u8(1);
+                    w.u32(units.len() as u32);
+                    for &u in units {
+                        w.u16(u);
+                    }
+                }
+            }
+        }
+
+        // 3. Heap arena slots (preserving exact GcRef indices)
+        let cap = self.heap.slot_capacity();
+        w.u32(cap as u32);
+        for i in 0..cap {
+            match self.heap.get_opt(i) {
+                None => w.u8(0),
+                Some(HeapObj::Env(e)) => {
+                    w.u8(1);
+                    w.opt_ref(e.parent);
+                    let len = e.len();
+                    w.u32(len as u32);
+                    for j in 0..len {
+                        w.u32(e.names()[j].0);
+                        w.val(e.slots()[j]);
+                        w.u8(e.flags()[j]);
+                    }
+                }
+                Some(HeapObj::Object(o)) => {
+                    w.u8(2);
+                    w.opt_ref(o.proto);
+                    w.bool(o.extensible);
+                    w.props(&o.props);
+                }
+                Some(HeapObj::Array(a)) => {
+                    w.u8(3);
+                    w.opt_ref(a.proto);
+                    w.u32(a.elements.len() as u32);
+                    for &el in &a.elements { w.val(el); }
+                    w.opt_props(&a.props);
+                }
+                Some(HeapObj::Fn(f)) => {
+                    w.u8(4);
+                    w.u32(f.entry as u32);
+                    w.u32(f.body_offset as u32);
+                    w.u32(f.capture.0);
+                    w.u8(f.fn_type);
+                    w.u32(f.name.0);
+                    w.u32(f.length);
+                    w.opt_ref(f.proto);
+                    w.opt_ref(f.home_object);
+                    w.opt_props(&f.props);
+                }
+                Some(HeapObj::NativeFn(nf)) => {
+                    w.u8(5);
+                    w.u16(nf.id);
+                    w.u32(nf.name.0);
+                    w.u32(nf.length);
+                    w.opt_ref(nf.proto);
+                    w.opt_props(&nf.props);
+                }
+                Some(HeapObj::Map(m)) => {
+                    w.u8(6);
+                    w.opt_ref(m.proto);
+                    w.u32(m.entries.len() as u32);
+                    for &(k, v) in &m.entries { w.val(k); w.val(v); }
+                }
+                Some(HeapObj::Set(s)) => {
+                    w.u8(7);
+                    w.opt_ref(s.proto);
+                    w.u32(s.entries.len() as u32);
+                    for &v in &s.entries { w.val(v); }
+                }
+                Some(HeapObj::WeakMap(wm)) => {
+                    w.u8(8);
+                    w.opt_ref(wm.proto);
+                    w.u32(wm.entries.len() as u32);
+                    for &(k, v) in &wm.entries { w.u32(k.0); w.val(v); }
+                }
+                Some(HeapObj::ArrayBuffer(ab)) => {
+                    w.u8(9);
+                    w.opt_ref(ab.proto);
+                    w.u32(ab.data.len() as u32);
+                    w.buf.extend_from_slice(&ab.data);
+                }
+                Some(HeapObj::TypedArray(ta)) => {
+                    w.u8(10);
+                    w.u32(ta.buffer.0);
+                    w.u8(ta.kind as u8);
+                    w.u32(ta.byte_offset as u32);
+                    w.u32(ta.length as u32);
+                    w.opt_ref(ta.proto);
+                }
+                Some(HeapObj::Iterator(it)) => {
+                    w.u8(11);
+                    w.u32(it.index as u32);
+                    w.bool(it.done);
+                    match &it.kind {
+                        JsIterKind::Keys(ks) => {
+                            w.u8(0);
+                            w.u32(ks.len() as u32);
+                            for &k in ks { w.u32(k.0); }
+                        }
+                        JsIterKind::Array(r) => { w.u8(1); w.u32(r.0); }
+                        JsIterKind::String(s) => { w.u8(2); w.u32(s.0); }
+                        JsIterKind::Map(r) => { w.u8(3); w.u32(r.0); }
+                        JsIterKind::Set(r) => { w.u8(4); w.u32(r.0); }
+                    }
+                }
+                Some(HeapObj::SuperRef(sr)) => {
+                    w.u8(12);
+                    w.val(sr.receiver);
+                    w.opt_ref(sr.proto);
+                }
+                Some(HeapObj::Native(_)) => w.u8(0),
+            }
+        }
+
+        // 4. Execution state, stack, and frames
+        w.u32(self.root_env.0);
+        w.u32(self.scope.0);
+        w.u32(self.pc as u32);
+        w.u32(self.sp as u32);
+        for i in 0..self.sp { w.val(self.stack[i]); }
+        w.u32(self.arg_base as u32);
+        w.u32(self.arg_count as u32);
+        w.bool(self.is_top_level);
+        w.val(self.this_val);
+        w.val(self.callee);
+        w.u8(self.invoke_type);
+        w.bool(self.strict);
+        w.u32(self.try_base as u32);
+        w.val(self.eval_result);
+
+        w.u32(self.frames.len() as u32);
+        for f in &self.frames {
+            w.u32(f.pc as u32);
+            w.u32(f.scope.0);
+            w.u32(f.arg_base as u32);
+            w.u32(f.arg_count as u32);
+            w.u32(f.ret_dst as u32);
+            w.bool(f.is_top_level);
+            w.val(f.this_val);
+            w.val(f.callee);
+            w.u8(f.invoke_type);
+            w.bool(f.strict);
+            w.u32(f.try_base as u32);
+        }
+
+        w.u32(self.try_frames.len() as u32);
+        for tf in &self.try_frames {
+            w.u32(tf.saved_scope.0);
+            w.u32(tf.saved_sp as u32);
+            w.u8(tf.state as u8);
+            w.u8(tf.resolve_kind as u8);
+            w.val(tf.value);
+            w.u32(tf.exit_addr as u32);
+            w.i32(tf.catch_addr);
+            w.i32(tf.finally_addr);
+            w.opt_str(tf.catch_var);
+            w.u32(tf.break_addr as u32);
+            w.i32(tf.break_depth);
+            w.val(tf.saved_eval_result);
+        }
+
+        w.u32(self.callback_frames.len() as u32);
+        for cf in &self.callback_frames {
+            w.u16(cf.builtin_id);
+            w.u32(cf.array_ref.0);
+            w.u32(cf.callback.0);
+            w.val(cf.this_arg);
+            w.u32(cf.index as u32);
+            w.u32(cf.len as u32);
+            w.opt_ref(cf.result_arr);
+            w.val(cf.acc);
+            w.u32(cf.ret_dst as u32);
+            w.u32(cf.caller_pc as u32);
+            w.u32(cf.caller_scope.0);
+            w.u32(cf.caller_arg_base as u32);
+            w.u32(cf.caller_arg_count as u32);
+            w.bool(cf.caller_is_top_level);
+            w.val(cf.caller_this_val);
+            w.val(cf.caller_callee);
+            w.u8(cf.caller_invoke_type);
+            w.bool(cf.caller_strict);
+            w.u32(cf.caller_try_base as u32);
+        }
+
+        w.buf
+    }
+
+    /// Restore a VM from a binary snapshot produced by `Vm::snapshot`.
+    pub fn restore(bytes: &[u8]) -> Result<Self, VmError> {
+        let mut r = Reader::new(bytes);
+        if r.take(4)? != MAGIC || r.u32()? != VERSION {
+            return Err(VmError::SnapshotError);
+        }
+
+        let mut vm = Vm::new();
+
+        // 1. Bytecode & pool
+        let code_len = r.u32()? as usize;
+        vm.code_len = code_len;
+        if code_len > vm.code.len() {
+            vm.code.resize(code_len, 0);
+            vm.negative_zero.resize(code_len, false);
+        }
+        for i in 0..code_len {
+            vm.code[i] = r.i32()?;
+            vm.negative_zero[i] = r.bool()?;
+        }
+        let pool_len = r.u32()? as usize;
+        vm.pool.clear();
+        vm.pool.reserve(pool_len);
+        for _ in 0..pool_len {
+            vm.pool.push(r.val()?);
+        }
+
+        // 2. String pool (replace in exact index order)
+        let str_len = r.u32()? as usize;
+        vm.strings.clear();
+        for _ in 0..str_len {
+            match r.u8()? {
+                0 => {
+                    let n = r.u32()? as usize;
+                    let b = r.take(n)?.to_vec();
+                    let units: Vec<u16> = b.iter().map(|&c| c as u16).collect();
+                    vm.strings.intern_utf16(&units);
+                }
+                1 => {
+                    let n = r.u32()? as usize;
+                    let mut units = Vec::with_capacity(n);
+                    for _ in 0..n { units.push(r.u16()?); }
+                    vm.strings.intern_utf16(&units);
+                }
+                _ => return Err(VmError::SnapshotError),
+            }
+        }
+
+        // 3. Heap arena slots
+        vm.heap.reset();
+        let cap = r.u32()? as usize;
+        for _ in 0..cap {
+            let obj = match r.u8()? {
+                0 => None,
+                1 => {
+                    let parent = r.opt_ref()?;
+                    let len = r.u32()? as usize;
+                    let mut names = Vec::with_capacity(len);
+                    let mut vals = Vec::with_capacity(len);
+                    let mut flags = Vec::with_capacity(len);
+                    for _ in 0..len {
+                        names.push(StrRef(r.u32()?));
+                        vals.push(r.val()?);
+                        flags.push(r.u8()?);
+                    }
+                    let mut env = JsEnv::new_with_flags(parent, &names, &flags);
+                    for (j, v) in vals.into_iter().enumerate() {
+                        env.set_slot(j, v);
+                    }
+                    Some(HeapObj::Env(env))
+                }
+                2 => {
+                    let proto = r.opt_ref()?;
+                    let extensible = r.bool()?;
+                    let props = r.props()?;
+                    Some(HeapObj::Object(JsObject { proto, props, extensible }))
+                }
+                3 => {
+                    let proto = r.opt_ref()?;
+                    let len = r.u32()? as usize;
+                    let mut elements = Vec::with_capacity(len);
+                    for _ in 0..len { elements.push(r.val()?); }
+                    let props = r.opt_props()?;
+                    Some(HeapObj::Array(JsArray { elements, proto, props }))
+                }
+                4 => Some(HeapObj::Fn(JsFn {
+                    entry: r.u32()? as usize,
+                    body_offset: r.u32()? as usize,
+                    capture: GcRef(r.u32()?),
+                    fn_type: r.u8()?,
+                    name: StrRef(r.u32()?),
+                    length: r.u32()?,
+                    proto: r.opt_ref()?,
+                    home_object: r.opt_ref()?,
+                    props: r.opt_props()?,
+                })),
+                5 => Some(HeapObj::NativeFn(JsNativeFn {
+                    id: r.u16()?,
+                    name: StrRef(r.u32()?),
+                    length: r.u32()?,
+                    proto: r.opt_ref()?,
+                    props: r.opt_props()?,
+                })),
+                6 => {
+                    let proto = r.opt_ref()?;
+                    let len = r.u32()? as usize;
+                    let mut entries = Vec::with_capacity(len);
+                    for _ in 0..len { entries.push((r.val()?, r.val()?)); }
+                    Some(HeapObj::Map(JsMap { entries, proto }))
+                }
+                7 => {
+                    let proto = r.opt_ref()?;
+                    let len = r.u32()? as usize;
+                    let mut entries = Vec::with_capacity(len);
+                    for _ in 0..len { entries.push(r.val()?); }
+                    Some(HeapObj::Set(JsSet { entries, proto }))
+                }
+                8 => {
+                    let proto = r.opt_ref()?;
+                    let len = r.u32()? as usize;
+                    let mut entries = Vec::with_capacity(len);
+                    for _ in 0..len { entries.push((GcRef(r.u32()?), r.val()?)); }
+                    Some(HeapObj::WeakMap(JsWeakMap { entries, proto }))
+                }
+                9 => {
+                    let proto = r.opt_ref()?;
+                    let len = r.u32()? as usize;
+                    let data = r.take(len)?.to_vec();
+                    Some(HeapObj::ArrayBuffer(JsArrayBuffer { data, proto }))
+                }
+                10 => {
+                    let buffer = GcRef(r.u32()?);
+                    let kind = match r.u8()? {
+                        0 => TypedArrayKind::Int8,
+                        1 => TypedArrayKind::Uint8,
+                        2 => TypedArrayKind::Int32,
+                        3 => TypedArrayKind::Uint32,
+                        4 => TypedArrayKind::Float64,
+                        _ => return Err(VmError::SnapshotError),
+                    };
+                    let byte_offset = r.u32()? as usize;
+                    let length = r.u32()? as usize;
+                    let proto = r.opt_ref()?;
+                    Some(HeapObj::TypedArray(JsTypedArray { buffer, kind, byte_offset, length, proto }))
+                }
+                11 => {
+                    let index = r.u32()? as usize;
+                    let done = r.bool()?;
+                    let kind = match r.u8()? {
+                        0 => {
+                            let len = r.u32()? as usize;
+                            let mut ks = Vec::with_capacity(len);
+                            for _ in 0..len { ks.push(StrRef(r.u32()?)); }
+                            JsIterKind::Keys(ks)
+                        }
+                        1 => JsIterKind::Array(GcRef(r.u32()?)),
+                        2 => JsIterKind::String(StrRef(r.u32()?)),
+                        3 => JsIterKind::Map(GcRef(r.u32()?)),
+                        4 => JsIterKind::Set(GcRef(r.u32()?)),
+                        _ => return Err(VmError::SnapshotError),
+                    };
+                    Some(HeapObj::Iterator(JsIterator { kind, index, done }))
+                }
+                12 => Some(HeapObj::SuperRef(JsSuperRef {
+                    receiver: r.val()?,
+                    proto: r.opt_ref()?,
+                })),
+                _ => return Err(VmError::SnapshotError),
+            };
+            vm.heap.alloc_at_raw(obj);
+        }
+
+        // 4. Execution state
+        vm.root_env = GcRef(r.u32()?);
+        vm.scope = GcRef(r.u32()?);
+        vm.pc = r.u32()? as usize;
+        vm.sp = r.u32()? as usize;
+        if vm.sp > vm.stack.len() {
+            vm.stack.resize(vm.sp.next_power_of_two(), JsValue::UNDEFINED);
+        }
+        for i in 0..vm.sp { vm.stack[i] = r.val()?; }
+        vm.arg_base = r.u32()? as usize;
+        vm.arg_count = r.u32()? as usize;
+        vm.is_top_level = r.bool()?;
+        vm.this_val = r.val()?;
+        vm.callee = r.val()?;
+        vm.invoke_type = r.u8()?;
+        vm.strict = r.bool()?;
+        vm.try_base = r.u32()? as usize;
+        vm.eval_result = r.val()?;
+
+        let flen = r.u32()? as usize;
+        vm.frames.clear();
+        for _ in 0..flen {
+            vm.frames.push(CallFrame {
+                pc: r.u32()? as usize,
+                scope: GcRef(r.u32()?),
+                arg_base: r.u32()? as usize,
+                arg_count: r.u32()? as usize,
+                ret_dst: r.u32()? as usize,
+                is_top_level: r.bool()?,
+                this_val: r.val()?,
+                callee: r.val()?,
+                invoke_type: r.u8()?,
+                strict: r.bool()?,
+                try_base: r.u32()? as usize,
+            });
+        }
+
+        let tlen = r.u32()? as usize;
+        vm.try_frames.clear();
+        for _ in 0..tlen {
+            let saved_scope = GcRef(r.u32()?);
+            let saved_sp = r.u32()? as usize;
+            let state = match r.u8()? {
+                0 => TryState::Try,
+                1 => TryState::Catch,
+                2 => TryState::Finally,
+                _ => return Err(VmError::SnapshotError),
+            };
+            let resolve_kind = match r.u8()? {
+                0 => ResolveKind::Normal,
+                1 => ResolveKind::Throw,
+                2 => ResolveKind::Return,
+                3 => ResolveKind::Break,
+                _ => return Err(VmError::SnapshotError),
+            };
+            vm.try_frames.push(TryFrame {
+                saved_scope,
+                saved_sp,
+                state,
+                resolve_kind,
+                value: r.val()?,
+                exit_addr: r.u32()? as usize,
+                catch_addr: r.i32()?,
+                finally_addr: r.i32()?,
+                catch_var: r.opt_str()?,
+                break_addr: r.u32()? as usize,
+                break_depth: r.i32()?,
+                saved_eval_result: r.val()?,
+            });
+        }
+
+        let clen = r.u32()? as usize;
+        vm.callback_frames.clear();
+        for _ in 0..clen {
+            vm.callback_frames.push(ArrayCallbackFrame {
+                builtin_id: r.u16()?,
+                array_ref: GcRef(r.u32()?),
+                callback: GcRef(r.u32()?),
+                this_arg: r.val()?,
+                index: r.u32()? as usize,
+                len: r.u32()? as usize,
+                result_arr: r.opt_ref()?,
+                acc: r.val()?,
+                ret_dst: r.u32()? as usize,
+                caller_pc: r.u32()? as usize,
+                caller_scope: GcRef(r.u32()?),
+                caller_arg_base: r.u32()? as usize,
+                caller_arg_count: r.u32()? as usize,
+                caller_is_top_level: r.bool()?,
+                caller_this_val: r.val()?,
+                caller_callee: r.val()?,
+                caller_invoke_type: r.u8()?,
+                caller_strict: r.bool()?,
+                caller_try_base: r.u32()? as usize,
+            });
+        }
+
+        Ok(vm)
+    }
+}
