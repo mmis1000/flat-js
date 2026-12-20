@@ -13,7 +13,7 @@ function loadHarness(name) {
     return harnessCache.get(name)
 }
 
-const basePrelude = `${loadHarness('sta.js')}\n${loadHarness('assert.js')}\n`
+const basePrelude = `${loadHarness('sta.js')}\n${loadHarness('assert.js')}\nvar $262 = { global: globalThis, evalScript: function(s) { return (0, eval)(s); }, createRealm: function() { return $262; } };\n`
 
 const wasmBytes = readFileSync(WASM_PATH)
 const mod = new WebAssembly.Module(wasmBytes)

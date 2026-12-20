@@ -7,15 +7,16 @@ use crate::builtins::{
     advance_builtin_iterator, call_leaf_builtin, init_realm, make_error_obj, value_to_f64,
     value_to_string, Realm, WellKnownStrings, B_ARRAY_EVERY, B_ARRAY_FILTER, B_ARRAY_FIND,
     B_ARRAY_FIND_INDEX, B_ARRAY_FOR_EACH, B_ARRAY_MAP, B_ARRAY_REDUCE, B_ARRAY_SOME,
-    B_BOOLEAN_CTOR, B_DATE_CTOR, B_FN_APPLY, B_FN_CALL, B_FUNCTION_CTOR, B_GEN_NEXT, B_GEN_RETURN,
-    B_GEN_THROW, B_GLOBAL_EVAL, B_NUMBER_CTOR, B_OBJECT_PROTO_VALUE_OF, B_STRING_CTOR,
+    B_BOOLEAN_CTOR, B_DATE_CTOR, B_DEFAULT_CLASS_CTOR, B_FN_APPLY, B_FN_CALL, B_FUNCTION_CTOR,
+    B_GEN_NEXT, B_GEN_RETURN, B_GEN_THROW, B_GLOBAL_EVAL, B_NUMBER_CTOR, B_OBJECT_PROTO_VALUE_OF,
+    B_STRING_CTOR,
 };
 use crate::heap::{
     prop_list_define, prop_list_delete, prop_list_get, prop_list_set_data, Heap, HeapObj, JsArray,
     JsEnv, JsFn, JsGenerator, JsIterKind, JsIterator, JsObject, JsRegExp, JsSuperRef, PropDesc,
     PropKey, PropKind, StringPool, SymbolTable, TypedArrayKind, GEN_COMPLETED, GEN_EXECUTING,
     GEN_RESUME_NEXT, GEN_RESUME_RETURN, GEN_RESUME_THROW, GEN_SUSPENDED_START, GEN_SUSPENDED_YIELD,
-    SLOT_FROZEN, SLOT_TDZ, SYM_ITERATOR, SYM_TO_PRIMITIVE,
+    SLOT_FROZEN, SLOT_TDZ, SYM_ITERATOR, SYM_TO_PRIMITIVE, SYM_TO_STRING_TAG,
 };
 use crate::value::{
     js_string_to_number, to_int32_f64, to_uint32_f64, GcRef, JsValue, StrRef,
@@ -1945,6 +1946,33 @@ impl Vm {
                     return CallOutcome::CompileRequest;
                 }
 
+                // Default synthesized class constructor: allocate instance with class's `.prototype`
+                if id == B_DEFAULT_CLASS_CTOR {
+                    if invoke_type != INVOKE_CONSTRUCT {
+                        return CallOutcome::Throw(make_error_obj(
+                            &mut self.heap,
+                            &mut self.strings,
+                            &self.wk,
+                            self.realm.type_error_proto,
+                            "TypeError",
+                            "Class constructor cannot be invoked without 'new'",
+                        ));
+                    }
+                    let proto = self
+                        .lookup_proto_prop(Some(cr), PropKey::Str(self.wk.prototype))
+                        .and_then(|d| match d.kind {
+                            PropKind::Data { value, .. } => value.as_obj(),
+                            _ => None,
+                        })
+                        .or(Some(self.realm.object_proto));
+                    let inst = self.heap.alloc(HeapObj::Object(JsObject::new(proto)));
+                    self.sp = ret_dst;
+                    self.ensure_stack(self.sp + 1);
+                    self.stack[self.sp] = JsValue::from_obj(inst);
+                    self.sp += 1;
+                    return CallOutcome::Returned;
+                }
+
                 // Generator.prototype.next / return / throw
                 if matches!(id, B_GEN_NEXT | B_GEN_RETURN | B_GEN_THROW) {
                     let arg_val = if arg_count >= 1 { self.stack[arg_start] } else { JsValue::UNDEFINED };
@@ -2850,21 +2878,38 @@ impl Vm {
                         };
                         let super_key = self.wk.special_super;
                         let args_key = self.wk.arguments;
-                        // Bind `arguments` for real functions (fn_type >= 3, not SourceFile/Arrow)
-                        if fn_type >= 3 && self.heap.get_env(scope).resolve_index(args_key).is_none() {
-                            let mut args_arr = JsArray::new(Some(self.realm.array_proto));
-                            args_arr
-                                .elements
-                                .extend_from_slice(&self.stack[arg_base..arg_base + arg_count]);
-                            let args_obj = JsValue::from_obj(self.heap.alloc(HeapObj::Array(args_arr)));
-                            self.heap.get_env_mut(scope).push_binding(args_key, args_obj, 0);
-                        } else if fn_type >= 3 {
-                            let mut args_arr = JsArray::new(Some(self.realm.array_proto));
-                            args_arr
-                                .elements
-                                .extend_from_slice(&self.stack[arg_base..arg_base + arg_count]);
-                            let args_obj = JsValue::from_obj(self.heap.alloc(HeapObj::Array(args_arr)));
-                            self.heap.get_env_mut(scope).push_binding(args_key, args_obj, 0);
+                        // Bind spec-compliant `arguments` object for real functions (fn_type >= 3)
+                        if fn_type >= 3 {
+                            let mut args_obj = JsObject::new(Some(self.realm.object_proto));
+                            for i in 0..arg_count {
+                                let idx_k = self.strings.intern_str(&i.to_string());
+                                prop_list_define(
+                                    &mut args_obj.props,
+                                    PropKey::Str(idx_k),
+                                    PropDesc::data(self.stack[arg_base + i]),
+                                );
+                            }
+                            prop_list_define(
+                                &mut args_obj.props,
+                                PropKey::Str(self.wk.length),
+                                PropDesc::method(JsValue::from_i32(arg_count as i32), false),
+                            );
+                            let tag_s = self.strings.intern_str("Arguments");
+                            prop_list_define(
+                                &mut args_obj.props,
+                                PropKey::Sym(SYM_TO_STRING_TAG),
+                                PropDesc::readonly(JsValue::from_str(tag_s), false, true),
+                            );
+                            if !strict {
+                                let callee_k = self.strings.intern_str("callee");
+                                prop_list_define(
+                                    &mut args_obj.props,
+                                    PropKey::Str(callee_k),
+                                    PropDesc::method(self.callee, false),
+                                );
+                            }
+                            let args_ref = self.heap.alloc(HeapObj::Object(args_obj));
+                            self.heap.get_env_mut(scope).push_binding(args_key, JsValue::from_obj(args_ref), 0);
                         }
                         let env = self.heap.get_env_mut(scope);
                         env.push_binding(this_key, effective_this, 0);
@@ -4491,7 +4536,7 @@ impl Vm {
                         // Synthesize a minimal default constructor
                         let cname = name_val.as_str().unwrap_or(self.wk.empty);
                         self.heap.alloc(HeapObj::NativeFn(crate::heap::JsNativeFn {
-                            id: crate::builtins::B_OBJECT_CTOR,
+                            id: B_DEFAULT_CLASS_CTOR,
                             name: cname,
                             length: 0,
                             proto: ctor_parent,

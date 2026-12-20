@@ -202,6 +202,7 @@ pub const B_STRING_SEARCH: u16 = 186;
 pub const B_REFLECT_HAS: u16 = 187;
 pub const B_REFLECT_DELETE: u16 = 188;
 pub const B_REFLECT_OWN_KEYS: u16 = 189;
+pub const B_DEFAULT_CLASS_CTOR: u16 = 190;
 pub const B_OBJECT_GET_OWN_PROP_DESC: u16 = 24;
 pub const B_OBJECT_GET_OWN_PROP_NAMES: u16 = 25;
 pub const B_OBJECT_GET_OWN_PROP_SYMS: u16 = 26;
@@ -1489,13 +1490,20 @@ pub fn call_leaf_builtin(
             } else if this_val.is_str() {
                 "[object String]"
             } else if let Some(r) = this_val.as_obj() {
+                if let Some(tag_v) = lookup_data_prop_chain(heap, r, PropKey::Sym(SYM_TO_STRING_TAG)) {
+                    if tag_v.is_str() {
+                        let ts = format!("[object {}]", strings.get(tag_v.as_str_unchecked()).to_rust_string());
+                        return Ok(JsValue::from_str(strings.intern_str(&ts)));
+                    }
+                }
                 match heap.get(r) {
                     HeapObj::Array(_) => "[object Array]",
-                    HeapObj::Fn(_) | HeapObj::NativeFn(_) => "[object Function]",
+                    HeapObj::Fn(_) | HeapObj::NativeFn(_) | HeapObj::BoundFn(_) => "[object Function]",
                     HeapObj::Map(_) => "[object Map]",
                     HeapObj::Set(_) => "[object Set]",
                     HeapObj::WeakMap(_) => "[object WeakMap]",
                     HeapObj::ArrayBuffer(_) => "[object ArrayBuffer]",
+                    HeapObj::RegExp(_) => "[object RegExp]",
                     _ => "[object Object]",
                 }
             } else {
@@ -2438,6 +2446,8 @@ pub fn call_leaf_builtin(
             prop_list_define(&mut entry.props, PropKey::Str(wk.done), PropDesc::data(JsValue::from_bool(done)));
             Ok(JsValue::from_obj(heap.alloc(HeapObj::Object(entry))))
         }
+
+        B_DEFAULT_CLASS_CTOR => Ok(this_val),
 
         _ => Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Unknown native builtin")),
     }
