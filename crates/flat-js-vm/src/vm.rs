@@ -6678,7 +6678,7 @@ impl Vm {
                         kind: JsIterKind::Keys(keys),
                         index: 0,
                         done: false,
-                        proto: Some(self.realm.iterator_proto),
+                        proto: Some(self.realm.array_iterator_proto),
                     }));
                     self.stack[sp - 1] = JsValue::from_obj(it);
                 }

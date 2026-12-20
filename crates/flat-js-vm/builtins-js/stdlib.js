@@ -890,6 +890,138 @@
             if (k < 0 || k >= len) return undefined;
             return this[k];
         });
+        def(taProto, "with", function withMethod(index, value) {
+            const len = this.length;
+            let k = Number(index);
+            if (k !== k) k = 0;
+            else k = k - (k % 1);
+            if (k < 0) k += len;
+            if (k < 0 || k >= len) throw new RangeErrorCtor("Invalid typed array index");
+            const out = new this.constructor(len);
+            for (let i = 0; i < len; i++) out[i] = i === k ? value : this[i];
+            return out;
+        }, 2);
+        def(taProto, "indexOf", function indexOf(searchElement, fromIndex) {
+            const len = this.length;
+            if (len === 0) return -1;
+            let n = fromIndex === undefined ? 0 : Number(fromIndex);
+            if (n !== n) n = 0;
+            else if (n === Infinity) return -1;
+            else if (n === -Infinity) n = 0;
+            else n = n - (n % 1);
+            let k = n >= 0 ? n : len + n;
+            if (k < 0) k = 0;
+            for (; k < len; k++) if (this[k] === searchElement) return k;
+            return -1;
+        }, 1);
+        def(taProto, "lastIndexOf", function lastIndexOf(searchElement, fromIndex) {
+            const len = this.length;
+            if (len === 0) return -1;
+            let n = arguments.length >= 2 ? Number(fromIndex) : len - 1;
+            if (n !== n) n = 0;
+            else if (n === Infinity) n = len - 1;
+            else if (n === -Infinity) return -1;
+            else n = n - (n % 1);
+            let k = n >= 0 ? (n < len - 1 ? n : len - 1) : len + n;
+            for (; k >= 0; k--) if (this[k] === searchElement) return k;
+            return -1;
+        }, 1);
+        def(taProto, "includes", function includes(searchElement, fromIndex) {
+            const len = this.length;
+            if (len === 0) return false;
+            let n = fromIndex === undefined ? 0 : Number(fromIndex);
+            if (n !== n) n = 0;
+            else if (n === Infinity) return false;
+            else if (n === -Infinity) n = 0;
+            else n = n - (n % 1);
+            let k = n >= 0 ? n : len + n;
+            if (k < 0) k = 0;
+            for (; k < len; k++) {
+                const v = this[k];
+                if (v === searchElement || (v !== v && searchElement !== searchElement)) return true;
+            }
+            return false;
+        }, 1);
+        def(taProto, "join", function join(separator) {
+            const sep = separator === undefined ? "," : String(separator);
+            const len = this.length;
+            let out = "";
+            for (let i = 0; i < len; i++) {
+                if (i > 0) out += sep;
+                out += String(this[i]);
+            }
+            return out;
+        }, 1);
+        def(taProto, "reverse", function reverse() {
+            const len = this.length;
+            const mid = (len / 2) | 0;
+            for (let i = 0; i < mid; i++) {
+                const j = len - 1 - i;
+                const tmp = this[i];
+                this[i] = this[j];
+                this[j] = tmp;
+            }
+            return this;
+        }, 0);
+        def(taProto, "copyWithin", function copyWithin(target, start, end) {
+            const len = this.length;
+            let to = Number(target);
+            to = to !== to ? 0 : to - (to % 1);
+            to = to < 0 ? Math.max(len + to, 0) : Math.min(to, len);
+            let from = Number(start);
+            from = from !== from ? 0 : from - (from % 1);
+            from = from < 0 ? Math.max(len + from, 0) : Math.min(from, len);
+            let fin = end === undefined ? len : Number(end);
+            fin = fin !== fin ? 0 : fin - (fin % 1);
+            fin = fin < 0 ? Math.max(len + fin, 0) : Math.min(fin, len);
+            let count = Math.min(fin - from, len - to);
+            if (count > 0) {
+                const tmp = new ArrayCtor(count);
+                for (let i = 0; i < count; i++) tmp[i] = this[from + i];
+                for (let i = 0; i < count; i++) this[to + i] = tmp[i];
+            }
+            return this;
+        }, 2);
+        def(taProto, "keys", function* keys() {
+            const len = this.length;
+            for (let i = 0; i < len; i++) yield i;
+        }, 0);
+        def(taProto, "values", function* values() {
+            const len = this.length;
+            for (let i = 0; i < len; i++) yield this[i];
+        }, 0);
+        def(taProto, "entries", function* entries() {
+            const len = this.length;
+            for (let i = 0; i < len; i++) yield [i, this[i]];
+        }, 0);
+        defineProperty(taProto, symIterator, { value: taProto.values, writable: true, enumerable: false, configurable: true });
+        defineProperty(taProto, "toString", { value: arrProto.toString, writable: true, enumerable: false, configurable: true });
+        const taCtor = taProto.constructor;
+        if (taCtor && taCtor !== Object) {
+            def(taCtor, "of", function of() {
+                const len = arguments.length;
+                const out = new this(len);
+                for (let i = 0; i < len; i++) out[i] = arguments[i];
+                return out;
+            }, 0);
+            def(taCtor, "from", function from(source, mapfn, thisArg) {
+                if (typeof this !== "function") throw new TypeErrorCtor("TypedArray.from requires a constructor");
+                if (mapfn !== undefined && typeof mapfn !== "function") throw new TypeErrorCtor("mapfn must be a function");
+                const items = [];
+                if (source != null && typeof source[symIterator] === "function") {
+                    for (const v of source) items.push(v);
+                } else {
+                    const obj = Object(source);
+                    const len = toLength(obj.length);
+                    for (let i = 0; i < len; i++) items.push(obj[i]);
+                }
+                const out = new this(items.length);
+                for (let i = 0; i < items.length; i++) {
+                    out[i] = mapfn !== undefined ? fnCall.call(mapfn, thisArg, items[i], i) : items[i];
+                }
+                return out;
+            }, 1);
+        }
     }
 
     // --- String.prototype.matchAll ---

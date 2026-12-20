@@ -125,6 +125,7 @@ pub struct Realm {
     pub weakset_proto: GcRef,
     pub array_buffer_proto: GcRef,
     pub typed_array_proto: GcRef,
+    pub typed_array_protos: [GcRef; 11],
     pub data_view_proto: GcRef,
     pub weakref_proto: GcRef,
     pub intl_locale_proto: GcRef,
@@ -146,6 +147,7 @@ pub struct Realm {
     pub temp_plain_md_proto: GcRef,
     pub temp_zdt_proto: GcRef,
     pub iterator_proto: GcRef,
+    pub array_iterator_proto: GcRef,
     pub generator_proto: GcRef,
     pub regexp_proto: GcRef,
     pub promise_proto: GcRef,
@@ -201,12 +203,19 @@ impl Realm {
             self.temp_plain_md_proto,
             self.temp_zdt_proto,
             self.iterator_proto,
+            self.array_iterator_proto,
             self.generator_proto,
             self.regexp_proto,
             self.promise_proto,
             self.date_proto,
             self.throw_type_error,
         ]);
+        out.extend_from_slice(&self.typed_array_protos);
+    }
+
+    #[inline]
+    pub fn typed_array_proto_for(&self, kind: TypedArrayKind) -> GcRef {
+        self.typed_array_protos[kind as usize]
     }
 }
 
@@ -613,6 +622,8 @@ pub const B_VM_SET_BUILTIN_META: u16 = 412;
 pub const B_VM_DEFINE_BUILTIN: u16 = 413;
 pub const B_VM_DEFINE_ACCESSOR: u16 = 414;
 pub const B_VM_DEFINE_ROOT_HOOK: u16 = 415;
+pub const B_TYPED_ARRAY_BASE_CTOR: u16 = 416;
+pub const B_TA_TO_STRING_TAG_GET: u16 = 417;
 
 pub fn is_native_constructor(id: u16) -> bool {
     matches!(
@@ -780,6 +791,7 @@ pub fn init_realm(
     let typed_array_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
     let data_view_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
     let iterator_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
+    let array_iterator_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(iterator_proto))));
     let generator_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(iterator_proto))));
     let regexp_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
     let promise_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
@@ -842,6 +854,9 @@ pub fn init_realm(
     let iter_self_fn = make_native_fn(heap, strings, function_proto, B_ITER_SELF, "[Symbol.iterator]", 0);
     heap.define_own_prop(iterator_proto, PropKey::Sym(SYM_ITERATOR), PropDesc::method(JsValue::from_obj(iter_self_fn), false));
     heap.define_own_prop(iterator_proto, PropKey::Sym(SYM_ASYNC_ITERATOR), PropDesc::method(JsValue::from_obj(iter_self_fn), false));
+    def_method(heap, strings, function_proto, array_iterator_proto, "next", B_ITER_NEXT, 0);
+    let arr_iter_tag = strings.intern_str("Array Iterator");
+    heap.define_own_prop(array_iterator_proto, PropKey::Sym(SYM_TO_STRING_TAG), PropDesc::readonly(JsValue::from_str(arr_iter_tag), false, true));
     def_method(heap, strings, function_proto, iterator_proto, "next", B_ITER_NEXT, 0);
     def_method(heap, strings, function_proto, generator_proto, "next", B_GEN_NEXT, 1);
     def_method(heap, strings, function_proto, generator_proto, "return", B_GEN_RETURN, 1);
@@ -1318,38 +1333,50 @@ pub fn init_realm(
         def_method(heap, strings, function_proto, data_view_proto, name, id, len);
     }
 
+    let typed_array_ctor = make_native_fn(heap, strings, function_proto, B_TYPED_ARRAY_BASE_CTOR, "TypedArray", 0);
+    wire_ctor(heap, wk, typed_array_ctor, typed_array_proto);
     def_getter(heap, strings, function_proto, typed_array_proto, "length", B_TA_LENGTH_GET);
     def_getter(heap, strings, function_proto, typed_array_proto, "byteLength", B_TA_BYTE_LENGTH_GET);
     def_getter(heap, strings, function_proto, typed_array_proto, "byteOffset", B_TA_BYTE_OFFSET_GET);
     def_getter(heap, strings, function_proto, typed_array_proto, "buffer", B_TA_BUFFER_GET);
+    let ta_tag_getter = make_native_fn(heap, strings, function_proto, B_TA_TO_STRING_TAG_GET, "get [Symbol.toStringTag]", 0);
+    heap.define_own_prop(
+        typed_array_proto,
+        PropKey::Sym(SYM_TO_STRING_TAG),
+        PropDesc { kind: PropKind::Accessor { get: Some(ta_tag_getter), set: None }, enumerable: false, configurable: true },
+    );
     def_method(heap, strings, function_proto, typed_array_proto, "subarray", B_TA_SUBARRAY, 2);
     def_method(heap, strings, function_proto, typed_array_proto, "slice", B_TA_SLICE, 2);
     def_method(heap, strings, function_proto, typed_array_proto, "fill", B_TA_FILL, 1);
     def_method(heap, strings, function_proto, typed_array_proto, "set", B_TA_SET, 1);
-    let i8_ctor = make_native_fn(heap, strings, function_proto, B_INT8_ARRAY_CTOR, "Int8Array", 3);
-    let u8_ctor = make_native_fn(heap, strings, function_proto, B_UINT8_ARRAY_CTOR, "Uint8Array", 3);
-    let u8c_ctor = make_native_fn(heap, strings, function_proto, B_UINT8_CLAMPED_ARRAY_CTOR, "Uint8ClampedArray", 3);
-    let i16_ctor = make_native_fn(heap, strings, function_proto, B_INT16_ARRAY_CTOR, "Int16Array", 3);
-    let u16_ctor = make_native_fn(heap, strings, function_proto, B_UINT16_ARRAY_CTOR, "Uint16Array", 3);
-    let i32_ctor = make_native_fn(heap, strings, function_proto, B_INT32_ARRAY_CTOR, "Int32Array", 3);
-    let u32_ctor = make_native_fn(heap, strings, function_proto, B_UINT32_ARRAY_CTOR, "Uint32Array", 3);
-    let f32_ctor = make_native_fn(heap, strings, function_proto, B_FLOAT32_ARRAY_CTOR, "Float32Array", 3);
-    let f64_ctor = make_native_fn(heap, strings, function_proto, B_FLOAT64_ARRAY_CTOR, "Float64Array", 3);
-    let bi64_ctor = make_native_fn(heap, strings, function_proto, B_BIGINT64_ARRAY_CTOR, "BigInt64Array", 3);
-    let bu64_ctor = make_native_fn(heap, strings, function_proto, B_BIGUINT64_ARRAY_CTOR, "BigUint64Array", 3);
-    for (c, bpe) in [
+    let i8_ctor = make_native_fn(heap, strings, typed_array_ctor, B_INT8_ARRAY_CTOR, "Int8Array", 3);
+    let u8_ctor = make_native_fn(heap, strings, typed_array_ctor, B_UINT8_ARRAY_CTOR, "Uint8Array", 3);
+    let u8c_ctor = make_native_fn(heap, strings, typed_array_ctor, B_UINT8_CLAMPED_ARRAY_CTOR, "Uint8ClampedArray", 3);
+    let i16_ctor = make_native_fn(heap, strings, typed_array_ctor, B_INT16_ARRAY_CTOR, "Int16Array", 3);
+    let u16_ctor = make_native_fn(heap, strings, typed_array_ctor, B_UINT16_ARRAY_CTOR, "Uint16Array", 3);
+    let i32_ctor = make_native_fn(heap, strings, typed_array_ctor, B_INT32_ARRAY_CTOR, "Int32Array", 3);
+    let u32_ctor = make_native_fn(heap, strings, typed_array_ctor, B_UINT32_ARRAY_CTOR, "Uint32Array", 3);
+    let f32_ctor = make_native_fn(heap, strings, typed_array_ctor, B_FLOAT32_ARRAY_CTOR, "Float32Array", 3);
+    let f64_ctor = make_native_fn(heap, strings, typed_array_ctor, B_FLOAT64_ARRAY_CTOR, "Float64Array", 3);
+    let bi64_ctor = make_native_fn(heap, strings, typed_array_ctor, B_BIGINT64_ARRAY_CTOR, "BigInt64Array", 3);
+    let bu64_ctor = make_native_fn(heap, strings, typed_array_ctor, B_BIGUINT64_ARRAY_CTOR, "BigUint64Array", 3);
+    let k_bpe = strings.intern_str("BYTES_PER_ELEMENT");
+    let mut typed_array_protos = [typed_array_proto; 11];
+    for (idx, (c, bpe)) in [
         (i8_ctor, 1), (u8_ctor, 1), (u8c_ctor, 1),
         (i16_ctor, 2), (u16_ctor, 2),
         (i32_ctor, 4), (u32_ctor, 4), (f32_ctor, 4),
         (f64_ctor, 8), (bi64_ctor, 8), (bu64_ctor, 8),
-    ] {
-        heap.define_own_str_prop(c, wk.prototype, PropDesc::readonly(JsValue::from_obj(typed_array_proto), false, false));
-        let k_bpe = strings.intern_str("BYTES_PER_ELEMENT");
+    ].into_iter().enumerate() {
+        let sub_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(typed_array_proto))));
+        typed_array_protos[idx] = sub_proto;
+        wire_ctor(heap, wk, c, sub_proto);
         heap.define_own_str_prop(c, k_bpe, PropDesc::readonly(JsValue::from_i32(bpe), false, false));
+        heap.define_own_str_prop(sub_proto, k_bpe, PropDesc::readonly(JsValue::from_i32(bpe), false, false));
     }
 
     // Symbol.species accessors (`get [Symbol.species]() { return this }`)
-    for c in [map_ctor, set_ctor, array_ctor, promise_ctor, regexp_ctor, ab_ctor] {
+    for c in [map_ctor, set_ctor, array_ctor, promise_ctor, regexp_ctor, ab_ctor, typed_array_ctor] {
         let getter = make_native_fn(heap, strings, function_proto, B_ITER_SELF, "get [Symbol.species]", 0);
         heap.define_own_prop(
             c,
@@ -1612,6 +1639,7 @@ pub fn init_realm(
         weakset_proto,
         array_buffer_proto,
         typed_array_proto,
+        typed_array_protos,
         data_view_proto,
         weakref_proto,
         intl_locale_proto,
@@ -1633,6 +1661,7 @@ pub fn init_realm(
         temp_plain_md_proto,
         temp_zdt_proto,
         iterator_proto,
+        array_iterator_proto,
         generator_proto,
         regexp_proto,
         promise_proto,
@@ -4702,7 +4731,7 @@ pub fn call_leaf_builtin(
                     kind,
                     byte_offset: bo + start * esize,
                     length: new_len,
-                    proto: Some(realm.typed_array_proto),
+                    proto: Some(realm.typed_array_proto_for(kind)),
                 }))))
             } else {
                 let bytes = match heap.get(buf) {
@@ -4719,7 +4748,7 @@ pub fn call_leaf_builtin(
                     kind,
                     byte_offset: 0,
                     length: new_len,
-                    proto: Some(realm.typed_array_proto),
+                    proto: Some(realm.typed_array_proto_for(kind)),
                 }))))
             }
         }
@@ -4960,7 +4989,7 @@ pub fn call_leaf_builtin(
                             kind,
                             byte_offset,
                             length,
-                            proto: Some(realm.typed_array_proto),
+                            proto: Some(realm.typed_array_proto_for(kind)),
                         }))));
                     }
                     HeapObj::Array(a) => {
@@ -5000,7 +5029,7 @@ pub fn call_leaf_builtin(
                             kind,
                             byte_offset: 0,
                             length,
-                            proto: Some(realm.typed_array_proto),
+                            proto: Some(realm.typed_array_proto_for(kind)),
                         }))));
                     }
                     HeapObj::TypedArray(src) => {
@@ -5053,7 +5082,7 @@ pub fn call_leaf_builtin(
                             kind,
                             byte_offset: 0,
                             length: slen,
-                            proto: Some(realm.typed_array_proto),
+                            proto: Some(realm.typed_array_proto_for(kind)),
                         }))));
                     }
                     _ => {}
@@ -5070,8 +5099,37 @@ pub fn call_leaf_builtin(
                 kind,
                 byte_offset: 0,
                 length,
-                proto: Some(realm.typed_array_proto),
+                proto: Some(realm.typed_array_proto_for(kind)),
             }))))
+        }
+        B_TYPED_ARRAY_BASE_CTOR => Err(make_error_obj(
+            heap,
+            strings,
+            wk,
+            realm.type_error_proto,
+            "TypeError",
+            "Abstract class TypedArray not directly constructable",
+        )),
+        B_TA_TO_STRING_TAG_GET => {
+            if let Some(r) = this_val.as_obj() {
+                if let HeapObj::TypedArray(t) = heap.get(r) {
+                    let tag = match t.kind {
+                        TypedArrayKind::Int8 => "Int8Array",
+                        TypedArrayKind::Uint8 => "Uint8Array",
+                        TypedArrayKind::Uint8Clamped => "Uint8ClampedArray",
+                        TypedArrayKind::Int16 => "Int16Array",
+                        TypedArrayKind::Uint16 => "Uint16Array",
+                        TypedArrayKind::Int32 => "Int32Array",
+                        TypedArrayKind::Uint32 => "Uint32Array",
+                        TypedArrayKind::Float32 => "Float32Array",
+                        TypedArrayKind::Float64 => "Float64Array",
+                        TypedArrayKind::BigInt64 => "BigInt64Array",
+                        TypedArrayKind::BigUint64 => "BigUint64Array",
+                    };
+                    return Ok(JsValue::from_str(strings.intern_str(tag)));
+                }
+            }
+            Ok(JsValue::UNDEFINED)
         }
 
         B_ITERATOR_CTOR => {
@@ -5309,7 +5367,7 @@ pub fn call_leaf_builtin(
                 kind: JsIterKind::String(sr),
                 index: 0,
                 done: false,
-                proto: Some(realm.iterator_proto),
+                proto: Some(realm.array_iterator_proto),
             }))))
         }
         B_INTL_DUR_FORMAT => Ok(JsValue::from_str(wk.empty)),
@@ -5558,7 +5616,7 @@ pub fn call_leaf_builtin(
                 kind,
                 index: 0,
                 done: false,
-                proto: Some(realm.iterator_proto),
+                proto: Some(realm.array_iterator_proto),
             }))))
         }
         B_STRING_ITER => {
@@ -5567,7 +5625,7 @@ pub fn call_leaf_builtin(
                 kind: JsIterKind::String(sr),
                 index: 0,
                 done: false,
-                proto: Some(realm.iterator_proto),
+                proto: Some(realm.array_iterator_proto),
             }))))
         }
         B_MAP_ITER => {
@@ -5578,7 +5636,7 @@ pub fn call_leaf_builtin(
                 kind: JsIterKind::Map(mr),
                 index: 0,
                 done: false,
-                proto: Some(realm.iterator_proto),
+                proto: Some(realm.array_iterator_proto),
             }))))
         }
         B_SET_ITER => {
@@ -5589,7 +5647,7 @@ pub fn call_leaf_builtin(
                 kind: JsIterKind::Set(sr),
                 index: 0,
                 done: false,
-                proto: Some(realm.iterator_proto),
+                proto: Some(realm.array_iterator_proto),
             }))))
         }
         B_ITER_NEXT => {
