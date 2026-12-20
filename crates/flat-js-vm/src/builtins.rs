@@ -1746,6 +1746,16 @@ pub fn value_to_string(
                     let nstr = if let Some(nv) = lookup_data_prop_chain(heap, r, PropKey::Str(wk.name)) {
                         let ns = value_to_string(nv, heap, strings, wk);
                         strings.get(ns).to_rust_string()
+                    } else if let Some(cv) = lookup_data_prop_chain(heap, r, PropKey::Str(wk.constructor)) {
+                        if let Some(cr) = cv.as_obj() {
+                            match heap.get(cr) {
+                                HeapObj::Fn(f) if !strings.get(f.name).is_empty() => strings.get(f.name).to_rust_string(),
+                                HeapObj::NativeFn(nf) if !strings.get(nf.name).is_empty() => strings.get(nf.name).to_rust_string(),
+                                _ => "Error".to_string(),
+                            }
+                        } else {
+                            "Error".to_string()
+                        }
                     } else {
                         "Error".to_string()
                     };
@@ -4700,11 +4710,13 @@ pub fn call_leaf_builtin(
         B_TA_LENGTH_GET | B_TA_BYTE_LENGTH_GET | B_TA_BYTE_OFFSET_GET | B_TA_BUFFER_GET => {
             if let Some(r) = this_val.as_obj() {
                 if let HeapObj::TypedArray(t) = heap.get(r) {
+                    let (buf, kind, bo, len) = (t.buffer, t.kind, t.byte_offset, t.length);
+                    let detached = matches!(heap.get(buf), HeapObj::ArrayBuffer(ab) if ab.detached);
                     return Ok(match id {
-                        B_TA_LENGTH_GET => JsValue::from_i32(t.length as i32),
-                        B_TA_BYTE_LENGTH_GET => JsValue::from_i32((t.length * t.kind.elem_size()) as i32),
-                        B_TA_BYTE_OFFSET_GET => JsValue::from_i32(t.byte_offset as i32),
-                        _ => JsValue::from_obj(t.buffer),
+                        B_TA_LENGTH_GET => JsValue::from_i32(if detached { 0 } else { len as i32 }),
+                        B_TA_BYTE_LENGTH_GET => JsValue::from_i32(if detached { 0 } else { (len * kind.elem_size()) as i32 }),
+                        B_TA_BYTE_OFFSET_GET => JsValue::from_i32(if detached { 0 } else { bo as i32 }),
+                        _ => JsValue::from_obj(buf),
                     });
                 }
             }
@@ -6429,7 +6441,11 @@ fn apply_builtin_fn_meta(
             f.length = l;
         }
         if let Some(is_ctor) = ctor_opt {
-            f.fn_type = if is_ctor { 4 } else { 6 };
+            if is_ctor {
+                f.fn_type = 4;
+            } else if matches!(f.fn_type, 3 | 4 | 9 | 20) {
+                f.fn_type = 6;
+            }
         }
         let props = f.props.get_or_insert_with(|| Box::new(Vec::new()));
         if let Some(ns) = name_opt {
