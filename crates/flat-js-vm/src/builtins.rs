@@ -3,8 +3,8 @@
 use crate::bigint::JsBigInt;
 use crate::heap::{
     prop_list_define, prop_list_get, prop_list_set_data, Heap, HeapObj, JsArray, JsArrayBuffer,
-    JsMap, JsNativeFn, JsObject, JsSet, JsTypedArray, JsWeakMap, PropDesc, PropKey, PropKind,
-    StringPool, SymbolTable, TypedArrayKind, SYM_ASYNC_ITERATOR, SYM_HAS_INSTANCE,
+    JsBoundFn, JsMap, JsNativeFn, JsObject, JsSet, JsTypedArray, JsWeakMap, PropDesc, PropKey,
+    PropKind, StringPool, SymbolTable, TypedArrayKind, SYM_ASYNC_ITERATOR, SYM_HAS_INSTANCE,
     SYM_IS_CONCAT_SPREADABLE, SYM_ITERATOR, SYM_MATCH, SYM_REPLACE, SYM_SEARCH, SYM_SPECIES,
     SYM_SPLIT, SYM_TO_PRIMITIVE, SYM_TO_STRING_TAG, SYM_UNSCOPABLES,
 };
@@ -167,6 +167,14 @@ pub const B_OBJECT_FREEZE: u16 = 20;
 pub const B_OBJECT_DEFINE_PROP: u16 = 21;
 pub const B_OBJECT_PROTO_HAS_OWN: u16 = 22;
 pub const B_OBJECT_PROTO_TO_STRING: u16 = 23;
+pub const B_OBJECT_PROTO_VALUE_OF: u16 = 162;
+pub const B_PRIMITIVE_VALUE_OF: u16 = 163;
+pub const B_FN_BIND: u16 = 164;
+pub const B_FN_PROTO_TO_STRING: u16 = 165;
+pub const B_DATE_CTOR: u16 = 166;
+pub const B_DATE_VALUE_OF: u16 = 167;
+pub const B_STRING_PROTO_TO_STRING: u16 = 168;
+pub const B_BOOL_PROTO_TO_STRING: u16 = 169;
 pub const B_OBJECT_GET_OWN_PROP_DESC: u16 = 24;
 pub const B_OBJECT_GET_OWN_PROP_NAMES: u16 = 25;
 pub const B_OBJECT_GET_OWN_PROP_SYMS: u16 = 26;
@@ -372,6 +380,7 @@ pub fn init_realm(
     // Object.prototype & Object
     def_method(heap, strings, function_proto, object_proto, "hasOwnProperty", B_OBJECT_PROTO_HAS_OWN, 1);
     def_method(heap, strings, function_proto, object_proto, "toString", B_OBJECT_PROTO_TO_STRING, 0);
+    def_method(heap, strings, function_proto, object_proto, "valueOf", B_OBJECT_PROTO_VALUE_OF, 0);
 
     let object_ctor = make_native_fn(heap, strings, function_proto, B_OBJECT_CTOR, "Object", 1);
     wire_ctor(heap, wk, object_ctor, object_proto);
@@ -398,6 +407,8 @@ pub fn init_realm(
     wire_ctor(heap, wk, function_ctor, function_proto);
     def_method(heap, strings, function_proto, function_proto, "call", B_FN_CALL, 1);
     def_method(heap, strings, function_proto, function_proto, "apply", B_FN_APPLY, 2);
+    def_method(heap, strings, function_proto, function_proto, "bind", B_FN_BIND, 1);
+    def_method(heap, strings, function_proto, function_proto, "toString", B_FN_PROTO_TO_STRING, 0);
 
     // Symbol & well-known symbols
     let symbol_ctor = make_native_fn(heap, strings, function_proto, B_SYMBOL_CTOR, "Symbol", 0);
@@ -405,6 +416,7 @@ pub fn init_realm(
     def_method(heap, strings, function_proto, symbol_ctor, "for", B_SYMBOL_FOR, 1);
     def_method(heap, strings, function_proto, symbol_ctor, "keyFor", B_SYMBOL_KEY_FOR, 1);
     def_method(heap, strings, function_proto, symbol_proto, "toString", B_SYMBOL_TO_STRING, 0);
+    def_method(heap, strings, function_proto, symbol_proto, "valueOf", B_PRIMITIVE_VALUE_OF, 0);
     for (name, id) in [
         ("iterator", SYM_ITERATOR),
         ("toPrimitive", SYM_TO_PRIMITIVE),
@@ -427,6 +439,7 @@ pub fn init_realm(
     let bigint_ctor = make_native_fn(heap, strings, function_proto, B_BIGINT_CTOR, "BigInt", 1);
     wire_ctor(heap, wk, bigint_ctor, bigint_proto);
     def_method(heap, strings, function_proto, bigint_proto, "toString", B_BIGINT_TO_STRING, 0);
+    def_method(heap, strings, function_proto, bigint_proto, "valueOf", B_PRIMITIVE_VALUE_OF, 0);
 
     // Array.prototype & Array
     let array_ctor = make_native_fn(heap, strings, function_proto, B_ARRAY_CTOR, "Array", 1);
@@ -477,6 +490,8 @@ pub fn init_realm(
         ("toUpperCase", B_STRING_TO_UPPER, 0),
         ("repeat", B_STRING_REPEAT, 1),
         ("replace", B_STRING_REPLACE, 2),
+        ("valueOf", B_PRIMITIVE_VALUE_OF, 0),
+        ("toString", B_STRING_PROTO_TO_STRING, 0),
     ] {
         def_method(heap, strings, function_proto, string_proto, name, id, len);
     }
@@ -489,9 +504,13 @@ pub fn init_realm(
     def_method(heap, strings, function_proto, number_ctor, "isInteger", B_NUMBER_IS_INTEGER, 1);
     def_method(heap, strings, function_proto, number_proto, "toFixed", B_NUMBER_TO_FIXED, 1);
     def_method(heap, strings, function_proto, number_proto, "toString", B_NUMBER_TO_STRING, 1);
+    def_method(heap, strings, function_proto, number_proto, "valueOf", B_PRIMITIVE_VALUE_OF, 0);
     for (k, v) in [
         ("MAX_SAFE_INTEGER", 9007199254740991.0),
         ("MIN_SAFE_INTEGER", -9007199254740991.0),
+        ("MAX_VALUE", f64::MAX),
+        ("MIN_VALUE", 5e-324_f64),
+        ("EPSILON", f64::EPSILON),
         ("POSITIVE_INFINITY", f64::INFINITY),
         ("NEGATIVE_INFINITY", f64::NEG_INFINITY),
         ("NaN", f64::NAN),
@@ -502,6 +521,15 @@ pub fn init_realm(
 
     let boolean_ctor = make_native_fn(heap, strings, function_proto, B_BOOLEAN_CTOR, "Boolean", 1);
     wire_ctor(heap, wk, boolean_ctor, boolean_proto);
+    def_method(heap, strings, function_proto, boolean_proto, "valueOf", B_PRIMITIVE_VALUE_OF, 0);
+    def_method(heap, strings, function_proto, boolean_proto, "toString", B_BOOL_PROTO_TO_STRING, 0);
+
+    // Date (minimal spec-compliant timestamp wrapper)
+    let date_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
+    let date_ctor = make_native_fn(heap, strings, function_proto, B_DATE_CTOR, "Date", 7);
+    wire_ctor(heap, wk, date_ctor, date_proto);
+    def_method(heap, strings, function_proto, date_proto, "valueOf", B_DATE_VALUE_OF, 0);
+    def_method(heap, strings, function_proto, date_proto, "getTime", B_DATE_VALUE_OF, 0);
 
     // Math
     let math_obj = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
@@ -638,6 +666,7 @@ pub fn init_realm(
         ("Symbol", JsValue::from_obj(symbol_ctor)),
         ("BigInt", JsValue::from_obj(bigint_ctor)),
         ("eval", JsValue::from_obj(eval_fn)),
+        ("Date", JsValue::from_obj(date_ctor)),
     ] {
         let k = strings.intern_str(name);
         heap.get_env_mut(root_env).push_binding(k, val, 0);
@@ -924,9 +953,101 @@ pub fn call_leaf_builtin(
             let v = arg(0);
             if v.is_obj() {
                 Ok(v)
-            } else {
+            } else if v.is_nullish() {
                 Ok(JsValue::from_obj(heap.alloc(HeapObj::Object(JsObject::new(Some(realm.object_proto))))))
+            } else {
+                let proto = if v.is_number() {
+                    realm.number_proto
+                } else if v.is_str() {
+                    realm.string_proto
+                } else if v.is_bool() {
+                    realm.boolean_proto
+                } else if v.is_sym() {
+                    realm.symbol_proto
+                } else if v.is_bigint() {
+                    realm.bigint_proto
+                } else {
+                    realm.object_proto
+                };
+                Ok(JsValue::from_obj(heap.alloc(HeapObj::Object(JsObject::new_boxed(Some(proto), v)))))
             }
+        }
+        B_OBJECT_PROTO_VALUE_OF => Ok(this_val),
+        B_PRIMITIVE_VALUE_OF => {
+            if let Some(r) = this_val.as_obj() {
+                if let HeapObj::Object(o) = heap.get(r) {
+                    if let Some(pv) = o.primitive {
+                        return Ok(pv);
+                    }
+                }
+            }
+            Ok(this_val)
+        }
+        B_STRING_PROTO_TO_STRING => {
+            let pv = if let Some(r) = this_val.as_obj() {
+                match heap.get(r) {
+                    HeapObj::Object(o) => o.primitive.unwrap_or(this_val),
+                    _ => this_val,
+                }
+            } else {
+                this_val
+            };
+            Ok(JsValue::from_str(value_to_string(pv, heap, strings, wk)))
+        }
+        B_BOOL_PROTO_TO_STRING => {
+            let pv = if let Some(r) = this_val.as_obj() {
+                match heap.get(r) {
+                    HeapObj::Object(o) => o.primitive.unwrap_or(this_val),
+                    _ => this_val,
+                }
+            } else {
+                this_val
+            };
+            Ok(JsValue::from_str(value_to_string(pv, heap, strings, wk)))
+        }
+        B_FN_PROTO_TO_STRING => {
+            let s = if let Some(r) = this_val.as_obj() {
+                match heap.get(r) {
+                    HeapObj::Fn(f) => format!("function {}() {{ [bytecode] }}", strings.get(f.name).to_rust_string()),
+                    HeapObj::NativeFn(nf) => format!("function {}() {{ [native code] }}", strings.get(nf.name).to_rust_string()),
+                    HeapObj::BoundFn(_) => "function () { [native code] }".to_string(),
+                    _ => return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Function.prototype.toString requires a function")),
+                }
+            } else {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Function.prototype.toString requires a function"));
+            };
+            Ok(JsValue::from_str(strings.intern_str(&s)))
+        }
+        B_FN_BIND => {
+            let Some(tr) = this_val.as_obj() else {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Bind must be called on a function"));
+            };
+            let bound_this = arg(0);
+            let bound_args = if args.len() > 1 { args[1..].to_vec() } else { Vec::new() };
+            let bf = heap.alloc(HeapObj::BoundFn(JsBoundFn {
+                target: tr,
+                bound_this,
+                bound_args,
+                proto: Some(realm.function_proto),
+            }));
+            Ok(JsValue::from_obj(bf))
+        }
+        B_DATE_CTOR => {
+            let ms = if args.is_empty() { 0.0 } else { value_to_f64(arg(0), strings) };
+            Ok(JsValue::from_obj(heap.alloc(HeapObj::Object(JsObject::new_boxed(
+                Some(realm.object_proto),
+                JsValue::from_number(ms),
+            )))))
+        }
+        B_DATE_VALUE_OF => {
+            if let Some(r) = this_val.as_obj() {
+                if let HeapObj::Object(o) = heap.get(r) {
+                    if let Some(pv) = o.primitive {
+                        return Ok(pv);
+                    }
+                }
+            }
+            Ok(JsValue::NAN)
         }
         B_OBJECT_KEYS | B_OBJECT_VALUES | B_OBJECT_ENTRIES => {
             let target = arg(0);

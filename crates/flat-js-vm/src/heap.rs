@@ -505,6 +505,7 @@ pub struct JsObject {
     pub proto: Option<GcRef>,
     pub props: PropList,
     pub extensible: bool,
+    pub primitive: Option<JsValue>,
 }
 
 impl JsObject {
@@ -513,6 +514,16 @@ impl JsObject {
             proto,
             props: Vec::new(),
             extensible: true,
+            primitive: None,
+        }
+    }
+
+    pub fn new_boxed(proto: Option<GcRef>, primitive: JsValue) -> Self {
+        Self {
+            proto,
+            props: Vec::new(),
+            extensible: true,
+            primitive: Some(primitive),
         }
     }
 }
@@ -702,12 +713,22 @@ impl Drop for NativeFinalizer {
     }
 }
 
+/// Bound function created by `Function.prototype.bind`.
+#[derive(Clone)]
+pub struct JsBoundFn {
+    pub target: GcRef,
+    pub bound_this: JsValue,
+    pub bound_args: Vec<JsValue>,
+    pub proto: Option<GcRef>,
+}
+
 pub enum HeapObj {
     Env(JsEnv),
     Object(JsObject),
     Array(JsArray),
     Fn(JsFn),
     NativeFn(JsNativeFn),
+    BoundFn(JsBoundFn),
     BigInt(JsBigInt),
     Map(JsMap),
     Set(JsSet),
@@ -883,6 +904,7 @@ impl Heap {
             HeapObj::Array(a) => a.proto,
             HeapObj::Fn(f) => f.proto,
             HeapObj::NativeFn(f) => f.proto,
+            HeapObj::BoundFn(f) => f.proto,
             HeapObj::Map(m) => m.proto,
             HeapObj::Set(s) => s.proto,
             HeapObj::WeakMap(w) => w.proto,
@@ -898,6 +920,7 @@ impl Heap {
             HeapObj::Array(a) => a.proto = proto,
             HeapObj::Fn(f) => f.proto = proto,
             HeapObj::NativeFn(f) => f.proto = proto,
+            HeapObj::BoundFn(f) => f.proto = proto,
             HeapObj::Map(m) => m.proto = proto,
             HeapObj::Set(s) => s.proto = proto,
             HeapObj::WeakMap(w) => w.proto = proto,
@@ -971,6 +994,11 @@ impl Heap {
                 Some(HeapObj::Object(o)) => {
                     if let Some(p) = o.proto {
                         child_refs.push(p);
+                    }
+                    if let Some(pv) = o.primitive {
+                        if let Some(cr) = pv.as_gc_ref() {
+                            child_refs.push(cr);
+                        }
                     }
                     for (_, d) in &o.props {
                         match d.kind {
@@ -1054,11 +1082,19 @@ impl Heap {
                     if let Some(props) = &f.props {
                         for (_, d) in props.iter() {
                             if let PropKind::Data { value, .. } = d.kind {
-                                if let Some(cr) = value.as_obj() {
+                                if let Some(cr) = value.as_gc_ref() {
                                     child_refs.push(cr);
                                 }
                             }
                         }
+                    }
+                }
+                Some(HeapObj::BoundFn(bf)) => {
+                    child_refs.push(bf.target);
+                    if let Some(p) = bf.proto { child_refs.push(p); }
+                    if let Some(cr) = bf.bound_this.as_gc_ref() { child_refs.push(cr); }
+                    for &a in &bf.bound_args {
+                        if let Some(cr) = a.as_gc_ref() { child_refs.push(cr); }
                     }
                 }
                 Some(HeapObj::Map(m)) => {

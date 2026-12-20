@@ -352,6 +352,17 @@ describe('Rust linear-memory Wasm VM conformance', () => {
         `)
     })
 
+    test('ToPrimitive coercion, boxed primitives, and Function.prototype.bind', () => {
+        expectSameAsNode(`
+            const a = { valueOf() { return 10; } };
+            const b = { valueOf() { return {}; }, toString() { return "20"; } };
+            const c = { [Symbol.toPrimitive](hint) { return hint === "number" ? 5 : "five"; } };
+            function mul(x, y) { return this.k * x * y; }
+            const bound = mul.bind({ k: 2 }, 3);
+            (a + 5) + "|" + (1 + b) + "|" + (c * 4) + "|" + (Object(2n) + 3n).toString() + "|" + bound(7)
+        `)
+    })
+
     test('GC reclaims short-lived allocations under loop pressure', () => {
         const sess = new RustVmSession()
         try {

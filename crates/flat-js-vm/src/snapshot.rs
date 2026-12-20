@@ -6,9 +6,9 @@
 
 use crate::bigint::JsBigInt;
 use crate::heap::{
-    HeapObj, JsArray, JsArrayBuffer, JsEnv, JsFn, JsIterKind, JsIterator, JsMap, JsNativeFn,
-    JsObject, JsSet, JsString, JsSuperRef, JsTypedArray, JsWeakMap, PropDesc, PropKey, PropKind,
-    PropList, TypedArrayKind,
+    HeapObj, JsArray, JsArrayBuffer, JsBoundFn, JsEnv, JsFn, JsIterKind, JsIterator, JsMap,
+    JsNativeFn, JsObject, JsSet, JsString, JsSuperRef, JsTypedArray, JsWeakMap, PropDesc, PropKey,
+    PropKind, PropList, TypedArrayKind,
 };
 use crate::value::{GcRef, JsValue, StrRef};
 use crate::vm::{ArrayCallbackFrame, CallFrame, ResolveKind, TryFrame, TryState, Vm, VmError};
@@ -187,6 +187,10 @@ impl Vm {
                     w.u8(2);
                     w.opt_ref(o.proto);
                     w.bool(o.extensible);
+                    match o.primitive {
+                        Some(pv) => { w.u8(1); w.val(pv); }
+                        None => w.u8(0),
+                    }
                     w.props(&o.props);
                 }
                 Some(HeapObj::Array(a)) => {
@@ -275,6 +279,14 @@ impl Vm {
                     w.bool(bi.neg);
                     w.u32(bi.limbs.len() as u32);
                     for &l in &bi.limbs { w.u32(l); }
+                }
+                Some(HeapObj::BoundFn(bf)) => {
+                    w.u8(14);
+                    w.u32(bf.target.0);
+                    w.val(bf.bound_this);
+                    w.u32(bf.bound_args.len() as u32);
+                    for &a in &bf.bound_args { w.val(a); }
+                    w.opt_ref(bf.proto);
                 }
                 Some(HeapObj::Native(_)) => w.u8(0),
             }
@@ -428,8 +440,9 @@ impl Vm {
                 2 => {
                     let proto = r.opt_ref()?;
                     let extensible = r.bool()?;
+                    let primitive = if r.u8()? != 0 { Some(r.val()?) } else { None };
                     let props = r.props()?;
-                    Some(HeapObj::Object(JsObject { proto, props, extensible }))
+                    Some(HeapObj::Object(JsObject { proto, props, extensible, primitive }))
                 }
                 3 => {
                     let proto = r.opt_ref()?;
@@ -529,6 +542,15 @@ impl Vm {
                     for _ in 0..len { limbs.push(r.u32()?); }
                     Some(HeapObj::BigInt(JsBigInt { neg, limbs }))
                 }
+                14 => {
+                    let target = GcRef(r.u32()?);
+                    let bound_this = r.val()?;
+                    let len = r.u32()? as usize;
+                    let mut bound_args = Vec::with_capacity(len);
+                    for _ in 0..len { bound_args.push(r.val()?); }
+                    let proto = r.opt_ref()?;
+                    Some(HeapObj::BoundFn(JsBoundFn { target, bound_this, bound_args, proto }))
+                }
                 _ => return Err(VmError::SnapshotError),
             };
             vm.heap.alloc_at_raw(obj);
@@ -563,6 +585,7 @@ impl Vm {
                 arg_base: r.u32()? as usize,
                 arg_count: r.u32()? as usize,
                 ret_dst: r.u32()? as usize,
+                restore_sp: 0,
                 is_top_level: r.bool()?,
                 is_eval: false,
                 saved_eval_result: JsValue::UNDEFINED,

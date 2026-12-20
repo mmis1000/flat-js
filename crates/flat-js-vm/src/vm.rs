@@ -6,13 +6,14 @@ use crate::bigint::JsBigInt;
 use crate::builtins::{
     call_leaf_builtin, init_realm, make_error_obj, value_to_f64, value_to_string, Realm,
     WellKnownStrings, B_ARRAY_EVERY, B_ARRAY_FILTER, B_ARRAY_FIND, B_ARRAY_FIND_INDEX,
-    B_ARRAY_FOR_EACH, B_ARRAY_MAP, B_ARRAY_REDUCE, B_ARRAY_SOME, B_FN_APPLY, B_FN_CALL,
-    B_FUNCTION_CTOR, B_GLOBAL_EVAL,
+    B_ARRAY_FOR_EACH, B_ARRAY_MAP, B_ARRAY_REDUCE, B_ARRAY_SOME, B_BOOLEAN_CTOR, B_FN_APPLY,
+    B_FN_CALL, B_FUNCTION_CTOR, B_GLOBAL_EVAL, B_NUMBER_CTOR, B_OBJECT_PROTO_VALUE_OF,
+    B_STRING_CTOR,
 };
 use crate::heap::{
     prop_list_define, prop_list_delete, prop_list_get, prop_list_set_data, Heap, HeapObj, JsArray,
     JsEnv, JsFn, JsIterKind, JsIterator, JsObject, JsSuperRef, PropDesc, PropKey, PropKind,
-    StringPool, SymbolTable, TypedArrayKind, SLOT_FROZEN, SLOT_TDZ,
+    StringPool, SymbolTable, TypedArrayKind, SLOT_FROZEN, SLOT_TDZ, SYM_TO_PRIMITIVE,
 };
 use crate::value::{
     js_string_to_number, to_int32_f64, to_uint32_f64, GcRef, JsValue, StrRef,
@@ -90,6 +91,7 @@ pub(crate) struct CallFrame {
     pub arg_base: usize,
     pub arg_count: usize,
     pub ret_dst: usize,
+    pub restore_sp: usize,
     pub is_top_level: bool,
     pub is_eval: bool,
     pub saved_eval_result: JsValue,
@@ -159,6 +161,8 @@ pub struct Vm {
     pub(crate) is_eval: bool,
     pub(crate) pending_compile: Option<PendingCompile>,
     pub(crate) last_vm_error: Option<VmError>,
+    coerce_stage: (usize, usize, usize, u8), // (prog_id, op_pc, slot, stage)
+    coerce_orig: JsValue,
     pub strings: StringPool,
     pub symbols: SymbolTable,
     pub wk: WellKnownStrings,
@@ -214,6 +218,8 @@ impl Vm {
             is_eval: false,
             pending_compile: None,
             last_vm_error: None,
+            coerce_stage: (usize::MAX, usize::MAX, usize::MAX, 0),
+            coerce_orig: JsValue::UNDEFINED,
             strings,
             symbols,
             wk,
@@ -438,6 +444,7 @@ impl Vm {
             arg_base: self.arg_base,
             arg_count: self.arg_count,
             ret_dst: pending.ret_dst,
+            restore_sp: 0,
             is_top_level: self.is_top_level,
             is_eval: self.is_eval,
             saved_eval_result: self.eval_result,
@@ -507,6 +514,8 @@ impl Vm {
         self.pending_host_call = None;
         self.pending_compile = None;
         self.last_vm_error = None;
+        self.coerce_stage = (usize::MAX, usize::MAX, usize::MAX, 0);
+        self.coerce_orig = JsValue::UNDEFINED;
     }
 
     pub fn run_once(&mut self) -> Result<JsValue, VmError> {
@@ -715,7 +724,7 @@ impl Vm {
             self.wk.typeof_function
         } else if let Some(r) = v.as_obj() {
             match self.heap.get(r) {
-                HeapObj::Fn(_) | HeapObj::NativeFn(_) => self.wk.typeof_function,
+                HeapObj::Fn(_) | HeapObj::NativeFn(_) | HeapObj::BoundFn(_) => self.wk.typeof_function,
                 _ => self.wk.typeof_object,
             }
         } else {
@@ -1372,10 +1381,16 @@ impl Vm {
         }
 
         let caller = self.frames.pop().expect("call frame underflow");
-        self.sp = caller.ret_dst;
-        self.ensure_stack(self.sp + 1);
-        self.stack[self.sp] = effective;
-        self.sp += 1;
+        if caller.restore_sp > 0 {
+            self.ensure_stack(caller.restore_sp);
+            self.stack[caller.ret_dst] = effective;
+            self.sp = caller.restore_sp;
+        } else {
+            self.sp = caller.ret_dst;
+            self.ensure_stack(self.sp + 1);
+            self.stack[self.sp] = effective;
+            self.sp += 1;
+        }
         self.prog_id = caller.prog_id;
         self.pc = caller.pc;
         self.scope = caller.scope;
@@ -1537,6 +1552,7 @@ impl Vm {
             arg_base: self.arg_base,
             arg_count: self.arg_count,
             ret_dst: arg_start,
+            restore_sp: 0,
             is_top_level: false,
             is_eval: false,
             saved_eval_result: self.eval_result,
@@ -1631,6 +1647,7 @@ impl Vm {
         enum Dispatch {
             Js { prog_id: usize, entry: usize, capture: GcRef },
             Native(u16),
+            Bound { target: GcRef, bound_this: JsValue, bound_args: Vec<JsValue> },
             NotCallable,
         }
         let disp = match self.heap.get(cr) {
@@ -1640,10 +1657,34 @@ impl Vm {
                 capture: f.capture,
             },
             HeapObj::NativeFn(nf) => Dispatch::Native(nf.id),
+            HeapObj::BoundFn(bf) => Dispatch::Bound {
+                target: bf.target,
+                bound_this: bf.bound_this,
+                bound_args: bf.bound_args.clone(),
+            },
             _ => Dispatch::NotCallable,
         };
 
         match disp {
+            Dispatch::Bound { target, bound_this, bound_args } => {
+                let mut combined = bound_args;
+                combined.extend_from_slice(&self.stack[arg_start..arg_start + arg_count]);
+                let new_start = ret_dst;
+                self.ensure_stack(new_start + combined.len() + 1);
+                for (i, &v) in combined.iter().enumerate() {
+                    self.stack[new_start + i] = v;
+                }
+                self.sp = new_start + combined.len();
+                self.invoke_callable(
+                    JsValue::from_obj(target),
+                    if invoke_type == INVOKE_CONSTRUCT { this_val } else { bound_this },
+                    new_start,
+                    combined.len(),
+                    ret_dst,
+                    invoke_type,
+                    false,
+                )
+            }
             Dispatch::Js { prog_id, entry, capture } => {
                 let effective_this = if invoke_type == INVOKE_CONSTRUCT {
                     let proto = self
@@ -1665,6 +1706,7 @@ impl Vm {
                     arg_base: self.arg_base,
                     arg_count: self.arg_count,
                     ret_dst,
+                    restore_sp: 0,
                     is_top_level: self.is_top_level,
                     is_eval: self.is_eval,
                     saved_eval_result: self.eval_result,
@@ -1798,9 +1840,25 @@ impl Vm {
                 self.arg_scratch = args;
                 match res {
                     Ok(v) => {
+                        let final_v = if invoke_type == INVOKE_CONSTRUCT {
+                            match id {
+                                B_NUMBER_CTOR => JsValue::from_obj(self.heap.alloc(HeapObj::Object(
+                                    JsObject::new_boxed(Some(self.realm.number_proto), v),
+                                ))),
+                                B_STRING_CTOR => JsValue::from_obj(self.heap.alloc(HeapObj::Object(
+                                    JsObject::new_boxed(Some(self.realm.string_proto), v),
+                                ))),
+                                B_BOOLEAN_CTOR => JsValue::from_obj(self.heap.alloc(HeapObj::Object(
+                                    JsObject::new_boxed(Some(self.realm.boolean_proto), v),
+                                ))),
+                                _ => v,
+                            }
+                        } else {
+                            v
+                        };
                         self.sp = ret_dst;
                         self.ensure_stack(self.sp + 1);
-                        self.stack[self.sp] = v;
+                        self.stack[self.sp] = final_v;
                         self.sp += 1;
                         CallOutcome::Returned
                     }
@@ -1942,6 +2000,135 @@ impl Vm {
                 _ => 0,
             };
             self.flag_scratch.push(flag);
+        }
+    }
+
+    /// Non-reentrant ES262 `ToPrimitive` for an object at `self.stack[slot]`.
+    /// Either resolves synchronously (writing primitive into `self.stack[slot]` and returning `CoerceOutcome::Ready`),
+    /// or pushes a JS call frame that writes its return value to `self.stack[slot]`, restores `sp`, and re-executes `op_pc`.
+    fn coerce_object_at(&mut self, slot: usize, hint_str: &str, op_pc: usize) -> CoerceOutcome {
+        let same_site = self.coerce_stage.0 == self.prog_id
+            && self.coerce_stage.1 == op_pc
+            && self.coerce_stage.2 == slot;
+        let (stage, val) = if same_site {
+            (self.coerce_stage.3, self.coerce_orig)
+        } else {
+            self.coerce_orig = self.stack[slot];
+            (0, self.stack[slot])
+        };
+        let Some(obj_ref) = val.as_obj() else {
+            return CoerceOutcome::Ready;
+        };
+
+        // Stage 0: Check `[Symbol.toPrimitive]` first
+        if stage == 0 {
+            if let Some(desc) = self.lookup_proto_prop(Some(obj_ref), PropKey::Sym(SYM_TO_PRIMITIVE)) {
+                let exotic = match desc.kind {
+                    PropKind::Data { value, .. } => Some(value),
+                    PropKind::Accessor { get, .. } => {
+                        if let Some(g) = get {
+                            return self.push_coerce_call(JsValue::from_obj(g), val, &[], slot, op_pc, 0);
+                        }
+                        None
+                    }
+                };
+                if let Some(f) = exotic {
+                    if !f.is_nullish() {
+                        if !f.is_obj() {
+                            let err = make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Symbol.toPrimitive is not a function");
+                            return CoerceOutcome::Throw(err);
+                        }
+                        let hs = JsValue::from_str(self.strings.intern_str(hint_str));
+                        return self.push_coerce_call(f, val, &[hs], slot, op_pc, 3);
+                    }
+                }
+            }
+        }
+        // Stage 3 means `[Symbol.toPrimitive]` returned an object -> TypeError per ES262!
+        if stage >= 3 {
+            self.coerce_stage = (usize::MAX, usize::MAX, usize::MAX, 0);
+            let err = make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Cannot convert object to primitive value");
+            return CoerceOutcome::Throw(err);
+        }
+
+        let prefer_string = hint_str == "string";
+        let first_key = if prefer_string { self.wk.to_string } else { self.wk.value_of };
+        let second_key = if prefer_string { self.wk.value_of } else { self.wk.to_string };
+
+        let try_keys: [(u8, StrRef); 2] = [(0, first_key), (1, second_key)];
+        for (req_stage, key) in try_keys {
+            if stage > req_stage {
+                continue;
+            }
+            let next_stage = req_stage + 1;
+            if let Some(desc) = self.lookup_proto_prop(Some(obj_ref), PropKey::Str(key)) {
+                let method = match desc.kind {
+                    PropKind::Data { value, .. } => value,
+                    PropKind::Accessor { .. } => JsValue::UNDEFINED,
+                };
+                if let Some(mr) = method.as_obj() {
+                    // Skip default `Object.prototype.valueOf` when object has no boxed primitive (it just returns `this`)
+                    if let HeapObj::NativeFn(nf) = self.heap.get(mr) {
+                        if nf.id == B_OBJECT_PROTO_VALUE_OF {
+                            continue;
+                        }
+                    }
+                    return self.push_coerce_call(method, val, &[], slot, op_pc, next_stage);
+                }
+            }
+        }
+
+        // Neither method produced a primitive -> TypeError
+        self.coerce_stage = (usize::MAX, usize::MAX, usize::MAX, 0);
+        let err = make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Cannot convert object to primitive value");
+        CoerceOutcome::Throw(err)
+    }
+
+    fn push_coerce_call(
+        &mut self,
+        callee: JsValue,
+        this_val: JsValue,
+        args: &[JsValue],
+        slot: usize,
+        op_pc: usize,
+        next_stage: u8,
+    ) -> CoerceOutcome {
+        let saved_sp = self.sp;
+        let arg_start = saved_sp;
+        self.ensure_stack(arg_start + args.len() + 2);
+        for (i, &a) in args.iter().enumerate() {
+            self.stack[arg_start + i] = a;
+        }
+        self.sp = arg_start + args.len();
+        self.pc = op_pc; // re-execute the operator after method returns
+        self.coerce_stage = (self.prog_id, op_pc, slot, next_stage);
+
+        let before_frames = self.frames.len();
+        match self.invoke_callable(callee, this_val, arg_start, args.len(), slot, INVOKE_APPLY, false) {
+            CallOutcome::EnteredFrame => {
+                // Patch the newly pushed CallFrame to preserve `saved_sp` on return!
+                if let Some(f) = self.frames.get_mut(before_frames) {
+                    f.restore_sp = saved_sp;
+                }
+                CoerceOutcome::Called
+            }
+            CallOutcome::Returned => {
+                // Native method returned synchronously into `self.stack[slot]`
+                self.sp = saved_sp;
+                if self.stack[slot].is_obj() {
+                    // Still an object — recurse to next stage!
+                    self.coerce_object_at(slot, if next_stage == 3 { "default" } else { "number" }, op_pc)
+                } else {
+                    self.coerce_stage = (usize::MAX, usize::MAX, usize::MAX, 0);
+                    CoerceOutcome::Ready
+                }
+            }
+            CallOutcome::HostCall(id) => CoerceOutcome::HostCall(id),
+            CallOutcome::CompileRequest => CoerceOutcome::CompileRequest,
+            CallOutcome::Throw(err) => {
+                self.coerce_stage = (usize::MAX, usize::MAX, usize::MAX, 0);
+                CoerceOutcome::Throw(err)
+            }
         }
     }
 
@@ -2091,6 +2278,28 @@ impl Vm {
             }};
         }
 
+        macro_rules! ensure_primitive {
+            ($slot:expr, $hint:expr, $op_pc:expr) => {{
+                if self.stack[$slot].is_obj() {
+                    sync_to_self!();
+                    match self.coerce_object_at($slot, $hint, $op_pc) {
+                        CoerceOutcome::Ready => {
+                            sp = self.sp;
+                            scope = self.scope;
+                            pc = $op_pc + 1;
+                        }
+                        CoerceOutcome::Called => {
+                            sync_from_self!();
+                            continue;
+                        }
+                        CoerceOutcome::HostCall(id) => return StepResult::HostCall(id),
+                        CoerceOutcome::CompileRequest => return StepResult::CompileRequest,
+                        CoerceOutcome::Throw(err) => handle_throw!(err),
+                    }
+                }
+            }};
+        }
+
         loop {
             if fuel == 0 {
                 sync_to_self!();
@@ -2098,6 +2307,7 @@ impl Vm {
             }
             fuel -= 1;
 
+            let op_pc = pc;
             let op = if self.prog_id == 0 {
                 self.code[pc]
             } else {
@@ -3286,6 +3496,8 @@ impl Vm {
                 }
                 // 79: BPlus
                 79 => {
+                    ensure_primitive!(sp - 2, "default", op_pc);
+                    ensure_primitive!(sp - 1, "default", op_pc);
                     sp -= 1;
                     let b = self.stack[sp];
                     let a = self.stack[sp - 1];
@@ -3296,6 +3508,8 @@ impl Vm {
                 }
                 // 80: BMinus
                 80 => {
+                    ensure_primitive!(sp - 2, "number", op_pc);
+                    ensure_primitive!(sp - 1, "number", op_pc);
                     sp -= 1;
                     let b = self.stack[sp];
                     let a = self.stack[sp - 1];
@@ -3317,6 +3531,8 @@ impl Vm {
                 }
                 // 81: BCaret (^)
                 81 => {
+                    ensure_primitive!(sp - 2, "number", op_pc);
+                    ensure_primitive!(sp - 1, "number", op_pc);
                     sp -= 1;
                     let b = self.stack[sp];
                     let a = self.stack[sp - 1];
@@ -3335,6 +3551,8 @@ impl Vm {
                 }
                 // 82: BAmpersand (&)
                 82 => {
+                    ensure_primitive!(sp - 2, "number", op_pc);
+                    ensure_primitive!(sp - 1, "number", op_pc);
                     sp -= 1;
                     let b = self.stack[sp];
                     let a = self.stack[sp - 1];
@@ -3353,6 +3571,8 @@ impl Vm {
                 }
                 // 83: BBar (|)
                 83 => {
+                    ensure_primitive!(sp - 2, "number", op_pc);
+                    ensure_primitive!(sp - 1, "number", op_pc);
                     sp -= 1;
                     let b = self.stack[sp];
                     let a = self.stack[sp - 1];
@@ -3371,6 +3591,8 @@ impl Vm {
                 }
                 // 84: BGreaterThan (>)
                 84 => {
+                    ensure_primitive!(sp - 2, "number", op_pc);
+                    ensure_primitive!(sp - 1, "number", op_pc);
                     sp -= 1;
                     let b = self.stack[sp];
                     let a = self.stack[sp - 1];
@@ -3385,6 +3607,8 @@ impl Vm {
                 }
                 // 85: BGreaterThanGreaterThan (>>)
                 85 => {
+                    ensure_primitive!(sp - 2, "number", op_pc);
+                    ensure_primitive!(sp - 1, "number", op_pc);
                     sp -= 1;
                     let b = self.stack[sp];
                     let a = self.stack[sp - 1];
@@ -3394,6 +3618,8 @@ impl Vm {
                 }
                 // 86: BGreaterThanGreaterThanGreaterThan (>>>)
                 86 => {
+                    ensure_primitive!(sp - 2, "number", op_pc);
+                    ensure_primitive!(sp - 1, "number", op_pc);
                     sp -= 1;
                     let b = self.stack[sp];
                     let a = self.stack[sp - 1];
@@ -3403,6 +3629,8 @@ impl Vm {
                 }
                 // 87: BGreaterThanEquals (>=)
                 87 => {
+                    ensure_primitive!(sp - 2, "number", op_pc);
+                    ensure_primitive!(sp - 1, "number", op_pc);
                     sp -= 1;
                     let b = self.stack[sp];
                     let a = self.stack[sp - 1];
@@ -3417,6 +3645,8 @@ impl Vm {
                 }
                 // 88: BLessThan (<)
                 88 => {
+                    ensure_primitive!(sp - 2, "number", op_pc);
+                    ensure_primitive!(sp - 1, "number", op_pc);
                     sp -= 1;
                     let b = self.stack[sp];
                     let a = self.stack[sp - 1];
@@ -3431,6 +3661,8 @@ impl Vm {
                 }
                 // 89: BLessThanLessThan (<<)
                 89 => {
+                    ensure_primitive!(sp - 2, "number", op_pc);
+                    ensure_primitive!(sp - 1, "number", op_pc);
                     sp -= 1;
                     let b = self.stack[sp];
                     let a = self.stack[sp - 1];
@@ -3440,6 +3672,8 @@ impl Vm {
                 }
                 // 90: BLessThanEquals (<=)
                 90 => {
+                    ensure_primitive!(sp - 2, "number", op_pc);
+                    ensure_primitive!(sp - 1, "number", op_pc);
                     sp -= 1;
                     let b = self.stack[sp];
                     let a = self.stack[sp - 1];
@@ -3454,6 +3688,13 @@ impl Vm {
                 }
                 // 91: BEqualsEquals (==) | 93: BExclamationEquals (!=)
                 91 | 93 => {
+                    let a0 = self.stack[sp - 2];
+                    let b0 = self.stack[sp - 1];
+                    if a0.is_obj() && !b0.is_obj() && !b0.is_nullish() {
+                        ensure_primitive!(sp - 2, "default", op_pc);
+                    } else if b0.is_obj() && !a0.is_obj() && !a0.is_nullish() {
+                        ensure_primitive!(sp - 1, "default", op_pc);
+                    }
                     sp -= 1;
                     let b = self.stack[sp];
                     let a = self.stack[sp - 1];
@@ -3470,6 +3711,8 @@ impl Vm {
                 }
                 // 95: BAsterisk (*)
                 95 => {
+                    ensure_primitive!(sp - 2, "number", op_pc);
+                    ensure_primitive!(sp - 1, "number", op_pc);
                     sp -= 1;
                     let b = self.stack[sp];
                     let a = self.stack[sp - 1];
@@ -3497,6 +3740,8 @@ impl Vm {
                 }
                 // 96: BSlash (/)
                 96 => {
+                    ensure_primitive!(sp - 2, "number", op_pc);
+                    ensure_primitive!(sp - 1, "number", op_pc);
                     sp -= 1;
                     let b = self.stack[sp];
                     let a = self.stack[sp - 1];
@@ -3511,6 +3756,8 @@ impl Vm {
                 }
                 // 97: BPercent (%)
                 97 => {
+                    ensure_primitive!(sp - 2, "number", op_pc);
+                    ensure_primitive!(sp - 1, "number", op_pc);
                     sp -= 1;
                     let b = self.stack[sp];
                     let a = self.stack[sp - 1];
@@ -3535,6 +3782,8 @@ impl Vm {
                 }
                 // 98: BAsteriskAsterisk (**)
                 98 => {
+                    ensure_primitive!(sp - 2, "number", op_pc);
+                    ensure_primitive!(sp - 1, "number", op_pc);
                     sp -= 1;
                     let b = self.stack[sp];
                     let a = self.stack[sp - 1];
@@ -3745,6 +3994,7 @@ impl Vm {
                 }
                 // 122: PrefixUnaryPlus (+)
                 122 => {
+                    ensure_primitive!(sp - 1, "number", op_pc);
                     let v = self.stack[sp - 1];
                     if v.is_bigint() || v.is_sym() {
                         let err = make_error_obj(
@@ -3763,6 +4013,7 @@ impl Vm {
                 }
                 // 123: PrefixUnaryMinus (-)
                 123 => {
+                    ensure_primitive!(sp - 1, "number", op_pc);
                     let v = self.stack[sp - 1];
                     if let Some(br) = v.as_bigint() {
                         let neg = match self.heap.get(br) {
@@ -4062,6 +4313,14 @@ enum PropGet {
 enum PropSet {
     Done,
     Setter(GcRef, JsValue, JsValue),
+}
+
+enum CoerceOutcome {
+    Ready,
+    Called,
+    HostCall(u32),
+    CompileRequest,
+    Throw(JsValue),
 }
 
 enum CallOutcome {
