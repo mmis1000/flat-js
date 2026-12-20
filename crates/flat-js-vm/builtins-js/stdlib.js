@@ -26,7 +26,7 @@
     }
 
     function toLength(v) {
-        const n = Number(v);
+        const n = +v;
         if (!(n > 0)) return 0;
         if (n >= 9007199254740991) return 9007199254740991;
         return n - (n % 1);
@@ -1703,7 +1703,7 @@
             throw new TypeErrorCtor("Set method argument must be an object");
         }
         const rawSize = obj.size;
-        const numSize = Number(rawSize);
+        const numSize = +rawSize;
         if (numSize !== numSize) throw new TypeErrorCtor("Set-like size is NaN");
         const intSize = numSize === Infinity ? Infinity : numSize === -Infinity ? -Infinity : numSize - (numSize % 1);
         if (intSize < 0) throw new RangeErrorCtor("Set-like size must be non-negative");
@@ -1831,7 +1831,7 @@
 
     // --- Generic ES2023+ Array.prototype methods (ToObject, ToLength, ToIntegerOrInfinity, Proxy-safe) ---
     function toIntOrInf(v) {
-        const n = Number(v);
+        const n = +v;
         if (n !== n || n === 0) return 0;
         if (n === Infinity || n === -Infinity) return n;
         return n - (n % 1);
@@ -2111,4 +2111,60 @@
         flatten(O, len, d);
         return out;
     }, 0);
+
+    def(arrProto, "slice", function slice(start, end) {
+        if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
+        const O = Object(this);
+        const len = toLength(O.length);
+        const relStart = toIntOrInf(start);
+        let k = relStart === -Infinity ? 0 : relStart < 0 ? Math.max(len + relStart, 0) : Math.min(relStart, len);
+        const relEnd = end === undefined ? len : toIntOrInf(end);
+        const fin = relEnd === -Infinity ? 0 : relEnd < 0 ? Math.max(len + relEnd, 0) : Math.min(relEnd, len);
+        const count = Math.max(fin - k, 0);
+        const A = new ArrayCtor(count);
+        let n = 0;
+        while (k < fin) {
+            if (k in O) {
+                defineProperty(A, n, { value: O[k], writable: true, enumerable: true, configurable: true });
+            }
+            k++;
+            n++;
+        }
+        A.length = n;
+        return A;
+    }, 2);
+
+    def(ArrayCtor, "from", function from(items, mapfn, thisArg) {
+        const C = this;
+        const mapping = mapfn !== undefined;
+        if (mapping && typeof mapfn !== "function") throw new TypeErrorCtor("mapfn must be a function");
+        if (items === null || items === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
+        const usingIterator = items[symIterator];
+        if (usingIterator !== undefined && usingIterator !== null) {
+            if (typeof usingIterator !== "function") throw new TypeErrorCtor("Symbol.iterator is not a function");
+            const A = typeof C === "function" ? new C() : [];
+            const it = fnCall.call(usingIterator, items);
+            let k = 0;
+            while (true) {
+                const step = it.next();
+                if (step.done) {
+                    A.length = k;
+                    return A;
+                }
+                const mapped = mapping ? fnCall.call(mapfn, thisArg, step.value, k) : step.value;
+                defineProperty(A, k, { value: mapped, writable: true, enumerable: true, configurable: true });
+                k++;
+            }
+        }
+        const arrayLike = Object(items);
+        const len = toLength(arrayLike.length);
+        const A = typeof C === "function" ? new C(len) : new ArrayCtor(len);
+        for (let k = 0; k < len; k++) {
+            const kValue = arrayLike[k];
+            const mapped = mapping ? fnCall.call(mapfn, thisArg, kValue, k) : kValue;
+            defineProperty(A, k, { value: mapped, writable: true, enumerable: true, configurable: true });
+        }
+        A.length = len;
+        return A;
+    }, 1);
 })();

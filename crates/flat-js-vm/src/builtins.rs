@@ -3642,7 +3642,16 @@ pub fn call_leaf_builtin(
             if args.is_empty() {
                 Ok(JsValue::ZERO)
             } else {
-                Ok(JsValue::from_number(value_to_f64(arg(0), strings)))
+                let v = arg(0);
+                if v.is_sym() {
+                    return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot convert a Symbol value to a number"));
+                }
+                if let Some(br) = v.as_bigint() {
+                    if let HeapObj::BigInt(bi) = heap.get(br) {
+                        return Ok(JsValue::from_number(bi.to_f64()));
+                    }
+                }
+                Ok(JsValue::from_number(value_to_f64(v, strings)))
             }
         }
         B_NUMBER_IS_NAN => Ok(JsValue::from_bool(arg(0).is_f64() && arg(0).as_f64_unchecked().is_nan())),
