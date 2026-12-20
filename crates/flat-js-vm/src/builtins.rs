@@ -3312,6 +3312,12 @@ pub fn call_leaf_builtin(
         B_STRING_CTOR => {
             if args.is_empty() {
                 Ok(JsValue::from_str(wk.empty))
+            } else if arg(0).is_sym() {
+                let s = match symbols.description(arg(0).as_sym_unchecked()) {
+                    Some(sr) => format!("Symbol({})", strings.get(sr).to_rust_string()),
+                    None => "Symbol()".to_string(),
+                };
+                Ok(JsValue::from_str(strings.intern_str(&s)))
             } else {
                 Ok(JsValue::from_str(value_to_string(arg(0), heap, strings, wk)))
             }
