@@ -2,6 +2,7 @@
 //! unwinding, callback continuations, host-call trampoline, fuel metering,
 //! and precise GC safepoints.
 
+use crate::bigint::JsBigInt;
 use crate::builtins::{
     call_leaf_builtin, init_realm, make_error_obj, value_to_f64, value_to_string, Realm,
     WellKnownStrings, B_ARRAY_EVERY, B_ARRAY_FILTER, B_ARRAY_FIND, B_ARRAY_FIND_INDEX,
@@ -9,8 +10,8 @@ use crate::builtins::{
 };
 use crate::heap::{
     prop_list_define, prop_list_delete, prop_list_get, prop_list_set_data, Heap, HeapObj, JsArray,
-    JsEnv, JsFn, JsIterKind, JsIterator, JsObject, JsSuperRef, PropDesc, PropKind, StringPool,
-    TypedArrayKind, SLOT_FROZEN, SLOT_TDZ,
+    JsEnv, JsFn, JsIterKind, JsIterator, JsObject, JsSuperRef, PropDesc, PropKey, PropKind,
+    StringPool, SymbolTable, TypedArrayKind, SLOT_FROZEN, SLOT_TDZ,
 };
 use crate::value::{
     js_string_to_number, to_int32_f64, to_uint32_f64, GcRef, JsValue, StrRef,
@@ -134,6 +135,7 @@ pub struct Vm {
     pub(crate) code_len: usize,
     pub(crate) pool: Vec<JsValue>,
     pub strings: StringPool,
+    pub symbols: SymbolTable,
     pub wk: WellKnownStrings,
     pub heap: Heap,
     pub realm: Realm,
@@ -171,6 +173,7 @@ pub struct Vm {
 impl Vm {
     pub fn new() -> Self {
         let mut strings = StringPool::new();
+        let symbols = SymbolTable::new(&mut strings);
         let wk = WellKnownStrings::new(&mut strings);
         let mut heap = Heap::new();
         let root_env = heap.alloc(HeapObj::Env(JsEnv::new(None, &[])));
@@ -182,6 +185,7 @@ impl Vm {
             code_len: 0,
             pool: Vec::new(),
             strings,
+            symbols,
             wk,
             heap,
             realm,
@@ -218,7 +222,7 @@ impl Vm {
         let k = self.strings.intern_str(name);
         self.heap.get_env_mut(self.root_env).push_binding(k, value, 0);
         self.heap
-            .define_own_prop(self.realm.global_obj, k, PropDesc::data(value));
+            .define_own_str_prop(self.realm.global_obj, k, PropDesc::data(value));
     }
 
     pub fn last_result(&self) -> JsValue {
@@ -309,6 +313,14 @@ impl Vm {
                     }
                     let s = self.strings.intern_utf16(&utf16_buf);
                     JsValue::from_str(s)
+                }
+                4 => {
+                    let mut text = String::with_capacity(len);
+                    for j in 0..len {
+                        text.push((self.decode(p + 2 + j) as u8) as char);
+                    }
+                    let bi = JsBigInt::parse_str(&text).unwrap_or_else(JsBigInt::zero);
+                    JsValue::from_bigint(self.heap.alloc(HeapObj::BigInt(bi)))
                 }
                 other => return Err(VmError::UnsupportedLiteral(other)),
             };
@@ -409,6 +421,9 @@ impl Vm {
                 if let Some(r) = a.as_obj() { self.root_refs_scratch.push(r); }
             }
         }
+        for &v in &self.pool {
+            if let Some(r) = v.as_gc_ref() { self.root_refs_scratch.push(r); }
+        }
         let sp = self.sp;
         self.heap.collect(&self.root_refs_scratch, &self.stack[..sp]);
     }
@@ -426,6 +441,11 @@ impl Vm {
             false
         } else if v.is_str() {
             !self.strings.is_empty(v.as_str_unchecked())
+        } else if let Some(br) = v.as_bigint() {
+            match self.heap.get(br) {
+                HeapObj::BigInt(bi) => !bi.is_zero(),
+                _ => false,
+            }
         } else {
             true
         }
@@ -436,8 +456,59 @@ impl Vm {
         self.strings.get(sr).to_rust_string()
     }
 
+    fn strict_eq_val(&self, a: JsValue, b: JsValue) -> bool {
+        if let (Some(ar), Some(br)) = (a.as_bigint(), b.as_bigint()) {
+            if let (HeapObj::BigInt(ab), HeapObj::BigInt(bb)) = (self.heap.get(ar), self.heap.get(br)) {
+                return ab == bb;
+            }
+        }
+        JsValue::strict_eq(a, b)
+    }
+
     /// Abstract equality `==` per ES262.
     fn abstract_eq(&self, a: JsValue, b: JsValue) -> bool {
+        if a.is_bigint() || b.is_bigint() {
+            if let (Some(ar), Some(br)) = (a.as_bigint(), b.as_bigint()) {
+                if let (HeapObj::BigInt(ab), HeapObj::BigInt(bb)) = (self.heap.get(ar), self.heap.get(br)) {
+                    return ab == bb;
+                }
+            }
+            if let (Some(ar), true) = (a.as_bigint(), b.is_number()) {
+                let bf = b.to_f64();
+                if !bf.is_finite() || bf.fract() != 0.0 { return false; }
+                if let HeapObj::BigInt(ab) = self.heap.get(ar) {
+                    return ab.to_f64() == bf;
+                }
+            }
+            if let (true, Some(br)) = (a.is_number(), b.as_bigint()) {
+                let af = a.to_f64();
+                if !af.is_finite() || af.fract() != 0.0 { return false; }
+                if let HeapObj::BigInt(bb) = self.heap.get(br) {
+                    return af == bb.to_f64();
+                }
+            }
+            if let (Some(ar), true) = (a.as_bigint(), b.is_str()) {
+                let s = self.strings.get(b.as_str_unchecked()).to_rust_string();
+                if let (HeapObj::BigInt(ab), Some(bb)) = (self.heap.get(ar), JsBigInt::parse_str(&s)) {
+                    return *ab == bb;
+                }
+                return false;
+            }
+            if let (true, Some(br)) = (a.is_str(), b.as_bigint()) {
+                let s = self.strings.get(a.as_str_unchecked()).to_rust_string();
+                if let (Some(ab), HeapObj::BigInt(bb)) = (JsBigInt::parse_str(&s), self.heap.get(br)) {
+                    return ab == *bb;
+                }
+                return false;
+            }
+            if a.is_bool() {
+                return self.abstract_eq(JsValue::from_i32(a.as_bool_unchecked() as i32), b);
+            }
+            if b.is_bool() {
+                return self.abstract_eq(a, JsValue::from_i32(b.as_bool_unchecked() as i32));
+            }
+            return false;
+        }
         if a.is_number() && b.is_number() {
             return a.to_f64() == b.to_f64();
         }
@@ -491,11 +562,19 @@ impl Vm {
         }
     }
 
-    fn to_property_key(&mut self, v: JsValue) -> StrRef {
+    fn to_property_key(&mut self, v: JsValue) -> PropKey {
+        if v.is_sym() {
+            PropKey::Sym(v.as_sym_unchecked())
+        } else {
+            PropKey::Str(value_to_string(v, &self.heap, &mut self.strings, &self.wk))
+        }
+    }
+
+    fn to_str_key(&mut self, v: JsValue) -> StrRef {
         value_to_string(v, &self.heap, &mut self.strings, &self.wk)
     }
 
-    fn lookup_proto_prop(&self, start: Option<GcRef>, key: StrRef) -> Option<PropDesc> {
+    fn lookup_proto_prop(&self, start: Option<GcRef>, key: PropKey) -> Option<PropDesc> {
         let mut cur = start;
         let mut guard = 0;
         while let Some(r) = cur {
@@ -613,7 +692,7 @@ impl Vm {
                 return Ok(PropGet::Value(JsValue::UNDEFINED));
             }
             let k = self.to_property_key(key);
-            if k == self.wk.length {
+            if k == PropKey::Str(self.wk.length) {
                 return Ok(PropGet::Value(JsValue::from_i32(self.strings.get(sr).len() as i32)));
             }
             if let Some(d) = self.lookup_proto_prop(Some(self.realm.string_proto), k) {
@@ -635,13 +714,34 @@ impl Vm {
             }
             return Ok(PropGet::Value(JsValue::UNDEFINED));
         }
+        if target.is_sym() {
+            let k = self.to_property_key(key);
+            if k == PropKey::Str(self.strings.intern_str("description")) {
+                return Ok(PropGet::Value(
+                    self.symbols
+                        .description(target.as_sym_unchecked())
+                        .map_or(JsValue::UNDEFINED, JsValue::from_str),
+                ));
+            }
+            if let Some(d) = self.lookup_proto_prop(Some(self.realm.symbol_proto), k) {
+                return Ok(self.desc_to_prop_get(d, target));
+            }
+            return Ok(PropGet::Value(JsValue::UNDEFINED));
+        }
+        if target.is_bigint() {
+            let k = self.to_property_key(key);
+            if let Some(d) = self.lookup_proto_prop(Some(self.realm.bigint_proto), k) {
+                return Ok(self.desc_to_prop_get(d, target));
+            }
+            return Ok(PropGet::Value(JsValue::UNDEFINED));
+        }
         let Some(r) = target.as_obj() else {
             return Ok(PropGet::Value(JsValue::UNDEFINED));
         };
 
         match self.heap.get(r) {
             HeapObj::Env(_) => {
-                let name = self.to_property_key(key);
+                let name = self.to_str_key(key);
                 if let Some((env_ref, slot)) = self.heap.env_resolve_opt(r, name) {
                     let env = self.heap.get_env(env_ref);
                     if (env.get_flag(slot) & SLOT_TDZ) != 0 {
@@ -658,7 +758,7 @@ impl Vm {
                     return Ok(PropGet::Value(env.get_slot(slot)));
                 }
                 // Check globalThis object properties as fallback
-                if let Some(d) = self.lookup_proto_prop(Some(self.realm.global_obj), name) {
+                if let Some(d) = self.lookup_proto_prop(Some(self.realm.global_obj), PropKey::Str(name)) {
                     return Ok(self.desc_to_prop_get(d, JsValue::from_obj(self.realm.global_obj)));
                 }
                 let nstr = self.strings.get(name).to_rust_string();
@@ -677,7 +777,7 @@ impl Vm {
                 }
                 let len = arr.elements.len();
                 let k = self.to_property_key(key);
-                if k == self.wk.length {
+                if k == PropKey::Str(self.wk.length) {
                     return Ok(PropGet::Value(JsValue::from_i32(len as i32)));
                 }
                 if let Some(d) = self.lookup_proto_prop(Some(r), k) {
@@ -694,16 +794,16 @@ impl Vm {
                 let buf = ta.buffer;
                 let esize = ta.kind.elem_size();
                 let k = self.to_property_key(key);
-                if k == self.wk.length {
+                if k == PropKey::Str(self.wk.length) {
                     return Ok(PropGet::Value(JsValue::from_i32(len as i32)));
                 }
-                if k == self.wk.byte_length {
+                if k == PropKey::Str(self.wk.byte_length) {
                     return Ok(PropGet::Value(JsValue::from_i32((len * esize) as i32)));
                 }
-                if k == self.wk.byte_offset {
+                if k == PropKey::Str(self.wk.byte_offset) {
                     return Ok(PropGet::Value(JsValue::from_i32(bo as i32)));
                 }
-                if k == self.wk.buffer {
+                if k == PropKey::Str(self.wk.buffer) {
                     return Ok(PropGet::Value(JsValue::from_obj(buf)));
                 }
                 if let Some(d) = self.lookup_proto_prop(Some(r), k) {
@@ -714,7 +814,7 @@ impl Vm {
             HeapObj::ArrayBuffer(ab) => {
                 let blen = ab.data.len();
                 let k = self.to_property_key(key);
-                if k == self.wk.byte_length {
+                if k == PropKey::Str(self.wk.byte_length) {
                     return Ok(PropGet::Value(JsValue::from_i32(blen as i32)));
                 }
                 if let Some(d) = self.lookup_proto_prop(Some(r), k) {
@@ -725,7 +825,7 @@ impl Vm {
             HeapObj::Map(m) => {
                 let sz = m.entries.len();
                 let k = self.to_property_key(key);
-                if k == self.wk.size {
+                if k == PropKey::Str(self.wk.size) {
                     return Ok(PropGet::Value(JsValue::from_i32(sz as i32)));
                 }
                 if let Some(d) = self.lookup_proto_prop(Some(r), k) {
@@ -736,7 +836,7 @@ impl Vm {
             HeapObj::Set(s) => {
                 let sz = s.entries.len();
                 let k = self.to_property_key(key);
-                if k == self.wk.size {
+                if k == PropKey::Str(self.wk.size) {
                     return Ok(PropGet::Value(JsValue::from_i32(sz as i32)));
                 }
                 if let Some(d) = self.lookup_proto_prop(Some(r), k) {
@@ -751,10 +851,10 @@ impl Vm {
                 if let Some(d) = self.lookup_proto_prop(Some(r), k) {
                     return Ok(self.desc_to_prop_get(d, target));
                 }
-                if k == self.wk.name {
+                if k == PropKey::Str(self.wk.name) {
                     return Ok(PropGet::Value(JsValue::from_str(fname)));
                 }
-                if k == self.wk.length {
+                if k == PropKey::Str(self.wk.length) {
                     return Ok(PropGet::Value(JsValue::from_i32(flen as i32)));
                 }
                 Ok(PropGet::Value(JsValue::UNDEFINED))
@@ -766,10 +866,10 @@ impl Vm {
                 if let Some(d) = self.lookup_proto_prop(Some(r), k) {
                     return Ok(self.desc_to_prop_get(d, target));
                 }
-                if k == self.wk.name {
+                if k == PropKey::Str(self.wk.name) {
                     return Ok(PropGet::Value(JsValue::from_str(fname)));
                 }
-                if k == self.wk.length {
+                if k == PropKey::Str(self.wk.length) {
                     return Ok(PropGet::Value(JsValue::from_i32(flen as i32)));
                 }
                 Ok(PropGet::Value(JsValue::UNDEFINED))
@@ -825,7 +925,7 @@ impl Vm {
         };
         match self.heap.get(r) {
             HeapObj::Env(_) => {
-                let name = self.to_property_key(key);
+                let name = self.to_str_key(key);
                 if let Some((env_ref, slot)) = self.heap.env_resolve_opt(r, name) {
                     let env = self.heap.get_env_mut(env_ref);
                     if init_mode {
@@ -871,7 +971,7 @@ impl Vm {
                 }
                 // Sloppy-mode global assignment
                 self.heap.get_env_mut(self.root_env).push_binding(name, val, 0);
-                self.heap.define_own_prop(self.realm.global_obj, name, PropDesc::data(val));
+                self.heap.define_own_str_prop(self.realm.global_obj, name, PropDesc::data(val));
                 Ok(PropSet::Done)
             }
             HeapObj::Array(_) => {
@@ -882,7 +982,7 @@ impl Vm {
                     return Ok(PropSet::Done);
                 }
                 let k = self.to_property_key(key);
-                if k == self.wk.length {
+                if k == PropKey::Str(self.wk.length) {
                     let new_len = value_to_f64(val, &self.strings).max(0.0) as usize;
                     if let HeapObj::Array(arr) = self.heap.get_mut(r) {
                         arr.elements.resize(new_len, JsValue::UNDEFINED);
@@ -1370,7 +1470,7 @@ impl Vm {
             Dispatch::Js { entry, capture } => {
                 let effective_this = if invoke_type == INVOKE_CONSTRUCT {
                     let proto = self
-                        .lookup_proto_prop(Some(cr), self.wk.prototype)
+                        .lookup_proto_prop(Some(cr), PropKey::Str(self.wk.prototype))
                         .and_then(|d| match d.kind {
                             PropKind::Data { value, .. } => value.as_obj(),
                             _ => None,
@@ -1457,6 +1557,7 @@ impl Vm {
                     &args,
                     &mut self.heap,
                     &mut self.strings,
+                    &mut self.symbols,
                     &self.wk,
                     &self.realm,
                 );
@@ -1610,22 +1711,105 @@ impl Vm {
         }
     }
 
-    fn js_add(&mut self, a: JsValue, b: JsValue) -> JsValue {
+    fn js_add(&mut self, a: JsValue, b: JsValue) -> Result<JsValue, JsValue> {
         if JsValue::both_int32(a, b) {
-            return match a.as_i32_unchecked().checked_add(b.as_i32_unchecked()) {
+            return Ok(match a.as_i32_unchecked().checked_add(b.as_i32_unchecked()) {
                 Some(sum) => JsValue::from_i32(sum),
                 None => JsValue::from_f64(a.as_i32_unchecked() as f64 + b.as_i32_unchecked() as f64),
-            };
+            });
         }
         if a.is_number() && b.is_number() {
-            return JsValue::from_f64(a.to_f64() + b.to_f64());
+            return Ok(JsValue::from_f64(a.to_f64() + b.to_f64()));
         }
         if a.is_str() || b.is_str() || a.is_obj() || b.is_obj() {
+            if a.is_sym() || b.is_sym() {
+                return Err(make_error_obj(
+                    &mut self.heap,
+                    &mut self.strings,
+                    &self.wk,
+                    self.realm.type_error_proto,
+                    "TypeError",
+                    "Cannot convert a Symbol value to a string",
+                ));
+            }
             let sa = value_to_string(a, &self.heap, &mut self.strings, &self.wk);
             let sb = value_to_string(b, &self.heap, &mut self.strings, &self.wk);
-            return JsValue::from_str(self.strings.concat(sa, sb));
+            return Ok(JsValue::from_str(self.strings.concat(sa, sb)));
         }
-        JsValue::from_f64(value_to_f64(a, &self.strings) + value_to_f64(b, &self.strings))
+        if a.is_bigint() || b.is_bigint() {
+            if let (Some(ar), Some(br)) = (a.as_bigint(), b.as_bigint()) {
+                let sum = match (self.heap.get(ar), self.heap.get(br)) {
+                    (HeapObj::BigInt(ab), HeapObj::BigInt(bb)) => ab.add(bb),
+                    _ => JsBigInt::zero(),
+                };
+                return Ok(JsValue::from_bigint(self.heap.alloc(HeapObj::BigInt(sum))));
+            }
+            return Err(make_error_obj(
+                &mut self.heap,
+                &mut self.strings,
+                &self.wk,
+                self.realm.type_error_proto,
+                "TypeError",
+                "Cannot mix BigInt and other types, use explicit conversions",
+            ));
+        }
+        if a.is_sym() || b.is_sym() {
+            return Err(make_error_obj(
+                &mut self.heap,
+                &mut self.strings,
+                &self.wk,
+                self.realm.type_error_proto,
+                "TypeError",
+                "Cannot convert a Symbol value to a number",
+            ));
+        }
+        Ok(JsValue::from_f64(value_to_f64(a, &self.strings) + value_to_f64(b, &self.strings)))
+    }
+
+    fn bigint_binop(&mut self, a: JsValue, b: JsValue, op: i32) -> Result<JsValue, JsValue> {
+        let (Some(ar), Some(br)) = (a.as_bigint(), b.as_bigint()) else {
+            return Err(make_error_obj(
+                &mut self.heap,
+                &mut self.strings,
+                &self.wk,
+                self.realm.type_error_proto,
+                "TypeError",
+                "Cannot mix BigInt and other types, use explicit conversions",
+            ));
+        };
+        let (ab, bb) = match (self.heap.get(ar), self.heap.get(br)) {
+            (HeapObj::BigInt(x), HeapObj::BigInt(y)) => (x.clone(), y.clone()),
+            _ => unreachable!(),
+        };
+        let res = match op {
+            80 => ab.sub(&bb),
+            81 => ab.bitxor(&bb),
+            82 => ab.bitand(&bb),
+            83 => ab.bitor(&bb),
+            95 => ab.mul(&bb),
+            96 => match ab.div_rem(&bb) {
+                Some((q, _)) => q,
+                None => return Err(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.range_error_proto, "RangeError", "Division by zero")),
+            },
+            97 => match ab.div_rem(&bb) {
+                Some((_, r)) => r,
+                None => return Err(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.range_error_proto, "RangeError", "Division by zero")),
+            },
+            98 => match ab.pow(&bb) {
+                Some(p) => p,
+                None => return Err(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.range_error_proto, "RangeError", "Exponent must be positive")),
+            },
+            89 => {
+                if bb.neg {
+                    return Err(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.range_error_proto, "RangeError", "Negative shift"));
+                }
+                let shift = bb.limbs.first().copied().unwrap_or(0) as usize;
+                ab.shl_bits(shift)
+            }
+            86 => return Err(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "BigInts have no unsigned right shift, use >> instead")),
+            _ => JsBigInt::zero(),
+        };
+        Ok(JsValue::from_bigint(self.heap.alloc(HeapObj::BigInt(res))))
     }
 
     /// Execute up to `fuel` VM instructions in a flat non-reentrant dispatch loop.
@@ -1824,8 +2008,15 @@ impl Vm {
                         };
                         let super_key = self.wk.special_super;
                         let args_key = self.wk.arguments;
-                        let has_args_slot = self.heap.get_env(scope).resolve_index(args_key).is_some();
-                        if has_args_slot {
+                        // Bind `arguments` for real functions (fn_type >= 3, not SourceFile/Arrow)
+                        if fn_type >= 3 && self.heap.get_env(scope).resolve_index(args_key).is_none() {
+                            let mut args_arr = JsArray::new(Some(self.realm.array_proto));
+                            args_arr
+                                .elements
+                                .extend_from_slice(&self.stack[arg_base..arg_base + arg_count]);
+                            let args_obj = JsValue::from_obj(self.heap.alloc(HeapObj::Array(args_arr)));
+                            self.heap.get_env_mut(scope).push_binding(args_key, args_obj, 0);
+                        } else if fn_type >= 3 {
                             let mut args_arr = JsArray::new(Some(self.realm.array_proto));
                             args_arr
                                 .elements
@@ -2046,7 +2237,7 @@ impl Vm {
                                 }
                             }
                             HeapObj::Env(_) => {
-                                let k = self.to_property_key(key);
+                                let k = self.to_str_key(key);
                                 if let Some((er, slot)) = self.heap.env_resolve_opt(r, k) {
                                     self.heap.get_env_mut(er).set_slot(slot, val);
                                 }
@@ -2115,7 +2306,7 @@ impl Vm {
                     let mut resolved = target;
                     if let Some(r) = target.as_obj() {
                         if matches!(self.heap.get(r), HeapObj::Env(_)) {
-                            let name = self.to_property_key(key);
+                            let name = self.to_str_key(key);
                             if let Some((er, _)) = self.heap.env_resolve_opt(r, name) {
                                 resolved = JsValue::from_obj(er);
                             }
@@ -2154,7 +2345,7 @@ impl Vm {
                     let target = self.stack[sp - 2];
                     if let Some(r) = target.as_obj() {
                         if matches!(self.heap.get(r), HeapObj::Env(_)) {
-                            let name = self.to_property_key(key);
+                            let name = self.to_str_key(key);
                             if let Some((er, slot)) = self.heap.env_resolve_opt(r, name) {
                                 let env = self.heap.get_env_mut(er);
                                 env.set_flag(slot, env.get_flag(slot) & !SLOT_TDZ);
@@ -2177,7 +2368,7 @@ impl Vm {
                     let target = self.stack[sp - 2];
                     if let Some(r) = target.as_obj() {
                         if matches!(self.heap.get(r), HeapObj::Env(_)) {
-                            let name = self.to_property_key(key);
+                            let name = self.to_str_key(key);
                             if let Some((er, slot)) = self.heap.env_resolve_opt(r, name) {
                                 let env = self.heap.get_env_mut(er);
                                 env.set_flag(slot, env.get_flag(slot) | SLOT_FROZEN);
@@ -2225,12 +2416,12 @@ impl Vm {
                         let fn_proto = self
                             .heap
                             .alloc(HeapObj::Object(JsObject::new(Some(self.realm.object_proto))));
-                        self.heap.define_own_prop(
+                        self.heap.define_own_str_prop(
                             fn_proto,
                             self.wk.constructor,
                             PropDesc::method(JsValue::from_obj(fn_ref), false),
                         );
-                        self.heap.define_own_prop(
+                        self.heap.define_own_str_prop(
                             fn_ref,
                             self.wk.prototype,
                             PropDesc::method(JsValue::from_obj(fn_proto), false),
@@ -2471,8 +2662,10 @@ impl Vm {
                 // 59: ToPropertyKey
                 59 => {
                     let v = self.stack[sp - 1];
-                    let k = self.to_property_key(v);
-                    self.stack[sp - 1] = JsValue::from_str(k);
+                    if !v.is_sym() {
+                        let k = self.to_str_key(v);
+                        self.stack[sp - 1] = JsValue::from_str(k);
+                    }
                 }
                 // 60: TypeofReference
                 60 => {
@@ -2525,7 +2718,7 @@ impl Vm {
                         handle_throw!(err);
                     };
                     let target_proto = self
-                        .lookup_proto_prop(Some(rr), self.wk.prototype)
+                        .lookup_proto_prop(Some(rr), PropKey::Str(self.wk.prototype))
                         .and_then(|d| match d.kind {
                             PropKind::Data { value, .. } => value.as_obj(),
                             _ => None,
@@ -2564,8 +2757,10 @@ impl Vm {
                             }
                             if let Some(props) = self.heap.own_props(cur) {
                                 for (k, d) in props {
-                                    if d.enumerable && !keys.contains(k) {
-                                        keys.push(*k);
+                                    if let PropKey::Str(sr) = k {
+                                        if d.enumerable && !keys.contains(sr) {
+                                            keys.push(*sr);
+                                        }
                                     }
                                 }
                             }
@@ -2705,8 +2900,8 @@ impl Vm {
                         (true, JsValue::UNDEFINED)
                     };
                     let mut entry = JsObject::new(Some(self.realm.object_proto));
-                    prop_list_define(&mut entry.props, self.wk.done, PropDesc::data(JsValue::from_bool(done)));
-                    prop_list_define(&mut entry.props, self.wk.value, PropDesc::data(val));
+                    prop_list_define(&mut entry.props, PropKey::Str(self.wk.done), PropDesc::data(JsValue::from_bool(done)));
+                    prop_list_define(&mut entry.props, PropKey::Str(self.wk.value), PropDesc::data(val));
                     self.stack[sp - 1] = JsValue::from_obj(self.heap.alloc(HeapObj::Object(entry)));
                 }
                 // 69: IteratorClose
@@ -2775,7 +2970,7 @@ impl Vm {
                     let src = self.stack[sp];
                     let target = self.stack[sp - 1];
                     if let (Some(tr), Some(sr)) = (target.as_obj(), src.as_obj()) {
-                        let copied: Vec<(StrRef, JsValue)> = match self.heap.get(sr) {
+                        let copied: Vec<(PropKey, JsValue)> = match self.heap.get(sr) {
                             HeapObj::Object(o) => o
                                 .props
                                 .iter()
@@ -2816,7 +3011,7 @@ impl Vm {
                                 idx < a.elements.len()
                             } else {
                                 let k = self.to_property_key(left);
-                                k == self.wk.length || self.lookup_proto_prop(Some(rr), k).is_some()
+                                k == PropKey::Str(self.wk.length) || self.lookup_proto_prop(Some(rr), k).is_some()
                             }
                         }
                         _ => {
@@ -2831,54 +3026,85 @@ impl Vm {
                     sp -= 1;
                     let b = self.stack[sp];
                     let a = self.stack[sp - 1];
-                    self.stack[sp - 1] = self.js_add(a, b);
+                    match self.js_add(a, b) {
+                        Ok(v) => self.stack[sp - 1] = v,
+                        Err(err) => handle_throw!(err),
+                    }
                 }
                 // 80: BMinus
                 80 => {
                     sp -= 1;
                     let b = self.stack[sp];
                     let a = self.stack[sp - 1];
-                    self.stack[sp - 1] = if JsValue::both_int32(a, b) {
-                        match a.as_i32_unchecked().checked_sub(b.as_i32_unchecked()) {
-                            Some(diff) => JsValue::from_i32(diff),
-                            None => JsValue::from_f64(a.as_i32_unchecked() as f64 - b.as_i32_unchecked() as f64),
+                    if a.is_bigint() || b.is_bigint() {
+                        match self.bigint_binop(a, b, 80) {
+                            Ok(v) => self.stack[sp - 1] = v,
+                            Err(err) => handle_throw!(err),
                         }
                     } else {
-                        JsValue::from_f64(value_to_f64(a, &self.strings) - value_to_f64(b, &self.strings))
-                    };
+                        self.stack[sp - 1] = if JsValue::both_int32(a, b) {
+                            match a.as_i32_unchecked().checked_sub(b.as_i32_unchecked()) {
+                                Some(diff) => JsValue::from_i32(diff),
+                                None => JsValue::from_f64(a.as_i32_unchecked() as f64 - b.as_i32_unchecked() as f64),
+                            }
+                        } else {
+                            JsValue::from_f64(value_to_f64(a, &self.strings) - value_to_f64(b, &self.strings))
+                        };
+                    }
                 }
                 // 81: BCaret (^)
                 81 => {
                     sp -= 1;
                     let b = self.stack[sp];
                     let a = self.stack[sp - 1];
-                    self.stack[sp - 1] = if JsValue::both_int32(a, b) {
-                        JsValue::from_i32(a.as_i32_unchecked() ^ b.as_i32_unchecked())
+                    if a.is_bigint() || b.is_bigint() {
+                        match self.bigint_binop(a, b, 81) {
+                            Ok(v) => self.stack[sp - 1] = v,
+                            Err(err) => handle_throw!(err),
+                        }
                     } else {
-                        JsValue::from_i32(to_int32_f64(value_to_f64(a, &self.strings)) ^ to_int32_f64(value_to_f64(b, &self.strings)))
-                    };
+                        self.stack[sp - 1] = if JsValue::both_int32(a, b) {
+                            JsValue::from_i32(a.as_i32_unchecked() ^ b.as_i32_unchecked())
+                        } else {
+                            JsValue::from_i32(to_int32_f64(value_to_f64(a, &self.strings)) ^ to_int32_f64(value_to_f64(b, &self.strings)))
+                        };
+                    }
                 }
                 // 82: BAmpersand (&)
                 82 => {
                     sp -= 1;
                     let b = self.stack[sp];
                     let a = self.stack[sp - 1];
-                    self.stack[sp - 1] = if JsValue::both_int32(a, b) {
-                        JsValue::from_i32(a.as_i32_unchecked() & b.as_i32_unchecked())
+                    if a.is_bigint() || b.is_bigint() {
+                        match self.bigint_binop(a, b, 82) {
+                            Ok(v) => self.stack[sp - 1] = v,
+                            Err(err) => handle_throw!(err),
+                        }
                     } else {
-                        JsValue::from_i32(to_int32_f64(value_to_f64(a, &self.strings)) & to_int32_f64(value_to_f64(b, &self.strings)))
-                    };
+                        self.stack[sp - 1] = if JsValue::both_int32(a, b) {
+                            JsValue::from_i32(a.as_i32_unchecked() & b.as_i32_unchecked())
+                        } else {
+                            JsValue::from_i32(to_int32_f64(value_to_f64(a, &self.strings)) & to_int32_f64(value_to_f64(b, &self.strings)))
+                        };
+                    }
                 }
                 // 83: BBar (|)
                 83 => {
                     sp -= 1;
                     let b = self.stack[sp];
                     let a = self.stack[sp - 1];
-                    self.stack[sp - 1] = if JsValue::both_int32(a, b) {
-                        JsValue::from_i32(a.as_i32_unchecked() | b.as_i32_unchecked())
+                    if a.is_bigint() || b.is_bigint() {
+                        match self.bigint_binop(a, b, 83) {
+                            Ok(v) => self.stack[sp - 1] = v,
+                            Err(err) => handle_throw!(err),
+                        }
                     } else {
-                        JsValue::from_i32(to_int32_f64(value_to_f64(a, &self.strings)) | to_int32_f64(value_to_f64(b, &self.strings)))
-                    };
+                        self.stack[sp - 1] = if JsValue::both_int32(a, b) {
+                            JsValue::from_i32(a.as_i32_unchecked() | b.as_i32_unchecked())
+                        } else {
+                            JsValue::from_i32(to_int32_f64(value_to_f64(a, &self.strings)) | to_int32_f64(value_to_f64(b, &self.strings)))
+                        };
+                    }
                 }
                 // 84: BGreaterThan (>)
                 84 => {
@@ -2976,7 +3202,7 @@ impl Vm {
                     sp -= 1;
                     let b = self.stack[sp];
                     let a = self.stack[sp - 1];
-                    let same = JsValue::strict_eq(a, b);
+                    let same = self.strict_eq_val(a, b);
                     self.stack[sp - 1] = JsValue::from_bool(same == (op == 92));
                 }
                 // 95: BAsterisk (*)
@@ -2984,60 +3210,88 @@ impl Vm {
                     sp -= 1;
                     let b = self.stack[sp];
                     let a = self.stack[sp - 1];
-                    self.stack[sp - 1] = if JsValue::both_int32(a, b) {
-                        let ai = a.as_i32_unchecked();
-                        let bi = b.as_i32_unchecked();
-                        if (ai == 0 && bi < 0) || (bi == 0 && ai < 0) {
-                            JsValue::from_f64(-0.0)
-                        } else {
-                            match ai.checked_mul(bi) {
-                                Some(prod) => JsValue::from_i32(prod),
-                                None => JsValue::from_f64(ai as f64 * bi as f64),
-                            }
+                    if a.is_bigint() || b.is_bigint() {
+                        match self.bigint_binop(a, b, 95) {
+                            Ok(v) => self.stack[sp - 1] = v,
+                            Err(err) => handle_throw!(err),
                         }
                     } else {
-                        JsValue::from_f64(value_to_f64(a, &self.strings) * value_to_f64(b, &self.strings))
-                    };
+                        self.stack[sp - 1] = if JsValue::both_int32(a, b) {
+                            let ai = a.as_i32_unchecked();
+                            let bi = b.as_i32_unchecked();
+                            if (ai == 0 && bi < 0) || (bi == 0 && ai < 0) {
+                                JsValue::from_f64(-0.0)
+                            } else {
+                                match ai.checked_mul(bi) {
+                                    Some(prod) => JsValue::from_i32(prod),
+                                    None => JsValue::from_f64(ai as f64 * bi as f64),
+                                }
+                            }
+                        } else {
+                            JsValue::from_f64(value_to_f64(a, &self.strings) * value_to_f64(b, &self.strings))
+                        };
+                    }
                 }
                 // 96: BSlash (/)
                 96 => {
                     sp -= 1;
                     let b = self.stack[sp];
                     let a = self.stack[sp - 1];
-                    self.stack[sp - 1] = JsValue::from_f64(value_to_f64(a, &self.strings) / value_to_f64(b, &self.strings));
+                    if a.is_bigint() || b.is_bigint() {
+                        match self.bigint_binop(a, b, 96) {
+                            Ok(v) => self.stack[sp - 1] = v,
+                            Err(err) => handle_throw!(err),
+                        }
+                    } else {
+                        self.stack[sp - 1] = JsValue::from_f64(value_to_f64(a, &self.strings) / value_to_f64(b, &self.strings));
+                    }
                 }
                 // 97: BPercent (%)
                 97 => {
                     sp -= 1;
                     let b = self.stack[sp];
                     let a = self.stack[sp - 1];
-                    self.stack[sp - 1] = if JsValue::both_int32(a, b) {
-                        let ai = a.as_i32_unchecked();
-                        let bi = b.as_i32_unchecked();
-                        if bi != 0 && !(ai == i32::MIN && bi == -1) && !(ai < 0 && ai % bi == 0) {
-                            JsValue::from_i32(ai % bi)
-                        } else {
-                            JsValue::from_f64((ai as f64) % (bi as f64))
+                    if a.is_bigint() || b.is_bigint() {
+                        match self.bigint_binop(a, b, 97) {
+                            Ok(v) => self.stack[sp - 1] = v,
+                            Err(err) => handle_throw!(err),
                         }
                     } else {
-                        JsValue::from_f64(value_to_f64(a, &self.strings) % value_to_f64(b, &self.strings))
-                    };
+                        self.stack[sp - 1] = if JsValue::both_int32(a, b) {
+                            let ai = a.as_i32_unchecked();
+                            let bi = b.as_i32_unchecked();
+                            if bi != 0 && !(ai == i32::MIN && bi == -1) && !(ai < 0 && ai % bi == 0) {
+                                JsValue::from_i32(ai % bi)
+                            } else {
+                                JsValue::from_f64((ai as f64) % (bi as f64))
+                            }
+                        } else {
+                            JsValue::from_f64(value_to_f64(a, &self.strings) % value_to_f64(b, &self.strings))
+                        };
+                    }
                 }
                 // 98: BAsteriskAsterisk (**)
                 98 => {
                     sp -= 1;
                     let b = self.stack[sp];
                     let a = self.stack[sp - 1];
-                    let af = value_to_f64(a, &self.strings);
-                    let bf = value_to_f64(b, &self.strings);
-                    let r = if bf == 0.0 {
-                        1.0
-                    } else if af.abs() == 1.0 && bf.is_infinite() {
-                        f64::NAN
+                    if a.is_bigint() || b.is_bigint() {
+                        match self.bigint_binop(a, b, 98) {
+                            Ok(v) => self.stack[sp - 1] = v,
+                            Err(err) => handle_throw!(err),
+                        }
                     } else {
-                        af.powf(bf)
-                    };
-                    self.stack[sp - 1] = JsValue::from_number(r);
+                        let af = value_to_f64(a, &self.strings);
+                        let bf = value_to_f64(b, &self.strings);
+                        let r = if bf == 0.0 {
+                            1.0
+                        } else if af.abs() == 1.0 && bf.is_infinite() {
+                            f64::NAN
+                        } else {
+                            af.powf(bf)
+                        };
+                        self.stack[sp - 1] = JsValue::from_number(r);
+                    }
                 }
                 // 99, 102, 105, 108, 111: Dynamic compound assignments
                 99 | 102 | 105 | 108 | 111 => {
@@ -3047,7 +3301,10 @@ impl Vm {
                     let a = self.stack[sp + 2];
                     let b = self.stack[sp + 3];
                     let res = match op {
-                        99 => self.js_add(a, b),
+                        99 => match self.js_add(a, b) {
+                            Ok(v) => v,
+                            Err(err) => handle_throw!(err),
+                        },
                         102 => JsValue::from_f64(value_to_f64(a, &self.strings) - value_to_f64(b, &self.strings)),
                         105 => JsValue::from_f64(value_to_f64(a, &self.strings) / value_to_f64(b, &self.strings)),
                         108 => JsValue::from_f64(value_to_f64(a, &self.strings) * value_to_f64(b, &self.strings)),
@@ -3073,7 +3330,10 @@ impl Vm {
                     sp -= 4;
 
                     let res = match op {
-                        100 | 101 => self.js_add(a, b),
+                        100 | 101 => match self.js_add(a, b) {
+                            Ok(v) => v,
+                            Err(err) => handle_throw!(err),
+                        },
                         103 | 104 => {
                             if JsValue::both_int32(a, b) {
                                 match a.as_i32_unchecked().checked_sub(b.as_i32_unchecked()) {
@@ -3223,6 +3483,17 @@ impl Vm {
                 // 122: PrefixUnaryPlus (+)
                 122 => {
                     let v = self.stack[sp - 1];
+                    if v.is_bigint() || v.is_sym() {
+                        let err = make_error_obj(
+                            &mut self.heap,
+                            &mut self.strings,
+                            &self.wk,
+                            self.realm.type_error_proto,
+                            "TypeError",
+                            "Cannot convert a BigInt or Symbol value to a number",
+                        );
+                        handle_throw!(err);
+                    }
                     if !v.is_number() {
                         self.stack[sp - 1] = JsValue::from_number(value_to_f64(v, &self.strings));
                     }
@@ -3230,18 +3501,36 @@ impl Vm {
                 // 123: PrefixUnaryMinus (-)
                 123 => {
                     let v = self.stack[sp - 1];
-                    self.stack[sp - 1] = if v.is_int32() {
-                        let i = v.as_i32_unchecked();
-                        if i == 0 {
-                            JsValue::from_f64(-0.0)
-                        } else if i == i32::MIN {
-                            JsValue::from_f64(-(i as f64))
-                        } else {
-                            JsValue::from_i32(-i)
-                        }
+                    if let Some(br) = v.as_bigint() {
+                        let neg = match self.heap.get(br) {
+                            HeapObj::BigInt(bi) => bi.neg(),
+                            _ => JsBigInt::zero(),
+                        };
+                        self.stack[sp - 1] = JsValue::from_bigint(self.heap.alloc(HeapObj::BigInt(neg)));
+                    } else if v.is_sym() {
+                        let err = make_error_obj(
+                            &mut self.heap,
+                            &mut self.strings,
+                            &self.wk,
+                            self.realm.type_error_proto,
+                            "TypeError",
+                            "Cannot convert a Symbol value to a number",
+                        );
+                        handle_throw!(err);
                     } else {
-                        JsValue::from_f64(-value_to_f64(v, &self.strings))
-                    };
+                        self.stack[sp - 1] = if v.is_int32() {
+                            let i = v.as_i32_unchecked();
+                            if i == 0 {
+                                JsValue::from_f64(-0.0)
+                            } else if i == i32::MIN {
+                                JsValue::from_f64(-(i as f64))
+                            } else {
+                                JsValue::from_i32(-i)
+                            }
+                        } else {
+                            JsValue::from_f64(-value_to_f64(v, &self.strings))
+                        };
+                    }
                 }
                 // 124: PrefixExclamation (!)
                 124 => {
@@ -3251,8 +3540,16 @@ impl Vm {
                 // 125: PrefixTilde (~)
                 125 => {
                     let v = self.stack[sp - 1];
-                    let i = if v.is_int32() { v.as_i32_unchecked() } else { to_int32_f64(value_to_f64(v, &self.strings)) };
-                    self.stack[sp - 1] = JsValue::from_i32(!i);
+                    if let Some(br) = v.as_bigint() {
+                        let not = match self.heap.get(br) {
+                            HeapObj::BigInt(bi) => bi.bitnot(),
+                            _ => JsBigInt::zero(),
+                        };
+                        self.stack[sp - 1] = JsValue::from_bigint(self.heap.alloc(HeapObj::BigInt(not)));
+                    } else {
+                        let i = if v.is_int32() { v.as_i32_unchecked() } else { to_int32_f64(value_to_f64(v, &self.strings)) };
+                        self.stack[sp - 1] = JsValue::from_i32(!i);
+                    }
                 }
                 // 132: Debugger
                 132 => {}
@@ -3272,7 +3569,7 @@ impl Vm {
                             proto_parent = None;
                         } else if let Some(sr) = super_val.as_obj() {
                             proto_parent = self
-                                .lookup_proto_prop(Some(sr), self.wk.prototype)
+                                .lookup_proto_prop(Some(sr), PropKey::Str(self.wk.prototype))
                                 .and_then(|d| match d.kind {
                                     PropKind::Data { value, .. } => value.as_obj(),
                                     _ => None,
@@ -3307,12 +3604,12 @@ impl Vm {
                     self.heap.set_proto(class_ref, ctor_parent);
 
                     let class_proto = self.heap.alloc(HeapObj::Object(JsObject::new(proto_parent)));
-                    self.heap.define_own_prop(
+                    self.heap.define_own_str_prop(
                         class_proto,
                         self.wk.constructor,
                         PropDesc::method(JsValue::from_obj(class_ref), false),
                     );
-                    self.heap.define_own_prop(
+                    self.heap.define_own_str_prop(
                         class_ref,
                         self.wk.prototype,
                         PropDesc::readonly(JsValue::from_obj(class_proto), false, false),
@@ -3454,7 +3751,7 @@ impl Vm {
                     let raw_ref = self.heap.alloc(HeapObj::Array(raw));
                     let cooked_ref = self.heap.alloc(HeapObj::Array(cooked));
                     let raw_key = self.strings.intern_str("raw");
-                    self.heap.define_own_prop(
+                    self.heap.define_own_str_prop(
                         cooked_ref,
                         raw_key,
                         PropDesc::readonly(JsValue::from_obj(raw_ref), false, false),

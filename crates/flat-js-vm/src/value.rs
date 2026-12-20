@@ -208,6 +208,35 @@ impl JsValue {
     }
 
     #[inline(always)]
+    pub const fn as_sym_unchecked(self) -> u32 {
+        self.0 as u32
+    }
+
+    #[inline(always)]
+    pub const fn as_bigint_unchecked(self) -> GcRef {
+        GcRef(self.0 as u32)
+    }
+
+    #[inline(always)]
+    pub fn as_bigint(self) -> Option<GcRef> {
+        if self.is_bigint() {
+            Some(GcRef(self.0 as u32))
+        } else {
+            None
+        }
+    }
+
+    /// Returns `Some(GcRef)` if this value holds a GC-managed heap handle (`TAG_OBJ` or `TAG_BIGINT`).
+    #[inline(always)]
+    pub fn as_gc_ref(self) -> Option<GcRef> {
+        if self.is_obj() || self.is_bigint() {
+            Some(GcRef(self.0 as u32))
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
     pub const fn as_host_unchecked(self) -> u32 {
         self.0 as u32
     }

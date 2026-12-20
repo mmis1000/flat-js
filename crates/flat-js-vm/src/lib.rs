@@ -1,5 +1,6 @@
 //! Linear-memory WebAssembly / Rust execution backend for `flat-js`.
 
+pub mod bigint;
 pub mod builtins;
 pub mod heap;
 pub mod snapshot;

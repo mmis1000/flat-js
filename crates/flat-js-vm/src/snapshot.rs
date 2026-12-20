@@ -4,10 +4,11 @@
 //! slots, operand stack, call/try/callback frames, realm handles, and registers)
 //! into a compact byte buffer that can be restored identically at any safepoint.
 
+use crate::bigint::JsBigInt;
 use crate::heap::{
     HeapObj, JsArray, JsArrayBuffer, JsEnv, JsFn, JsIterKind, JsIterator, JsMap, JsNativeFn,
-    JsObject, JsSet, JsString, JsSuperRef, JsTypedArray, JsWeakMap, PropDesc, PropKind, PropList,
-    TypedArrayKind,
+    JsObject, JsSet, JsString, JsSuperRef, JsTypedArray, JsWeakMap, PropDesc, PropKey, PropKind,
+    PropList, TypedArrayKind,
 };
 use crate::value::{GcRef, JsValue, StrRef};
 use crate::vm::{ArrayCallbackFrame, CallFrame, ResolveKind, TryFrame, TryState, Vm, VmError};
@@ -45,7 +46,10 @@ impl Writer {
     fn props(&mut self, props: &PropList) {
         self.u32(props.len() as u32);
         for (k, d) in props {
-            self.u32(k.0);
+            match k {
+                PropKey::Str(sr) => { self.u8(0); self.u32(sr.0); }
+                PropKey::Sym(id) => { self.u8(1); self.u32(*id); }
+            }
             self.bool(d.enumerable);
             self.bool(d.configurable);
             match d.kind {
@@ -102,7 +106,11 @@ impl<'a> Reader<'a> {
         let len = self.u32()? as usize;
         let mut out = Vec::with_capacity(len);
         for _ in 0..len {
-            let k = StrRef(self.u32()?);
+            let k = match self.u8()? {
+                0 => PropKey::Str(StrRef(self.u32()?)),
+                1 => PropKey::Sym(self.u32()?),
+                _ => return Err(VmError::SnapshotError),
+            };
             let enumerable = self.bool()?;
             let configurable = self.bool()?;
             let kind = match self.u8()? {
@@ -260,6 +268,12 @@ impl Vm {
                     w.u8(12);
                     w.val(sr.receiver);
                     w.opt_ref(sr.proto);
+                }
+                Some(HeapObj::BigInt(bi)) => {
+                    w.u8(13);
+                    w.bool(bi.neg);
+                    w.u32(bi.limbs.len() as u32);
+                    for &l in &bi.limbs { w.u32(l); }
                 }
                 Some(HeapObj::Native(_)) => w.u8(0),
             }
@@ -505,6 +519,13 @@ impl Vm {
                     receiver: r.val()?,
                     proto: r.opt_ref()?,
                 })),
+                13 => {
+                    let neg = r.bool()?;
+                    let len = r.u32()? as usize;
+                    let mut limbs = Vec::with_capacity(len);
+                    for _ in 0..len { limbs.push(r.u32()?); }
+                    Some(HeapObj::BigInt(JsBigInt { neg, limbs }))
+                }
                 _ => return Err(VmError::SnapshotError),
             };
             vm.heap.alloc_at_raw(obj);

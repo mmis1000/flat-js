@@ -320,6 +320,26 @@ describe('Rust linear-memory Wasm VM conformance', () => {
         ])
     })
 
+    test('Symbol and BigInt conformance', () => {
+        expectSameAsNode(`
+            const s1 = Symbol("a");
+            const s2 = Symbol("a");
+            const g1 = Symbol.for("shared");
+            const g2 = Symbol.for("shared");
+            const o = { [s1]: 10, [g1]: 20 };
+            (s1 !== s2) + "|" + (g1 === g2) + "|" + Symbol.keyFor(g1) + "|" + o[s1] + "|" + o[g2] + "|" + typeof Symbol.iterator + "|" + Object.getOwnPropertySymbols(o).length
+        `)
+        expectSameAsNode(`
+            const a = 123456789012345678901234567890n;
+            const b = 987654321098765432109876543210n;
+            const c = (a + b).toString();
+            const d = (2n ** 100n).toString();
+            const e = (b / a).toString() + ":" + (b % a).toString();
+            const f = (10n == 10) + ":" + (10n === 10) + ":" + (10n === 10n);
+            c + "|" + d + "|" + e + "|" + f
+        `)
+    })
+
     test('GC reclaims short-lived allocations under loop pressure', () => {
         const sess = new RustVmSession()
         try {

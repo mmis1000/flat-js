@@ -4,7 +4,90 @@
 
 use std::collections::HashMap;
 
+use crate::bigint::JsBigInt;
 use crate::value::{GcRef, JsValue, StrRef};
+
+/// Property key: either an interned string (`StrRef`) or a `Symbol` ID (`u32`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum PropKey {
+    Str(StrRef),
+    Sym(u32),
+}
+
+// Well-known Symbol IDs (pre-populated in every `SymbolTable`)
+pub const SYM_ITERATOR: u32 = 0;
+pub const SYM_TO_PRIMITIVE: u32 = 1;
+pub const SYM_TO_STRING_TAG: u32 = 2;
+pub const SYM_HAS_INSTANCE: u32 = 3;
+pub const SYM_UNSCOPABLES: u32 = 4;
+pub const SYM_ASYNC_ITERATOR: u32 = 5;
+pub const SYM_SPECIES: u32 = 6;
+pub const SYM_IS_CONCAT_SPREADABLE: u32 = 7;
+pub const SYM_MATCH: u32 = 8;
+pub const SYM_REPLACE: u32 = 9;
+pub const SYM_SEARCH: u32 = 10;
+pub const SYM_SPLIT: u32 = 11;
+
+pub struct SymbolTable {
+    pub(crate) descriptions: Vec<Option<StrRef>>,
+    pub(crate) global_registry: HashMap<StrRef, u32>,
+}
+
+impl SymbolTable {
+    pub fn new(strings: &mut StringPool) -> Self {
+        let mut t = Self {
+            descriptions: Vec::with_capacity(16),
+            global_registry: HashMap::new(),
+        };
+        let well_known = [
+            "Symbol.iterator",
+            "Symbol.toPrimitive",
+            "Symbol.toStringTag",
+            "Symbol.hasInstance",
+            "Symbol.unscopables",
+            "Symbol.asyncIterator",
+            "Symbol.species",
+            "Symbol.isConcatSpreadable",
+            "Symbol.match",
+            "Symbol.replace",
+            "Symbol.search",
+            "Symbol.split",
+        ];
+        for name in well_known {
+            let sr = strings.intern_str(name);
+            t.descriptions.push(Some(sr));
+        }
+        t
+    }
+
+    pub fn create(&mut self, desc: Option<StrRef>) -> u32 {
+        let id = self.descriptions.len() as u32;
+        self.descriptions.push(desc);
+        id
+    }
+
+    pub fn sym_for(&mut self, key: StrRef) -> u32 {
+        if let Some(&id) = self.global_registry.get(&key) {
+            return id;
+        }
+        let id = self.create(Some(key));
+        self.global_registry.insert(key, id);
+        id
+    }
+
+    pub fn key_for(&self, id: u32) -> Option<StrRef> {
+        for (&k, &v) in &self.global_registry {
+            if v == id {
+                return Some(k);
+            }
+        }
+        None
+    }
+
+    pub fn description(&self, id: u32) -> Option<StrRef> {
+        self.descriptions.get(id as usize).copied().flatten()
+    }
+}
 
 /// WTF-16 string with a Latin-1 / ASCII compact fast path.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -169,7 +252,7 @@ impl StringPool {
 pub const SLOT_TDZ: u8 = 1 << 0;
 pub const SLOT_FROZEN: u8 = 1 << 1;
 
-const INLINE_ENV_CAP: usize = 4;
+const INLINE_ENV_CAP: usize = 6;
 
 pub struct JsEnv {
     pub parent: Option<GcRef>,
@@ -377,9 +460,9 @@ impl PropDesc {
     }
 }
 
-pub type PropList = Vec<(StrRef, PropDesc)>;
+pub type PropList = Vec<(PropKey, PropDesc)>;
 
-pub fn prop_list_get(props: &PropList, key: StrRef) -> Option<&PropDesc> {
+pub fn prop_list_get(props: &PropList, key: PropKey) -> Option<&PropDesc> {
     for (k, d) in props {
         if *k == key {
             return Some(d);
@@ -388,7 +471,7 @@ pub fn prop_list_get(props: &PropList, key: StrRef) -> Option<&PropDesc> {
     None
 }
 
-pub fn prop_list_set_data(props: &mut PropList, key: StrRef, value: JsValue) {
+pub fn prop_list_set_data(props: &mut PropList, key: PropKey, value: JsValue) {
     for (k, d) in props.iter_mut() {
         if *k == key {
             d.kind = PropKind::Data { value, writable: true };
@@ -398,7 +481,7 @@ pub fn prop_list_set_data(props: &mut PropList, key: StrRef, value: JsValue) {
     props.push((key, PropDesc::data(value)));
 }
 
-pub fn prop_list_define(props: &mut PropList, key: StrRef, desc: PropDesc) {
+pub fn prop_list_define(props: &mut PropList, key: PropKey, desc: PropDesc) {
     for (k, d) in props.iter_mut() {
         if *k == key {
             *d = desc;
@@ -408,7 +491,7 @@ pub fn prop_list_define(props: &mut PropList, key: StrRef, desc: PropDesc) {
     props.push((key, desc));
 }
 
-pub fn prop_list_delete(props: &mut PropList, key: StrRef) -> bool {
+pub fn prop_list_delete(props: &mut PropList, key: PropKey) -> bool {
     if let Some(pos) = props.iter().position(|(k, _)| *k == key) {
         if !props[pos].1.configurable {
             return false;
@@ -624,6 +707,7 @@ pub enum HeapObj {
     Array(JsArray),
     Fn(JsFn),
     NativeFn(JsNativeFn),
+    BigInt(JsBigInt),
     Map(JsMap),
     Set(JsSet),
     WeakMap(JsWeakMap),
@@ -842,10 +926,14 @@ impl Heap {
         }
     }
 
-    pub fn define_own_prop(&mut self, r: GcRef, key: StrRef, desc: PropDesc) {
+    pub fn define_own_prop(&mut self, r: GcRef, key: PropKey, desc: PropDesc) {
         if let Some(props) = self.own_props_mut(r) {
             prop_list_define(props, key, desc);
         }
+    }
+
+    pub fn define_own_str_prop(&mut self, r: GcRef, key: StrRef, desc: PropDesc) {
+        self.define_own_prop(r, PropKey::Str(key), desc);
     }
 
     #[inline(always)]
@@ -859,7 +947,7 @@ impl Heap {
 
     #[inline(always)]
     fn mark_value(&mut self, v: JsValue) {
-        if let Some(r) = v.as_obj() {
+        if let Some(r) = v.as_gc_ref() {
             self.mark_ref(r);
         }
     }
@@ -874,7 +962,7 @@ impl Heap {
                         child_refs.push(p);
                     }
                     for &v in env.slots() {
-                        if let Some(cr) = v.as_obj() {
+                        if let Some(cr) = v.as_gc_ref() {
                             child_refs.push(cr);
                         }
                     }
@@ -886,7 +974,7 @@ impl Heap {
                     for (_, d) in &o.props {
                         match d.kind {
                             PropKind::Data { value, .. } => {
-                                if let Some(cr) = value.as_obj() {
+                                if let Some(cr) = value.as_gc_ref() {
                                     child_refs.push(cr);
                                 }
                             }
@@ -906,7 +994,7 @@ impl Heap {
                         child_refs.push(p);
                     }
                     for &v in &arr.elements {
-                        if let Some(cr) = v.as_obj() {
+                        if let Some(cr) = v.as_gc_ref() {
                             child_refs.push(cr);
                         }
                     }
@@ -914,7 +1002,7 @@ impl Heap {
                         for (_, d) in props.iter() {
                             match d.kind {
                                 PropKind::Data { value, .. } => {
-                                    if let Some(cr) = value.as_obj() {
+                                    if let Some(cr) = value.as_gc_ref() {
                                         child_refs.push(cr);
                                     }
                                 }
@@ -1026,7 +1114,7 @@ impl Heap {
                         child_refs.push(p);
                     }
                 }
-                Some(HeapObj::Native(_)) | None => {}
+                Some(HeapObj::Native(_)) | Some(HeapObj::BigInt(_)) | None => {}
             }
             for cr in &child_refs {
                 self.mark_ref(*cr);

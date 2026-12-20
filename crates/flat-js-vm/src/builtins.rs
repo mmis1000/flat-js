@@ -1,9 +1,12 @@
 //! Realm intrinsics and leaf native Rust builtins (100% non-reentrant).
 
+use crate::bigint::JsBigInt;
 use crate::heap::{
     prop_list_define, prop_list_get, prop_list_set_data, Heap, HeapObj, JsArray, JsArrayBuffer,
-    JsMap, JsNativeFn, JsObject, JsSet, JsTypedArray, JsWeakMap, PropDesc, PropKind,
-    StringPool, TypedArrayKind,
+    JsMap, JsNativeFn, JsObject, JsSet, JsTypedArray, JsWeakMap, PropDesc, PropKey, PropKind,
+    StringPool, SymbolTable, TypedArrayKind, SYM_ASYNC_ITERATOR, SYM_HAS_INSTANCE,
+    SYM_IS_CONCAT_SPREADABLE, SYM_ITERATOR, SYM_MATCH, SYM_REPLACE, SYM_SEARCH, SYM_SPECIES,
+    SYM_SPLIT, SYM_TO_PRIMITIVE, SYM_TO_STRING_TAG, SYM_UNSCOPABLES,
 };
 use crate::value::{
     js_number_to_string, js_string_to_number, to_int32_f64, GcRef, JsValue, StrRef,
@@ -103,6 +106,8 @@ pub struct Realm {
     pub string_proto: GcRef,
     pub number_proto: GcRef,
     pub boolean_proto: GcRef,
+    pub symbol_proto: GcRef,
+    pub bigint_proto: GcRef,
     pub error_proto: GcRef,
     pub type_error_proto: GcRef,
     pub reference_error_proto: GcRef,
@@ -125,6 +130,8 @@ impl Realm {
             self.string_proto,
             self.number_proto,
             self.boolean_proto,
+            self.symbol_proto,
+            self.bigint_proto,
             self.error_proto,
             self.type_error_proto,
             self.reference_error_proto,
@@ -159,6 +166,20 @@ pub const B_OBJECT_FREEZE: u16 = 20;
 pub const B_OBJECT_DEFINE_PROP: u16 = 21;
 pub const B_OBJECT_PROTO_HAS_OWN: u16 = 22;
 pub const B_OBJECT_PROTO_TO_STRING: u16 = 23;
+pub const B_OBJECT_GET_OWN_PROP_DESC: u16 = 24;
+pub const B_OBJECT_GET_OWN_PROP_NAMES: u16 = 25;
+pub const B_OBJECT_GET_OWN_PROP_SYMS: u16 = 26;
+pub const B_OBJECT_PREVENT_EXT: u16 = 27;
+pub const B_OBJECT_IS_EXTENSIBLE: u16 = 28;
+pub const B_OBJECT_IS_FROZEN: u16 = 29;
+
+pub const B_FUNCTION_CTOR: u16 = 55;
+pub const B_SYMBOL_CTOR: u16 = 56;
+pub const B_SYMBOL_FOR: u16 = 57;
+pub const B_SYMBOL_KEY_FOR: u16 = 58;
+pub const B_SYMBOL_TO_STRING: u16 = 59;
+pub const B_BIGINT_CTOR: u16 = 87;
+pub const B_BIGINT_TO_STRING: u16 = 88;
 
 pub const B_ARRAY_CTOR: u16 = 30;
 pub const B_ARRAY_IS_ARRAY: u16 = 31;
@@ -295,7 +316,7 @@ fn def_method(
 ) {
     let f = make_native_fn(heap, strings, function_proto, id, name, length);
     let k = strings.intern_str(name);
-    heap.define_own_prop(target, k, PropDesc::method(JsValue::from_obj(f), false));
+    heap.define_own_str_prop(target, k, PropDesc::method(JsValue::from_obj(f), false));
 }
 
 fn wire_ctor(
@@ -304,8 +325,8 @@ fn wire_ctor(
     ctor: GcRef,
     proto: GcRef,
 ) {
-    heap.define_own_prop(ctor, wk.prototype, PropDesc::readonly(JsValue::from_obj(proto), false, false));
-    heap.define_own_prop(proto, wk.constructor, PropDesc::method(JsValue::from_obj(ctor), false));
+    heap.define_own_str_prop(ctor, wk.prototype, PropDesc::readonly(JsValue::from_obj(proto), false, false));
+    heap.define_own_str_prop(proto, wk.constructor, PropDesc::method(JsValue::from_obj(ctor), false));
 }
 
 pub fn init_realm(
@@ -320,6 +341,8 @@ pub fn init_realm(
     let string_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
     let number_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
     let boolean_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
+    let symbol_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
+    let bigint_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
     let error_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
     let type_error_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(error_proto))));
     let reference_error_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(error_proto))));
@@ -341,8 +364,8 @@ pub fn init_realm(
         (syntax_error_proto, "SyntaxError"),
     ] {
         let ns = strings.intern_str(n);
-        heap.define_own_prop(p, wk.name, PropDesc::method(JsValue::from_str(ns), false));
-        heap.define_own_prop(p, wk.message, PropDesc::method(JsValue::from_str(wk.empty), false));
+        heap.define_own_str_prop(p, wk.name, PropDesc::method(JsValue::from_str(ns), false));
+        heap.define_own_str_prop(p, wk.message, PropDesc::method(JsValue::from_str(wk.empty), false));
     }
 
     // Object.prototype & Object
@@ -362,10 +385,47 @@ pub fn init_realm(
     def_method(heap, strings, function_proto, object_ctor, "is", B_OBJECT_IS, 2);
     def_method(heap, strings, function_proto, object_ctor, "freeze", B_OBJECT_FREEZE, 1);
     def_method(heap, strings, function_proto, object_ctor, "defineProperty", B_OBJECT_DEFINE_PROP, 3);
+    def_method(heap, strings, function_proto, object_ctor, "getOwnPropertyDescriptor", B_OBJECT_GET_OWN_PROP_DESC, 2);
+    def_method(heap, strings, function_proto, object_ctor, "getOwnPropertyNames", B_OBJECT_GET_OWN_PROP_NAMES, 1);
+    def_method(heap, strings, function_proto, object_ctor, "getOwnPropertySymbols", B_OBJECT_GET_OWN_PROP_SYMS, 1);
+    def_method(heap, strings, function_proto, object_ctor, "preventExtensions", B_OBJECT_PREVENT_EXT, 1);
+    def_method(heap, strings, function_proto, object_ctor, "isExtensible", B_OBJECT_IS_EXTENSIBLE, 1);
+    def_method(heap, strings, function_proto, object_ctor, "isFrozen", B_OBJECT_IS_FROZEN, 1);
 
-    // Function.prototype
+    // Function & Function.prototype
+    let function_ctor = make_native_fn(heap, strings, function_proto, B_FUNCTION_CTOR, "Function", 1);
+    wire_ctor(heap, wk, function_ctor, function_proto);
     def_method(heap, strings, function_proto, function_proto, "call", B_FN_CALL, 1);
     def_method(heap, strings, function_proto, function_proto, "apply", B_FN_APPLY, 2);
+
+    // Symbol & well-known symbols
+    let symbol_ctor = make_native_fn(heap, strings, function_proto, B_SYMBOL_CTOR, "Symbol", 0);
+    wire_ctor(heap, wk, symbol_ctor, symbol_proto);
+    def_method(heap, strings, function_proto, symbol_ctor, "for", B_SYMBOL_FOR, 1);
+    def_method(heap, strings, function_proto, symbol_ctor, "keyFor", B_SYMBOL_KEY_FOR, 1);
+    def_method(heap, strings, function_proto, symbol_proto, "toString", B_SYMBOL_TO_STRING, 0);
+    for (name, id) in [
+        ("iterator", SYM_ITERATOR),
+        ("toPrimitive", SYM_TO_PRIMITIVE),
+        ("toStringTag", SYM_TO_STRING_TAG),
+        ("hasInstance", SYM_HAS_INSTANCE),
+        ("unscopables", SYM_UNSCOPABLES),
+        ("asyncIterator", SYM_ASYNC_ITERATOR),
+        ("species", SYM_SPECIES),
+        ("isConcatSpreadable", SYM_IS_CONCAT_SPREADABLE),
+        ("match", SYM_MATCH),
+        ("replace", SYM_REPLACE),
+        ("search", SYM_SEARCH),
+        ("split", SYM_SPLIT),
+    ] {
+        let ks = strings.intern_str(name);
+        heap.define_own_str_prop(symbol_ctor, ks, PropDesc::readonly(JsValue::from_sym(id), false, false));
+    }
+
+    // BigInt
+    let bigint_ctor = make_native_fn(heap, strings, function_proto, B_BIGINT_CTOR, "BigInt", 1);
+    wire_ctor(heap, wk, bigint_ctor, bigint_proto);
+    def_method(heap, strings, function_proto, bigint_proto, "toString", B_BIGINT_TO_STRING, 0);
 
     // Array.prototype & Array
     let array_ctor = make_native_fn(heap, strings, function_proto, B_ARRAY_CTOR, "Array", 1);
@@ -436,7 +496,7 @@ pub fn init_realm(
         ("NaN", f64::NAN),
     ] {
         let ks = strings.intern_str(k);
-        heap.define_own_prop(number_ctor, ks, PropDesc::readonly(JsValue::from_f64(v), false, false));
+        heap.define_own_str_prop(number_ctor, ks, PropDesc::readonly(JsValue::from_f64(v), false, false));
     }
 
     let boolean_ctor = make_native_fn(heap, strings, function_proto, B_BOOLEAN_CTOR, "Boolean", 1);
@@ -473,7 +533,7 @@ pub fn init_realm(
         ("SQRT2", core::f64::consts::SQRT_2),
     ] {
         let ks = strings.intern_str(k);
-        heap.define_own_prop(math_obj, ks, PropDesc::readonly(JsValue::from_f64(v), false, false));
+        heap.define_own_str_prop(math_obj, ks, PropDesc::readonly(JsValue::from_f64(v), false, false));
     }
 
     // Error constructors
@@ -520,7 +580,7 @@ pub fn init_realm(
     let u32_ctor = make_native_fn(heap, strings, function_proto, B_UINT32_ARRAY_CTOR, "Uint32Array", 1);
     let f64_ctor = make_native_fn(heap, strings, function_proto, B_FLOAT64_ARRAY_CTOR, "Float64Array", 1);
     for c in [i8_ctor, u8_ctor, i32_ctor, u32_ctor, f64_ctor] {
-        heap.define_own_prop(c, wk.prototype, PropDesc::readonly(JsValue::from_obj(typed_array_proto), false, false));
+        heap.define_own_str_prop(c, wk.prototype, PropDesc::readonly(JsValue::from_obj(typed_array_proto), false, false));
     }
 
     // JSON
@@ -567,15 +627,18 @@ pub fn init_realm(
     for (name, val) in globals {
         let k = strings.intern_str(name);
         heap.get_env_mut(root_env).push_binding(k, val, 0);
-        heap.define_own_prop(global_obj, k, PropDesc::method(val, false));
+        heap.define_own_str_prop(global_obj, k, PropDesc::method(val, false));
     }
     for (name, val) in [
         ("Float64Array", JsValue::from_obj(f64_ctor)),
         ("JSON", JsValue::from_obj(json_obj)),
+        ("Function", JsValue::from_obj(function_ctor)),
+        ("Symbol", JsValue::from_obj(symbol_ctor)),
+        ("BigInt", JsValue::from_obj(bigint_ctor)),
     ] {
         let k = strings.intern_str(name);
         heap.get_env_mut(root_env).push_binding(k, val, 0);
-        heap.define_own_prop(global_obj, k, PropDesc::method(val, false));
+        heap.define_own_str_prop(global_obj, k, PropDesc::method(val, false));
     }
 
     Realm {
@@ -586,6 +649,8 @@ pub fn init_realm(
         string_proto,
         number_proto,
         boolean_proto,
+        symbol_proto,
+        bigint_proto,
         error_proto,
         type_error_proto,
         reference_error_proto,
@@ -597,6 +662,24 @@ pub fn init_realm(
         array_buffer_proto,
         typed_array_proto,
     }
+}
+
+fn lookup_data_prop_chain(heap: &Heap, start: GcRef, key: PropKey) -> Option<JsValue> {
+    let mut cur = Some(start);
+    let mut guard = 0;
+    while let Some(r) = cur {
+        if guard > 32 { break; }
+        guard += 1;
+        if let Some(props) = heap.own_props(r) {
+            if let Some(d) = prop_list_get(props, key) {
+                if let PropKind::Data { value, .. } = d.kind {
+                    return Some(value);
+                }
+            }
+        }
+        cur = heap.proto_of(r);
+    }
+    None
 }
 
 /// Convert any `JsValue` to its ES262 `String` representation (leaf, non-reentrant).
@@ -626,6 +709,15 @@ pub fn value_to_string(
     if v.is_undefined() || v.is_empty() {
         return wk.str_undefined;
     }
+    if let Some(br) = v.as_bigint() {
+        if let HeapObj::BigInt(bi) = heap.get(br) {
+            let s = bi.to_decimal_string();
+            return strings.intern_str(&s);
+        }
+    }
+    if v.is_sym() {
+        return strings.intern_str("Symbol()");
+    }
     if let Some(r) = v.as_obj() {
         match heap.get(r) {
             HeapObj::Array(arr) => {
@@ -642,17 +734,18 @@ pub fn value_to_string(
                 }
                 return strings.intern_str(&out);
             }
-            HeapObj::Object(o) => {
-                // Error objects format as "Name: message"
-                if let (Some(nd), Some(md)) = (prop_list_get(&o.props, wk.name), prop_list_get(&o.props, wk.message)) {
-                    if let (PropKind::Data { value: nv, .. }, PropKind::Data { value: mv, .. }) = (nd.kind, md.kind) {
-                        let ns = value_to_string(nv, heap, strings, wk);
-                        let ms = value_to_string(mv, heap, strings, wk);
-                        let nstr = strings.get(ns).to_rust_string();
-                        let mstr = strings.get(ms).to_rust_string();
-                        let full = if mstr.is_empty() { nstr } else { format!("{nstr}: {mstr}") };
-                        return strings.intern_str(&full);
-                    }
+            HeapObj::Object(_) => {
+                // Error objects (including Test262Error whose `name` is on its prototype)
+                if let (Some(nv), Some(mv)) = (
+                    lookup_data_prop_chain(heap, r, PropKey::Str(wk.name)),
+                    lookup_data_prop_chain(heap, r, PropKey::Str(wk.message)),
+                ) {
+                    let ns = value_to_string(nv, heap, strings, wk);
+                    let ms = value_to_string(mv, heap, strings, wk);
+                    let nstr = strings.get(ns).to_rust_string();
+                    let mstr = strings.get(ms).to_rust_string();
+                    let full = if mstr.is_empty() { nstr } else { format!("{nstr}: {mstr}") };
+                    return strings.intern_str(&full);
                 }
                 return wk.str_object_object;
             }
@@ -690,8 +783,8 @@ pub fn make_error_obj(
     let mut obj = JsObject::new(Some(proto));
     let ns = strings.intern_str(name);
     let ms = strings.intern_str(msg);
-    prop_list_define(&mut obj.props, wk.name, PropDesc::method(JsValue::from_str(ns), false));
-    prop_list_define(&mut obj.props, wk.message, PropDesc::method(JsValue::from_str(ms), false));
+    prop_list_define(&mut obj.props, PropKey::Str(wk.name), PropDesc::method(JsValue::from_str(ns), false));
+    prop_list_define(&mut obj.props, PropKey::Str(wk.message), PropDesc::method(JsValue::from_str(ms), false));
     JsValue::from_obj(heap.alloc(HeapObj::Object(obj)))
 }
 
@@ -720,6 +813,7 @@ pub fn call_leaf_builtin(
     args: &[JsValue],
     heap: &mut Heap,
     strings: &mut StringPool,
+    symbols: &mut SymbolTable,
     wk: &WellKnownStrings,
     realm: &Realm,
 ) -> Result<JsValue, JsValue> {
@@ -839,8 +933,8 @@ pub fn call_leaf_builtin(
                         .props
                         .iter()
                         .filter(|(_, d)| d.enumerable)
-                        .filter_map(|(k, d)| match d.kind {
-                            PropKind::Data { value, .. } => Some((*k, value)),
+                        .filter_map(|(k, d)| match (k, d.kind) {
+                            (PropKey::Str(sr), PropKind::Data { value, .. }) => Some((*sr, value)),
                             _ => None,
                         })
                         .collect(),
@@ -876,7 +970,7 @@ pub fn call_leaf_builtin(
             };
             for &src in args.iter().skip(1) {
                 if let Some(sr) = src.as_obj() {
-                    let copied: Vec<(StrRef, JsValue)> = match heap.get(sr) {
+                    let copied: Vec<(PropKey, JsValue)> = match heap.get(sr) {
                         HeapObj::Object(o) => o
                             .props
                             .iter()
@@ -930,14 +1024,22 @@ pub fn call_leaf_builtin(
             } else {
                 (this_val, arg(0))
             };
-            let key = value_to_string(key_v, heap, strings, wk);
+            let key = if key_v.is_sym() {
+                PropKey::Sym(key_v.as_sym_unchecked())
+            } else {
+                PropKey::Str(value_to_string(key_v, heap, strings, wk))
+            };
             let has = if let Some(r) = obj_v.as_obj() {
                 match heap.get(r) {
                     HeapObj::Array(a) => {
-                        if key == wk.length {
+                        if key == PropKey::Str(wk.length) {
                             true
-                        } else if let Ok(idx) = strings.get(key).to_rust_string().parse::<usize>() {
-                            idx < a.elements.len()
+                        } else if let PropKey::Str(sr) = key {
+                            if let Ok(idx) = strings.get(sr).to_rust_string().parse::<usize>() {
+                                idx < a.elements.len()
+                            } else {
+                                a.props.as_deref().map_or(false, |p| prop_list_get(p, key).is_some())
+                            }
                         } else {
                             a.props.as_deref().map_or(false, |p| prop_list_get(p, key).is_some())
                         }
@@ -967,19 +1069,24 @@ pub fn call_leaf_builtin(
         }
         B_OBJECT_DEFINE_PROP => {
             let target = arg(0);
-            let key = value_to_string(arg(1), heap, strings, wk);
+            let key_v = arg(1);
+            let key = if key_v.is_sym() {
+                PropKey::Sym(key_v.as_sym_unchecked())
+            } else {
+                PropKey::Str(value_to_string(key_v, heap, strings, wk))
+            };
             let desc_v = arg(2);
             let (Some(tr), Some(dr)) = (target.as_obj(), desc_v.as_obj()) else {
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Object.defineProperty called on non-object"));
             };
             let (mut val, mut writable, mut enumerable, mut configurable) = (JsValue::UNDEFINED, false, false, false);
             let (mut get_fn, mut set_fn, mut is_accessor) = (None, None, false);
-            let k_val = wk.value;
-            let k_w = strings.intern_str("writable");
-            let k_e = strings.intern_str("enumerable");
-            let k_c = strings.intern_str("configurable");
-            let k_g = strings.intern_str("get");
-            let k_s = strings.intern_str("set");
+            let k_val = PropKey::Str(wk.value);
+            let k_w = PropKey::Str(strings.intern_str("writable"));
+            let k_e = PropKey::Str(strings.intern_str("enumerable"));
+            let k_c = PropKey::Str(strings.intern_str("configurable"));
+            let k_g = PropKey::Str(strings.intern_str("get"));
+            let k_s = PropKey::Str(strings.intern_str("set"));
             if let Some(dprops) = heap.own_props(dr).cloned() {
                 for (k, d) in dprops {
                     if let PropKind::Data { value: pv, .. } = d.kind {
@@ -999,6 +1106,176 @@ pub fn call_leaf_builtin(
             };
             heap.define_own_prop(tr, key, desc);
             Ok(target)
+        }
+        B_OBJECT_GET_OWN_PROP_DESC => {
+            let target = arg(0);
+            let key_v = arg(1);
+            let key = if key_v.is_sym() {
+                PropKey::Sym(key_v.as_sym_unchecked())
+            } else {
+                PropKey::Str(value_to_string(key_v, heap, strings, wk))
+            };
+            let Some(tr) = target.as_obj() else { return Ok(JsValue::UNDEFINED); };
+            let desc_opt = heap.own_props(tr).and_then(|p| prop_list_get(p, key).copied());
+            let Some(desc) = desc_opt else { return Ok(JsValue::UNDEFINED); };
+            let mut out = JsObject::new(Some(realm.object_proto));
+            let k_e = PropKey::Str(strings.intern_str("enumerable"));
+            let k_c = PropKey::Str(strings.intern_str("configurable"));
+            match desc.kind {
+                PropKind::Data { value, writable } => {
+                    let k_w = PropKey::Str(strings.intern_str("writable"));
+                    prop_list_set_data(&mut out.props, PropKey::Str(wk.value), value);
+                    prop_list_set_data(&mut out.props, k_w, JsValue::from_bool(writable));
+                }
+                PropKind::Accessor { get, set } => {
+                    let k_g = PropKey::Str(strings.intern_str("get"));
+                    let k_s = PropKey::Str(strings.intern_str("set"));
+                    prop_list_set_data(&mut out.props, k_g, get.map_or(JsValue::UNDEFINED, JsValue::from_obj));
+                    prop_list_set_data(&mut out.props, k_s, set.map_or(JsValue::UNDEFINED, JsValue::from_obj));
+                }
+            }
+            prop_list_set_data(&mut out.props, k_e, JsValue::from_bool(desc.enumerable));
+            prop_list_set_data(&mut out.props, k_c, JsValue::from_bool(desc.configurable));
+            Ok(JsValue::from_obj(heap.alloc(HeapObj::Object(out))))
+        }
+        B_OBJECT_GET_OWN_PROP_NAMES => {
+            let mut out = JsArray::new(Some(realm.array_proto));
+            if let Some(r) = arg(0).as_obj() {
+                if let HeapObj::Array(a) = heap.get(r) {
+                    let len = a.elements.len();
+                    for i in 0..len {
+                        out.elements.push(JsValue::from_str(strings.intern_str(&i.to_string())));
+                    }
+                    out.elements.push(JsValue::from_str(wk.length));
+                }
+                if let Some(props) = heap.own_props(r).cloned() {
+                    for (k, _) in props {
+                        if let PropKey::Str(sr) = k {
+                            out.elements.push(JsValue::from_str(sr));
+                        }
+                    }
+                }
+            }
+            Ok(JsValue::from_obj(heap.alloc(HeapObj::Array(out))))
+        }
+        B_OBJECT_GET_OWN_PROP_SYMS => {
+            let mut out = JsArray::new(Some(realm.array_proto));
+            if let Some(r) = arg(0).as_obj() {
+                if let Some(props) = heap.own_props(r).cloned() {
+                    for (k, _) in props {
+                        if let PropKey::Sym(id) = k {
+                            out.elements.push(JsValue::from_sym(id));
+                        }
+                    }
+                }
+            }
+            Ok(JsValue::from_obj(heap.alloc(HeapObj::Array(out))))
+        }
+        B_OBJECT_PREVENT_EXT => {
+            let target = arg(0);
+            if let Some(r) = target.as_obj() {
+                if let HeapObj::Object(o) = heap.get_mut(r) {
+                    o.extensible = false;
+                }
+            }
+            Ok(target)
+        }
+        B_OBJECT_IS_EXTENSIBLE => {
+            let ext = arg(0).as_obj().map_or(false, |r| match heap.get(r) {
+                HeapObj::Object(o) => o.extensible,
+                _ => true,
+            });
+            Ok(JsValue::from_bool(ext))
+        }
+        B_OBJECT_IS_FROZEN => {
+            let frozen = arg(0).as_obj().map_or(true, |r| match heap.get(r) {
+                HeapObj::Object(o) => !o.extensible && o.props.iter().all(|(_, d)| {
+                    !d.configurable && match d.kind {
+                        PropKind::Data { writable, .. } => !writable,
+                        PropKind::Accessor { .. } => true,
+                    }
+                }),
+                _ => false,
+            });
+            Ok(JsValue::from_bool(frozen))
+        }
+        B_SYMBOL_CTOR => {
+            let desc = if args.is_empty() || arg(0).is_undefined() {
+                None
+            } else {
+                Some(value_to_string(arg(0), heap, strings, wk))
+            };
+            Ok(JsValue::from_sym(symbols.create(desc)))
+        }
+        B_SYMBOL_FOR => {
+            let key = value_to_string(arg(0), heap, strings, wk);
+            Ok(JsValue::from_sym(symbols.sym_for(key)))
+        }
+        B_SYMBOL_KEY_FOR => {
+            if !arg(0).is_sym() {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Symbol.keyFor requires a symbol"));
+            }
+            match symbols.key_for(arg(0).as_sym_unchecked()) {
+                Some(sr) => Ok(JsValue::from_str(sr)),
+                None => Ok(JsValue::UNDEFINED),
+            }
+        }
+        B_SYMBOL_TO_STRING => {
+            if !this_val.is_sym() {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Symbol.prototype.toString requires a symbol"));
+            }
+            let s = match symbols.description(this_val.as_sym_unchecked()) {
+                Some(sr) => format!("Symbol({})", strings.get(sr).to_rust_string()),
+                None => "Symbol()".to_string(),
+            };
+            Ok(JsValue::from_str(strings.intern_str(&s)))
+        }
+        B_BIGINT_CTOR => {
+            let v = arg(0);
+            let bi = if v.is_bigint() {
+                return Ok(v);
+            } else if v.is_int32() {
+                JsBigInt::from_i64(v.as_i32_unchecked() as i64)
+            } else if v.is_f64() {
+                let f = v.as_f64_unchecked();
+                if !f.is_finite() || f.fract() != 0.0 {
+                    return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "The number cannot be converted to a BigInt because it is not an integer"));
+                }
+                JsBigInt::from_i64(f as i64)
+            } else if v.is_bool() {
+                JsBigInt::from_i64(v.as_bool_unchecked() as i64)
+            } else if v.is_str() {
+                let s = strings.get(v.as_str_unchecked()).to_rust_string();
+                match JsBigInt::parse_str(&s) {
+                    Some(b) => b,
+                    None => return Err(make_error_obj(heap, strings, wk, realm.syntax_error_proto, "SyntaxError", "Cannot convert string to a BigInt")),
+                }
+            } else {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot convert value to a BigInt"));
+            };
+            Ok(JsValue::from_bigint(heap.alloc(HeapObj::BigInt(bi))))
+        }
+        B_BIGINT_TO_STRING => {
+            let Some(br) = this_val.as_bigint() else {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "BigInt.prototype.toString requires a BigInt"));
+            };
+            let radix = if args.is_empty() || arg(0).is_undefined() {
+                10
+            } else {
+                value_to_f64(arg(0), strings) as u32
+            };
+            if !(2..=36).contains(&radix) {
+                return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "toString() radix argument must be between 2 and 36"));
+            }
+            let s = match heap.get(br) {
+                HeapObj::BigInt(bi) => bi.to_radix_string(radix),
+                _ => "0".to_string(),
+            };
+            Ok(JsValue::from_str(strings.intern_str(&s)))
+        }
+        B_FUNCTION_CTOR => {
+            // Handled via dynamic compilation trampoline when available; fallback returns no-op function.
+            Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Function constructor requires host compiler"))
         }
         B_OBJECT_PROTO_TO_STRING => {
             let tag = if this_val.is_undefined() {
@@ -1770,12 +2047,13 @@ fn json_stringify_val(v: JsValue, heap: &Heap, strings: &StringPool, out: &mut S
                 let mut first = true;
                 for (k, d) in &o.props {
                     if !d.enumerable { continue; }
+                    let PropKey::Str(sr) = k else { continue; };
                     if let PropKind::Data { value, .. } = d.kind {
                         let mut tmp = String::new();
                         if json_stringify_val(value, heap, strings, &mut tmp) {
                             if !first { out.push(','); }
                             first = false;
-                            json_escape_str(&strings.get(*k).to_rust_string(), out);
+                            json_escape_str(&strings.get(*sr).to_rust_string(), out);
                             out.push(':');
                             out.push_str(&tmp);
                         }
@@ -1879,7 +2157,7 @@ impl<'a> JsonParser<'a> {
                         self.pos += 1;
                         let v = self.parse_value(heap, strings, realm)?;
                         let ks = strings.intern_str(&k);
-                        prop_list_set_data(&mut obj.props, ks, v);
+                        prop_list_set_data(&mut obj.props, PropKey::Str(ks), v);
                         self.skip_ws();
                         match self.peek() {
                             Some(b',') => { self.pos += 1; }
