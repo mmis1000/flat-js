@@ -575,7 +575,16 @@ impl JsArray {
 
     #[inline(always)]
     pub fn get(&self, idx: usize) -> JsValue {
-        self.elements.get(idx).copied().unwrap_or(JsValue::UNDEFINED)
+        self.elements
+            .get(idx)
+            .copied()
+            .filter(|v| !v.is_empty())
+            .unwrap_or(JsValue::UNDEFINED)
+    }
+
+    #[inline(always)]
+    pub fn get_present(&self, idx: usize) -> Option<JsValue> {
+        self.elements.get(idx).copied().filter(|v| !v.is_empty())
     }
 
     #[inline(always)]
@@ -584,7 +593,7 @@ impl JsArray {
             return;
         }
         if idx >= self.elements.len() {
-            self.elements.resize(idx + 1, JsValue::UNDEFINED);
+            self.elements.resize(idx + 1, JsValue::EMPTY);
         }
         self.elements[idx] = v;
     }

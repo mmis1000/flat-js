@@ -1569,7 +1569,14 @@ impl Vm {
             }
             HeapObj::Array(arr) => {
                 if let Some(idx) = self.parse_array_index(key) {
-                    return Ok(PropGet::Value(arr.get(idx)));
+                    if let Some(v) = arr.get_present(idx) {
+                        return Ok(PropGet::Value(v));
+                    }
+                    let k = self.to_property_key(key);
+                    if let Some(d) = self.lookup_proto_prop(Some(r), k) {
+                        return Ok(self.desc_to_prop_get(d, target));
+                    }
+                    return Ok(PropGet::Value(JsValue::UNDEFINED));
                 }
                 let len = arr.elements.len();
                 let k = self.to_property_key(key);
@@ -1867,7 +1874,7 @@ impl Vm {
                     let new_len = f as usize;
                     if new_len <= 1_000_000 {
                         if let HeapObj::Array(arr) = self.heap.get_mut(r) {
-                            arr.elements.resize(new_len, JsValue::UNDEFINED);
+                            arr.elements.resize(new_len, JsValue::EMPTY);
                         }
                     }
                     return Ok(PropSet::Done);
@@ -3157,9 +3164,7 @@ impl Vm {
 
     fn read_array_like_elem(&mut self, r: GcRef, idx: usize) -> Option<JsValue> {
         match self.heap.get(r) {
-            HeapObj::Array(a) => {
-                if idx < a.elements.len() { Some(a.elements[idx]) } else { None }
-            }
+            HeapObj::Array(a) => a.get_present(idx),
             HeapObj::TypedArray(t) => {
                 if idx < t.length { Some(self.read_typed_array(r, idx)) } else { None }
             }
@@ -4017,7 +4022,7 @@ impl Vm {
                     }
                     let call_args: Vec<JsValue> = if let Some(lr) = list_val.as_obj() {
                         match self.heap.get(lr) {
-                            HeapObj::Array(a) => a.elements.clone(),
+                            HeapObj::Array(a) => a.elements.iter().map(|&v| if v.is_empty() { JsValue::UNDEFINED } else { v }).collect(),
                             _ => self.collect_sync_iterable(list_val).unwrap_or_default(),
                         }
                     } else {
@@ -4082,7 +4087,7 @@ impl Vm {
                     if arg_count >= 2 {
                         if let Some(ar) = self.stack[arg_start + 1].as_obj() {
                             if let HeapObj::Array(arr) = self.heap.get(ar) {
-                                expanded.extend_from_slice(&arr.elements);
+                                expanded.extend(arr.elements.iter().map(|&v| if v.is_empty() { JsValue::UNDEFINED } else { v }));
                             }
                         }
                     }
@@ -4744,7 +4749,7 @@ impl Vm {
             return Err(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Value is not iterable"));
         };
         match self.heap.get(r) {
-            HeapObj::Array(a) => Ok(a.elements.clone()),
+            HeapObj::Array(a) => Ok(a.elements.iter().map(|&v| if v.is_empty() { JsValue::UNDEFINED } else { v }).collect()),
             HeapObj::Set(s) => Ok(s.entries.clone()),
             HeapObj::TypedArray(t) => {
                 let len = t.length;
@@ -5015,7 +5020,7 @@ impl Vm {
         let result_arr = if matches!(id, B_ARRAY_MAP | B_ARRAY_FILTER) {
             let mut arr = JsArray::new(Some(self.realm.array_proto));
             if id == B_ARRAY_MAP && len <= 100_000 {
-                arr.elements.resize(len, JsValue::UNDEFINED);
+                arr.elements.resize(len, JsValue::EMPTY);
             }
             Some(self.heap.alloc(HeapObj::Array(arr)))
         } else {
@@ -6657,7 +6662,7 @@ impl Vm {
                             let len = elems.len();
                             self.ensure_stack(sp + len + 1);
                             for e in elems {
-                                self.stack[sp] = e;
+                                self.stack[sp] = if e.is_empty() { JsValue::UNDEFINED } else { e };
                                 sp += 1;
                             }
                             self.stack[sp] = JsValue::from_i32(len as i32);
@@ -6828,6 +6833,7 @@ impl Vm {
                             match self.heap.get(cur) {
                                 HeapObj::Array(arr) => {
                                     for i in 0..arr.elements.len() {
+                                        if arr.elements[i].is_empty() { continue; }
                                         let ks = self.strings.intern_str(&i.to_string());
                                         if !keys.contains(&ks) {
                                             keys.push(ks);
@@ -7113,7 +7119,12 @@ impl Vm {
                     let has = match self.heap.get(rr) {
                         HeapObj::Array(a) => {
                             if let Some(idx) = self.parse_array_index(left) {
-                                idx < a.elements.len()
+                                if idx < a.elements.len() && !a.elements[idx].is_empty() {
+                                    true
+                                } else {
+                                    let k = self.to_property_key(left);
+                                    self.lookup_proto_prop(Some(rr), k).is_some()
+                                }
                             } else {
                                 let k = self.to_property_key(left);
                                 k == PropKey::Str(self.wk.length) || self.lookup_proto_prop(Some(rr), k).is_some()
@@ -7576,7 +7587,7 @@ impl Vm {
                                 if let Some(idx) = self.parse_array_index(key) {
                                     if let HeapObj::Array(arr) = self.heap.get_mut(r) {
                                         if idx < arr.elements.len() {
-                                            arr.elements[idx] = JsValue::UNDEFINED;
+                                            arr.elements[idx] = JsValue::EMPTY;
                                         }
                                     }
                                 } else {

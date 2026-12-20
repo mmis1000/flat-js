@@ -2224,6 +2224,7 @@ pub fn call_leaf_builtin(
                         .elements
                         .iter()
                         .enumerate()
+                        .filter(|(_, v)| !v.is_empty())
                         .map(|(i, &v)| (strings.intern_str(&i.to_string()), v))
                         .collect(),
                     _ => Vec::new(),
@@ -2319,7 +2320,7 @@ pub fn call_leaf_builtin(
                             true
                         } else if let PropKey::Str(sr) = key {
                             if let Ok(idx) = strings.get(sr).to_rust_string().parse::<usize>() {
-                                idx < a.elements.len()
+                                idx < a.elements.len() && !a.elements[idx].is_empty()
                             } else {
                                 a.props.as_deref().map_or(false, |p| prop_list_get(p, key).is_some())
                             }
@@ -2570,7 +2571,7 @@ pub fn call_leaf_builtin(
                         } else if let PropKey::Str(sr) = key {
                             let s = strings.get(sr).to_rust_string();
                             if let Ok(idx) = s.parse::<usize>() {
-                                if idx < a.elements.len() {
+                                if idx < a.elements.len() && !a.elements[idx].is_empty() {
                                     Some(PropDesc::data(a.elements[idx]))
                                 } else { None }
                             } else { None }
@@ -2634,7 +2635,9 @@ pub fn call_leaf_builtin(
                 if let HeapObj::Array(a) = heap.get(r) {
                     let len = a.elements.len();
                     for i in 0..len {
-                        str_keys.push((strings.intern_str(&i.to_string()), ()));
+                        if !a.elements[i].is_empty() {
+                            str_keys.push((strings.intern_str(&i.to_string()), ()));
+                        }
                     }
                     str_keys.push((wk.length, ()));
                 } else if matches!(heap.get(r), HeapObj::PromiseResolver(_)) {
@@ -3060,7 +3063,7 @@ pub fn call_leaf_builtin(
                     if len > 4 * 1024 * 1024 {
                         return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Array length exceeds VM memory limit"));
                     }
-                    arr.elements.resize(len, JsValue::UNDEFINED);
+                    arr.elements.resize(len, JsValue::EMPTY);
                 } else {
                     return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Invalid array length"));
                 }
