@@ -8,8 +8,12 @@
     const RangeErrorCtor = RangeError;
     const symToStringTag = Symbol.toStringTag;
 
-    function def(obj, name, fn) {
-        defineProperty(obj, name, { value: fn, writable: true, enumerable: false, configurable: true });
+    function defMethods(obj, methods) {
+        const keys = Object.keys(methods);
+        for (let i = 0; i < keys.length; i++) {
+            const k = keys[i];
+            defineProperty(obj, k, { value: methods[k], writable: true, enumerable: false, configurable: true });
+        }
     }
 
     function setTag(proto, tag) {
@@ -232,293 +236,549 @@
         return civilFromDays(totalDays);
     }
 
+    function timeToNs(t) {
+        return (((t.hour * 60 + t.minute) * 60 + t.second) * 1000 + t.millisecond) * 1000000 + t.microsecond * 1000 + t.nanosecond;
+    }
+
+    function nsToPlainTime(ns) {
+        const dayNs = 86400000000000;
+        const wrapped = ((ns % dayNs) + dayNs) % dayNs;
+        const nanosecond = wrapped % 1000;
+        const usTotal = Math.floor(wrapped / 1000);
+        const microsecond = usTotal % 1000;
+        const msTotal = Math.floor(usTotal / 1000);
+        const millisecond = msTotal % 1000;
+        const sTotal = Math.floor(msTotal / 1000);
+        const second = sTotal % 60;
+        const mTotal = Math.floor(sTotal / 60);
+        const minute = mTotal % 60;
+        const hour = Math.floor(mTotal / 60) % 24;
+        return new Temporal.PlainTime(hour, minute, second, millisecond, microsecond, nanosecond);
+    }
+
     // --- Temporal.PlainDate ---
     const PD = Temporal.PlainDate;
     setTag(PD.prototype, "Temporal.PlainDate");
 
-    def(PD, "from", function from(item, options) {
-        const overflow = checkOverflowOption(options);
-        if (item instanceof PD) {
-            return new PD(item.year, item.month, item.day, item.calendarId);
-        }
-        if (typeof item === "string") {
-            const p = parseIsoDateStrict(item);
-            return new PD(p.year, p.month, p.day, p.calendar);
-        }
-        if (item === null || typeof item !== "object") {
-            throw new TypeErrorCtor("PlainDate.from requires an object or string");
-        }
-        const yRaw = item.year;
-        if (yRaw === undefined) throw new TypeErrorCtor("Missing year property");
-        const y = toIntFinite(yRaw, "year");
-        let mo;
-        if (item.month !== undefined) {
-            mo = toIntFinite(item.month, "month");
-        } else if (item.monthCode !== undefined) {
-            const mc = String(item.monthCode);
-            const mm = /^M(\d{2})$/.exec(mc);
-            if (!mm) throw new RangeErrorCtor("Invalid monthCode: " + mc);
-            mo = Number(mm[1]);
-        } else {
-            throw new TypeErrorCtor("Missing month or monthCode property");
-        }
-        if (item.day === undefined) throw new TypeErrorCtor("Missing day property");
-        let d = toIntFinite(item.day, "day");
-        if (overflow === "constrain") {
-            if (mo < 1) mo = 1;
-            if (mo > 12) mo = 12;
-            const maxD = daysInMonth(y, mo);
-            if (d < 1) d = 1;
-            if (d > maxD) d = maxD;
-        }
-        let cal = "iso8601";
-        if (item.calendar !== undefined) {
-            cal = String(item.calendar);
+    defMethods(PD, {
+        from(item) {
+            const options = arguments.length >= 2 ? arguments[1] : undefined;
+            const overflow = checkOverflowOption(options);
+            if (item instanceof PD) {
+                return new PD(item.year, item.month, item.day, item.calendarId);
+            }
+            if (typeof item === "string") {
+                const p = parseIsoDateStrict(item);
+                return new PD(p.year, p.month, p.day, p.calendar);
+            }
+            if (item === null || typeof item !== "object") {
+                throw new TypeErrorCtor("PlainDate.from requires an object or string");
+            }
+            const yRaw = item.year;
+            if (yRaw === undefined) throw new TypeErrorCtor("Missing year property");
+            const y = toIntFinite(yRaw, "year");
+            let mo;
+            if (item.month !== undefined) {
+                mo = toIntFinite(item.month, "month");
+            } else if (item.monthCode !== undefined) {
+                const mc = String(item.monthCode);
+                const mm = /^M(\d{2})$/.exec(mc);
+                if (!mm) throw new RangeErrorCtor("Invalid monthCode: " + mc);
+                mo = Number(mm[1]);
+            } else {
+                throw new TypeErrorCtor("Missing month or monthCode property");
+            }
+            if (item.day === undefined) throw new TypeErrorCtor("Missing day property");
+            let d = toIntFinite(item.day, "day");
+            if (overflow === "constrain") {
+                if (mo < 1) mo = 1;
+                if (mo > 12) mo = 12;
+                const maxD = daysInMonth(y, mo);
+                if (d < 1) d = 1;
+                if (d > maxD) d = maxD;
+            }
+            let cal = "iso8601";
+            if (item.calendar !== undefined) {
+                cal = String(item.calendar);
+                if (cal.length === 0) throw new RangeErrorCtor("Invalid calendar");
+            } else if (item.calendarId !== undefined) {
+                cal = String(item.calendarId);
+            }
+            return new PD(y, mo, d, cal);
+        },
+        compare(one, two) {
+            const a = PD.from(one);
+            const b = PD.from(two);
+            if (a.year !== b.year) return a.year < b.year ? -1 : 1;
+            if (a.month !== b.month) return a.month < b.month ? -1 : 1;
+            if (a.day !== b.day) return a.day < b.day ? -1 : 1;
+            return 0;
+        },
+    });
+
+    defMethods(PD.prototype, {
+        equals(other) {
+            if (!(this instanceof PD)) throw new TypeErrorCtor("Incompatible receiver");
+            const b = PD.from(other);
+            return this.year === b.year && this.month === b.month && this.day === b.day && this.calendarId === b.calendarId;
+        },
+        with(temporalDateLike) {
+            if (!(this instanceof PD)) throw new TypeErrorCtor("Incompatible receiver");
+            if (temporalDateLike === null || typeof temporalDateLike !== "object") {
+                throw new TypeErrorCtor("PlainDate.prototype.with requires an object");
+            }
+            const options = arguments.length >= 2 ? arguments[1] : undefined;
+            const overflow = checkOverflowOption(options);
+            const y = temporalDateLike.year !== undefined ? toIntFinite(temporalDateLike.year, "year") : this.year;
+            let mo = this.month;
+            if (temporalDateLike.month !== undefined) mo = toIntFinite(temporalDateLike.month, "month");
+            else if (temporalDateLike.monthCode !== undefined) {
+                const mm = /^M(\d{2})$/.exec(String(temporalDateLike.monthCode));
+                if (!mm) throw new RangeErrorCtor("Invalid monthCode");
+                mo = Number(mm[1]);
+            }
+            let d = temporalDateLike.day !== undefined ? toIntFinite(temporalDateLike.day, "day") : this.day;
+            if (overflow === "constrain") {
+                if (mo < 1) mo = 1;
+                if (mo > 12) mo = 12;
+                const maxD = daysInMonth(y, mo);
+                if (d < 1) d = 1;
+                if (d > maxD) d = maxD;
+            }
+            return new PD(y, mo, d, this.calendarId);
+        },
+        withCalendar(calendar) {
+            if (!(this instanceof PD)) throw new TypeErrorCtor("Incompatible receiver");
+            const cal = String(calendar);
             if (cal.length === 0) throw new RangeErrorCtor("Invalid calendar");
-        } else if (item.calendarId !== undefined) {
-            cal = String(item.calendarId);
-        }
-        return new PD(y, mo, d, cal);
-    });
-
-    def(PD, "compare", function compare(one, two) {
-        const a = PD.from(one);
-        const b = PD.from(two);
-        if (a.year !== b.year) return a.year < b.year ? -1 : 1;
-        if (a.month !== b.month) return a.month < b.month ? -1 : 1;
-        if (a.day !== b.day) return a.day < b.day ? -1 : 1;
-        return 0;
-    });
-
-    def(PD.prototype, "equals", function equals(other) {
-        if (!(this instanceof PD)) throw new TypeErrorCtor("Incompatible receiver");
-        const b = PD.from(other);
-        return this.year === b.year && this.month === b.month && this.day === b.day && this.calendarId === b.calendarId;
-    });
-
-    def(PD.prototype, "with", function withFn(temporalDateLike, options) {
-        if (!(this instanceof PD)) throw new TypeErrorCtor("Incompatible receiver");
-        if (temporalDateLike === null || typeof temporalDateLike !== "object") {
-            throw new TypeErrorCtor("PlainDate.prototype.with requires an object");
-        }
-        const overflow = checkOverflowOption(options);
-        const y = temporalDateLike.year !== undefined ? toIntFinite(temporalDateLike.year, "year") : this.year;
-        let mo = this.month;
-        if (temporalDateLike.month !== undefined) mo = toIntFinite(temporalDateLike.month, "month");
-        else if (temporalDateLike.monthCode !== undefined) {
-            const mm = /^M(\d{2})$/.exec(String(temporalDateLike.monthCode));
-            if (!mm) throw new RangeErrorCtor("Invalid monthCode");
-            mo = Number(mm[1]);
-        }
-        let d = temporalDateLike.day !== undefined ? toIntFinite(temporalDateLike.day, "day") : this.day;
-        if (overflow === "constrain") {
-            if (mo < 1) mo = 1;
-            if (mo > 12) mo = 12;
-            const maxD = daysInMonth(y, mo);
-            if (d < 1) d = 1;
-            if (d > maxD) d = maxD;
-        }
-        return new PD(y, mo, d, this.calendarId);
-    });
-
-    def(PD.prototype, "add", function add(durLike, options) {
-        if (!(this instanceof PD)) throw new TypeErrorCtor("Incompatible receiver");
-        const dur = coerceDuration(durLike);
-        const overflow = checkOverflowOption(options);
-        const ymd = addDaysToYMD(this.year, this.month, this.day, dur.years, dur.months, dur.weeks, dur.days, overflow);
-        return new PD(ymd[0], ymd[1], ymd[2], this.calendarId);
-    });
-
-    def(PD.prototype, "subtract", function subtract(durLike, options) {
-        if (!(this instanceof PD)) throw new TypeErrorCtor("Incompatible receiver");
-        const dur = coerceDuration(durLike);
-        const overflow = checkOverflowOption(options);
-        const ymd = addDaysToYMD(this.year, this.month, this.day, -dur.years, -dur.months, -dur.weeks, -dur.days, overflow);
-        return new PD(ymd[0], ymd[1], ymd[2], this.calendarId);
-    });
-
-    def(PD.prototype, "until", function until(other) {
-        if (!(this instanceof PD)) throw new TypeErrorCtor("Incompatible receiver");
-        const b = PD.from(other);
-        const diff = daysFromCivil(b.year, b.month, b.day) - daysFromCivil(this.year, this.month, this.day);
-        return new Temporal.Duration(0, 0, 0, diff);
-    });
-
-    def(PD.prototype, "since", function since(other) {
-        if (!(this instanceof PD)) throw new TypeErrorCtor("Incompatible receiver");
-        const b = PD.from(other);
-        const diff = daysFromCivil(this.year, this.month, this.day) - daysFromCivil(b.year, b.month, b.day);
-        return new Temporal.Duration(0, 0, 0, diff);
-    });
-
-    def(PD.prototype, "toPlainDateTime", function toPlainDateTime(plainTime) {
-        if (!(this instanceof PD)) throw new TypeErrorCtor("Incompatible receiver");
-        if (plainTime === undefined) return new Temporal.PlainDateTime(this.year, this.month, this.day);
-        const t = Temporal.PlainTime.from(plainTime);
-        return new Temporal.PlainDateTime(this.year, this.month, this.day, t.hour, t.minute, t.second, t.millisecond, t.microsecond, t.nanosecond, this.calendarId);
-    });
-
-    def(PD.prototype, "toPlainYearMonth", function toPlainYearMonth() {
-        if (!(this instanceof PD)) throw new TypeErrorCtor("Incompatible receiver");
-        return new Temporal.PlainYearMonth(this.year, this.month);
-    });
-
-    def(PD.prototype, "toPlainMonthDay", function toPlainMonthDay() {
-        if (!(this instanceof PD)) throw new TypeErrorCtor("Incompatible receiver");
-        return new Temporal.PlainMonthDay(this.month, this.day);
+            return new PD(this.year, this.month, this.day, cal);
+        },
+        add(durLike) {
+            if (!(this instanceof PD)) throw new TypeErrorCtor("Incompatible receiver");
+            const options = arguments.length >= 2 ? arguments[1] : undefined;
+            const dur = coerceDuration(durLike);
+            const overflow = checkOverflowOption(options);
+            const ymd = addDaysToYMD(this.year, this.month, this.day, dur.years, dur.months, dur.weeks, dur.days, overflow);
+            return new PD(ymd[0], ymd[1], ymd[2], this.calendarId);
+        },
+        subtract(durLike) {
+            if (!(this instanceof PD)) throw new TypeErrorCtor("Incompatible receiver");
+            const options = arguments.length >= 2 ? arguments[1] : undefined;
+            const dur = coerceDuration(durLike);
+            const overflow = checkOverflowOption(options);
+            const ymd = addDaysToYMD(this.year, this.month, this.day, -dur.years, -dur.months, -dur.weeks, -dur.days, overflow);
+            return new PD(ymd[0], ymd[1], ymd[2], this.calendarId);
+        },
+        until(other) {
+            if (!(this instanceof PD)) throw new TypeErrorCtor("Incompatible receiver");
+            const b = PD.from(other);
+            const diff = daysFromCivil(b.year, b.month, b.day) - daysFromCivil(this.year, this.month, this.day);
+            return new Temporal.Duration(0, 0, 0, diff);
+        },
+        since(other) {
+            if (!(this instanceof PD)) throw new TypeErrorCtor("Incompatible receiver");
+            const b = PD.from(other);
+            const diff = daysFromCivil(this.year, this.month, this.day) - daysFromCivil(b.year, b.month, b.day);
+            return new Temporal.Duration(0, 0, 0, diff);
+        },
+        toPlainDateTime(plainTime) {
+            if (!(this instanceof PD)) throw new TypeErrorCtor("Incompatible receiver");
+            if (plainTime === undefined) return new Temporal.PlainDateTime(this.year, this.month, this.day);
+            const t = Temporal.PlainTime.from(plainTime);
+            return new Temporal.PlainDateTime(this.year, this.month, this.day, t.hour, t.minute, t.second, t.millisecond, t.microsecond, t.nanosecond, this.calendarId);
+        },
+        toPlainYearMonth() {
+            if (!(this instanceof PD)) throw new TypeErrorCtor("Incompatible receiver");
+            return new Temporal.PlainYearMonth(this.year, this.month);
+        },
+        toPlainMonthDay() {
+            if (!(this instanceof PD)) throw new TypeErrorCtor("Incompatible receiver");
+            return new Temporal.PlainMonthDay(this.month, this.day);
+        },
+        toZonedDateTime(item) {
+            if (!(this instanceof PD)) throw new TypeErrorCtor("Incompatible receiver");
+            let tz = "UTC";
+            let pt = null;
+            if (typeof item === "string") {
+                if (item.length === 0) throw new RangeErrorCtor("Invalid timeZone");
+                tz = item;
+            } else if (item !== null && typeof item === "object") {
+                if (item.timeZone === undefined) throw new TypeErrorCtor("Missing timeZone");
+                tz = String(item.timeZone);
+                if (tz.length === 0) throw new RangeErrorCtor("Invalid timeZone");
+                if (item.plainTime !== undefined) pt = Temporal.PlainTime.from(item.plainTime);
+            } else {
+                throw new TypeErrorCtor("Invalid argument to toZonedDateTime");
+            }
+            const ms = Date.UTC(this.year, this.month - 1, this.day, pt ? pt.hour : 0, pt ? pt.minute : 0, pt ? pt.second : 0, pt ? pt.millisecond : 0);
+            return new Temporal.ZonedDateTime(BigInt(ms) * 1000000n, tz, this.calendarId);
+        },
+        toLocaleString() {
+            if (!(this instanceof PD)) throw new TypeErrorCtor("Incompatible receiver");
+            return this.toString();
+        },
     });
 
     // --- Temporal.PlainTime ---
     const PT = Temporal.PlainTime;
     setTag(PT.prototype, "Temporal.PlainTime");
 
-    def(PT, "from", function from(item, options) {
-        checkOverflowOption(options);
-        if (item instanceof PT) {
-            return new PT(item.hour, item.minute, item.second, item.millisecond, item.microsecond, item.nanosecond);
-        }
-        if (typeof item === "string") {
-            const p = parseIsoTimeStrict(item);
-            return new PT(p.hour, p.minute, p.second, p.millisecond, p.microsecond, p.nanosecond);
-        }
-        if (item === null || typeof item !== "object") {
-            throw new TypeErrorCtor("PlainTime.from requires an object or string");
-        }
-        const g = function (k) { return item[k] !== undefined ? toIntFinite(item[k], k) : 0; };
-        return new PT(g("hour"), g("minute"), g("second"), g("millisecond"), g("microsecond"), g("nanosecond"));
+    defMethods(PT, {
+        from(item) {
+            const options = arguments.length >= 2 ? arguments[1] : undefined;
+            checkOverflowOption(options);
+            if (item instanceof PT) {
+                return new PT(item.hour, item.minute, item.second, item.millisecond, item.microsecond, item.nanosecond);
+            }
+            if (typeof item === "string") {
+                const p = parseIsoTimeStrict(item);
+                return new PT(p.hour, p.minute, p.second, p.millisecond, p.microsecond, p.nanosecond);
+            }
+            if (item === null || typeof item !== "object") {
+                throw new TypeErrorCtor("PlainTime.from requires an object or string");
+            }
+            const g = function (k) { return item[k] !== undefined ? toIntFinite(item[k], k) : 0; };
+            return new PT(g("hour"), g("minute"), g("second"), g("millisecond"), g("microsecond"), g("nanosecond"));
+        },
+        compare(one, two) {
+            const a = PT.from(one);
+            const b = PT.from(two);
+            const keys = ["hour", "minute", "second", "millisecond", "microsecond", "nanosecond"];
+            for (let i = 0; i < keys.length; i++) {
+                if (a[keys[i]] !== b[keys[i]]) return a[keys[i]] < b[keys[i]] ? -1 : 1;
+            }
+            return 0;
+        },
     });
 
-    def(PT, "compare", function compare(one, two) {
-        const a = PT.from(one);
-        const b = PT.from(two);
-        const keys = ["hour", "minute", "second", "millisecond", "microsecond", "nanosecond"];
-        for (let i = 0; i < keys.length; i++) {
-            if (a[keys[i]] !== b[keys[i]]) return a[keys[i]] < b[keys[i]] ? -1 : 1;
-        }
-        return 0;
-    });
-
-    def(PT.prototype, "equals", function equals(other) {
-        if (!(this instanceof PT)) throw new TypeErrorCtor("Incompatible receiver");
-        return PT.compare(this, other) === 0;
-    });
-
-    def(PT.prototype, "with", function withFn(like, options) {
-        if (!(this instanceof PT)) throw new TypeErrorCtor("Incompatible receiver");
-        if (like === null || typeof like !== "object") throw new TypeErrorCtor("PlainTime.prototype.with requires an object");
-        checkOverflowOption(options);
-        const g = function (k, cur) { return like[k] !== undefined ? toIntFinite(like[k], k) : cur; };
-        return new PT(
-            g("hour", this.hour), g("minute", this.minute), g("second", this.second),
-            g("millisecond", this.millisecond), g("microsecond", this.microsecond), g("nanosecond", this.nanosecond)
-        );
+    defMethods(PT.prototype, {
+        equals(other) {
+            if (!(this instanceof PT)) throw new TypeErrorCtor("Incompatible receiver");
+            return PT.compare(this, other) === 0;
+        },
+        with(like) {
+            if (!(this instanceof PT)) throw new TypeErrorCtor("Incompatible receiver");
+            if (like === null || typeof like !== "object") throw new TypeErrorCtor("PlainTime.prototype.with requires an object");
+            const options = arguments.length >= 2 ? arguments[1] : undefined;
+            checkOverflowOption(options);
+            const g = function (k, cur) { return like[k] !== undefined ? toIntFinite(like[k], k) : cur; };
+            return new PT(
+                g("hour", this.hour), g("minute", this.minute), g("second", this.second),
+                g("millisecond", this.millisecond), g("microsecond", this.microsecond), g("nanosecond", this.nanosecond)
+            );
+        },
+        add(durLike) {
+            if (!(this instanceof PT)) throw new TypeErrorCtor("Incompatible receiver");
+            const d = coerceDuration(durLike);
+            const deltaNs = (((d.hours * 60 + d.minutes) * 60 + d.seconds) * 1000 + d.milliseconds) * 1000000 + d.microseconds * 1000 + d.nanoseconds;
+            return nsToPlainTime(timeToNs(this) + deltaNs);
+        },
+        subtract(durLike) {
+            if (!(this instanceof PT)) throw new TypeErrorCtor("Incompatible receiver");
+            const d = coerceDuration(durLike);
+            const deltaNs = (((d.hours * 60 + d.minutes) * 60 + d.seconds) * 1000 + d.milliseconds) * 1000000 + d.microseconds * 1000 + d.nanoseconds;
+            return nsToPlainTime(timeToNs(this) - deltaNs);
+        },
+        until(other) {
+            if (!(this instanceof PT)) throw new TypeErrorCtor("Incompatible receiver");
+            const b = PT.from(other);
+            const diffNs = timeToNs(b) - timeToNs(this);
+            const sign = diffNs < 0 ? -1 : 1;
+            const abs = Math.abs(diffNs);
+            const ns = abs % 1000;
+            const us = Math.floor(abs / 1000) % 1000;
+            const ms = Math.floor(abs / 1000000) % 1000;
+            const s = Math.floor(abs / 1000000000) % 60;
+            const m = Math.floor(abs / 60000000000) % 60;
+            const h = Math.floor(abs / 3600000000000);
+            return new Temporal.Duration(0, 0, 0, 0, sign * h, sign * m, sign * s, sign * ms, sign * us, sign * ns);
+        },
+        since(other) {
+            if (!(this instanceof PT)) throw new TypeErrorCtor("Incompatible receiver");
+            return PT.from(other).until(this);
+        },
+        round(roundTo) {
+            if (!(this instanceof PT)) throw new TypeErrorCtor("Incompatible receiver");
+            if (roundTo === undefined) throw new TypeErrorCtor("roundTo is required");
+            const unit = typeof roundTo === "string" ? roundTo : (roundTo !== null && typeof roundTo === "object" ? String(roundTo.smallestUnit) : "");
+            const mults = { hour: 3600000000000, hours: 3600000000000, minute: 60000000000, minutes: 60000000000, second: 1000000000, seconds: 1000000000, millisecond: 1000000, milliseconds: 1000000, microsecond: 1000, microseconds: 1000, nanosecond: 1, nanoseconds: 1 };
+            const mult = mults[unit];
+            if (mult === undefined) throw new RangeErrorCtor("Invalid smallestUnit: " + unit);
+            const rounded = Math.round(timeToNs(this) / mult) * mult;
+            return nsToPlainTime(rounded);
+        },
+        toLocaleString() {
+            if (!(this instanceof PT)) throw new TypeErrorCtor("Incompatible receiver");
+            return this.toString();
+        },
     });
 
     // --- Temporal.PlainDateTime ---
     const PDT = Temporal.PlainDateTime;
     setTag(PDT.prototype, "Temporal.PlainDateTime");
 
-    def(PDT, "from", function from(item, options) {
-        checkOverflowOption(options);
-        if (item instanceof PDT) {
-            return new PDT(item.year, item.month, item.day, item.hour, item.minute, item.second, item.millisecond, item.microsecond, item.nanosecond, item.calendarId);
-        }
-        if (typeof item === "string") {
-            const dp = parseIsoDateStrict(item);
-            const tp = dp.timePart ? parseIsoTimeStrict(dp.timePart) : { hour: 0, minute: 0, second: 0, millisecond: 0, microsecond: 0, nanosecond: 0 };
-            return new PDT(dp.year, dp.month, dp.day, tp.hour, tp.minute, tp.second, tp.millisecond, tp.microsecond, tp.nanosecond, dp.calendar);
-        }
-        const d = PD.from(item, options);
-        const g = function (k) { return item[k] !== undefined ? toIntFinite(item[k], k) : 0; };
-        return new PDT(d.year, d.month, d.day, g("hour"), g("minute"), g("second"), g("millisecond"), g("microsecond"), g("nanosecond"), d.calendarId);
+    defMethods(PDT, {
+        from(item) {
+            const options = arguments.length >= 2 ? arguments[1] : undefined;
+            checkOverflowOption(options);
+            if (item instanceof PDT) {
+                return new PDT(item.year, item.month, item.day, item.hour, item.minute, item.second, item.millisecond, item.microsecond, item.nanosecond, item.calendarId);
+            }
+            if (typeof item === "string") {
+                const dp = parseIsoDateStrict(item);
+                const tp = dp.timePart ? parseIsoTimeStrict(dp.timePart) : { hour: 0, minute: 0, second: 0, millisecond: 0, microsecond: 0, nanosecond: 0 };
+                return new PDT(dp.year, dp.month, dp.day, tp.hour, tp.minute, tp.second, tp.millisecond, tp.microsecond, tp.nanosecond, dp.calendar);
+            }
+            const d = PD.from(item, options);
+            const g = function (k) { return item[k] !== undefined ? toIntFinite(item[k], k) : 0; };
+            return new PDT(d.year, d.month, d.day, g("hour"), g("minute"), g("second"), g("millisecond"), g("microsecond"), g("nanosecond"), d.calendarId);
+        },
+        compare(one, two) {
+            const a = PDT.from(one);
+            const b = PDT.from(two);
+            const keys = ["year", "month", "day", "hour", "minute", "second", "millisecond", "microsecond", "nanosecond"];
+            for (let i = 0; i < keys.length; i++) {
+                if (a[keys[i]] !== b[keys[i]]) return a[keys[i]] < b[keys[i]] ? -1 : 1;
+            }
+            return 0;
+        },
     });
 
-    def(PDT, "compare", function compare(one, two) {
-        const a = PDT.from(one);
-        const b = PDT.from(two);
-        const keys = ["year", "month", "day", "hour", "minute", "second", "millisecond", "microsecond", "nanosecond"];
-        for (let i = 0; i < keys.length; i++) {
-            if (a[keys[i]] !== b[keys[i]]) return a[keys[i]] < b[keys[i]] ? -1 : 1;
-        }
-        return 0;
-    });
-
-    def(PDT.prototype, "equals", function equals(other) {
-        if (!(this instanceof PDT)) throw new TypeErrorCtor("Incompatible receiver");
-        return PDT.compare(this, other) === 0;
-    });
-
-    def(PDT.prototype, "toPlainDate", function toPlainDate() {
-        if (!(this instanceof PDT)) throw new TypeErrorCtor("Incompatible receiver");
-        return new PD(this.year, this.month, this.day, this.calendarId);
-    });
-
-    def(PDT.prototype, "toPlainTime", function toPlainTime() {
-        if (!(this instanceof PDT)) throw new TypeErrorCtor("Incompatible receiver");
-        return new PT(this.hour, this.minute, this.second, this.millisecond, this.microsecond, this.nanosecond);
+    defMethods(PDT.prototype, {
+        equals(other) {
+            if (!(this instanceof PDT)) throw new TypeErrorCtor("Incompatible receiver");
+            return PDT.compare(this, other) === 0;
+        },
+        with(like) {
+            if (!(this instanceof PDT)) throw new TypeErrorCtor("Incompatible receiver");
+            const options = arguments.length >= 2 ? arguments[1] : undefined;
+            const d = this.toPlainDate().with(like, options);
+            const t = this.toPlainTime().with(like, options);
+            return new PDT(d.year, d.month, d.day, t.hour, t.minute, t.second, t.millisecond, t.microsecond, t.nanosecond, this.calendarId);
+        },
+        withPlainTime(pt) {
+            if (!(this instanceof PDT)) throw new TypeErrorCtor("Incompatible receiver");
+            const t = pt === undefined ? new PT() : PT.from(pt);
+            return new PDT(this.year, this.month, this.day, t.hour, t.minute, t.second, t.millisecond, t.microsecond, t.nanosecond, this.calendarId);
+        },
+        toPlainDate() {
+            if (!(this instanceof PDT)) throw new TypeErrorCtor("Incompatible receiver");
+            return new PD(this.year, this.month, this.day, this.calendarId);
+        },
+        toPlainTime() {
+            if (!(this instanceof PDT)) throw new TypeErrorCtor("Incompatible receiver");
+            return new PT(this.hour, this.minute, this.second, this.millisecond, this.microsecond, this.nanosecond);
+        },
+        toPlainYearMonth() {
+            if (!(this instanceof PDT)) throw new TypeErrorCtor("Incompatible receiver");
+            return new Temporal.PlainYearMonth(this.year, this.month);
+        },
+        toPlainMonthDay() {
+            if (!(this instanceof PDT)) throw new TypeErrorCtor("Incompatible receiver");
+            return new Temporal.PlainMonthDay(this.month, this.day);
+        },
+        toLocaleString() {
+            if (!(this instanceof PDT)) throw new TypeErrorCtor("Incompatible receiver");
+            return this.toString();
+        },
     });
 
     // --- Temporal.Duration ---
     const Dur = Temporal.Duration;
     setTag(Dur.prototype, "Temporal.Duration");
 
-    def(Dur, "from", function from(item) {
-        return coerceDuration(item);
+    defMethods(Dur, {
+        from(item) {
+            return coerceDuration(item);
+        },
     });
 
-    def(Dur.prototype, "negated", function negated() {
-        if (!(this instanceof Dur)) throw new TypeErrorCtor("Incompatible receiver");
-        return new Dur(-this.years, -this.months, -this.weeks, -this.days, -this.hours, -this.minutes, -this.seconds, -this.milliseconds, -this.microseconds, -this.nanoseconds);
-    });
-
-    def(Dur.prototype, "abs", function abs() {
-        if (!(this instanceof Dur)) throw new TypeErrorCtor("Incompatible receiver");
-        return new Dur(Math.abs(this.years), Math.abs(this.months), Math.abs(this.weeks), Math.abs(this.days), Math.abs(this.hours), Math.abs(this.minutes), Math.abs(this.seconds), Math.abs(this.milliseconds), Math.abs(this.microseconds), Math.abs(this.nanoseconds));
+    defMethods(Dur.prototype, {
+        negated() {
+            if (!(this instanceof Dur)) throw new TypeErrorCtor("Incompatible receiver");
+            return new Dur(-this.years, -this.months, -this.weeks, -this.days, -this.hours, -this.minutes, -this.seconds, -this.milliseconds, -this.microseconds, -this.nanoseconds);
+        },
+        abs() {
+            if (!(this instanceof Dur)) throw new TypeErrorCtor("Incompatible receiver");
+            return new Dur(Math.abs(this.years), Math.abs(this.months), Math.abs(this.weeks), Math.abs(this.days), Math.abs(this.hours), Math.abs(this.minutes), Math.abs(this.seconds), Math.abs(this.milliseconds), Math.abs(this.microseconds), Math.abs(this.nanoseconds));
+        },
+        with(like) {
+            if (!(this instanceof Dur)) throw new TypeErrorCtor("Incompatible receiver");
+            if (like === null || typeof like !== "object") throw new TypeErrorCtor("Duration.prototype.with requires an object");
+            const g = function (k, cur) { return like[k] !== undefined ? toIntFinite(like[k], k) : cur; };
+            return new Dur(
+                g("years", this.years), g("months", this.months), g("weeks", this.weeks), g("days", this.days),
+                g("hours", this.hours), g("minutes", this.minutes), g("seconds", this.seconds),
+                g("milliseconds", this.milliseconds), g("microseconds", this.microseconds), g("nanoseconds", this.nanoseconds)
+            );
+        },
+        toLocaleString() {
+            if (!(this instanceof Dur)) throw new TypeErrorCtor("Incompatible receiver");
+            return this.toString();
+        },
     });
 
     // --- Temporal.Instant ---
     const Inst = Temporal.Instant;
     setTag(Inst.prototype, "Temporal.Instant");
-
-    def(Inst, "fromEpochNanoseconds", function fromEpochNanoseconds(ns) {
-        if (typeof ns !== "bigint") throw new TypeErrorCtor("epochNanoseconds must be a BigInt");
-        return new Inst(ns);
+    defineProperty(Inst.prototype, "epochNanoseconds", {
+        get() {
+            if (!(this instanceof Inst)) throw new TypeErrorCtor("Incompatible receiver");
+            return BigInt(this.epochMilliseconds) * 1000000n;
+        },
+        enumerable: false,
+        configurable: true,
     });
 
-    def(Inst, "from", function from(item) {
-        if (item instanceof Inst) return Inst.fromEpochMilliseconds(item.epochMilliseconds);
-        if (typeof item === "string") {
-            const ms = Date.parse(item);
-            if (isNaN(ms)) throw new RangeErrorCtor("Invalid Instant string: " + item);
-            return Inst.fromEpochMilliseconds(ms);
-        }
-        throw new TypeErrorCtor("Invalid Instant input");
+    defMethods(Inst, {
+        fromEpochNanoseconds(ns) {
+            if (typeof ns !== "bigint") throw new TypeErrorCtor("epochNanoseconds must be a BigInt");
+            return new Inst(ns);
+        },
+        from(item) {
+            if (item instanceof Inst) return Inst.fromEpochMilliseconds(item.epochMilliseconds);
+            if (typeof item === "string") {
+                const ms = Date.parse(item);
+                if (isNaN(ms)) throw new RangeErrorCtor("Invalid Instant string: " + item);
+                return Inst.fromEpochMilliseconds(ms);
+            }
+            throw new TypeErrorCtor("Invalid Instant input");
+        },
+        compare(one, two) {
+            const a = Inst.from(one);
+            const b = Inst.from(two);
+            return a.epochMilliseconds < b.epochMilliseconds ? -1 : a.epochMilliseconds > b.epochMilliseconds ? 1 : 0;
+        },
     });
 
-    def(Inst, "compare", function compare(one, two) {
-        const a = Inst.from(one);
-        const b = Inst.from(two);
-        return a.epochMilliseconds < b.epochMilliseconds ? -1 : a.epochMilliseconds > b.epochMilliseconds ? 1 : 0;
+    defMethods(Inst.prototype, {
+        equals(other) {
+            if (!(this instanceof Inst)) throw new TypeErrorCtor("Incompatible receiver");
+            return Inst.compare(this, other) === 0;
+        },
+        add(durLike) {
+            if (!(this instanceof Inst)) throw new TypeErrorCtor("Incompatible receiver");
+            const d = coerceDuration(durLike);
+            if (d.years !== 0 || d.months !== 0 || d.weeks !== 0 || d.days !== 0) {
+                throw new RangeErrorCtor("Instant.prototype.add does not support calendar units");
+            }
+            const deltaMs = ((d.hours * 60 + d.minutes) * 60 + d.seconds) * 1000 + d.milliseconds + Math.trunc(d.microseconds / 1000) + Math.trunc(d.nanoseconds / 1000000);
+            return Inst.fromEpochMilliseconds(this.epochMilliseconds + deltaMs);
+        },
+        subtract(durLike) {
+            if (!(this instanceof Inst)) throw new TypeErrorCtor("Incompatible receiver");
+            return this.add(coerceDuration(durLike).negated());
+        },
+        until(other) {
+            if (!(this instanceof Inst)) throw new TypeErrorCtor("Incompatible receiver");
+            const b = Inst.from(other);
+            const diffMs = b.epochMilliseconds - this.epochMilliseconds;
+            const s = Math.trunc(diffMs / 1000);
+            const ms = diffMs - s * 1000;
+            return new Dur(0, 0, 0, 0, 0, 0, s, ms, 0, 0);
+        },
+        since(other) {
+            if (!(this instanceof Inst)) throw new TypeErrorCtor("Incompatible receiver");
+            return Inst.from(other).until(this);
+        },
+        toZonedDateTimeISO(tz) {
+            if (!(this instanceof Inst)) throw new TypeErrorCtor("Incompatible receiver");
+            return new Temporal.ZonedDateTime(BigInt(this.epochMilliseconds) * 1000000n, String(tz), "iso8601");
+        },
+        toString() {
+            if (!(this instanceof Inst)) throw new TypeErrorCtor("Incompatible receiver");
+            return new Date(this.epochMilliseconds).toISOString();
+        },
+        toJSON() {
+            return this.toString();
+        },
+        toLocaleString() {
+            return this.toString();
+        },
     });
 
-    def(Inst.prototype, "equals", function equals(other) {
-        if (!(this instanceof Inst)) throw new TypeErrorCtor("Incompatible receiver");
-        return Inst.compare(this, other) === 0;
+    // --- Temporal.PlainYearMonth / PlainMonthDay / ZonedDateTime ---
+    const PYM = Temporal.PlainYearMonth;
+    setTag(PYM.prototype, "Temporal.PlainYearMonth");
+    defMethods(PYM, {
+        from(item) {
+            const options = arguments.length >= 2 ? arguments[1] : undefined;
+            checkOverflowOption(options);
+            if (item instanceof PYM) return new PYM(item.year, item.month);
+            if (typeof item === "string") {
+                const m = /^([+-]\d{6}|\d{4})-?(\d{2})/.exec(item);
+                if (!m) throw new RangeErrorCtor("Invalid PlainYearMonth string");
+                return new PYM(Number(m[1]), Number(m[2]));
+            }
+            if (item === null || typeof item !== "object") throw new TypeErrorCtor("Invalid PlainYearMonth input");
+            return new PYM(toIntFinite(item.year, "year"), toIntFinite(item.month, "month"));
+        },
+        compare(one, two) {
+            const a = PYM.from(one);
+            const b = PYM.from(two);
+            if (a.year !== b.year) return a.year < b.year ? -1 : 1;
+            if (a.month !== b.month) return a.month < b.month ? -1 : 1;
+            return 0;
+        },
+    });
+    defMethods(PYM.prototype, {
+        equals(other) {
+            if (!(this instanceof PYM)) throw new TypeErrorCtor("Incompatible receiver");
+            return PYM.compare(this, other) === 0;
+        },
+        toPlainDate(item) {
+            if (!(this instanceof PYM)) throw new TypeErrorCtor("Incompatible receiver");
+            if (item === null || typeof item !== "object") throw new TypeErrorCtor("day object required");
+            return new PD(this.year, this.month, toIntFinite(item.day, "day"), this.calendarId);
+        },
+        toLocaleString() { return this.toString(); },
     });
 
-    def(Inst.prototype, "toString", function toString() {
-        if (!(this instanceof Inst)) throw new TypeErrorCtor("Incompatible receiver");
-        return new Date(this.epochMilliseconds).toISOString();
+    const PMD = Temporal.PlainMonthDay;
+    setTag(PMD.prototype, "Temporal.PlainMonthDay");
+    defMethods(PMD, {
+        from(item) {
+            const options = arguments.length >= 2 ? arguments[1] : undefined;
+            checkOverflowOption(options);
+            if (item instanceof PMD) return new PMD(item.month, item.day);
+            if (typeof item === "string") {
+                const m = /^(?:--)?(\d{2})-?(\d{2})/.exec(item);
+                if (!m) throw new RangeErrorCtor("Invalid PlainMonthDay string");
+                return new PMD(Number(m[1]), Number(m[2]));
+            }
+            if (item === null || typeof item !== "object") throw new TypeErrorCtor("Invalid PlainMonthDay input");
+            return new PMD(toIntFinite(item.month, "month"), toIntFinite(item.day, "day"));
+        },
+    });
+    defMethods(PMD.prototype, {
+        equals(other) {
+            if (!(this instanceof PMD)) throw new TypeErrorCtor("Incompatible receiver");
+            const b = PMD.from(other);
+            return this.month === b.month && this.day === b.day;
+        },
+        toPlainDate(item) {
+            if (!(this instanceof PMD)) throw new TypeErrorCtor("Incompatible receiver");
+            if (item === null || typeof item !== "object") throw new TypeErrorCtor("year object required");
+            return new PD(toIntFinite(item.year, "year"), this.month, this.day, this.calendarId);
+        },
+        toLocaleString() { return this.toString(); },
     });
 
-    def(Inst.prototype, "toJSON", function toJSON() {
-        return this.toString();
+    const ZDT = Temporal.ZonedDateTime;
+    setTag(ZDT.prototype, "Temporal.ZonedDateTime");
+    defMethods(ZDT.prototype, {
+        toInstant() {
+            if (!(this instanceof ZDT)) throw new TypeErrorCtor("Incompatible receiver");
+            return Inst.fromEpochMilliseconds(this.epochMilliseconds);
+        },
+        toString() {
+            if (!(this instanceof ZDT)) throw new TypeErrorCtor("Incompatible receiver");
+            return new Date(this.epochMilliseconds).toISOString() + "[" + this.timeZoneId + "]";
+        },
+        toJSON() { return this.toString(); },
+        toLocaleString() { return this.toString(); },
     });
 
-    // --- Temporal.PlainYearMonth / PlainMonthDay / ZonedDateTime tags ---
-    setTag(Temporal.PlainYearMonth.prototype, "Temporal.PlainYearMonth");
-    setTag(Temporal.PlainMonthDay.prototype, "Temporal.PlainMonthDay");
-    setTag(Temporal.ZonedDateTime.prototype, "Temporal.ZonedDateTime");
     setTag(Temporal, "Temporal");
     setTag(Temporal.Now, "Temporal.Now");
 })();
