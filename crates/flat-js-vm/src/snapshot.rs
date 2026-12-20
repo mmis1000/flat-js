@@ -11,7 +11,7 @@ use crate::heap::{
     PropDesc, PropKey, PropKind, PropList, TypedArrayKind,
 };
 use crate::value::{GcRef, JsValue, StrRef};
-use crate::vm::{ArrayCallbackFrame, CallFrame, ResolveKind, TryFrame, TryState, Vm, VmError};
+use crate::vm::{ArrayCallbackFrame, CallFrame, FrameType, NativeContinuation, ResolveKind, TryFrame, TryState, Vm, VmError};
 
 const MAGIC: [u8; 4] = *b"FJVM";
 const VERSION: u32 = 1;
@@ -347,6 +347,11 @@ impl Vm {
 
         w.u32(self.frames.len() as u32);
         for f in &self.frames {
+            match f.kind {
+                FrameType::Normal => { w.u8(0); w.u32(0); }
+                FrameType::TopLevel => { w.u8(1); w.u32(0); }
+                FrameType::NativeContinuation(idx) => { w.u8(2); w.u32(idx as u32); }
+            }
             w.u32(f.prog_id as u32);
             w.u32(f.pc as u32);
             w.u32(f.scope.0);
@@ -377,27 +382,35 @@ impl Vm {
             w.val(tf.saved_eval_result);
         }
 
-        w.u32(self.callback_frames.len() as u32);
-        for cf in &self.callback_frames {
-            w.u16(cf.builtin_id);
-            w.u32(cf.array_ref.0);
-            w.u32(cf.callback.0);
-            w.val(cf.this_arg);
-            w.u32(cf.index as u32);
-            w.u32(cf.len as u32);
-            w.opt_ref(cf.result_arr);
-            w.val(cf.acc);
-            w.u32(cf.ret_dst as u32);
-            w.u32(cf.caller_pc as u32);
-            w.u32(cf.caller_scope.0);
-            w.u32(cf.caller_arg_base as u32);
-            w.u32(cf.caller_arg_count as u32);
-            w.bool(cf.caller_is_top_level);
-            w.val(cf.caller_this_val);
-            w.val(cf.caller_callee);
-            w.u8(cf.caller_invoke_type);
-            w.bool(cf.caller_strict);
-            w.u32(cf.caller_try_base as u32);
+        w.u32(self.continuations.len() as u32);
+        for cont in &self.continuations {
+            match cont {
+                NativeContinuation::ArrayCallback(cf) => {
+                    w.u8(0);
+                    w.u16(cf.builtin_id);
+                    w.u32(cf.array_ref.0);
+                    w.u32(cf.callback.0);
+                    w.val(cf.this_arg);
+                    w.u32(cf.index as u32);
+                    w.u32(cf.len as u32);
+                    w.opt_ref(cf.result_arr);
+                    w.val(cf.acc);
+                    w.u32(cf.ret_dst as u32);
+                    w.u32(cf.caller_pc as u32);
+                    w.u32(cf.caller_scope.0);
+                    w.u32(cf.caller_arg_base as u32);
+                    w.u32(cf.caller_arg_count as u32);
+                    w.bool(cf.caller_is_top_level);
+                    w.val(cf.caller_this_val);
+                    w.val(cf.caller_callee);
+                    w.u8(cf.caller_invoke_type);
+                    w.bool(cf.caller_strict);
+                    w.u32(cf.caller_try_base as u32);
+                }
+                NativeContinuation::ClassInit(_) => {
+                    w.u8(1);
+                }
+            }
         }
 
         w.buf
@@ -662,7 +675,16 @@ impl Vm {
         let flen = r.u32()? as usize;
         vm.frames.clear();
         for _ in 0..flen {
+            let fkind_tag = r.u8()?;
+            let fkind_arg = r.u32()? as usize;
+            let kind = match fkind_tag {
+                0 => FrameType::Normal,
+                1 => FrameType::TopLevel,
+                2 => FrameType::NativeContinuation(fkind_arg),
+                _ => return Err(VmError::SnapshotError),
+            };
             vm.frames.push(CallFrame {
+                kind,
                 prog_id: r.u32()? as usize,
                 pc: r.u32()? as usize,
                 scope: GcRef(r.u32()?),
@@ -716,29 +738,35 @@ impl Vm {
         }
 
         let clen = r.u32()? as usize;
-        vm.callback_frames.clear();
+        vm.continuations.clear();
         for _ in 0..clen {
-            vm.callback_frames.push(ArrayCallbackFrame {
-                builtin_id: r.u16()?,
-                array_ref: GcRef(r.u32()?),
-                callback: GcRef(r.u32()?),
-                this_arg: r.val()?,
-                index: r.u32()? as usize,
-                len: r.u32()? as usize,
-                result_arr: r.opt_ref()?,
-                acc: r.val()?,
-                ret_dst: r.u32()? as usize,
-                caller_pc: r.u32()? as usize,
-                caller_scope: GcRef(r.u32()?),
-                caller_arg_base: r.u32()? as usize,
-                caller_arg_count: r.u32()? as usize,
-                caller_is_top_level: r.bool()?,
-                caller_this_val: r.val()?,
-                caller_callee: r.val()?,
-                caller_invoke_type: r.u8()?,
-                caller_strict: r.bool()?,
-                caller_try_base: r.u32()? as usize,
-            });
+            let tag = r.u8()?;
+            match tag {
+                0 => {
+                    vm.continuations.push(NativeContinuation::ArrayCallback(ArrayCallbackFrame {
+                        builtin_id: r.u16()?,
+                        array_ref: GcRef(r.u32()?),
+                        callback: GcRef(r.u32()?),
+                        this_arg: r.val()?,
+                        index: r.u32()? as usize,
+                        len: r.u32()? as usize,
+                        result_arr: r.opt_ref()?,
+                        acc: r.val()?,
+                        ret_dst: r.u32()? as usize,
+                        caller_pc: r.u32()? as usize,
+                        caller_scope: GcRef(r.u32()?),
+                        caller_arg_base: r.u32()? as usize,
+                        caller_arg_count: r.u32()? as usize,
+                        caller_is_top_level: r.bool()?,
+                        caller_this_val: r.val()?,
+                        caller_callee: r.val()?,
+                        caller_invoke_type: r.u8()?,
+                        caller_strict: r.bool()?,
+                        caller_try_base: r.u32()? as usize,
+                    }));
+                }
+                _ => return Err(VmError::SnapshotError),
+            }
         }
 
         Ok(vm)

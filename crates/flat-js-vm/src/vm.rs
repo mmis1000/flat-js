@@ -55,7 +55,7 @@ const FN_TYPE_ASYNC_METHOD: u8 = 19;
 const FN_TYPE_DERIVED_CTOR: u8 = 20;
 
 #[derive(Copy, Clone, Debug)]
-enum ClassInitItem {
+pub(crate) enum ClassInitItem {
     Field {
         name: JsValue,
         storage: Option<GcRef>,
@@ -70,7 +70,7 @@ enum ClassInitItem {
 }
 
 #[derive(Clone, Debug)]
-struct ClassInitFrame {
+pub(crate) struct ClassInitFrame {
     receiver: GcRef,
     items: Vec<ClassInitItem>,
     index: usize,
@@ -176,8 +176,22 @@ pub enum VmError {
     SnapshotError,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum FrameType {
+    Normal,
+    TopLevel,
+    NativeContinuation(usize),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum NativeContinuation {
+    ArrayCallback(ArrayCallbackFrame),
+    ClassInit(ClassInitFrame),
+}
+
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct CallFrame {
+    pub kind: FrameType,
     pub prog_id: usize,
     pub pc: usize,
     pub scope: GcRef,
@@ -251,14 +265,13 @@ pub struct Vm {
     pub(crate) sp: usize,
     pub(crate) frames: Vec<CallFrame>,
     pub(crate) try_frames: Vec<TryFrame>,
-    pub(crate) callback_frames: Vec<ArrayCallbackFrame>,
+    pub(crate) continuations: Vec<NativeContinuation>,
     gen_callers: Vec<GenCallerFrame>,
     microtasks: VecDeque<Microtask>,
     active_microtask_target: Option<GcRef>,
     active_microtask_running: bool,
     class_static_inits: Vec<(GcRef, Vec<ClassInitItem>)>,
     class_instance_inits: Vec<(GcRef, Vec<ClassInitItem>)>,
-    class_init_frames: Vec<ClassInitFrame>,
     disposables: Vec<(usize, Vec<(JsValue, Option<GcRef>, bool)>)>,
     decorations: Vec<(GcRef, DecorationState)>,
     pub(crate) root_env: GcRef,
@@ -315,14 +328,13 @@ impl Vm {
             sp: 0,
             frames: Vec::with_capacity(64),
             try_frames: Vec::with_capacity(16),
-            callback_frames: Vec::new(),
+            continuations: Vec::new(),
             gen_callers: Vec::new(),
             microtasks: VecDeque::new(),
             active_microtask_target: None,
             active_microtask_running: false,
             class_static_inits: Vec::new(),
             class_instance_inits: Vec::new(),
-            class_init_frames: Vec::new(),
             disposables: Vec::new(),
             decorations: Vec::new(),
             root_env,
@@ -532,6 +544,7 @@ impl Vm {
 
         // Push caller frame and enter the newly compiled eval/Function program
         self.frames.push(CallFrame {
+            kind: FrameType::Normal,
             prog_id: self.prog_id,
             pc: self.pc,
             scope: self.scope,
@@ -589,7 +602,7 @@ impl Vm {
         self.sp = 0;
         self.frames.clear();
         self.try_frames.clear();
-        self.callback_frames.clear();
+        self.continuations.clear();
         self.gen_callers.clear();
         self.microtasks.clear();
         self.extra_programs.clear();
@@ -660,15 +673,36 @@ impl Vm {
             if let Some(r) = tf.value.as_obj() { self.root_refs_scratch.push(r); }
             if let Some(r) = tf.saved_eval_result.as_obj() { self.root_refs_scratch.push(r); }
         }
-        for cf in &self.callback_frames {
-            self.root_refs_scratch.push(cf.array_ref);
-            self.root_refs_scratch.push(cf.callback);
-            self.root_refs_scratch.push(cf.caller_scope);
-            if let Some(r) = cf.result_arr { self.root_refs_scratch.push(r); }
-            if let Some(r) = cf.this_arg.as_obj() { self.root_refs_scratch.push(r); }
-            if let Some(r) = cf.acc.as_obj() { self.root_refs_scratch.push(r); }
-            if let Some(r) = cf.caller_this_val.as_obj() { self.root_refs_scratch.push(r); }
-            if let Some(r) = cf.caller_callee.as_obj() { self.root_refs_scratch.push(r); }
+        for cont in &self.continuations {
+            match cont {
+                NativeContinuation::ArrayCallback(cf) => {
+                    self.root_refs_scratch.push(cf.array_ref);
+                    self.root_refs_scratch.push(cf.callback);
+                    self.root_refs_scratch.push(cf.caller_scope);
+                    if let Some(r) = cf.result_arr { self.root_refs_scratch.push(r); }
+                    if let Some(r) = cf.this_arg.as_gc_ref() { self.root_refs_scratch.push(r); }
+                    if let Some(r) = cf.acc.as_gc_ref() { self.root_refs_scratch.push(r); }
+                    if let Some(r) = cf.caller_this_val.as_gc_ref() { self.root_refs_scratch.push(r); }
+                    if let Some(r) = cf.caller_callee.as_gc_ref() { self.root_refs_scratch.push(r); }
+                }
+                NativeContinuation::ClassInit(cif) => {
+                    self.root_refs_scratch.push(cif.receiver);
+                    self.root_refs_scratch.push(cif.caller_scope);
+                    if let Some(r) = cif.caller_this_val.as_gc_ref() { self.root_refs_scratch.push(r); }
+                    if let Some(r) = cif.caller_callee.as_gc_ref() { self.root_refs_scratch.push(r); }
+                    for it in &cif.items {
+                        match it {
+                            ClassInitItem::Field { name, storage, initializer } => {
+                                if let Some(r) = name.as_gc_ref() { self.root_refs_scratch.push(r); }
+                                if let Some(s) = storage { self.root_refs_scratch.push(*s); }
+                                self.root_refs_scratch.push(*initializer);
+                            }
+                            ClassInitItem::PrivateBrandInstall { brand } => self.root_refs_scratch.push(*brand),
+                            ClassInitItem::StaticBlock { block_fn } => self.root_refs_scratch.push(*block_fn),
+                        }
+                    }
+                }
+            }
         }
         for gc in &self.gen_callers {
             self.root_refs_scratch.push(gc.gen_ref);
@@ -682,23 +716,6 @@ impl Vm {
         for (ctor, items) in self.class_static_inits.iter().chain(self.class_instance_inits.iter()) {
             self.root_refs_scratch.push(*ctor);
             for it in items {
-                match it {
-                    ClassInitItem::Field { name, storage, initializer } => {
-                        if let Some(r) = name.as_gc_ref() { self.root_refs_scratch.push(r); }
-                        if let Some(s) = storage { self.root_refs_scratch.push(*s); }
-                        self.root_refs_scratch.push(*initializer);
-                    }
-                    ClassInitItem::PrivateBrandInstall { brand } => self.root_refs_scratch.push(*brand),
-                    ClassInitItem::StaticBlock { block_fn } => self.root_refs_scratch.push(*block_fn),
-                }
-            }
-        }
-        for cif in &self.class_init_frames {
-            self.root_refs_scratch.push(cif.receiver);
-            self.root_refs_scratch.push(cif.caller_scope);
-            if let Some(r) = cif.caller_this_val.as_gc_ref() { self.root_refs_scratch.push(r); }
-            if let Some(r) = cif.caller_callee.as_gc_ref() { self.root_refs_scratch.push(r); }
-            for it in &cif.items {
                 match it {
                     ClassInitItem::Field { name, storage, initializer } => {
                         if let Some(r) = name.as_gc_ref() { self.root_refs_scratch.push(r); }
@@ -1727,6 +1744,42 @@ impl Vm {
 
             // No TryFrame in current function — unwind to caller frame (or callback frame).
             if let Some(caller) = self.frames.pop() {
+                if let FrameType::NativeContinuation(cont_idx) = caller.kind {
+                    if cont_idx < self.continuations.len() {
+                        let cont = self.continuations.remove(cont_idx);
+                        match cont {
+                            NativeContinuation::ArrayCallback(cf) => {
+                                self.pc = cf.caller_pc;
+                                self.scope = cf.caller_scope;
+                                self.arg_base = cf.caller_arg_base;
+                                self.arg_count = cf.caller_arg_count;
+                                self.is_top_level = cf.caller_is_top_level;
+                                self.this_val = cf.caller_this_val;
+                                self.callee = cf.caller_callee;
+                                self.invoke_type = cf.caller_invoke_type;
+                                self.strict = cf.caller_strict;
+                                self.try_base = cf.caller_try_base;
+                                self.sp = cf.ret_dst;
+                            }
+                            NativeContinuation::ClassInit(cif) => {
+                                self.prog_id = cif.caller_prog_id;
+                                self.pc = cif.caller_pc;
+                                self.scope = cif.caller_scope;
+                                self.arg_base = cif.caller_arg_base;
+                                self.arg_count = cif.caller_arg_count;
+                                self.is_top_level = cif.caller_is_top_level;
+                                self.is_eval = cif.caller_is_eval;
+                                self.this_val = cif.caller_this_val;
+                                self.callee = cif.caller_callee;
+                                self.invoke_type = cif.caller_invoke_type;
+                                self.strict = cif.caller_strict;
+                                self.try_base = cif.caller_try_base;
+                                self.sp = cif.ret_dst;
+                            }
+                        }
+                    }
+                    continue;
+                }
                 self.prog_id = caller.prog_id;
                 self.pc = caller.pc;
                 self.scope = caller.scope;
@@ -1741,20 +1794,6 @@ impl Vm {
                 self.strict = caller.strict;
                 self.try_base = caller.try_base;
                 self.sp = caller.ret_dst;
-                continue;
-            }
-            if let Some(cf) = self.callback_frames.pop() {
-                self.pc = cf.caller_pc;
-                self.scope = cf.caller_scope;
-                self.arg_base = cf.caller_arg_base;
-                self.arg_count = cf.caller_arg_count;
-                self.is_top_level = cf.caller_is_top_level;
-                self.this_val = cf.caller_this_val;
-                self.callee = cf.caller_callee;
-                self.invoke_type = cf.caller_invoke_type;
-                self.strict = cf.caller_strict;
-                self.try_base = cf.caller_try_base;
-                self.sp = cf.ret_dst;
                 continue;
             }
             return false;
@@ -1850,20 +1889,15 @@ impl Vm {
             }
         }
 
-        // Check if returning to a non-reentrant ClassInitFrame continuation!
-        if self.is_returning_to_class_init() {
-            self.advance_class_init_frame(effective);
-            return None;
-        }
-
-        // Check if returning to a non-reentrant Array callback continuation!
-        if !self.callback_frames.is_empty() && self.frames.is_empty() || self.is_returning_to_callback() {
-            self.advance_callback_frame(effective);
+        // Unified in-VM trampoline dispatch for NativeContinuation frames
+        if let Some(FrameType::NativeContinuation(cont_idx)) = self.frames.last().map(|f| f.kind) {
+            self.frames.pop();
+            self.resume_native_continuation(cont_idx, effective);
             return None;
         }
 
         let caller = self.frames.pop().expect("call frame underflow");
-        if caller.pc == usize::MAX && caller.is_top_level {
+        if caller.kind == FrameType::TopLevel || (caller.pc == usize::MAX && caller.is_top_level) {
             // Returning from a microtask / nested sync call sentinel!
             self.sp = caller.ret_dst;
             self.ensure_stack(self.sp + 1);
@@ -1911,22 +1945,12 @@ impl Vm {
         None
     }
 
-    #[inline(always)]
-    fn is_returning_to_callback(&self) -> bool {
-        !self.callback_frames.is_empty()
-            && self
-                .frames
-                .last()
-                .map_or(false, |f| f.pc == usize::MAX && !f.is_top_level)
-    }
-
-    #[inline(always)]
-    fn is_returning_to_class_init(&self) -> bool {
-        !self.class_init_frames.is_empty()
-            && self
-                .frames
-                .last()
-                .map_or(false, |f| f.pc == usize::MAX - 1 && !f.is_top_level)
+    fn resume_native_continuation(&mut self, cont_idx: usize, ret_val: JsValue) {
+        let cont = self.continuations.remove(cont_idx);
+        match cont {
+            NativeContinuation::ArrayCallback(cf) => self.advance_callback_frame(cf, ret_val),
+            NativeContinuation::ClassInit(cif) => self.advance_class_init_frame(cif, ret_val),
+        }
     }
 
     fn register_class_init(&mut self, ctor: GcRef, is_static: bool, item: ClassInitItem, prepend: bool) {
@@ -1970,9 +1994,7 @@ impl Vm {
         Ok(())
     }
 
-    fn advance_class_init_frame(&mut self, init_ret: JsValue) {
-        self.frames.pop(); // pop sentinel
-        let mut cif = self.class_init_frames.pop().unwrap();
+    fn advance_class_init_frame(&mut self, mut cif: ClassInitFrame, init_ret: JsValue) {
         let item = cif.items[cif.index].clone();
         if let Err(err) = self.finalize_class_init_item(cif.receiver, &item, init_ret) {
             if !self.throw_value(err) {
@@ -2010,8 +2032,9 @@ impl Vm {
                     self.ensure_stack(arg_start + 3);
                     self.stack[arg_start] = name;
                     self.sp = arg_start + 1;
-                    self.class_init_frames.push(cif);
-                    self.pc = usize::MAX - 1;
+                    let cont_idx = self.continuations.len();
+                    self.continuations.push(NativeContinuation::ClassInit(cif));
+                    let saved_frames_len = self.frames.len();
                     self.is_top_level = false;
                     match self.invoke_callable(
                         JsValue::from_obj(initializer),
@@ -2022,17 +2045,25 @@ impl Vm {
                         INVOKE_APPLY,
                         false,
                     ) {
-                        CallOutcome::EnteredFrame => return CallOutcome::EnteredFrame,
+                        CallOutcome::EnteredFrame => {
+                            if let Some(f) = self.frames.get_mut(saved_frames_len) {
+                                f.kind = FrameType::NativeContinuation(cont_idx);
+                            }
+                            return CallOutcome::EnteredFrame;
+                        }
                         CallOutcome::Returned => {
                             let val = self.stack[arg_start];
-                            cif = self.class_init_frames.pop().unwrap();
+                            cif = match self.continuations.pop() {
+                                Some(NativeContinuation::ClassInit(c)) => c,
+                                _ => unreachable!(),
+                            };
                             if let Err(err) = self.finalize_class_init_item(cif.receiver, &item, val) {
                                 return CallOutcome::Throw(err);
                             }
                             cif.index += 1;
                         }
                         CallOutcome::Throw(err) => {
-                            self.class_init_frames.pop();
+                            self.continuations.pop();
                             return CallOutcome::Throw(err);
                         }
                         other => return other,
@@ -2042,8 +2073,9 @@ impl Vm {
                     let receiver = cif.receiver;
                     let arg_start = self.sp;
                     self.ensure_stack(arg_start + 2);
-                    self.class_init_frames.push(cif);
-                    self.pc = usize::MAX - 1;
+                    let cont_idx = self.continuations.len();
+                    self.continuations.push(NativeContinuation::ClassInit(cif));
+                    let saved_frames_len = self.frames.len();
                     self.is_top_level = false;
                     match self.invoke_callable(
                         JsValue::from_obj(block_fn),
@@ -2054,13 +2086,21 @@ impl Vm {
                         INVOKE_APPLY,
                         false,
                     ) {
-                        CallOutcome::EnteredFrame => return CallOutcome::EnteredFrame,
+                        CallOutcome::EnteredFrame => {
+                            if let Some(f) = self.frames.get_mut(saved_frames_len) {
+                                f.kind = FrameType::NativeContinuation(cont_idx);
+                            }
+                            return CallOutcome::EnteredFrame;
+                        }
                         CallOutcome::Returned => {
-                            cif = self.class_init_frames.pop().unwrap();
+                            cif = match self.continuations.pop() {
+                                Some(NativeContinuation::ClassInit(c)) => c,
+                                _ => unreachable!(),
+                            };
                             cif.index += 1;
                         }
                         CallOutcome::Throw(err) => {
-                            self.class_init_frames.pop();
+                            self.continuations.pop();
                             return CallOutcome::Throw(err);
                         }
                         other => return other,
@@ -2149,10 +2189,7 @@ impl Vm {
         }
     }
 
-    fn advance_callback_frame(&mut self, cb_ret: JsValue) {
-        // Pop the sentinel CallFrame (pc == usize::MAX)
-        self.frames.pop();
-        let mut cf = self.callback_frames.pop().unwrap();
+    fn advance_callback_frame(&mut self, mut cf: ArrayCallbackFrame, cb_ret: JsValue) {
         let cur_idx = cf.index;
         let elem = self.read_array_like_elem(cf.array_ref, cur_idx).unwrap_or(JsValue::UNDEFINED);
 
@@ -2292,11 +2329,13 @@ impl Vm {
 
         let callback_val = JsValue::from_obj(cf.callback);
         let this_arg = cf.this_arg;
-        self.callback_frames.push(cf);
-        // Push a sentinel frame so `is_returning_to_callback()` triggers on Return.
+        let cont_idx = self.continuations.len();
+        self.continuations.push(NativeContinuation::ArrayCallback(cf));
+        // Push an explicit NativeContinuation frame so execute_return / unwind_exception dispatch cleanly.
         self.frames.push(CallFrame {
+            kind: FrameType::NativeContinuation(cont_idx),
             prog_id: self.prog_id,
-            pc: usize::MAX,
+            pc: 0,
             scope: self.scope,
             arg_base: self.arg_base,
             arg_count: self.arg_count,
@@ -2678,6 +2717,7 @@ impl Vm {
                 };
 
                 self.frames.push(CallFrame {
+                    kind: FrameType::Normal,
                     prog_id: self.prog_id,
                     pc: self.pc,
                     scope: self.scope,
