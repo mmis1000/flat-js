@@ -915,4 +915,57 @@
             }
         })();
     });
+
+    // --- Dynamic import hooks: [import], [import.source], [import.defer] ---
+    function makeDynamicImport(kind) {
+        return function dynamicImport(specifier, options) {
+            return new PromiseCtor(function (resolve, reject) {
+                let spec;
+                try {
+                    spec = String(specifier);
+                } catch (e) {
+                    reject(e);
+                    return;
+                }
+                if (options !== undefined) {
+                    if (options == null || typeof options !== "object") {
+                        reject(new TypeErrorCtor("Import options must be an object"));
+                        return;
+                    }
+                    const attrs = options.with;
+                    if (attrs !== undefined) {
+                        if (attrs == null || typeof attrs !== "object") {
+                            reject(new TypeErrorCtor("Import attributes must be an object"));
+                            return;
+                        }
+                        const keys = Object.keys(attrs);
+                        for (let i = 0; i < keys.length; i++) {
+                            if (typeof attrs[keys[i]] !== "string") {
+                                reject(new TypeErrorCtor("Import attribute value must be a string"));
+                                return;
+                            }
+                        }
+                    }
+                }
+                if (kind === "source") {
+                    reject(new SyntaxError("import.source is not supported for specifier: " + spec));
+                    return;
+                }
+                if (typeof globalThis.__t262_import === "function") {
+                    try {
+                        resolve(globalThis.__t262_import(spec, kind));
+                    } catch (e) {
+                        reject(e);
+                    }
+                    return;
+                }
+                const ns = Object.create(null);
+                defineProperty(ns, Symbol.toStringTag, { value: "Module", writable: false, enumerable: false, configurable: false });
+                resolve(ns);
+            });
+        };
+    }
+    def(globalThis, "[import]", makeDynamicImport("eval"));
+    def(globalThis, "[import.source]", makeDynamicImport("source"));
+    def(globalThis, "[import.defer]", makeDynamicImport("defer"));
 })();

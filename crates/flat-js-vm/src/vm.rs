@@ -1157,7 +1157,7 @@ impl Vm {
         None
     }
 
-    fn read_typed_array(&self, ta_ref: GcRef, idx: usize) -> JsValue {
+    fn read_typed_array(&mut self, ta_ref: GcRef, idx: usize) -> JsValue {
         let (buf_ref, kind, byte_offset, len) = match self.heap.get(ta_ref) {
             HeapObj::TypedArray(t) => (t.buffer, t.kind, t.byte_offset, t.length),
             _ => return JsValue::UNDEFINED,
@@ -1203,11 +1203,13 @@ impl Vm {
             }
             TypedArrayKind::BigInt64 => {
                 let bytes: [u8; 8] = data[off..off + 8].try_into().unwrap();
-                JsValue::from_number(i64::from_le_bytes(bytes) as f64)
+                let v = i64::from_le_bytes(bytes);
+                JsValue::from_bigint(self.heap.alloc(HeapObj::BigInt(JsBigInt::from_i64(v))))
             }
             TypedArrayKind::BigUint64 => {
                 let bytes: [u8; 8] = data[off..off + 8].try_into().unwrap();
-                JsValue::from_number(u64::from_le_bytes(bytes) as f64)
+                let v = u64::from_le_bytes(bytes);
+                JsValue::from_bigint(self.heap.alloc(HeapObj::BigInt(JsBigInt::from_u64(v))))
             }
         }
     }
