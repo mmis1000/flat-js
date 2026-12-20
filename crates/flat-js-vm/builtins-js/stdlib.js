@@ -303,167 +303,542 @@
         return out;
     });
 
-    // --- ES2025 Iterator.prototype Helpers ---
+    // --- ES2025/2026 Iterator & Iterator.prototype Helpers ---
     if (iterProto) {
-        function makeIterHelper(gen) {
-            return gen;
+        function closeIter(iter) {
+            if (iter != null && typeof iter === "object") {
+                const ret = iter.return;
+                if (ret !== undefined && ret !== null) {
+                    if (typeof ret !== "function") throw new TypeErrorCtor("iterator.return is not a function");
+                    fnCall.call(ret, iter);
+                }
+            }
         }
+
+        function getNextMethod(iter) {
+            if (iter == null || typeof iter !== "object") {
+                throw new TypeErrorCtor("Iterator helper requires an object receiver");
+            }
+            const next = iter.next;
+            if (typeof next !== "function") {
+                throw new TypeErrorCtor("Iterator next is not a function");
+            }
+            return next;
+        }
+
+        // Iterator.from (handles strings/primitives, iterables, and plain iterator objects)
+        def(Iterator, "from", function from(O) {
+            if (O == null) throw new TypeErrorCtor("Iterator.from requires an object or string");
+            const obj = typeof O === "string" ? Object(O) : O;
+            if (typeof obj !== "object" && typeof obj !== "function") {
+                throw new TypeErrorCtor("Iterator.from requires an object or string");
+            }
+            const symMethod = obj[symIterator];
+            let iter;
+            if (symMethod !== undefined && symMethod !== null) {
+                if (typeof symMethod !== "function") throw new TypeErrorCtor("@@iterator is not a function");
+                iter = fnCall.call(symMethod, obj);
+                if (iter == null || typeof iter !== "object") throw new TypeErrorCtor("Iterator is not an object");
+            } else {
+                iter = obj;
+            }
+            const next = getNextMethod(iter);
+            if (iter instanceof Iterator) return iter;
+            const wrapper = Object.create(iterProto);
+            def(wrapper, "next", function nextWrap() {
+                return fnCall.call(next, iter);
+            });
+            def(wrapper, "return", function returnWrap() {
+                const ret = iter.return;
+                if (ret === undefined || ret === null) return { value: undefined, done: true };
+                return fnCall.call(ret, iter);
+            });
+            return wrapper;
+        });
+
+        // Iterator.concat (...items)
+        def(Iterator, "concat", function concat() {
+            const openables = [];
+            for (let i = 0; i < arguments.length; i++) {
+                const item = arguments[i];
+                if (item == null || typeof item !== "object") {
+                    throw new TypeErrorCtor("Iterator.concat requires object iterables");
+                }
+                const method = item[symIterator];
+                if (typeof method !== "function") {
+                    throw new TypeErrorCtor("Iterator.concat argument is not iterable");
+                }
+                openables.push([item, method]);
+            }
+            return (function* () {
+                for (let i = 0; i < openables.length; i++) {
+                    const pair = openables[i];
+                    const iter = fnCall.call(pair[1], pair[0]);
+                    if (iter == null || typeof iter !== "object") {
+                        throw new TypeErrorCtor("Iterator is not an object");
+                    }
+                    const next = getNextMethod(iter);
+                    while (true) {
+                        const step = fnCall.call(next, iter);
+                        if (step == null || typeof step !== "object") {
+                            throw new TypeErrorCtor("Iterator result is not an object");
+                        }
+                        if (step.done) break;
+                        yield step.value;
+                    }
+                }
+            })();
+        });
+
+        // Iterator.prototype[Symbol.dispose]
+        if (typeof Symbol.dispose !== "undefined") {
+            def(iterProto, Symbol.dispose, function dispose() {
+                const ret = this.return;
+                if (ret !== undefined && ret !== null) {
+                    fnCall.call(ret, this);
+                }
+            });
+        }
+
         def(iterProto, "map", function map(mapper) {
             if (this == null || typeof this !== "object") throw new TypeErrorCtor("Iterator.prototype.map requires an object receiver");
-            if (typeof mapper !== "function") throw new TypeErrorCtor("mapper is not a function");
             const iter = this;
-            return makeIterHelper((function* () {
+            if (typeof mapper !== "function") {
+                closeIter(iter);
+                throw new TypeErrorCtor("mapper is not a function");
+            }
+            const next = getNextMethod(iter);
+            return (function* () {
                 let i = 0;
                 while (true) {
-                    const step = iter.next();
+                    const step = fnCall.call(next, iter);
                     if (step.done) return;
-                    yield mapper(step.value, i++);
+                    let mapped;
+                    try {
+                        mapped = mapper(step.value, i++);
+                    } catch (e) {
+                        closeIter(iter);
+                        throw e;
+                    }
+                    yield mapped;
                 }
-            })());
+            })();
         });
 
         def(iterProto, "filter", function filter(predicate) {
             if (this == null || typeof this !== "object") throw new TypeErrorCtor("Iterator.prototype.filter requires an object receiver");
-            if (typeof predicate !== "function") throw new TypeErrorCtor("predicate is not a function");
             const iter = this;
-            return makeIterHelper((function* () {
+            if (typeof predicate !== "function") {
+                closeIter(iter);
+                throw new TypeErrorCtor("predicate is not a function");
+            }
+            const next = getNextMethod(iter);
+            return (function* () {
                 let i = 0;
                 while (true) {
-                    const step = iter.next();
+                    const step = fnCall.call(next, iter);
                     if (step.done) return;
-                    if (predicate(step.value, i++)) yield step.value;
+                    let ok;
+                    try {
+                        ok = predicate(step.value, i++);
+                    } catch (e) {
+                        closeIter(iter);
+                        throw e;
+                    }
+                    if (ok) yield step.value;
                 }
-            })());
+            })();
         });
 
         def(iterProto, "take", function take(limit) {
             if (this == null || typeof this !== "object") throw new TypeErrorCtor("Iterator.prototype.take requires an object receiver");
-            const n = Number(limit);
-            if (n !== n || n < 0) throw new RangeErrorCtor("limit must be a non-negative number");
-            const intLimit = n === Infinity ? Infinity : n - (n % 1);
             const iter = this;
-            return makeIterHelper((function* () {
+            let n;
+            try {
+                n = Number(limit);
+                if (n !== n || n < 0) throw new RangeErrorCtor("limit must be a non-negative number");
+            } catch (e) {
+                closeIter(iter);
+                throw e;
+            }
+            const intLimit = n === Infinity ? Infinity : n - (n % 1);
+            const next = getNextMethod(iter);
+            return (function* () {
                 let remaining = intLimit;
                 while (remaining > 0) {
                     remaining--;
-                    const step = iter.next();
+                    const step = fnCall.call(next, iter);
                     if (step.done) return;
                     yield step.value;
                 }
-            })());
+                closeIter(iter);
+            })();
         });
 
         def(iterProto, "drop", function drop(limit) {
             if (this == null || typeof this !== "object") throw new TypeErrorCtor("Iterator.prototype.drop requires an object receiver");
-            const n = Number(limit);
-            if (n !== n || n < 0) throw new RangeErrorCtor("limit must be a non-negative number");
-            const intLimit = n === Infinity ? Infinity : n - (n % 1);
             const iter = this;
-            return makeIterHelper((function* () {
+            let n;
+            try {
+                n = Number(limit);
+                if (n !== n || n < 0) throw new RangeErrorCtor("limit must be a non-negative number");
+            } catch (e) {
+                closeIter(iter);
+                throw e;
+            }
+            const intLimit = n === Infinity ? Infinity : n - (n % 1);
+            const next = getNextMethod(iter);
+            return (function* () {
                 let remaining = intLimit;
                 while (remaining > 0) {
                     remaining--;
-                    const step = iter.next();
+                    const step = fnCall.call(next, iter);
                     if (step.done) return;
                 }
                 while (true) {
-                    const step = iter.next();
+                    const step = fnCall.call(next, iter);
                     if (step.done) return;
                     yield step.value;
                 }
-            })());
+            })();
         });
 
         def(iterProto, "flatMap", function flatMap(mapper) {
             if (this == null || typeof this !== "object") throw new TypeErrorCtor("Iterator.prototype.flatMap requires an object receiver");
-            if (typeof mapper !== "function") throw new TypeErrorCtor("mapper is not a function");
             const iter = this;
-            return makeIterHelper((function* () {
+            if (typeof mapper !== "function") {
+                closeIter(iter);
+                throw new TypeErrorCtor("mapper is not a function");
+            }
+            const next = getNextMethod(iter);
+            return (function* () {
                 let i = 0;
                 while (true) {
-                    const step = iter.next();
+                    const step = fnCall.call(next, iter);
                     if (step.done) return;
-                    const mapped = mapper(step.value, i++);
-                    if (mapped == null || typeof mapped !== "object") {
-                        throw new TypeErrorCtor("Iterator.prototype.flatMap mapper must return an iterable");
+                    let mapped;
+                    try {
+                        mapped = mapper(step.value, i++);
+                        if (mapped == null || typeof mapped !== "object") {
+                            throw new TypeErrorCtor("Iterator.prototype.flatMap mapper must return an iterable");
+                        }
+                    } catch (e) {
+                        closeIter(iter);
+                        throw e;
                     }
                     yield* mapped;
                 }
-            })());
+            })();
         });
 
         def(iterProto, "reduce", function reduce(reducer) {
             if (this == null || typeof this !== "object") throw new TypeErrorCtor("Iterator.prototype.reduce requires an object receiver");
-            if (typeof reducer !== "function") throw new TypeErrorCtor("reducer is not a function");
+            if (typeof reducer !== "function") {
+                closeIter(this);
+                throw new TypeErrorCtor("reducer is not a function");
+            }
+            const next = getNextMethod(this);
             let acc;
             let i = 0;
             if (arguments.length >= 2) {
                 acc = arguments[1];
             } else {
-                const first = this.next();
+                const first = fnCall.call(next, this);
                 if (first.done) throw new TypeErrorCtor("Reduce of empty iterator with no initial value");
                 acc = first.value;
                 i = 1;
             }
             while (true) {
-                const step = this.next();
+                const step = fnCall.call(next, this);
                 if (step.done) return acc;
-                acc = reducer(acc, step.value, i++);
+                try {
+                    acc = reducer(acc, step.value, i++);
+                } catch (e) {
+                    closeIter(this);
+                    throw e;
+                }
             }
         });
 
         def(iterProto, "forEach", function forEach(fn) {
             if (this == null || typeof this !== "object") throw new TypeErrorCtor("Iterator.prototype.forEach requires an object receiver");
-            if (typeof fn !== "function") throw new TypeErrorCtor("fn is not a function");
+            if (typeof fn !== "function") {
+                closeIter(this);
+                throw new TypeErrorCtor("fn is not a function");
+            }
+            const next = getNextMethod(this);
             let i = 0;
             while (true) {
-                const step = this.next();
+                const step = fnCall.call(next, this);
                 if (step.done) return undefined;
-                fn(step.value, i++);
+                try {
+                    fn(step.value, i++);
+                } catch (e) {
+                    closeIter(this);
+                    throw e;
+                }
             }
         });
 
         def(iterProto, "some", function some(predicate) {
             if (this == null || typeof this !== "object") throw new TypeErrorCtor("Iterator.prototype.some requires an object receiver");
-            if (typeof predicate !== "function") throw new TypeErrorCtor("predicate is not a function");
+            if (typeof predicate !== "function") {
+                closeIter(this);
+                throw new TypeErrorCtor("predicate is not a function");
+            }
+            const next = getNextMethod(this);
             let i = 0;
             while (true) {
-                const step = this.next();
+                const step = fnCall.call(next, this);
                 if (step.done) return false;
-                if (predicate(step.value, i++)) return true;
+                let ok;
+                try {
+                    ok = predicate(step.value, i++);
+                } catch (e) {
+                    closeIter(this);
+                    throw e;
+                }
+                if (ok) {
+                    closeIter(this);
+                    return true;
+                }
             }
         });
 
         def(iterProto, "every", function every(predicate) {
             if (this == null || typeof this !== "object") throw new TypeErrorCtor("Iterator.prototype.every requires an object receiver");
-            if (typeof predicate !== "function") throw new TypeErrorCtor("predicate is not a function");
+            if (typeof predicate !== "function") {
+                closeIter(this);
+                throw new TypeErrorCtor("predicate is not a function");
+            }
+            const next = getNextMethod(this);
             let i = 0;
             while (true) {
-                const step = this.next();
+                const step = fnCall.call(next, this);
                 if (step.done) return true;
-                if (!predicate(step.value, i++)) return false;
+                let ok;
+                try {
+                    ok = predicate(step.value, i++);
+                } catch (e) {
+                    closeIter(this);
+                    throw e;
+                }
+                if (!ok) {
+                    closeIter(this);
+                    return false;
+                }
             }
         });
 
         def(iterProto, "find", function find(predicate) {
             if (this == null || typeof this !== "object") throw new TypeErrorCtor("Iterator.prototype.find requires an object receiver");
-            if (typeof predicate !== "function") throw new TypeErrorCtor("predicate is not a function");
+            if (typeof predicate !== "function") {
+                closeIter(this);
+                throw new TypeErrorCtor("predicate is not a function");
+            }
+            const next = getNextMethod(this);
             let i = 0;
             while (true) {
-                const step = this.next();
+                const step = fnCall.call(next, this);
                 if (step.done) return undefined;
-                if (predicate(step.value, i++)) return step.value;
+                let ok;
+                try {
+                    ok = predicate(step.value, i++);
+                } catch (e) {
+                    closeIter(this);
+                    throw e;
+                }
+                if (ok) {
+                    closeIter(this);
+                    return step.value;
+                }
             }
         });
 
         def(iterProto, "toArray", function toArray() {
             if (this == null || typeof this !== "object") throw new TypeErrorCtor("Iterator.prototype.toArray requires an object receiver");
+            const next = getNextMethod(this);
             const out = [];
             while (true) {
-                const step = this.next();
+                const step = fnCall.call(next, this);
                 if (step.done) return out;
                 out.push(step.value);
             }
         });
     }
+
+    // --- TypedArray.prototype callback & ES2023 methods ---
+    const taProto = Object.getPrototypeOf(Uint8Array.prototype);
+    if (taProto && taProto !== Object.prototype) {
+        def(taProto, "forEach", function forEach(cb) {
+            if (typeof cb !== "function") throw new TypeErrorCtor("Callback is not a function");
+            const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
+            const len = this.length;
+            for (let i = 0; i < len; i++) fnCall.call(cb, thisArg, this[i], i, this);
+        });
+        def(taProto, "map", function map(cb) {
+            if (typeof cb !== "function") throw new TypeErrorCtor("Callback is not a function");
+            const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
+            const len = this.length;
+            const out = new this.constructor(len);
+            for (let i = 0; i < len; i++) out[i] = fnCall.call(cb, thisArg, this[i], i, this);
+            return out;
+        });
+        def(taProto, "filter", function filter(cb) {
+            if (typeof cb !== "function") throw new TypeErrorCtor("Callback is not a function");
+            const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
+            const len = this.length;
+            const kept = [];
+            for (let i = 0; i < len; i++) {
+                const v = this[i];
+                if (fnCall.call(cb, thisArg, v, i, this)) kept.push(v);
+            }
+            const out = new this.constructor(kept.length);
+            for (let i = 0; i < kept.length; i++) out[i] = kept[i];
+            return out;
+        });
+        def(taProto, "reduce", function reduce(cb) {
+            if (typeof cb !== "function") throw new TypeErrorCtor("Callback is not a function");
+            const len = this.length;
+            let i = 0;
+            let acc;
+            if (arguments.length >= 2) {
+                acc = arguments[1];
+            } else {
+                if (len === 0) throw new TypeErrorCtor("Reduce of empty typed array with no initial value");
+                acc = this[0];
+                i = 1;
+            }
+            for (; i < len; i++) acc = cb(acc, this[i], i, this);
+            return acc;
+        });
+        def(taProto, "reduceRight", function reduceRight(cb) {
+            if (typeof cb !== "function") throw new TypeErrorCtor("Callback is not a function");
+            const len = this.length;
+            let i = len - 1;
+            let acc;
+            if (arguments.length >= 2) {
+                acc = arguments[1];
+            } else {
+                if (len === 0) throw new TypeErrorCtor("Reduce of empty typed array with no initial value");
+                acc = this[i--];
+            }
+            for (; i >= 0; i--) acc = cb(acc, this[i], i, this);
+            return acc;
+        });
+        def(taProto, "some", function some(cb) {
+            if (typeof cb !== "function") throw new TypeErrorCtor("Callback is not a function");
+            const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
+            const len = this.length;
+            for (let i = 0; i < len; i++) if (fnCall.call(cb, thisArg, this[i], i, this)) return true;
+            return false;
+        });
+        def(taProto, "every", function every(cb) {
+            if (typeof cb !== "function") throw new TypeErrorCtor("Callback is not a function");
+            const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
+            const len = this.length;
+            for (let i = 0; i < len; i++) if (!fnCall.call(cb, thisArg, this[i], i, this)) return false;
+            return true;
+        });
+        def(taProto, "find", function find(cb) {
+            if (typeof cb !== "function") throw new TypeErrorCtor("Callback is not a function");
+            const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
+            const len = this.length;
+            for (let i = 0; i < len; i++) {
+                const v = this[i];
+                if (fnCall.call(cb, thisArg, v, i, this)) return v;
+            }
+            return undefined;
+        });
+        def(taProto, "findIndex", function findIndex(cb) {
+            if (typeof cb !== "function") throw new TypeErrorCtor("Callback is not a function");
+            const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
+            const len = this.length;
+            for (let i = 0; i < len; i++) if (fnCall.call(cb, thisArg, this[i], i, this)) return i;
+            return -1;
+        });
+        def(taProto, "findLast", function findLast(cb) {
+            if (typeof cb !== "function") throw new TypeErrorCtor("Callback is not a function");
+            const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
+            for (let i = this.length - 1; i >= 0; i--) {
+                const v = this[i];
+                if (fnCall.call(cb, thisArg, v, i, this)) return v;
+            }
+            return undefined;
+        });
+        def(taProto, "findLastIndex", function findLastIndex(cb) {
+            if (typeof cb !== "function") throw new TypeErrorCtor("Callback is not a function");
+            const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
+            for (let i = this.length - 1; i >= 0; i--) if (fnCall.call(cb, thisArg, this[i], i, this)) return i;
+            return -1;
+        });
+        def(taProto, "sort", function sort(comparefn) {
+            if (comparefn !== undefined && typeof comparefn !== "function") {
+                throw new TypeErrorCtor("The comparison function must be either a function or undefined");
+            }
+            const len = this.length;
+            const items = new ArrayCtor(len);
+            for (let i = 0; i < len; i++) items[i] = this[i];
+            const cmp = comparefn !== undefined
+                ? function (a, b) { return Number(comparefn(a, b)); }
+                : function (a, b) {
+                    if (a !== a && b !== b) return 0;
+                    if (a !== a) return 1;
+                    if (b !== b) return -1;
+                    if (a < b) return -1;
+                    if (a > b) return 1;
+                    if (a === 0 && b === 0) {
+                        const aNeg = 1 / a === -Infinity;
+                        const bNeg = 1 / b === -Infinity;
+                        if (aNeg && !bNeg) return -1;
+                        if (!aNeg && bNeg) return 1;
+                    }
+                    return 0;
+                };
+            mergeSort(items, cmp);
+            for (let i = 0; i < len; i++) this[i] = items[i];
+            return this;
+        });
+        def(taProto, "toSorted", function toSorted(comparefn) {
+            const copy = new this.constructor(this.length);
+            for (let i = 0; i < this.length; i++) copy[i] = this[i];
+            return copy.sort(comparefn);
+        });
+        def(taProto, "toReversed", function toReversed() {
+            const len = this.length;
+            const copy = new this.constructor(len);
+            for (let i = 0; i < len; i++) copy[i] = this[len - 1 - i];
+            return copy;
+        });
+        def(taProto, "at", function at(index) {
+            const len = this.length;
+            let k = Number(index);
+            if (k !== k) k = 0;
+            else k = k - (k % 1);
+            if (k < 0) k += len;
+            if (k < 0 || k >= len) return undefined;
+            return this[k];
+        });
+    }
+
+    // --- String.prototype.matchAll ---
+    def(strProto, "matchAll", function matchAll(regexp) {
+        if (this == null) throw new TypeErrorCtor("String.prototype.matchAll called on null or undefined");
+        const s = String(this);
+        if (regexp != null && typeof regexp === "object" && regexp instanceof RegExp) {
+            if (!regexp.global) {
+                throw new TypeErrorCtor("String.prototype.matchAll called with a non-global RegExp argument");
+            }
+        }
+        const rx = regexp instanceof RegExp ? new RegExp(regexp.source, regexp.flags) : new RegExp(regexp === undefined ? "" : String(regexp), "g");
+        if (regexp instanceof RegExp) rx.lastIndex = regexp.lastIndex;
+        return (function* () {
+            while (true) {
+                const m = rx.exec(s);
+                if (m === null) return;
+                yield m;
+                if (m[0] === "") rx.lastIndex++;
+            }
+        })();
+    });
 })();
