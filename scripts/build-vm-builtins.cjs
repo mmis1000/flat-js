@@ -4,10 +4,13 @@ const fs = require('node:fs')
 const path = require('node:path')
 const { compile } = require('../lib/compiler')
 
-const srcPath = path.resolve(__dirname, '../crates/flat-js-vm/builtins-js/stdlib.js')
+const srcPaths = [
+    path.resolve(__dirname, '../crates/flat-js-vm/builtins-js/stdlib.js'),
+    path.resolve(__dirname, '../crates/flat-js-vm/builtins-js/temporal.js'),
+]
 const outPath = path.resolve(__dirname, '../crates/flat-js-vm/src/precompiled_builtins.rs')
 
-const src = fs.readFileSync(srcPath, 'utf8')
+const src = srcPaths.map(p => fs.readFileSync(p, 'utf8')).join('\n')
 const [words] = compile(src)
 
 const chunks = []
