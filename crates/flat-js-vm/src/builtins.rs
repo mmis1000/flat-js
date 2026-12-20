@@ -101,6 +101,7 @@ impl WellKnownStrings {
 #[derive(Copy, Clone, Debug)]
 pub struct Realm {
     pub global_obj: GcRef,
+    pub root_env: GcRef,
     pub object_proto: GcRef,
     pub function_proto: GcRef,
     pub array_proto: GcRef,
@@ -611,6 +612,7 @@ pub const B_THROW_TYPE_ERROR: u16 = 411;
 pub const B_VM_SET_BUILTIN_META: u16 = 412;
 pub const B_VM_DEFINE_BUILTIN: u16 = 413;
 pub const B_VM_DEFINE_ACCESSOR: u16 = 414;
+pub const B_VM_DEFINE_ROOT_HOOK: u16 = 415;
 
 pub fn is_native_constructor(id: u16) -> bool {
     matches!(
@@ -1584,10 +1586,9 @@ pub fn init_realm(
         let k = strings.intern_str(name);
         heap.define_own_str_prop(global_obj, k, PropDesc::method(val, false));
     }
-    let _ = root_env;
-
     Realm {
         global_obj,
+        root_env,
         object_proto,
         function_proto,
         array_proto,
@@ -1913,7 +1914,27 @@ pub fn call_leaf_builtin(
                 } else {
                     realm.object_proto
                 };
-                Ok(JsValue::from_obj(heap.alloc(HeapObj::Object(JsObject::new_boxed(Some(proto), v)))))
+                let mut obj = JsObject::new_boxed(Some(proto), v);
+                if v.is_str() {
+                    let sr = v.as_str_unchecked();
+                    let units = strings.get(sr).to_utf16();
+                    let len = units.len();
+                    for (i, &u) in units.iter().enumerate() {
+                        let k = PropKey::Str(strings.intern_str(&i.to_string()));
+                        let ch = strings.intern_utf16(&[u]);
+                        prop_list_define(&mut obj.props, k, PropDesc {
+                            kind: PropKind::Data { value: JsValue::from_str(ch), writable: false },
+                            enumerable: true,
+                            configurable: false,
+                        });
+                    }
+                    prop_list_define(&mut obj.props, PropKey::Str(wk.length), PropDesc {
+                        kind: PropKind::Data { value: JsValue::from_number(len as f64), writable: false },
+                        enumerable: false,
+                        configurable: false,
+                    });
+                }
+                Ok(JsValue::from_obj(heap.alloc(HeapObj::Object(obj))))
             }
         }
         B_OBJECT_PROTO_VALUE_OF => Ok(this_val),
@@ -2379,6 +2400,42 @@ pub fn call_leaf_builtin(
             } else {
                 PropKey::Str(value_to_string(key_v, heap, strings, wk))
             };
+            if target.is_str() {
+                let sr = target.as_str_unchecked();
+                let units = strings.get(sr).to_utf16();
+                let desc_opt = if key == PropKey::Str(wk.length) {
+                    Some(PropDesc {
+                        kind: PropKind::Data { value: JsValue::from_number(units.len() as f64), writable: false },
+                        enumerable: false,
+                        configurable: false,
+                    })
+                } else if let PropKey::Str(ksr) = key {
+                    let ks = strings.get(ksr).to_rust_string();
+                    parse_array_index_str(&ks).and_then(|idx| {
+                        units.get(idx as usize).map(|&u| PropDesc {
+                            kind: PropKind::Data { value: JsValue::from_str(strings.intern_utf16(&[u])), writable: false },
+                            enumerable: true,
+                            configurable: false,
+                        })
+                    })
+                } else {
+                    None
+                };
+                if let Some(d) = desc_opt {
+                    let obj = heap.alloc(HeapObj::Object(JsObject::new(Some(realm.object_proto))));
+                    let k_w = strings.intern_str("writable");
+                    let k_e = strings.intern_str("enumerable");
+                    let k_c = strings.intern_str("configurable");
+                    if let PropKind::Data { value, writable } = d.kind {
+                        heap.define_own_str_prop(obj, wk.value, PropDesc::data(value));
+                        heap.define_own_str_prop(obj, k_w, PropDesc::data(JsValue::from_bool(writable)));
+                    }
+                    heap.define_own_str_prop(obj, k_e, PropDesc::data(JsValue::from_bool(d.enumerable)));
+                    heap.define_own_str_prop(obj, k_c, PropDesc::data(JsValue::from_bool(d.configurable)));
+                    return Ok(JsValue::from_obj(obj));
+                }
+                return Ok(JsValue::UNDEFINED);
+            }
             let Some(mut tr) = target.as_obj() else { return Ok(JsValue::UNDEFINED); };
             if let HeapObj::Proxy(px) = heap.get(tr) {
                 if px.handler.is_none() {
@@ -2448,6 +2505,14 @@ pub fn call_leaf_builtin(
         }
         B_OBJECT_GET_OWN_PROP_NAMES => {
             let mut out = JsArray::new(Some(realm.array_proto));
+            if arg(0).is_str() {
+                let len = strings.get(arg(0).as_str_unchecked()).len();
+                for i in 0..len {
+                    out.elements.push(JsValue::from_str(strings.intern_str(&i.to_string())));
+                }
+                out.elements.push(JsValue::from_str(wk.length));
+                return Ok(JsValue::from_obj(heap.alloc(HeapObj::Array(out))));
+            }
             if let Some(r) = arg(0).as_obj() {
                 let mut str_keys: Vec<(StrRef, ())> = Vec::new();
                 if let HeapObj::Array(a) = heap.get(r) {
@@ -2765,10 +2830,21 @@ pub fn call_leaf_builtin(
             }
         }
         B_SYMBOL_TO_STRING => {
-            if !this_val.is_sym() {
+            let sym_id = if this_val.is_sym() {
+                Some(this_val.as_sym_unchecked())
+            } else if let Some(r) = this_val.as_obj() {
+                if let HeapObj::Object(o) = heap.get(r) {
+                    o.primitive.and_then(|pv| if pv.is_sym() { Some(pv.as_sym_unchecked()) } else { None })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let Some(sid) = sym_id else {
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Symbol.prototype.toString requires a symbol"));
-            }
-            let s = match symbols.description(this_val.as_sym_unchecked()) {
+            };
+            let s = match symbols.description(sid) {
                 Some(sr) => format!("Symbol({})", strings.get(sr).to_rust_string()),
                 None => "Symbol()".to_string(),
             };
@@ -5399,7 +5475,18 @@ pub fn call_leaf_builtin(
             Ok(obj_val)
         }
 
-        // --- JSON ---
+        B_VM_DEFINE_ROOT_HOOK => {
+            // __vm__.defineRootHook(name, val) -> binds directly in root_env, invisible to globalThis
+            let key_sr = value_to_string(arg(0), heap, strings, wk);
+            let val = arg(1);
+            if let Some(fr) = val.as_obj() {
+                apply_builtin_fn_meta(heap, wk, fr, Some(key_sr), None, Some(false));
+            }
+            if let HeapObj::Env(env) = heap.get_mut(realm.root_env) {
+                env.push_binding(key_sr, val, 0);
+            }
+            Ok(val)
+        }
         B_JSON_STRINGIFY => {
             let mut out = String::new();
             if json_stringify_val(arg(0), heap, strings, &mut out) {
@@ -6287,5 +6374,6 @@ pub fn make_stdlib_internals(
     def_method(heap, strings, function_proto, obj, "setMeta", B_VM_SET_BUILTIN_META, 4);
     def_method(heap, strings, function_proto, obj, "defineBuiltin", B_VM_DEFINE_BUILTIN, 5);
     def_method(heap, strings, function_proto, obj, "defineAccessor", B_VM_DEFINE_ACCESSOR, 4);
+    def_method(heap, strings, function_proto, obj, "defineRootHook", B_VM_DEFINE_ROOT_HOOK, 2);
     obj
 }

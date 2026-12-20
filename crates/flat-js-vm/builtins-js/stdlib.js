@@ -962,9 +962,9 @@
             });
         };
     }
-    def(globalThis, "[import]", makeDynamicImport("eval"));
-    def(globalThis, "[import.source]", makeDynamicImport("source"));
-    def(globalThis, "[import.defer]", makeDynamicImport("defer"));
+    __vm__.defineRootHook("[import]", makeDynamicImport("eval"));
+    __vm__.defineRootHook("[import.source]", makeDynamicImport("source"));
+    __vm__.defineRootHook("[import.defer]", makeDynamicImport("defer"));
 
     // --- Promise.try, Promise.resolve/reject, Promise.prototype.catch/finally, Promise.all/race/allSettled/any ---
     function newPromiseCapability(C) {
