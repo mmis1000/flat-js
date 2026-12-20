@@ -297,6 +297,7 @@ impl Vm {
                     w.u32(re.last_index as u32);
                     w.opt_ref(re.proto);
                 }
+                Some(HeapObj::Promise(_)) | Some(HeapObj::PromiseResolver(_)) => w.u8(0),
                 Some(HeapObj::SuperRef(sr)) => {
                     w.u8(12);
                     w.val(sr.receiver);
@@ -533,9 +534,15 @@ impl Vm {
                     let kind = match r.u8()? {
                         0 => TypedArrayKind::Int8,
                         1 => TypedArrayKind::Uint8,
-                        2 => TypedArrayKind::Int32,
-                        3 => TypedArrayKind::Uint32,
-                        4 => TypedArrayKind::Float64,
+                        2 => TypedArrayKind::Uint8Clamped,
+                        3 => TypedArrayKind::Int16,
+                        4 => TypedArrayKind::Uint16,
+                        5 => TypedArrayKind::Int32,
+                        6 => TypedArrayKind::Uint32,
+                        7 => TypedArrayKind::Float32,
+                        8 => TypedArrayKind::Float64,
+                        9 => TypedArrayKind::BigInt64,
+                        10 => TypedArrayKind::BigUint64,
                         _ => return Err(VmError::SnapshotError),
                     };
                     let byte_offset = r.u32()? as usize;
@@ -583,7 +590,8 @@ impl Vm {
                     let proto = r.opt_ref()?;
                     Some(HeapObj::Generator(JsGenerator {
                         state, prog_id, pc, scope, this_val, callee, strict,
-                        saved_args, saved_stack, pending_resume_kind, pending_resume_val, proto,
+                        saved_args, saved_stack, pending_resume_kind, pending_resume_val,
+                        async_promise: None, proto,
                     }))
                 }
                 16 => {

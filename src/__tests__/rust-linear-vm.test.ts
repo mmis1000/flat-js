@@ -431,6 +431,38 @@ describe('Rust linear-memory Wasm VM conformance', () => {
         `)
     })
 
+    test('Promise, microtask queue, async/await, and all 11 TypedArrays', () => {
+        const sess = new RustVmSession()
+        try {
+            const log: unknown[] = []
+            sess.defineHostCapability('record', (v) => {
+                log.push(v)
+                return undefined
+            })
+            sess.loadSource(`
+                async function compute(x) {
+                    const a = await Promise.resolve(x * 2);
+                    const b = await new Promise(res => res(a + 5));
+                    return b;
+                }
+                compute(10).then(v => record(v));
+                Promise.reject("err1").catch(e => record(e === "err1" ? 99 : 0));
+                const f32 = new Float32Array(2);
+                f32[0] = 1.5;
+                const u8c = new Uint8ClampedArray(2);
+                u8c[0] = 300;
+                u8c[1] = -5;
+                record(f32[0] + u8c[0] + u8c[1]);
+                0
+            `)
+            sess.runToCompletion()
+            sess.drainMicrotasks()
+            expect(log).toEqual([256.5, 99, 25])
+        } finally {
+            sess.dispose()
+        }
+    })
+
     test('GC reclaims short-lived allocations under loop pressure', () => {
         const sess = new RustVmSession()
         try {

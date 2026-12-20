@@ -44,6 +44,7 @@ export interface RustVmWasmExports {
     vm_snapshot_ptr(handle: number): number
     vm_restore_from_io_buf(scratchHandle: number, len: number): number
     vm_gc_live_count(handle: number): number
+    vm_drain_microtasks(handle: number, fuel: number): number
 }
 
 let cachedInstance: RustVmWasmExports | null = null
@@ -257,6 +258,28 @@ export class RustVmSession {
 
     gcLiveCount(): number {
         return this.exp.vm_gc_live_count(this.handle)
+    }
+
+    drainMicrotasks(fuel: number = 1_000_000): number {
+        while (true) {
+            const status = this.exp.vm_drain_microtasks(this.handle, fuel >>> 0)
+            if (status === RUST_VM_STATUS_HOST_CALL) {
+                const hostId = this.exp.vm_host_call_id(this.handle)
+                const fn = this.hostFns.get(hostId)
+                if (!fn) throw new Error(`Missing host capability for id ${hostId}`)
+                const argc = this.exp.vm_host_call_argc(this.handle)
+                const args: unknown[] = []
+                for (let i = 0; i < argc; i++) {
+                    args.push(decodeNanBoxedPrimitive(this.exp.vm_host_call_arg_bits(this.handle, i)))
+                }
+                const ret = fn(...args)
+                this.exp.vm_host_return_bits(this.handle, encodeNanBoxedPrimitive(ret))
+                // Finish the in-progress microtask step before draining remaining microtasks
+                this.runToCompletion(fuel)
+                continue
+            }
+            return status
+        }
     }
 }
 

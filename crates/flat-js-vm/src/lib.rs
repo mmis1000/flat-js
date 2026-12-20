@@ -384,6 +384,23 @@ pub extern "C" fn vm_gc_live_count(handle: u32) -> u32 {
     }
 }
 
+#[no_mangle]
+pub extern "C" fn vm_drain_microtasks(handle: u32, fuel: u32) -> i32 {
+    unsafe {
+        match get_slot_mut(handle) {
+            Some(slot) => match slot.vm.drain_microtasks(fuel) {
+                StepResult::Done(_) => STATUS_DONE,
+                StepResult::Yielded => STATUS_YIELD_FUEL,
+                StepResult::HostCall(_) => STATUS_HOST_CALL,
+                StepResult::CompileRequest => STATUS_COMPILE_REQUEST,
+                StepResult::Thrown(_) => STATUS_THROWN,
+                StepResult::Error(_) => STATUS_ERROR,
+            },
+            None => STATUS_ERROR,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;

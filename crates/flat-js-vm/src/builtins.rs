@@ -114,6 +114,9 @@ pub struct Realm {
     pub reference_error_proto: GcRef,
     pub range_error_proto: GcRef,
     pub syntax_error_proto: GcRef,
+    pub eval_error_proto: GcRef,
+    pub uri_error_proto: GcRef,
+    pub aggregate_error_proto: GcRef,
     pub map_proto: GcRef,
     pub set_proto: GcRef,
     pub weakmap_proto: GcRef,
@@ -122,6 +125,7 @@ pub struct Realm {
     pub iterator_proto: GcRef,
     pub generator_proto: GcRef,
     pub regexp_proto: GcRef,
+    pub promise_proto: GcRef,
 }
 
 impl Realm {
@@ -141,6 +145,9 @@ impl Realm {
             self.reference_error_proto,
             self.range_error_proto,
             self.syntax_error_proto,
+            self.eval_error_proto,
+            self.uri_error_proto,
+            self.aggregate_error_proto,
             self.map_proto,
             self.set_proto,
             self.weakmap_proto,
@@ -149,6 +156,7 @@ impl Realm {
             self.iterator_proto,
             self.generator_proto,
             self.regexp_proto,
+            self.promise_proto,
         ]);
     }
 }
@@ -294,6 +302,9 @@ pub const B_TYPE_ERROR_CTOR: u16 = 111;
 pub const B_REF_ERROR_CTOR: u16 = 112;
 pub const B_RANGE_ERROR_CTOR: u16 = 113;
 pub const B_SYNTAX_ERROR_CTOR: u16 = 114;
+pub const B_EVAL_ERROR_CTOR: u16 = 115;
+pub const B_URI_ERROR_CTOR: u16 = 116;
+pub const B_AGGREGATE_ERROR_CTOR: u16 = 117;
 
 pub const B_MAP_CTOR: u16 = 120;
 pub const B_MAP_GET: u16 = 121;
@@ -317,9 +328,23 @@ pub const B_WEAKMAP_DELETE: u16 = 144;
 pub const B_ARRAY_BUFFER_CTOR: u16 = 150;
 pub const B_INT8_ARRAY_CTOR: u16 = 151;
 pub const B_UINT8_ARRAY_CTOR: u16 = 152;
+pub const B_UINT8_CLAMPED_ARRAY_CTOR: u16 = 156;
+pub const B_INT16_ARRAY_CTOR: u16 = 157;
+pub const B_UINT16_ARRAY_CTOR: u16 = 158;
 pub const B_INT32_ARRAY_CTOR: u16 = 153;
 pub const B_UINT32_ARRAY_CTOR: u16 = 154;
+pub const B_FLOAT32_ARRAY_CTOR: u16 = 159;
 pub const B_FLOAT64_ARRAY_CTOR: u16 = 155;
+pub const B_BIGINT64_ARRAY_CTOR: u16 = 191;
+pub const B_BIGUINT64_ARRAY_CTOR: u16 = 192;
+
+pub const B_PROMISE_CTOR: u16 = 193;
+pub const B_PROMISE_RESOLVE: u16 = 194;
+pub const B_PROMISE_REJECT: u16 = 195;
+pub const B_PROMISE_THEN: u16 = 196;
+pub const B_PROMISE_CATCH: u16 = 197;
+pub const B_PROMISE_FINALLY: u16 = 198;
+pub const B_PROMISE_WITH_RESOLVERS: u16 = 199;
 
 pub const B_JSON_STRINGIFY: u16 = 160;
 pub const B_JSON_PARSE: u16 = 161;
@@ -385,6 +410,9 @@ pub fn init_realm(
     let reference_error_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(error_proto))));
     let range_error_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(error_proto))));
     let syntax_error_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(error_proto))));
+    let eval_error_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(error_proto))));
+    let uri_error_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(error_proto))));
+    let aggregate_error_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(error_proto))));
     let map_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
     let set_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
     let weakmap_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
@@ -393,7 +421,18 @@ pub fn init_realm(
     let iterator_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
     let generator_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(iterator_proto))));
     let regexp_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
+    let promise_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
     let global_obj = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
+
+    // Promise & Promise.prototype
+    let promise_ctor = make_native_fn(heap, strings, function_proto, B_PROMISE_CTOR, "Promise", 1);
+    wire_ctor(heap, wk, promise_ctor, promise_proto);
+    def_method(heap, strings, function_proto, promise_ctor, "resolve", B_PROMISE_RESOLVE, 1);
+    def_method(heap, strings, function_proto, promise_ctor, "reject", B_PROMISE_REJECT, 1);
+    def_method(heap, strings, function_proto, promise_ctor, "withResolvers", B_PROMISE_WITH_RESOLVERS, 0);
+    def_method(heap, strings, function_proto, promise_proto, "then", B_PROMISE_THEN, 2);
+    def_method(heap, strings, function_proto, promise_proto, "catch", B_PROMISE_CATCH, 1);
+    def_method(heap, strings, function_proto, promise_proto, "finally", B_PROMISE_FINALLY, 1);
 
     // RegExp & RegExp.prototype
     let regexp_ctor = make_native_fn(heap, strings, function_proto, B_REGEXP_CTOR, "RegExp", 2);
@@ -429,6 +468,9 @@ pub fn init_realm(
         (reference_error_proto, "ReferenceError"),
         (range_error_proto, "RangeError"),
         (syntax_error_proto, "SyntaxError"),
+        (eval_error_proto, "EvalError"),
+        (uri_error_proto, "URIError"),
+        (aggregate_error_proto, "AggregateError"),
     ] {
         let ns = strings.intern_str(n);
         heap.define_own_str_prop(p, wk.name, PropDesc::method(JsValue::from_str(ns), false));
@@ -643,6 +685,12 @@ pub fn init_realm(
     wire_ctor(heap, wk, range_error_ctor, range_error_proto);
     let syntax_error_ctor = make_native_fn(heap, strings, function_proto, B_SYNTAX_ERROR_CTOR, "SyntaxError", 1);
     wire_ctor(heap, wk, syntax_error_ctor, syntax_error_proto);
+    let eval_error_ctor = make_native_fn(heap, strings, function_proto, B_EVAL_ERROR_CTOR, "EvalError", 1);
+    wire_ctor(heap, wk, eval_error_ctor, eval_error_proto);
+    let uri_error_ctor = make_native_fn(heap, strings, function_proto, B_URI_ERROR_CTOR, "URIError", 1);
+    wire_ctor(heap, wk, uri_error_ctor, uri_error_proto);
+    let agg_error_ctor = make_native_fn(heap, strings, function_proto, B_AGGREGATE_ERROR_CTOR, "AggregateError", 2);
+    wire_ctor(heap, wk, agg_error_ctor, aggregate_error_proto);
 
     // Map / Set / WeakMap
     let map_ctor = make_native_fn(heap, strings, function_proto, B_MAP_CTOR, "Map", 0);
@@ -674,13 +722,26 @@ pub fn init_realm(
     // ArrayBuffer & TypedArrays
     let ab_ctor = make_native_fn(heap, strings, function_proto, B_ARRAY_BUFFER_CTOR, "ArrayBuffer", 1);
     wire_ctor(heap, wk, ab_ctor, array_buffer_proto);
-    let i8_ctor = make_native_fn(heap, strings, function_proto, B_INT8_ARRAY_CTOR, "Int8Array", 1);
-    let u8_ctor = make_native_fn(heap, strings, function_proto, B_UINT8_ARRAY_CTOR, "Uint8Array", 1);
-    let i32_ctor = make_native_fn(heap, strings, function_proto, B_INT32_ARRAY_CTOR, "Int32Array", 1);
-    let u32_ctor = make_native_fn(heap, strings, function_proto, B_UINT32_ARRAY_CTOR, "Uint32Array", 1);
-    let f64_ctor = make_native_fn(heap, strings, function_proto, B_FLOAT64_ARRAY_CTOR, "Float64Array", 1);
-    for c in [i8_ctor, u8_ctor, i32_ctor, u32_ctor, f64_ctor] {
+    let i8_ctor = make_native_fn(heap, strings, function_proto, B_INT8_ARRAY_CTOR, "Int8Array", 3);
+    let u8_ctor = make_native_fn(heap, strings, function_proto, B_UINT8_ARRAY_CTOR, "Uint8Array", 3);
+    let u8c_ctor = make_native_fn(heap, strings, function_proto, B_UINT8_CLAMPED_ARRAY_CTOR, "Uint8ClampedArray", 3);
+    let i16_ctor = make_native_fn(heap, strings, function_proto, B_INT16_ARRAY_CTOR, "Int16Array", 3);
+    let u16_ctor = make_native_fn(heap, strings, function_proto, B_UINT16_ARRAY_CTOR, "Uint16Array", 3);
+    let i32_ctor = make_native_fn(heap, strings, function_proto, B_INT32_ARRAY_CTOR, "Int32Array", 3);
+    let u32_ctor = make_native_fn(heap, strings, function_proto, B_UINT32_ARRAY_CTOR, "Uint32Array", 3);
+    let f32_ctor = make_native_fn(heap, strings, function_proto, B_FLOAT32_ARRAY_CTOR, "Float32Array", 3);
+    let f64_ctor = make_native_fn(heap, strings, function_proto, B_FLOAT64_ARRAY_CTOR, "Float64Array", 3);
+    let bi64_ctor = make_native_fn(heap, strings, function_proto, B_BIGINT64_ARRAY_CTOR, "BigInt64Array", 3);
+    let bu64_ctor = make_native_fn(heap, strings, function_proto, B_BIGUINT64_ARRAY_CTOR, "BigUint64Array", 3);
+    for (c, bpe) in [
+        (i8_ctor, 1), (u8_ctor, 1), (u8c_ctor, 1),
+        (i16_ctor, 2), (u16_ctor, 2),
+        (i32_ctor, 4), (u32_ctor, 4), (f32_ctor, 4),
+        (f64_ctor, 8), (bi64_ctor, 8), (bu64_ctor, 8),
+    ] {
         heap.define_own_str_prop(c, wk.prototype, PropDesc::readonly(JsValue::from_obj(typed_array_proto), false, false));
+        let k_bpe = strings.intern_str("BYTES_PER_ELEMENT");
+        heap.define_own_str_prop(c, k_bpe, PropDesc::readonly(JsValue::from_i32(bpe), false, false));
     }
 
     // JSON
@@ -732,6 +793,16 @@ pub fn init_realm(
     }
     for (name, val) in [
         ("Float64Array", JsValue::from_obj(f64_ctor)),
+        ("Uint8ClampedArray", JsValue::from_obj(u8c_ctor)),
+        ("Int16Array", JsValue::from_obj(i16_ctor)),
+        ("Uint16Array", JsValue::from_obj(u16_ctor)),
+        ("Float32Array", JsValue::from_obj(f32_ctor)),
+        ("BigInt64Array", JsValue::from_obj(bi64_ctor)),
+        ("BigUint64Array", JsValue::from_obj(bu64_ctor)),
+        ("EvalError", JsValue::from_obj(eval_error_ctor)),
+        ("URIError", JsValue::from_obj(uri_error_ctor)),
+        ("AggregateError", JsValue::from_obj(agg_error_ctor)),
+        ("Promise", JsValue::from_obj(promise_ctor)),
         ("JSON", JsValue::from_obj(json_obj)),
         ("Function", JsValue::from_obj(function_ctor)),
         ("Symbol", JsValue::from_obj(symbol_ctor)),
@@ -761,6 +832,9 @@ pub fn init_realm(
         reference_error_proto,
         range_error_proto,
         syntax_error_proto,
+        eval_error_proto,
+        uri_error_proto,
+        aggregate_error_proto,
         map_proto,
         set_proto,
         weakmap_proto,
@@ -769,6 +843,7 @@ pub fn init_realm(
         iterator_proto,
         generator_proto,
         regexp_proto,
+        promise_proto,
     }
 }
 
@@ -2156,21 +2231,39 @@ pub fn call_leaf_builtin(
         }
 
         // --- Errors ---
-        B_ERROR_CTOR | B_TYPE_ERROR_CTOR | B_REF_ERROR_CTOR | B_RANGE_ERROR_CTOR | B_SYNTAX_ERROR_CTOR => {
+        B_ERROR_CTOR
+        | B_TYPE_ERROR_CTOR
+        | B_REF_ERROR_CTOR
+        | B_RANGE_ERROR_CTOR
+        | B_SYNTAX_ERROR_CTOR
+        | B_EVAL_ERROR_CTOR
+        | B_URI_ERROR_CTOR
+        | B_AGGREGATE_ERROR_CTOR => {
             let (proto, name) = match id {
                 B_ERROR_CTOR => (realm.error_proto, "Error"),
                 B_TYPE_ERROR_CTOR => (realm.type_error_proto, "TypeError"),
                 B_REF_ERROR_CTOR => (realm.reference_error_proto, "ReferenceError"),
                 B_RANGE_ERROR_CTOR => (realm.range_error_proto, "RangeError"),
-                _ => (realm.syntax_error_proto, "SyntaxError"),
+                B_SYNTAX_ERROR_CTOR => (realm.syntax_error_proto, "SyntaxError"),
+                B_EVAL_ERROR_CTOR => (realm.eval_error_proto, "EvalError"),
+                B_URI_ERROR_CTOR => (realm.uri_error_proto, "URIError"),
+                _ => (realm.aggregate_error_proto, "AggregateError"),
             };
-            let msg = if args.is_empty() || arg(0).is_undefined() {
+            let msg_idx = if id == B_AGGREGATE_ERROR_CTOR { 1 } else { 0 };
+            let msg = if args.len() <= msg_idx || arg(msg_idx).is_undefined() {
                 String::new()
             } else {
-                let sr = value_to_string(arg(0), heap, strings, wk);
+                let sr = value_to_string(arg(msg_idx), heap, strings, wk);
                 strings.get(sr).to_rust_string()
             };
-            Ok(make_error_obj(heap, strings, wk, proto, name, &msg))
+            let err_val = make_error_obj(heap, strings, wk, proto, name, &msg);
+            if id == B_AGGREGATE_ERROR_CTOR {
+                if let Some(er) = err_val.as_obj() {
+                    let k_errs = strings.intern_str("errors");
+                    heap.define_own_str_prop(er, k_errs, PropDesc::method(arg(0), false));
+                }
+            }
+            Ok(err_val)
         }
 
         // --- Map ---
@@ -2321,13 +2414,29 @@ pub fn call_leaf_builtin(
                 proto: Some(realm.array_buffer_proto),
             }))))
         }
-        B_INT8_ARRAY_CTOR | B_UINT8_ARRAY_CTOR | B_INT32_ARRAY_CTOR | B_UINT32_ARRAY_CTOR | B_FLOAT64_ARRAY_CTOR => {
+        B_INT8_ARRAY_CTOR
+        | B_UINT8_ARRAY_CTOR
+        | B_UINT8_CLAMPED_ARRAY_CTOR
+        | B_INT16_ARRAY_CTOR
+        | B_UINT16_ARRAY_CTOR
+        | B_INT32_ARRAY_CTOR
+        | B_UINT32_ARRAY_CTOR
+        | B_FLOAT32_ARRAY_CTOR
+        | B_FLOAT64_ARRAY_CTOR
+        | B_BIGINT64_ARRAY_CTOR
+        | B_BIGUINT64_ARRAY_CTOR => {
             let kind = match id {
                 B_INT8_ARRAY_CTOR => TypedArrayKind::Int8,
                 B_UINT8_ARRAY_CTOR => TypedArrayKind::Uint8,
+                B_UINT8_CLAMPED_ARRAY_CTOR => TypedArrayKind::Uint8Clamped,
+                B_INT16_ARRAY_CTOR => TypedArrayKind::Int16,
+                B_UINT16_ARRAY_CTOR => TypedArrayKind::Uint16,
                 B_INT32_ARRAY_CTOR => TypedArrayKind::Int32,
                 B_UINT32_ARRAY_CTOR => TypedArrayKind::Uint32,
-                _ => TypedArrayKind::Float64,
+                B_FLOAT32_ARRAY_CTOR => TypedArrayKind::Float32,
+                B_FLOAT64_ARRAY_CTOR => TypedArrayKind::Float64,
+                B_BIGINT64_ARRAY_CTOR => TypedArrayKind::BigInt64,
+                _ => TypedArrayKind::BigUint64,
             };
             let esize = kind.elem_size();
             if let Some(br) = arg(0).as_obj() {

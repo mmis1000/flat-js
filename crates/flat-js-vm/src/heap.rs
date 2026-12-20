@@ -664,17 +664,24 @@ pub struct JsArrayBuffer {
 pub enum TypedArrayKind {
     Int8 = 0,
     Uint8 = 1,
-    Int32 = 2,
-    Uint32 = 3,
-    Float64 = 4,
+    Uint8Clamped = 2,
+    Int16 = 3,
+    Uint16 = 4,
+    Int32 = 5,
+    Uint32 = 6,
+    Float32 = 7,
+    Float64 = 8,
+    BigInt64 = 9,
+    BigUint64 = 10,
 }
 
 impl TypedArrayKind {
     pub fn elem_size(self) -> usize {
         match self {
-            Self::Int8 | Self::Uint8 => 1,
-            Self::Int32 | Self::Uint32 => 4,
-            Self::Float64 => 8,
+            Self::Int8 | Self::Uint8 | Self::Uint8Clamped => 1,
+            Self::Int16 | Self::Uint16 => 2,
+            Self::Int32 | Self::Uint32 | Self::Float32 => 4,
+            Self::Float64 | Self::BigInt64 | Self::BigUint64 => 8,
         }
     }
 }
@@ -714,6 +721,37 @@ pub const GEN_RESUME_NEXT: u8 = 0;
 pub const GEN_RESUME_THROW: u8 = 1;
 pub const GEN_RESUME_RETURN: u8 = 2;
 
+pub const PROMISE_PENDING: u8 = 0;
+pub const PROMISE_FULFILLED: u8 = 1;
+pub const PROMISE_REJECTED: u8 = 2;
+
+#[derive(Copy, Clone, Debug)]
+pub enum PromiseReaction {
+    Then {
+        target_promise: GcRef,
+        on_fulfilled: Option<GcRef>,
+        on_rejected: Option<GcRef>,
+    },
+    ResumeAsync {
+        gen_ref: GcRef,
+    },
+}
+
+pub struct JsPromise {
+    pub state: u8,
+    pub result: JsValue,
+    pub reactions: Vec<PromiseReaction>,
+    pub proto: Option<GcRef>,
+}
+
+/// Internal resolve/reject callable passed to `new Promise((resolve, reject) => ...)`.
+#[derive(Copy, Clone, Debug)]
+pub struct JsPromiseResolver {
+    pub promise: GcRef,
+    pub is_reject: bool,
+    pub proto: Option<GcRef>,
+}
+
 pub struct JsGenerator {
     pub state: u8,
     pub prog_id: usize,
@@ -726,6 +764,7 @@ pub struct JsGenerator {
     pub saved_stack: Vec<JsValue>,
     pub pending_resume_kind: u8,
     pub pending_resume_val: JsValue,
+    pub async_promise: Option<GcRef>,
     pub proto: Option<GcRef>,
 }
 
@@ -832,6 +871,8 @@ pub enum HeapObj {
     TypedArray(JsTypedArray),
     Iterator(JsIterator),
     Generator(JsGenerator),
+    Promise(JsPromise),
+    PromiseResolver(JsPromiseResolver),
     SuperRef(JsSuperRef),
     Native(NativeFinalizer),
 }
@@ -1008,6 +1049,8 @@ impl Heap {
             HeapObj::TypedArray(t) => t.proto,
             HeapObj::Iterator(it) => it.proto,
             HeapObj::Generator(g) => g.proto,
+            HeapObj::Promise(p) => p.proto,
+            HeapObj::PromiseResolver(pr) => pr.proto,
             HeapObj::RegExp(re) => re.proto,
             _ => None,
         }
@@ -1027,6 +1070,8 @@ impl Heap {
             HeapObj::TypedArray(t) => t.proto = proto,
             HeapObj::Iterator(it) => it.proto = proto,
             HeapObj::Generator(g) => g.proto = proto,
+            HeapObj::Promise(p) => p.proto = proto,
+            HeapObj::PromiseResolver(pr) => pr.proto = proto,
             HeapObj::RegExp(re) => re.proto = proto,
             _ => {}
         }
@@ -1258,6 +1303,7 @@ impl Heap {
                 Some(HeapObj::Generator(g)) => {
                     child_refs.push(g.scope);
                     if let Some(p) = g.proto { child_refs.push(p); }
+                    if let Some(ap) = g.async_promise { child_refs.push(ap); }
                     if let Some(r) = g.this_val.as_gc_ref() { child_refs.push(r); }
                     if let Some(r) = g.callee.as_gc_ref() { child_refs.push(r); }
                     if let Some(r) = g.pending_resume_val.as_gc_ref() { child_refs.push(r); }
@@ -1267,6 +1313,26 @@ impl Heap {
                     for &v in &g.saved_stack {
                         if let Some(r) = v.as_gc_ref() { child_refs.push(r); }
                     }
+                }
+                Some(HeapObj::Promise(p)) => {
+                    if let Some(pr) = p.proto { child_refs.push(pr); }
+                    if let Some(r) = p.result.as_gc_ref() { child_refs.push(r); }
+                    for rx in &p.reactions {
+                        match *rx {
+                            PromiseReaction::Then { target_promise, on_fulfilled, on_rejected } => {
+                                child_refs.push(target_promise);
+                                if let Some(f) = on_fulfilled { child_refs.push(f); }
+                                if let Some(f) = on_rejected { child_refs.push(f); }
+                            }
+                            PromiseReaction::ResumeAsync { gen_ref } => {
+                                child_refs.push(gen_ref);
+                            }
+                        }
+                    }
+                }
+                Some(HeapObj::PromiseResolver(pr)) => {
+                    child_refs.push(pr.promise);
+                    if let Some(p) = pr.proto { child_refs.push(p); }
                 }
                 Some(HeapObj::SuperRef(sr)) => {
                     if let Some(cr) = sr.receiver.as_obj() {
