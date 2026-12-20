@@ -244,6 +244,11 @@ impl Vm {
                 Some(HeapObj::ArrayBuffer(ab)) => {
                     w.u8(9);
                     w.opt_ref(ab.proto);
+                    w.u8(ab.detached as u8);
+                    w.u8(ab.max_byte_length.is_some() as u8);
+                    if let Some(m) = ab.max_byte_length {
+                        w.u32(m as u32);
+                    }
                     w.u32(ab.data.len() as u32);
                     w.buf.extend_from_slice(&ab.data);
                 }
@@ -548,9 +553,12 @@ impl Vm {
                 }
                 9 => {
                     let proto = r.opt_ref()?;
+                    let detached = r.u8()? != 0;
+                    let has_max = r.u8()? != 0;
+                    let max_byte_length = if has_max { Some(r.u32()? as usize) } else { None };
                     let len = r.u32()? as usize;
                     let data = r.take(len)?.to_vec();
-                    Some(HeapObj::ArrayBuffer(JsArrayBuffer { data, detached: false, proto }))
+                    Some(HeapObj::ArrayBuffer(JsArrayBuffer { data, max_byte_length, detached, proto }))
                 }
                 10 => {
                     let buffer = GcRef(r.u32()?);

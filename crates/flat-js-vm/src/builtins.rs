@@ -624,6 +624,9 @@ pub const B_VM_DEFINE_ACCESSOR: u16 = 414;
 pub const B_VM_DEFINE_ROOT_HOOK: u16 = 415;
 pub const B_TYPED_ARRAY_BASE_CTOR: u16 = 416;
 pub const B_TA_TO_STRING_TAG_GET: u16 = 417;
+pub const B_AB_RESIZABLE_GET: u16 = 418;
+pub const B_AB_MAX_BYTE_LENGTH_GET: u16 = 419;
+pub const B_AB_RESIZE: u16 = 420;
 
 pub fn is_native_constructor(id: u16) -> bool {
     matches!(
@@ -1255,6 +1258,9 @@ pub fn init_realm(
     def_method(heap, strings, function_proto, ab_ctor, "isView", B_AB_IS_VIEW, 1);
     def_getter(heap, strings, function_proto, array_buffer_proto, "byteLength", B_AB_BYTE_LENGTH_GET);
     def_getter(heap, strings, function_proto, array_buffer_proto, "detached", B_AB_DETACHED_GET);
+    def_getter(heap, strings, function_proto, array_buffer_proto, "resizable", B_AB_RESIZABLE_GET);
+    def_getter(heap, strings, function_proto, array_buffer_proto, "maxByteLength", B_AB_MAX_BYTE_LENGTH_GET);
+    def_method(heap, strings, function_proto, array_buffer_proto, "resize", B_AB_RESIZE, 1);
     def_method(heap, strings, function_proto, array_buffer_proto, "slice", B_AB_SLICE, 2);
     def_method(heap, strings, function_proto, array_buffer_proto, "transfer", B_AB_TRANSFER, 0);
     def_method(heap, strings, function_proto, array_buffer_proto, "transferToFixedLength", B_AB_TRANSFER, 0);
@@ -1263,6 +1269,9 @@ pub fn init_realm(
     let sab_ctor = make_native_fn(heap, strings, function_proto, B_SAB_CTOR, "SharedArrayBuffer", 1);
     wire_ctor(heap, wk, sab_ctor, sab_proto);
     def_getter(heap, strings, function_proto, sab_proto, "byteLength", B_AB_BYTE_LENGTH_GET);
+    def_getter(heap, strings, function_proto, sab_proto, "growable", B_AB_RESIZABLE_GET);
+    def_getter(heap, strings, function_proto, sab_proto, "maxByteLength", B_AB_MAX_BYTE_LENGTH_GET);
+    def_method(heap, strings, function_proto, sab_proto, "grow", B_AB_RESIZE, 1);
     def_method(heap, strings, function_proto, sab_proto, "slice", B_AB_SLICE, 2);
 
     let atomics_obj = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
@@ -3007,8 +3016,12 @@ pub fn call_leaf_builtin(
             let mut arr = JsArray::new(Some(realm.array_proto));
             if args.len() == 1 && args[0].is_number() {
                 let n = args[0].to_f64();
-                if n >= 0.0 && (n as usize as f64) == n {
-                    arr.elements.resize(n as usize, JsValue::UNDEFINED);
+                if n >= 0.0 && n.is_finite() && n.fract() == 0.0 && n < 4294967296.0 {
+                    let len = n as usize;
+                    if len > 4 * 1024 * 1024 {
+                        return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Array length exceeds VM memory limit"));
+                    }
+                    arr.elements.resize(len, JsValue::UNDEFINED);
                 } else {
                     return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Invalid array length"));
                 }
@@ -4597,11 +4610,74 @@ pub fn call_leaf_builtin(
                 return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Invalid array buffer length"));
             }
             let len = f as usize;
+            let mut max_byte_length: Option<usize> = None;
+            if args.len() >= 2 {
+                if let Some(or) = arg(1).as_obj() {
+                    let k_mbl = PropKey::Str(strings.intern_str("maxByteLength"));
+                    if let Some(mv) = lookup_data_prop_chain(heap, or, k_mbl) {
+                        if !mv.is_undefined() {
+                            let mn = to_number_checked(mv, heap, strings, wk, realm)?;
+                            let mf = if mn.is_nan() { 0.0 } else { mn.trunc() };
+                            if !mf.is_finite() || mf < 0.0 || mf > 64.0 * 1024.0 * 1024.0 || (mf as usize) < len {
+                                return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Invalid maxByteLength"));
+                            }
+                            max_byte_length = Some(mf as usize);
+                        }
+                    }
+                }
+            }
             Ok(JsValue::from_obj(heap.alloc(HeapObj::ArrayBuffer(JsArrayBuffer {
                 data: vec![0u8; len],
+                max_byte_length,
                 detached: false,
                 proto: Some(realm.array_buffer_proto),
             }))))
+        }
+        B_AB_RESIZABLE_GET => {
+            if let Some(r) = this_val.as_obj() {
+                if let HeapObj::ArrayBuffer(ab) = heap.get(r) {
+                    return Ok(JsValue::from_bool(ab.max_byte_length.is_some()));
+                }
+            }
+            Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "ArrayBuffer.prototype.resizable called on incompatible receiver"))
+        }
+        B_AB_MAX_BYTE_LENGTH_GET => {
+            if let Some(r) = this_val.as_obj() {
+                if let HeapObj::ArrayBuffer(ab) = heap.get(r) {
+                    let v = if ab.detached { 0 } else { ab.max_byte_length.unwrap_or(ab.data.len()) };
+                    return Ok(JsValue::from_number(v as f64));
+                }
+            }
+            Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "ArrayBuffer.prototype.maxByteLength called on incompatible receiver"))
+        }
+        B_AB_RESIZE => {
+            let Some(r) = this_val.as_obj() else {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "ArrayBuffer.prototype.resize called on incompatible receiver"));
+            };
+            let (detached, max_opt) = match heap.get(r) {
+                HeapObj::ArrayBuffer(ab) => (ab.detached, ab.max_byte_length),
+                _ => return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "ArrayBuffer.prototype.resize called on incompatible receiver")),
+            };
+            let Some(max_len) = max_opt else {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "ArrayBuffer is not resizable"));
+            };
+            let n = if args.is_empty() || arg(0).is_undefined() {
+                0.0
+            } else {
+                let x = to_number_checked(arg(0), heap, strings, wk, realm)?;
+                if x.is_nan() { 0.0 } else { x.trunc() }
+            };
+            if !n.is_finite() || n < 0.0 || (n as usize) > max_len {
+                return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Invalid resize length"));
+            }
+            if detached {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot resize a detached ArrayBuffer"));
+            }
+            let new_len = n as usize;
+            if let HeapObj::ArrayBuffer(ab) = heap.get_mut(r) {
+                ab.data.resize(new_len, 0);
+            }
+            Ok(JsValue::UNDEFINED)
         }
         B_AB_DETACHED_GET => {
             if let Some(r) = this_val.as_obj() {
@@ -4633,6 +4709,7 @@ pub fn call_leaf_builtin(
             }
             Ok(JsValue::from_obj(heap.alloc(HeapObj::ArrayBuffer(JsArrayBuffer {
                 data,
+                max_byte_length: None,
                 detached: false,
                 proto: Some(realm.array_buffer_proto),
             }))))
@@ -4664,7 +4741,7 @@ pub fn call_leaf_builtin(
             let e_raw = if args.len() < 2 || arg(1).is_undefined() { len } else { value_to_f64(arg(1), strings).trunc() as i64 };
             let end = (if e_raw < 0 { (len + e_raw).max(0) } else { e_raw.min(len) }) as usize;
             let data = if end > start { ab.data[start..end].to_vec() } else { Vec::new() };
-            Ok(JsValue::from_obj(heap.alloc(HeapObj::ArrayBuffer(JsArrayBuffer { data, detached: false, proto: Some(realm.array_buffer_proto) }))))
+            Ok(JsValue::from_obj(heap.alloc(HeapObj::ArrayBuffer(JsArrayBuffer { data, max_byte_length: None, detached: false, proto: Some(realm.array_buffer_proto) }))))
         }
         B_MAP_SIZE_GET => {
             if let Some(r) = this_val.as_obj() {
@@ -4754,7 +4831,7 @@ pub fn call_leaf_builtin(
                     }
                     _ => vec![0u8; new_len * esize],
                 };
-                let new_buf = heap.alloc(HeapObj::ArrayBuffer(JsArrayBuffer { data: bytes, detached: false, proto: Some(realm.array_buffer_proto) }));
+                let new_buf = heap.alloc(HeapObj::ArrayBuffer(JsArrayBuffer { data: bytes, max_byte_length: None, detached: false, proto: Some(realm.array_buffer_proto) }));
                 Ok(JsValue::from_obj(heap.alloc(HeapObj::TypedArray(JsTypedArray {
                     buffer: new_buf,
                     kind,
@@ -5033,6 +5110,7 @@ pub fn call_leaf_builtin(
                         }
                         let buf = heap.alloc(HeapObj::ArrayBuffer(JsArrayBuffer {
                             data,
+                            max_byte_length: None,
                             detached: false,
                             proto: Some(realm.array_buffer_proto),
                         }));
@@ -5086,6 +5164,7 @@ pub fn call_leaf_builtin(
                         }
                         let buf = heap.alloc(HeapObj::ArrayBuffer(JsArrayBuffer {
                             data,
+                            max_byte_length: None,
                             detached: false,
                             proto: Some(realm.array_buffer_proto),
                         }));
@@ -5103,6 +5182,7 @@ pub fn call_leaf_builtin(
             let length = value_to_f64(arg(0), strings).max(0.0) as usize;
             let buf = heap.alloc(HeapObj::ArrayBuffer(JsArrayBuffer {
                 data: vec![0u8; length * esize],
+                max_byte_length: None,
                 detached: false,
                 proto: Some(realm.array_buffer_proto),
             }));

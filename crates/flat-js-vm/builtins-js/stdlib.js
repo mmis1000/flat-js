@@ -1626,4 +1626,206 @@
             return { async: true, value: PromiseCtor.resolve("timed-out") };
         });
     }
+
+    // --- Array.prototype[Symbol.unscopables] & [Symbol.iterator] === values ---
+    if (typeof Symbol.unscopables !== "undefined") {
+        const unscopables = Object.create(null);
+        const uKeys = [
+            "at", "copyWithin", "entries", "fill", "find", "findIndex",
+            "findLast", "findLastIndex", "flat", "flatMap", "includes",
+            "keys", "toReversed", "toSorted", "toSpliced", "values",
+        ];
+        for (let i = 0; i < uKeys.length; i++) unscopables[uKeys[i]] = true;
+        defineProperty(arrProto, Symbol.unscopables, {
+            value: unscopables,
+            writable: false,
+            enumerable: false,
+            configurable: true,
+        });
+    }
+    if (typeof arrProto.values === "function") {
+        defineProperty(arrProto, symIterator, {
+            value: arrProto.values,
+            writable: true,
+            enumerable: false,
+            configurable: true,
+        });
+    }
+
+    // --- String.prototype.isWellFormed & toWellFormed ---
+    def(strProto, "isWellFormed", function isWellFormed() {
+        if (this === null || this === undefined) throw new TypeErrorCtor("String.prototype.isWellFormed called on null or undefined");
+        const s = String(this);
+        const len = s.length;
+        for (let i = 0; i < len; i++) {
+            const c = s.charCodeAt(i);
+            if (c >= 0xD800 && c <= 0xDBFF) {
+                if (i + 1 >= len) return false;
+                const c2 = s.charCodeAt(i + 1);
+                if (c2 < 0xDC00 || c2 > 0xDFFF) return false;
+                i++;
+            } else if (c >= 0xDC00 && c <= 0xDFFF) {
+                return false;
+            }
+        }
+        return true;
+    }, 0);
+
+    def(strProto, "toWellFormed", function toWellFormed() {
+        if (this === null || this === undefined) throw new TypeErrorCtor("String.prototype.toWellFormed called on null or undefined");
+        const s = String(this);
+        const len = s.length;
+        let out = "";
+        for (let i = 0; i < len; i++) {
+            const c = s.charCodeAt(i);
+            if (c >= 0xD800 && c <= 0xDBFF) {
+                if (i + 1 < len) {
+                    const c2 = s.charCodeAt(i + 1);
+                    if (c2 >= 0xDC00 && c2 <= 0xDFFF) {
+                        out += s.charAt(i) + s.charAt(i + 1);
+                        i++;
+                        continue;
+                    }
+                }
+                out += "\uFFFD";
+            } else if (c >= 0xDC00 && c <= 0xDFFF) {
+                out += "\uFFFD";
+            } else {
+                out += s.charAt(i);
+            }
+        }
+        return out;
+    }, 0);
+
+    // --- ES2025 Set.prototype set-algebra methods (GetSetRecord for any Set-like) ---
+    function getSetRecord(obj) {
+        if (obj === null || (typeof obj !== "object" && typeof obj !== "function")) {
+            throw new TypeErrorCtor("Set method argument must be an object");
+        }
+        const rawSize = obj.size;
+        const numSize = Number(rawSize);
+        if (numSize !== numSize) throw new TypeErrorCtor("Set-like size is NaN");
+        const intSize = numSize === Infinity ? Infinity : numSize === -Infinity ? -Infinity : numSize - (numSize % 1);
+        if (intSize < 0) throw new RangeErrorCtor("Set-like size must be non-negative");
+        const has = obj.has;
+        if (typeof has !== "function") throw new TypeErrorCtor("Set-like object must have a callable has method");
+        const keys = obj.keys;
+        if (typeof keys !== "function") throw new TypeErrorCtor("Set-like object must have a callable keys method");
+        return { set: obj, size: intSize, has, keys };
+    }
+
+    function requireSet(o) {
+        if (!(o instanceof SetCtor)) throw new TypeErrorCtor("Method Set.prototype called on incompatible receiver");
+        return o;
+    }
+
+    def(setProto, "union", function union(other) {
+        const O = requireSet(this);
+        const rec = getSetRecord(other);
+        const it = fnCall.call(rec.keys, rec.set);
+        const out = new SetCtor();
+        for (const v of O) out.add(v);
+        while (true) {
+            const step = it.next();
+            if (step.done) break;
+            out.add(step.value);
+        }
+        return out;
+    }, 1);
+
+    def(setProto, "intersection", function intersection(other) {
+        const O = requireSet(this);
+        const rec = getSetRecord(other);
+        const out = new SetCtor();
+        if (O.size <= rec.size) {
+            for (const v of O) {
+                if (fnCall.call(rec.has, rec.set, v)) out.add(v);
+            }
+        } else {
+            const it = fnCall.call(rec.keys, rec.set);
+            while (true) {
+                const step = it.next();
+                if (step.done) break;
+                if (O.has(step.value)) out.add(step.value);
+            }
+        }
+        return out;
+    }, 1);
+
+    def(setProto, "difference", function difference(other) {
+        const O = requireSet(this);
+        const rec = getSetRecord(other);
+        const out = new SetCtor();
+        for (const v of O) out.add(v);
+        if (O.size <= rec.size) {
+            for (const v of out) {
+                if (fnCall.call(rec.has, rec.set, v)) out.delete(v);
+            }
+        } else {
+            const it = fnCall.call(rec.keys, rec.set);
+            while (true) {
+                const step = it.next();
+                if (step.done) break;
+                out.delete(step.value);
+            }
+        }
+        return out;
+    }, 1);
+
+    def(setProto, "symmetricDifference", function symmetricDifference(other) {
+        const O = requireSet(this);
+        const rec = getSetRecord(other);
+        const it = fnCall.call(rec.keys, rec.set);
+        const out = new SetCtor();
+        for (const v of O) out.add(v);
+        while (true) {
+            const step = it.next();
+            if (step.done) break;
+            const e = step.value;
+            if (O.has(e)) out.delete(e);
+            else out.add(e);
+        }
+        return out;
+    }, 1);
+
+    def(setProto, "isSubsetOf", function isSubsetOf(other) {
+        const O = requireSet(this);
+        const rec = getSetRecord(other);
+        if (O.size > rec.size) return false;
+        for (const v of O) {
+            if (!fnCall.call(rec.has, rec.set, v)) return false;
+        }
+        return true;
+    }, 1);
+
+    def(setProto, "isSupersetOf", function isSupersetOf(other) {
+        const O = requireSet(this);
+        const rec = getSetRecord(other);
+        if (O.size < rec.size) return false;
+        const it = fnCall.call(rec.keys, rec.set);
+        while (true) {
+            const step = it.next();
+            if (step.done) break;
+            if (!O.has(step.value)) return false;
+        }
+        return true;
+    }, 1);
+
+    def(setProto, "isDisjointFrom", function isDisjointFrom(other) {
+        const O = requireSet(this);
+        const rec = getSetRecord(other);
+        if (O.size <= rec.size) {
+            for (const v of O) {
+                if (fnCall.call(rec.has, rec.set, v)) return false;
+            }
+        } else {
+            const it = fnCall.call(rec.keys, rec.set);
+            while (true) {
+                const step = it.next();
+                if (step.done) break;
+                if (O.has(step.value)) return false;
+            }
+        }
+        return true;
+    }, 1);
 })();
