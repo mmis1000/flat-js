@@ -747,6 +747,37 @@ describe('Rust linear-memory Wasm VM conformance', () => {
         expect(res).toBe('2024-02-29|true|29|60|2025-07-04|14:30:15|2024-02-29T14:30:15|P1Y2M3DT4H5M6S|1700000000000|2024-02|02-29|UTC')
     })
 
+    test('Section 5.2 precompiled JS builtins (Array.sort/toSorted/reduceRight/flatMap/findLast, groupBy, forEach, String.raw, Iterator helpers)', () => {
+        expectSameAsNode(`
+            const sorted = [10, 2, 30, 1].sort((a, b) => a - b).join(",");
+            const toSorted = [3, 1, 2].toSorted((a, b) => b - a).join(",");
+            const rr = ["a", "b", "c"].reduceRight((acc, x) => acc + x, "");
+            const fm = [1, 2, 3].flatMap(x => [x, x * 10]).join(",");
+            const fl = [1, 4, 3, 6, 5].findLast(x => x % 2 === 0);
+            const fli = [1, 4, 3, 6, 5].findLastIndex(x => x % 2 === 0);
+            const og = Object.groupBy([1, 2, 3, 4], x => x % 2 === 0 ? "even" : "odd");
+            const mg = Map.groupBy([1, 2, 3, 4], x => x % 2);
+            const mlog = [];
+            new Map([["x", 1], ["y", 2]]).forEach((v, k) => mlog.push(k + "=" + v));
+            const slog = [];
+            new Set([7, 8]).forEach(v => slog.push(v));
+            const raw = String.raw({ raw: ["a", "b", "c"] }, 1, 2);
+            const iterRes = Iterator.from([1, 2, 3, 4, 5, 6])
+                .filter(x => x % 2 === 0)
+                .map(x => x * 10)
+                .drop(1)
+                .take(2)
+                .toArray()
+                .join(",");
+            const iterSum = Iterator.from([1, 2, 3]).flatMap(x => [x, x]).reduce((a, b) => a + b, 0);
+            [
+                sorted, toSorted, rr, fm, fl, fli,
+                og.even.join(","), mg.get(1).join(","),
+                mlog.join(";"), slog.join(","), raw, iterRes, iterSum,
+            ].join("|")
+        `)
+    })
+
     test('GC reclaims short-lived allocations under loop pressure', () => {
         const sess = new RustVmSession()
         try {

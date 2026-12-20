@@ -320,6 +320,7 @@ pub struct Vm {
     pub(crate) code_len: usize,
     pub(crate) pool: Vec<JsValue>,
     pub(crate) extra_programs: Vec<CompiledProgram>,
+    stdlib_prog_count: usize,
     pub(crate) prog_id: usize,
     pub(crate) is_eval: bool,
     pub(crate) pending_compile: Option<PendingCompile>,
@@ -379,12 +380,13 @@ impl Vm {
         let root_env = heap.alloc(HeapObj::Env(JsEnv::new(None, &[])));
         let realm = init_realm(&mut heap, &mut strings, &wk, root_env);
         let global_this = JsValue::from_obj(realm.global_obj);
-        Self {
+        let mut vm = Self {
             code: vec![0; INITIAL_CODE_CAP],
             negative_zero: vec![false; INITIAL_CODE_CAP],
             code_len: 0,
             pool: Vec::new(),
             extra_programs: Vec::new(),
+            stdlib_prog_count: 0,
             prog_id: 0,
             is_eval: false,
             pending_compile: None,
@@ -429,7 +431,65 @@ impl Vm {
             flag_scratch: Vec::with_capacity(16),
             root_refs_scratch: Vec::with_capacity(128),
             arg_scratch: Vec::with_capacity(16),
+        };
+        vm.boot_precompiled_builtins();
+        vm
+    }
+
+    fn boot_precompiled_builtins(&mut self) {
+        let words = crate::precompiled_builtins::STDLIB_WORDS;
+        let end = words.len();
+        if end < 8 { return; }
+        let code = words.to_vec();
+        let negative_zero = vec![false; end];
+        let mut pool = vec![JsValue::UNDEFINED; end];
+        let decode_at = |i: usize| -> i32 {
+            let iu = i as u32;
+            let x = iu.wrapping_mul(0x9e37_79b9) ^ (iu >> 1) ^ (iu << 3);
+            (code[i] as u32 ^ x ^ (x >> 15) ^ (x << 15)) as i32
+        };
+        let mut p = (code[7] & 0x7fff_ffff) as usize;
+        let mut utf16_buf: Vec<u16> = Vec::new();
+        while p < end {
+            let tag = decode_at(p);
+            let len = decode_at(p + 1) as usize;
+            let val = match tag {
+                1 => JsValue::from_bool(decode_at(p + 2) != 0),
+                2 => {
+                    let lo = decode_at(p + 2) as u32 as u64;
+                    let hi = decode_at(p + 3) as u32 as u64;
+                    JsValue::from_number(f64::from_bits((hi << 32) | lo))
+                }
+                3 => {
+                    utf16_buf.clear();
+                    for j in 0..len {
+                        utf16_buf.push(decode_at(p + 2 + j) as u16);
+                    }
+                    JsValue::from_str(self.strings.intern_utf16(&utf16_buf))
+                }
+                4 => {
+                    let mut text = String::with_capacity(len);
+                    for j in 0..len {
+                        text.push((decode_at(p + 2 + j) as u8) as char);
+                    }
+                    let bi = JsBigInt::parse_str(&text).unwrap_or_else(JsBigInt::zero);
+                    JsValue::from_bigint(self.heap.alloc(HeapObj::BigInt(bi)))
+                }
+                _ => return,
+            };
+            pool[p] = val;
+            p += 2 + len;
         }
+        if p != end { return; }
+        self.extra_programs.push(CompiledProgram { code, negative_zero, pool });
+        let prog_id = self.extra_programs.len();
+        self.stdlib_prog_count = prog_id;
+        self.prog_id = prog_id;
+        self.pc = 0;
+        self.scope = self.root_env;
+        self.is_top_level = true;
+        let _ = self.step(2_000_000);
+        self.reset_execution();
     }
 
     /// Define a global variable (including host capabilities via `JsValue::from_host(id)`).
@@ -677,7 +737,7 @@ impl Vm {
         self.continuations.clear();
         self.gen_callers.clear();
         self.microtasks.clear();
-        self.extra_programs.clear();
+        self.extra_programs.truncate(self.stdlib_prog_count);
         self.prog_id = 0;
         self.pc = 0;
         self.scope = self.root_env;

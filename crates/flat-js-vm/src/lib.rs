@@ -4,6 +4,7 @@ pub mod bigint;
 pub mod builtins;
 pub mod heap;
 pub mod intl;
+pub mod precompiled_builtins;
 pub mod snapshot;
 pub mod temporal;
 pub mod value;
