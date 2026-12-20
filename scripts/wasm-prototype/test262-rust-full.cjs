@@ -11,6 +11,7 @@ const WASM_PATH = path.resolve(__dirname, '../../lib/wasm-lab/core-rust-linear.w
 
 if (parentPort) {
     const { compile } = require('../../lib/compiler')
+    const { compileModule } = require('../../lib/modules')
     const wasmBytes = fs.readFileSync(WASM_PATH)
     const mod = new WebAssembly.Module(wasmBytes)
     const exp = new WebAssembly.Instance(mod).exports
@@ -32,27 +33,39 @@ if (parentPort) {
         const { attrs, contents, scenario } = test
         const isAsync = !!attrs.flags.async
         const isRaw = !!attrs.flags.raw
+        const isModule = !!attrs.flags.module
         const isStrict = scenario === 'strict mode'
 
-        let src = ''
+        let preludeSrc = ''
         if (!isRaw) {
-            if (isStrict) src += '"use strict";\n'
-            src += baseHarness
+            if (isStrict && !isModule) preludeSrc += '"use strict";\n'
+            preludeSrc += baseHarness
             if (isAsync) {
-                src += `var $DONE = globalThis.$DONE = function $DONE(err) { if (err) { __t262_done(1); } else { __t262_done(0); } };\n`
+                preludeSrc += `var $DONE = globalThis.$DONE = function $DONE(err) { if (err) { __t262_done(1); } else { __t262_done(0); } };\n`
             }
             if (Array.isArray(attrs.includes)) {
                 for (const inc of attrs.includes) {
                     if (inc === 'sta.js' || inc === 'assert.js') continue
-                    try { src += loadHarness(inc) + '\n' } catch {}
+                    try { preludeSrc += loadHarness(inc) + '\n' } catch {}
                 }
             }
         }
-        src += contents
 
+        let preludeWords = null
         let words
+        let hasAwait = false
         try {
-            ;[words] = compile(src, { evalMode: true })
+            if (isModule) {
+                const mod = compileModule(contents)
+                words = mod.program
+                hasAwait = !!mod.hasAwait
+                if (preludeSrc) {
+                    preludeSrc += `\nglobalThis.assert = assert; globalThis.Test262Error = Test262Error; globalThis.$DONOTEVALUATE = $DONOTEVALUATE; globalThis.$262 = $262;\n`
+                    ;[preludeWords] = compile(preludeSrc, { evalMode: true })
+                }
+            } else {
+                ;[words] = compile(preludeSrc + contents, { evalMode: true })
+            }
         } catch (e) {
             return { ok: false, phase: 'parse', error: `${e.name || 'SyntaxError'}: ${e.message}` }
         }
@@ -64,6 +77,20 @@ if (parentPort) {
                 const namePtr = exp.vm_io_buf_alloc(h, nameBytes.length)
                 new Uint8Array(exp.memory.buffer, namePtr, nameBytes.length).set(nameBytes)
                 exp.vm_define_host_global(h, nameBytes.length, 1)
+            }
+            if (preludeWords) {
+                for (let i = 0; i < preludeWords.length; i++) exp.vm_put_word(h, i, preludeWords[i])
+                if (exp.vm_prepare(h, preludeWords.length) !== 0) {
+                    return { ok: false, phase: 'runtime', error: 'vm_prepare prelude failed' }
+                }
+                let pfuel = 0
+                while (true) {
+                    const pst = exp.vm_step(h, 500_000)
+                    pfuel += 500_000
+                    if (pst === 0) break
+                    if (pst === 1 && pfuel < 2_000_000) continue
+                    return { ok: false, phase: 'runtime', error: 'prelude failed' }
+                }
             }
             for (let i = 0; i < words.length; i++) exp.vm_put_word(h, i, words[i])
             if (exp.vm_prepare(h, words.length) !== 0) {
@@ -81,7 +108,7 @@ if (parentPort) {
                     : exp.vm_step(h, 500_000)
                 totalFuel += 500_000
                 if (st === 0) {
-                    if (isAsync && !draining && typeof exp.vm_drain_microtasks === 'function') {
+                    if ((isAsync || hasAwait) && !draining && typeof exp.vm_drain_microtasks === 'function') {
                         draining = true
                         continue
                     }

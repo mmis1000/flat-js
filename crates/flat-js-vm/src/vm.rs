@@ -6744,62 +6744,88 @@ impl Vm {
                         }
                     }
                 }
-                // 140: Await
+                // 140: Await (supports both async functions/generators AND module top-level await!)
                 140 => {
                     sp -= 1;
                     let awaited = self.stack[sp];
-                    let gc = self.gen_callers.pop().expect("await outside async function");
-                    let saved_stack = self.stack[gc.gen_sp_base..sp].to_vec();
-                    let saved_try_frames: Vec<TryFrame> = self.try_frames.drain(gc.gen_try_base..).map(|mut tf| {
-                        tf.saved_sp = tf.saved_sp.saturating_sub(gc.gen_sp_base);
-                        tf
-                    }).collect();
-                    let async_p = match self.heap.get_mut(gc.gen_ref) {
-                        HeapObj::Generator(g) => {
-                            g.state = GEN_SUSPENDED_YIELD;
-                            g.prog_id = self.prog_id;
-                            g.pc = pc;
-                            g.scope = scope;
-                            g.strict = self.strict;
-                            g.saved_stack = saved_stack;
-                            g.saved_try_frames = saved_try_frames;
-                            g.async_promise.expect("await without async_promise")
-                        }
-                        _ => unreachable!(),
-                    };
-                    // Wrap awaited value in a Promise if it isn't already one, and attach ResumeAsync reaction!
                     let awaited_p = if let Some(r) = awaited.as_obj() {
                         if matches!(self.heap.get(r), HeapObj::Promise(_)) {
                             r
                         } else {
-                            self.alloc_promise(PROMISE_FULFILLED, awaited)
+                            let p = self.alloc_promise(PROMISE_PENDING, JsValue::UNDEFINED);
+                            self.settle_promise(p, false, awaited);
+                            p
                         }
                     } else {
                         self.alloc_promise(PROMISE_FULFILLED, awaited)
                     };
-                    self.attach_promise_reaction(awaited_p, PromiseReaction::ResumeAsync { gen_ref: gc.gen_ref });
-
-                    // Restore caller and return `async_p` (or exit microtask if `caller_pc == usize::MAX`)
-                    self.prog_id = gc.caller_prog_id;
-                    pc = gc.caller_pc;
-                    scope = gc.caller_scope;
-                    self.arg_base = gc.caller_arg_base;
-                    self.arg_count = gc.caller_arg_count;
-                    self.is_top_level = gc.caller_is_top_level;
-                    self.is_eval = gc.caller_is_eval;
-                    self.this_val = gc.caller_this_val;
-                    self.callee = gc.caller_callee;
-                    self.invoke_type = gc.caller_invoke_type;
-                    self.strict = gc.caller_strict;
-                    self.try_base = gc.caller_try_base;
-                    if pc == usize::MAX {
+                    if let Some(gc) = self.gen_callers.pop() {
+                        let saved_stack = self.stack[gc.gen_sp_base..sp].to_vec();
+                        let saved_try_frames: Vec<TryFrame> = self.try_frames.drain(gc.gen_try_base..).map(|mut tf| {
+                            tf.saved_sp = tf.saved_sp.saturating_sub(gc.gen_sp_base);
+                            tf
+                        }).collect();
+                        let async_p = match self.heap.get_mut(gc.gen_ref) {
+                            HeapObj::Generator(g) => {
+                                g.state = GEN_SUSPENDED_YIELD;
+                                g.prog_id = self.prog_id;
+                                g.pc = pc;
+                                g.scope = scope;
+                                g.strict = self.strict;
+                                g.saved_stack = saved_stack;
+                                g.saved_try_frames = saved_try_frames;
+                                g.async_promise.unwrap_or(awaited_p)
+                            }
+                            _ => awaited_p,
+                        };
+                        self.attach_promise_reaction(awaited_p, PromiseReaction::ResumeAsync { gen_ref: gc.gen_ref });
+                        self.prog_id = gc.caller_prog_id;
+                        pc = gc.caller_pc;
+                        scope = gc.caller_scope;
+                        self.arg_base = gc.caller_arg_base;
+                        self.arg_count = gc.caller_arg_count;
+                        self.is_top_level = gc.caller_is_top_level;
+                        self.is_eval = gc.caller_is_eval;
+                        self.this_val = gc.caller_this_val;
+                        self.callee = gc.caller_callee;
+                        self.invoke_type = gc.caller_invoke_type;
+                        self.strict = gc.caller_strict;
+                        self.try_base = gc.caller_try_base;
+                        if pc == usize::MAX {
+                            sync_to_self!();
+                            return StepResult::Done(JsValue::UNDEFINED);
+                        }
+                        sp = gc.ret_dst;
+                        self.ensure_stack(sp + 1);
+                        self.stack[sp] = JsValue::from_obj(async_p);
+                        sp += 1;
+                    } else {
+                        // Top-Level Await (ES Module): suspend top-level execution into a Generator and resume via microtask!
+                        let saved_stack = self.stack[0..sp].to_vec();
+                        let saved_try_frames: Vec<TryFrame> = self.try_frames.drain(..).collect();
+                        let tla_p = self.alloc_promise(PROMISE_PENDING, JsValue::UNDEFINED);
+                        let gen_ref = self.heap.alloc(HeapObj::Generator(JsGenerator {
+                            state: GEN_SUSPENDED_YIELD,
+                            prog_id: self.prog_id,
+                            pc,
+                            scope,
+                            this_val: self.this_val,
+                            callee: self.callee,
+                            strict: self.strict,
+                            saved_args: Vec::new(),
+                            saved_stack,
+                            saved_try_frames,
+                            pending_resume_kind: GEN_RESUME_NEXT,
+                            pending_resume_val: JsValue::UNDEFINED,
+                            async_promise: Some(tla_p),
+                            delegate: None,
+                            is_async_gen: false,
+                            proto: Some(self.realm.generator_proto),
+                        }));
+                        self.attach_promise_reaction(awaited_p, PromiseReaction::ResumeAsync { gen_ref });
                         sync_to_self!();
-                        return StepResult::Done(JsValue::UNDEFINED);
+                        return StepResult::Done(JsValue::from_obj(tla_p));
                     }
-                    sp = gc.ret_dst;
-                    self.ensure_stack(sp + 1);
-                    self.stack[sp] = JsValue::from_obj(async_p);
-                    sp += 1;
                 }
                 // 141: SuperCall
                 141 => {
