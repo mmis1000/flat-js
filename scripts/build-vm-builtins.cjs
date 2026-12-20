@@ -7,6 +7,7 @@ const { compile } = require('../lib/compiler')
 const srcPaths = [
     path.resolve(__dirname, '../crates/flat-js-vm/builtins-js/stdlib.js'),
     path.resolve(__dirname, '../crates/flat-js-vm/builtins-js/temporal.js'),
+    path.resolve(__dirname, '../crates/flat-js-vm/builtins-js/intl.js'),
 ]
 const outPath = path.resolve(__dirname, '../crates/flat-js-vm/src/precompiled_builtins.rs')
 
