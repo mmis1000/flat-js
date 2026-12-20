@@ -574,6 +574,9 @@ impl JsArray {
 
     #[inline(always)]
     pub fn set(&mut self, idx: usize, v: JsValue) {
+        if idx >= 1_000_000 {
+            return;
+        }
         if idx >= self.elements.len() {
             self.elements.resize(idx + 1, JsValue::UNDEFINED);
         }
@@ -704,6 +707,13 @@ pub struct JsTypedArray {
     pub kind: TypedArrayKind,
     pub byte_offset: usize,
     pub length: usize,
+    pub proto: Option<GcRef>,
+}
+
+pub struct JsDataView {
+    pub buffer: GcRef,
+    pub byte_offset: usize,
+    pub byte_length: usize,
     pub proto: Option<GcRef>,
 }
 
@@ -964,6 +974,7 @@ pub enum HeapObj {
     WeakMap(JsWeakMap),
     ArrayBuffer(JsArrayBuffer),
     TypedArray(JsTypedArray),
+    DataView(JsDataView),
     Iterator(JsIterator),
     Generator(JsGenerator),
     Promise(JsPromise),
@@ -1147,6 +1158,7 @@ impl Heap {
             HeapObj::WeakMap(w) => w.proto,
             HeapObj::ArrayBuffer(b) => b.proto,
             HeapObj::TypedArray(t) => t.proto,
+            HeapObj::DataView(dv) => dv.proto,
             HeapObj::Iterator(it) => it.proto,
             HeapObj::Generator(g) => g.proto,
             HeapObj::Promise(p) => p.proto,
@@ -1168,6 +1180,7 @@ impl Heap {
             HeapObj::WeakMap(w) => w.proto = proto,
             HeapObj::ArrayBuffer(b) => b.proto = proto,
             HeapObj::TypedArray(t) => t.proto = proto,
+            HeapObj::DataView(dv) => dv.proto = proto,
             HeapObj::Iterator(it) => it.proto = proto,
             HeapObj::Generator(g) => g.proto = proto,
             HeapObj::Promise(p) => p.proto = proto,
@@ -1384,6 +1397,12 @@ impl Heap {
                 Some(HeapObj::TypedArray(t)) => {
                     child_refs.push(t.buffer);
                     if let Some(p) = t.proto {
+                        child_refs.push(p);
+                    }
+                }
+                Some(HeapObj::DataView(dv)) => {
+                    child_refs.push(dv.buffer);
+                    if let Some(p) = dv.proto {
                         child_refs.push(p);
                     }
                 }

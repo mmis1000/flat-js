@@ -3,9 +3,9 @@
 use crate::bigint::JsBigInt;
 use crate::heap::{
     prop_list_define, prop_list_delete, prop_list_get, prop_list_set_data, Heap, HeapObj, JsArray,
-    JsArrayBuffer, JsBoundFn, JsIterKind, JsIterator, JsMap, JsNativeFn, JsObject, JsRegExp, JsSet,
-    JsTypedArray, JsWeakMap, PropDesc, PropKey, PropKind, StringPool, SymbolTable, TypedArrayKind,
-    SYM_ASYNC_DISPOSE, SYM_ASYNC_ITERATOR, SYM_DISPOSE, SYM_HAS_INSTANCE,
+    JsArrayBuffer, JsBoundFn, JsDataView, JsIterKind, JsIterator, JsMap, JsNativeFn, JsObject,
+    JsRegExp, JsSet, JsTypedArray, JsWeakMap, PropDesc, PropKey, PropKind, StringPool, SymbolTable,
+    TypedArrayKind, SYM_ASYNC_DISPOSE, SYM_ASYNC_ITERATOR, SYM_DISPOSE, SYM_HAS_INSTANCE,
     SYM_IS_CONCAT_SPREADABLE, SYM_ITERATOR, SYM_MATCH, SYM_REPLACE, SYM_SEARCH, SYM_SPECIES,
     SYM_SPLIT, SYM_TO_PRIMITIVE, SYM_TO_STRING_TAG, SYM_UNSCOPABLES,
 };
@@ -123,6 +123,8 @@ pub struct Realm {
     pub weakmap_proto: GcRef,
     pub array_buffer_proto: GcRef,
     pub typed_array_proto: GcRef,
+    pub data_view_proto: GcRef,
+    pub weakref_proto: GcRef,
     pub iterator_proto: GcRef,
     pub generator_proto: GcRef,
     pub regexp_proto: GcRef,
@@ -156,6 +158,8 @@ impl Realm {
             self.weakmap_proto,
             self.array_buffer_proto,
             self.typed_array_proto,
+            self.data_view_proto,
+            self.weakref_proto,
             self.iterator_proto,
             self.generator_proto,
             self.regexp_proto,
@@ -449,6 +453,47 @@ pub const B_WEAKREF_DEREF: u16 = 294;
 pub const B_BIGINT_AS_INT_N: u16 = 295;
 pub const B_BIGINT_AS_UINT_N: u16 = 296;
 pub const B_MATH_SUM_PRECISE: u16 = 297;
+pub const B_MAP_SIZE_GET: u16 = 298;
+pub const B_SET_SIZE_GET: u16 = 299;
+pub const B_AB_BYTE_LENGTH_GET: u16 = 300;
+pub const B_AB_SLICE: u16 = 301;
+pub const B_AB_IS_VIEW: u16 = 302;
+pub const B_TA_LENGTH_GET: u16 = 303;
+pub const B_TA_BYTE_LENGTH_GET: u16 = 304;
+pub const B_TA_BYTE_OFFSET_GET: u16 = 305;
+pub const B_TA_BUFFER_GET: u16 = 306;
+pub const B_TA_SUBARRAY: u16 = 307;
+pub const B_TA_SLICE: u16 = 308;
+pub const B_TA_FILL: u16 = 309;
+pub const B_TA_SET: u16 = 310;
+pub const B_RE_SOURCE_GET: u16 = 311;
+pub const B_RE_FLAGS_GET: u16 = 312;
+pub const B_RE_GLOBAL_GET: u16 = 313;
+pub const B_RE_ICASE_GET: u16 = 314;
+pub const B_RE_MULTILINE_GET: u16 = 315;
+pub const B_RE_DOTALL_GET: u16 = 316;
+pub const B_RE_UNICODE_GET: u16 = 317;
+pub const B_RE_STICKY_GET: u16 = 318;
+pub const B_DV_CTOR: u16 = 319;
+pub const B_DV_BYTE_LENGTH_GET: u16 = 320;
+pub const B_DV_BYTE_OFFSET_GET: u16 = 321;
+pub const B_DV_BUFFER_GET: u16 = 322;
+pub const B_DV_GET_I8: u16 = 323;
+pub const B_DV_GET_U8: u16 = 324;
+pub const B_DV_GET_I16: u16 = 325;
+pub const B_DV_GET_U16: u16 = 326;
+pub const B_DV_GET_I32: u16 = 327;
+pub const B_DV_GET_U32: u16 = 328;
+pub const B_DV_GET_F32: u16 = 329;
+pub const B_DV_GET_F64: u16 = 330;
+pub const B_DV_SET_I8: u16 = 331;
+pub const B_DV_SET_U8: u16 = 332;
+pub const B_DV_SET_I16: u16 = 333;
+pub const B_DV_SET_U16: u16 = 334;
+pub const B_DV_SET_I32: u16 = 335;
+pub const B_DV_SET_U32: u16 = 336;
+pub const B_DV_SET_F32: u16 = 337;
+pub const B_DV_SET_F64: u16 = 338;
 
 pub fn is_native_constructor(id: u16) -> bool {
     matches!(
@@ -477,6 +522,7 @@ pub fn is_native_constructor(id: u16) -> bool {
             | B_WEAKSET_CTOR
             | B_WEAKREF_CTOR
             | B_ARRAY_BUFFER_CTOR
+            | B_DV_CTOR
             | B_INT8_ARRAY_CTOR
             | B_UINT8_ARRAY_CTOR
             | B_UINT8_CLAMPED_ARRAY_CTOR
@@ -535,6 +581,24 @@ fn def_method(
     heap.define_own_str_prop(target, k, PropDesc::method(JsValue::from_obj(f), false));
 }
 
+fn def_getter(
+    heap: &mut Heap,
+    strings: &mut StringPool,
+    function_proto: GcRef,
+    target: GcRef,
+    name: &str,
+    id: u16,
+) {
+    let gname = format!("get {name}");
+    let f = make_native_fn(heap, strings, function_proto, id, &gname, 0);
+    let k = strings.intern_str(name);
+    heap.define_own_str_prop(
+        target,
+        k,
+        PropDesc { kind: PropKind::Accessor { get: Some(f), set: None }, enumerable: false, configurable: true },
+    );
+}
+
 fn wire_ctor(
     heap: &mut Heap,
     wk: &WellKnownStrings,
@@ -573,6 +637,7 @@ pub fn init_realm(
     let weakmap_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
     let array_buffer_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
     let typed_array_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
+    let data_view_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
     let iterator_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
     let generator_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(iterator_proto))));
     let regexp_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
@@ -599,6 +664,14 @@ pub fn init_realm(
     def_method(heap, strings, function_proto, regexp_proto, "test", B_REGEXP_TEST, 1);
     def_method(heap, strings, function_proto, regexp_proto, "exec", B_REGEXP_EXEC, 1);
     def_method(heap, strings, function_proto, regexp_proto, "toString", B_REGEXP_TO_STRING, 0);
+    def_getter(heap, strings, function_proto, regexp_proto, "source", B_RE_SOURCE_GET);
+    def_getter(heap, strings, function_proto, regexp_proto, "flags", B_RE_FLAGS_GET);
+    def_getter(heap, strings, function_proto, regexp_proto, "global", B_RE_GLOBAL_GET);
+    def_getter(heap, strings, function_proto, regexp_proto, "ignoreCase", B_RE_ICASE_GET);
+    def_getter(heap, strings, function_proto, regexp_proto, "multiline", B_RE_MULTILINE_GET);
+    def_getter(heap, strings, function_proto, regexp_proto, "dotAll", B_RE_DOTALL_GET);
+    def_getter(heap, strings, function_proto, regexp_proto, "unicode", B_RE_UNICODE_GET);
+    def_getter(heap, strings, function_proto, regexp_proto, "sticky", B_RE_STICKY_GET);
 
     // Proxy
     let proxy_ctor = make_native_fn(heap, strings, function_proto, B_PROXY_CTOR, "Proxy", 2);
@@ -649,6 +722,7 @@ pub fn init_realm(
     // Object.prototype & Object
     def_method(heap, strings, function_proto, object_proto, "hasOwnProperty", B_OBJECT_PROTO_HAS_OWN, 1);
     def_method(heap, strings, function_proto, object_proto, "toString", B_OBJECT_PROTO_TO_STRING, 0);
+    def_method(heap, strings, function_proto, object_proto, "toLocaleString", B_OBJECT_PROTO_TO_STRING, 0);
     def_method(heap, strings, function_proto, object_proto, "valueOf", B_OBJECT_PROTO_VALUE_OF, 0);
     def_method(heap, strings, function_proto, object_proto, "isPrototypeOf", B_OBJECT_PROTO_IS_PROTO_OF, 1);
     def_method(heap, strings, function_proto, object_proto, "propertyIsEnumerable", B_OBJECT_PROTO_PROP_IS_ENUM, 1);
@@ -719,6 +793,7 @@ pub fn init_realm(
     def_method(heap, strings, function_proto, bigint_ctor, "asIntN", B_BIGINT_AS_INT_N, 2);
     def_method(heap, strings, function_proto, bigint_ctor, "asUintN", B_BIGINT_AS_UINT_N, 2);
     def_method(heap, strings, function_proto, bigint_proto, "toString", B_BIGINT_TO_STRING, 0);
+    def_method(heap, strings, function_proto, bigint_proto, "toLocaleString", B_BIGINT_TO_STRING, 0);
     def_method(heap, strings, function_proto, bigint_proto, "valueOf", B_PRIMITIVE_VALUE_OF, 0);
 
     // Array.prototype & Array
@@ -759,6 +834,7 @@ pub fn init_realm(
         ("values", B_ARRAY_VALUES, 0),
         ("keys", B_ARRAY_KEYS, 0),
         ("entries", B_ARRAY_ENTRIES, 0),
+        ("toLocaleString", B_ARRAY_JOIN, 0),
     ] {
         def_method(heap, strings, function_proto, array_proto, name, id, len);
     }
@@ -820,6 +896,7 @@ pub fn init_realm(
     def_method(heap, strings, function_proto, number_proto, "toExponential", B_NUMBER_TO_EXPONENTIAL, 1);
     def_method(heap, strings, function_proto, number_proto, "toPrecision", B_NUMBER_TO_PRECISION, 1);
     def_method(heap, strings, function_proto, number_proto, "toString", B_NUMBER_TO_STRING, 1);
+    def_method(heap, strings, function_proto, number_proto, "toLocaleString", B_NUMBER_TO_STRING, 0);
     def_method(heap, strings, function_proto, number_proto, "valueOf", B_PRIMITIVE_VALUE_OF, 0);
     for (k, v) in [
         ("MAX_SAFE_INTEGER", 9007199254740991.0),
@@ -853,6 +930,7 @@ pub fn init_realm(
     def_method(heap, strings, function_proto, date_proto, "toJSON", B_DATE_TO_ISO_STRING, 1);
     def_method(heap, strings, function_proto, date_proto, "toUTCString", B_DATE_TO_UTC_STRING, 0);
     def_method(heap, strings, function_proto, date_proto, "toString", B_DATE_TO_UTC_STRING, 0);
+    def_method(heap, strings, function_proto, date_proto, "toLocaleString", B_DATE_TO_UTC_STRING, 0);
     def_method(heap, strings, function_proto, date_proto, "getUTCFullYear", B_DATE_GET_YEAR, 0);
     def_method(heap, strings, function_proto, date_proto, "getFullYear", B_DATE_GET_YEAR, 0);
     def_method(heap, strings, function_proto, date_proto, "getUTCMonth", B_DATE_GET_MONTH, 0);
@@ -959,6 +1037,7 @@ pub fn init_realm(
     def_method(heap, strings, function_proto, map_proto, "has", B_MAP_HAS, 1);
     def_method(heap, strings, function_proto, map_proto, "delete", B_MAP_DELETE, 1);
     def_method(heap, strings, function_proto, map_proto, "clear", B_MAP_CLEAR, 0);
+    def_getter(heap, strings, function_proto, map_proto, "size", B_MAP_SIZE_GET);
     let map_iter_fn = make_native_fn(heap, strings, function_proto, B_MAP_ITER, "entries", 0);
     heap.define_own_prop(map_proto, PropKey::Sym(SYM_ITERATOR), PropDesc::method(JsValue::from_obj(map_iter_fn), false));
     let k_entries = strings.intern_str("entries");
@@ -970,6 +1049,7 @@ pub fn init_realm(
     def_method(heap, strings, function_proto, set_proto, "has", B_SET_HAS, 1);
     def_method(heap, strings, function_proto, set_proto, "delete", B_SET_DELETE, 1);
     def_method(heap, strings, function_proto, set_proto, "clear", B_SET_CLEAR, 0);
+    def_getter(heap, strings, function_proto, set_proto, "size", B_SET_SIZE_GET);
     def_method(heap, strings, function_proto, set_proto, "union", B_SET_UNION, 1);
     def_method(heap, strings, function_proto, set_proto, "intersection", B_SET_INTERSECTION, 1);
     def_method(heap, strings, function_proto, set_proto, "difference", B_SET_DIFFERENCE, 1);
@@ -1008,9 +1088,47 @@ pub fn init_realm(
     let encode_uric_fn = make_native_fn(heap, strings, function_proto, B_ENCODE_URI_COMP, "encodeURIComponent", 1);
     let decode_uric_fn = make_native_fn(heap, strings, function_proto, B_DECODE_URI_COMP, "decodeURIComponent", 1);
 
-    // ArrayBuffer & TypedArrays
+    // ArrayBuffer, DataView & TypedArrays
     let ab_ctor = make_native_fn(heap, strings, function_proto, B_ARRAY_BUFFER_CTOR, "ArrayBuffer", 1);
     wire_ctor(heap, wk, ab_ctor, array_buffer_proto);
+    def_method(heap, strings, function_proto, ab_ctor, "isView", B_AB_IS_VIEW, 1);
+    def_getter(heap, strings, function_proto, array_buffer_proto, "byteLength", B_AB_BYTE_LENGTH_GET);
+    def_method(heap, strings, function_proto, array_buffer_proto, "slice", B_AB_SLICE, 2);
+
+    let dv_ctor = make_native_fn(heap, strings, function_proto, B_DV_CTOR, "DataView", 1);
+    wire_ctor(heap, wk, dv_ctor, data_view_proto);
+    def_getter(heap, strings, function_proto, data_view_proto, "byteLength", B_DV_BYTE_LENGTH_GET);
+    def_getter(heap, strings, function_proto, data_view_proto, "byteOffset", B_DV_BYTE_OFFSET_GET);
+    def_getter(heap, strings, function_proto, data_view_proto, "buffer", B_DV_BUFFER_GET);
+    for (name, id, len) in [
+        ("getInt8", B_DV_GET_I8, 1),
+        ("getUint8", B_DV_GET_U8, 1),
+        ("getInt16", B_DV_GET_I16, 1),
+        ("getUint16", B_DV_GET_U16, 1),
+        ("getInt32", B_DV_GET_I32, 1),
+        ("getUint32", B_DV_GET_U32, 1),
+        ("getFloat32", B_DV_GET_F32, 1),
+        ("getFloat64", B_DV_GET_F64, 1),
+        ("setInt8", B_DV_SET_I8, 2),
+        ("setUint8", B_DV_SET_U8, 2),
+        ("setInt16", B_DV_SET_I16, 2),
+        ("setUint16", B_DV_SET_U16, 2),
+        ("setInt32", B_DV_SET_I32, 2),
+        ("setUint32", B_DV_SET_U32, 2),
+        ("setFloat32", B_DV_SET_F32, 2),
+        ("setFloat64", B_DV_SET_F64, 2),
+    ] {
+        def_method(heap, strings, function_proto, data_view_proto, name, id, len);
+    }
+
+    def_getter(heap, strings, function_proto, typed_array_proto, "length", B_TA_LENGTH_GET);
+    def_getter(heap, strings, function_proto, typed_array_proto, "byteLength", B_TA_BYTE_LENGTH_GET);
+    def_getter(heap, strings, function_proto, typed_array_proto, "byteOffset", B_TA_BYTE_OFFSET_GET);
+    def_getter(heap, strings, function_proto, typed_array_proto, "buffer", B_TA_BUFFER_GET);
+    def_method(heap, strings, function_proto, typed_array_proto, "subarray", B_TA_SUBARRAY, 2);
+    def_method(heap, strings, function_proto, typed_array_proto, "slice", B_TA_SLICE, 2);
+    def_method(heap, strings, function_proto, typed_array_proto, "fill", B_TA_FILL, 1);
+    def_method(heap, strings, function_proto, typed_array_proto, "set", B_TA_SET, 1);
     let i8_ctor = make_native_fn(heap, strings, function_proto, B_INT8_ARRAY_CTOR, "Int8Array", 3);
     let u8_ctor = make_native_fn(heap, strings, function_proto, B_UINT8_ARRAY_CTOR, "Uint8Array", 3);
     let u8c_ctor = make_native_fn(heap, strings, function_proto, B_UINT8_CLAMPED_ARRAY_CTOR, "Uint8ClampedArray", 3);
@@ -1056,7 +1174,7 @@ pub fn init_realm(
     let eval_fn = make_native_fn(heap, strings, function_proto, B_GLOBAL_EVAL, "eval", 1);
 
     // Bind globals on both `root_env` and `global_obj` (`globalThis`)
-    let globals: [(&str, JsValue); 27] = [
+    let globals: [(&str, JsValue); 28] = [
         ("globalThis", JsValue::from_obj(global_obj)),
         ("undefined", JsValue::UNDEFINED),
         ("NaN", JsValue::NAN),
@@ -1080,6 +1198,7 @@ pub fn init_realm(
         ("Set", JsValue::from_obj(set_ctor)),
         ("WeakMap", JsValue::from_obj(weakmap_ctor)),
         ("ArrayBuffer", JsValue::from_obj(ab_ctor)),
+        ("DataView", JsValue::from_obj(dv_ctor)),
         ("Int8Array", JsValue::from_obj(i8_ctor)),
         ("Uint8Array", JsValue::from_obj(u8_ctor)),
         ("Int32Array", JsValue::from_obj(i32_ctor)),
@@ -1147,6 +1266,8 @@ pub fn init_realm(
         weakmap_proto,
         array_buffer_proto,
         typed_array_proto,
+        data_view_proto,
+        weakref_proto,
         iterator_proto,
         generator_proto,
         regexp_proto,
@@ -1767,6 +1888,21 @@ pub fn call_leaf_builtin(
             } else {
                 PropDesc { kind: PropKind::Data { value: val, writable }, enumerable, configurable }
             };
+            if key == PropKey::Str(wk.length) && matches!(heap.get(tr), HeapObj::Array(_)) {
+                if let PropKind::Data { value: lv, .. } = desc.kind {
+                    let f = to_number_checked(lv, heap, strings, wk, realm)?;
+                    if !f.is_finite() || f < 0.0 || f > 4294967295.0 || f.trunc() != f {
+                        return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Invalid array length"));
+                    }
+                    let new_len = f as usize;
+                    if new_len <= 1_000_000 {
+                        if let HeapObj::Array(a) = heap.get_mut(tr) {
+                            a.elements.resize(new_len, JsValue::UNDEFINED);
+                        }
+                    }
+                    return Ok(target);
+                }
+            }
             heap.define_own_prop(tr, key, desc);
             Ok(target)
         }
@@ -2535,19 +2671,73 @@ pub fn call_leaf_builtin(
         B_STRING_SPLIT => {
             let sr = value_to_string(this_val, heap, strings, wk);
             let hay = strings.get(sr).to_rust_string();
+            let limit = if args.len() >= 2 && !arg(1).is_undefined() {
+                (to_int32_f64(value_to_f64(arg(1), strings)) as u32) as usize
+            } else {
+                usize::MAX
+            };
             let mut arr = JsArray::new(Some(realm.array_proto));
+            if limit == 0 {
+                return Ok(JsValue::from_obj(heap.alloc(HeapObj::Array(arr))));
+            }
             if args.is_empty() || arg(0).is_undefined() {
                 arr.elements.push(JsValue::from_str(sr));
-            } else {
+            } else if let Some(rr) = arg(0).as_obj() {
+                if matches!(heap.get(rr), HeapObj::RegExp(_)) {
+                    let parts: Vec<Option<String>> = match heap.get(rr) {
+                        HeapObj::RegExp(re) => {
+                            let mut out = Vec::new();
+                            let mut last = 0usize;
+                            for m in re.regex.find_iter(&hay) {
+                                let r = m.range();
+                                if r.start == r.end && r.end == last && !out.is_empty() {
+                                    continue;
+                                }
+                                out.push(Some(hay[last..r.start].to_string()));
+                                for cap in m.captures.iter() {
+                                    out.push(cap.as_ref().map(|cr| hay[cr.clone()].to_string()));
+                                }
+                                last = r.end;
+                                if out.len() >= limit { break; }
+                            }
+                            if out.len() < limit {
+                                out.push(Some(hay[last..].to_string()));
+                            }
+                            out.truncate(limit);
+                            out
+                        }
+                        _ => Vec::new(),
+                    };
+                    for p in parts {
+                        match p {
+                            Some(s) => arr.elements.push(JsValue::from_str(strings.intern_str(&s))),
+                            None => arr.elements.push(JsValue::UNDEFINED),
+                        }
+                    }
+                    return Ok(JsValue::from_obj(heap.alloc(HeapObj::Array(arr))));
+                }
                 let sep_sr = value_to_string(arg(0), heap, strings, wk);
                 let sep = strings.get(sep_sr).to_rust_string();
                 if sep.is_empty() {
-                    for ch in hay.chars() {
+                    for ch in hay.chars().take(limit) {
                         let mut buf = [0u8; 4];
                         arr.elements.push(JsValue::from_str(strings.intern_str(ch.encode_utf8(&mut buf))));
                     }
                 } else {
-                    for part in hay.split(&sep) {
+                    for part in hay.split(&sep).take(limit) {
+                        arr.elements.push(JsValue::from_str(strings.intern_str(part)));
+                    }
+                }
+            } else {
+                let sep_sr = value_to_string(arg(0), heap, strings, wk);
+                let sep = strings.get(sep_sr).to_rust_string();
+                if sep.is_empty() {
+                    for ch in hay.chars().take(limit) {
+                        let mut buf = [0u8; 4];
+                        arr.elements.push(JsValue::from_str(strings.intern_str(ch.encode_utf8(&mut buf))));
+                    }
+                } else {
+                    for part in hay.split(&sep).take(limit) {
                         arr.elements.push(JsValue::from_str(strings.intern_str(part)));
                     }
                 }
@@ -3369,7 +3559,7 @@ pub fn call_leaf_builtin(
             if !arg(0).is_obj() {
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Invalid value used as weak ref target"));
             }
-            let obj = JsObject::new_boxed(Some(realm.object_proto), arg(0));
+            let obj = JsObject::new_boxed(Some(realm.weakref_proto), arg(0));
             Ok(JsValue::from_obj(heap.alloc(HeapObj::Object(obj))))
         }
         B_WEAKREF_DEREF => {
@@ -3768,6 +3958,322 @@ pub fn call_leaf_builtin(
                 data: vec![0u8; len],
                 proto: Some(realm.array_buffer_proto),
             }))))
+        }
+        B_AB_IS_VIEW => {
+            let ok = arg(0).as_obj().map_or(false, |r| {
+                matches!(heap.get(r), HeapObj::TypedArray(_) | HeapObj::DataView(_))
+            });
+            Ok(JsValue::from_bool(ok))
+        }
+        B_AB_BYTE_LENGTH_GET => {
+            if let Some(r) = this_val.as_obj() {
+                if let HeapObj::ArrayBuffer(ab) = heap.get(r) {
+                    return Ok(JsValue::from_i32(ab.data.len() as i32));
+                }
+            }
+            Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "get ArrayBuffer.prototype.byteLength called on incompatible receiver"))
+        }
+        B_AB_SLICE => {
+            let Some(r) = this_val.as_obj() else {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "ArrayBuffer.prototype.slice called on incompatible receiver"));
+            };
+            let HeapObj::ArrayBuffer(ab) = heap.get(r) else {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "ArrayBuffer.prototype.slice called on incompatible receiver"));
+            };
+            let len = ab.data.len() as i64;
+            let s_raw = value_to_f64(arg(0), strings).trunc() as i64;
+            let start = (if s_raw < 0 { (len + s_raw).max(0) } else { s_raw.min(len) }) as usize;
+            let e_raw = if args.len() < 2 || arg(1).is_undefined() { len } else { value_to_f64(arg(1), strings).trunc() as i64 };
+            let end = (if e_raw < 0 { (len + e_raw).max(0) } else { e_raw.min(len) }) as usize;
+            let data = if end > start { ab.data[start..end].to_vec() } else { Vec::new() };
+            Ok(JsValue::from_obj(heap.alloc(HeapObj::ArrayBuffer(JsArrayBuffer { data, proto: Some(realm.array_buffer_proto) }))))
+        }
+        B_MAP_SIZE_GET => {
+            if let Some(r) = this_val.as_obj() {
+                if let HeapObj::Map(m) = heap.get(r) {
+                    return Ok(JsValue::from_i32(m.entries.len() as i32));
+                }
+            }
+            Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Method get Map.prototype.size called on incompatible receiver"))
+        }
+        B_SET_SIZE_GET => {
+            if let Some(r) = this_val.as_obj() {
+                if let HeapObj::Set(s) = heap.get(r) {
+                    return Ok(JsValue::from_i32(s.entries.len() as i32));
+                }
+            }
+            Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Method get Set.prototype.size called on incompatible receiver"))
+        }
+        B_RE_SOURCE_GET | B_RE_FLAGS_GET | B_RE_GLOBAL_GET | B_RE_ICASE_GET
+        | B_RE_MULTILINE_GET | B_RE_DOTALL_GET | B_RE_UNICODE_GET | B_RE_STICKY_GET => {
+            if let Some(r) = this_val.as_obj() {
+                if let HeapObj::RegExp(re) = heap.get(r) {
+                    return Ok(match id {
+                        B_RE_SOURCE_GET => JsValue::from_str(re.source),
+                        B_RE_FLAGS_GET => JsValue::from_str(re.flags),
+                        B_RE_GLOBAL_GET => JsValue::from_bool(re.global),
+                        B_RE_ICASE_GET => JsValue::from_bool(re.ignore_case),
+                        B_RE_MULTILINE_GET => JsValue::from_bool(re.multiline),
+                        B_RE_DOTALL_GET => JsValue::from_bool(re.dot_all),
+                        B_RE_UNICODE_GET => JsValue::from_bool(re.unicode),
+                        _ => JsValue::from_bool(re.sticky),
+                    });
+                }
+            }
+            Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "RegExp.prototype getter called on incompatible receiver"))
+        }
+        B_TA_LENGTH_GET | B_TA_BYTE_LENGTH_GET | B_TA_BYTE_OFFSET_GET | B_TA_BUFFER_GET => {
+            if let Some(r) = this_val.as_obj() {
+                if let HeapObj::TypedArray(t) = heap.get(r) {
+                    return Ok(match id {
+                        B_TA_LENGTH_GET => JsValue::from_i32(t.length as i32),
+                        B_TA_BYTE_LENGTH_GET => JsValue::from_i32((t.length * t.kind.elem_size()) as i32),
+                        B_TA_BYTE_OFFSET_GET => JsValue::from_i32(t.byte_offset as i32),
+                        _ => JsValue::from_obj(t.buffer),
+                    });
+                }
+            }
+            Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "TypedArray.prototype getter called on incompatible receiver"))
+        }
+        B_TA_SUBARRAY | B_TA_SLICE => {
+            let Some(r) = this_val.as_obj() else {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "TypedArray method called on incompatible receiver"));
+            };
+            let HeapObj::TypedArray(t) = heap.get(r) else {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "TypedArray method called on incompatible receiver"));
+            };
+            let (buf, kind, bo, len) = (t.buffer, t.kind, t.byte_offset, t.length);
+            let esize = kind.elem_size();
+            let li = len as i64;
+            let s_raw = if args.is_empty() || arg(0).is_undefined() { 0 } else { value_to_f64(arg(0), strings).trunc() as i64 };
+            let start = (if s_raw < 0 { (li + s_raw).max(0) } else { s_raw.min(li) }) as usize;
+            let e_raw = if args.len() < 2 || arg(1).is_undefined() { li } else { value_to_f64(arg(1), strings).trunc() as i64 };
+            let end = (if e_raw < 0 { (li + e_raw).max(0) } else { e_raw.min(li) }) as usize;
+            let new_len = end.saturating_sub(start);
+            if id == B_TA_SUBARRAY {
+                Ok(JsValue::from_obj(heap.alloc(HeapObj::TypedArray(JsTypedArray {
+                    buffer: buf,
+                    kind,
+                    byte_offset: bo + start * esize,
+                    length: new_len,
+                    proto: Some(realm.typed_array_proto),
+                }))))
+            } else {
+                let bytes = match heap.get(buf) {
+                    HeapObj::ArrayBuffer(ab) => {
+                        let b0 = bo + start * esize;
+                        let b1 = (b0 + new_len * esize).min(ab.data.len());
+                        ab.data[b0..b1].to_vec()
+                    }
+                    _ => vec![0u8; new_len * esize],
+                };
+                let new_buf = heap.alloc(HeapObj::ArrayBuffer(JsArrayBuffer { data: bytes, proto: Some(realm.array_buffer_proto) }));
+                Ok(JsValue::from_obj(heap.alloc(HeapObj::TypedArray(JsTypedArray {
+                    buffer: new_buf,
+                    kind,
+                    byte_offset: 0,
+                    length: new_len,
+                    proto: Some(realm.typed_array_proto),
+                }))))
+            }
+        }
+        B_TA_FILL => {
+            if let Some(r) = this_val.as_obj() {
+                if let HeapObj::TypedArray(t) = heap.get(r) {
+                    let (buf, kind, bo, len) = (t.buffer, t.kind, t.byte_offset, t.length);
+                    let f = value_to_f64(arg(0), strings);
+                    let li = len as i64;
+                    let s_raw = if args.len() < 2 || arg(1).is_undefined() { 0 } else { value_to_f64(arg(1), strings).trunc() as i64 };
+                    let start = (if s_raw < 0 { (li + s_raw).max(0) } else { s_raw.min(li) }) as usize;
+                    let e_raw = if args.len() < 3 || arg(2).is_undefined() { li } else { value_to_f64(arg(2), strings).trunc() as i64 };
+                    let end = (if e_raw < 0 { (li + e_raw).max(0) } else { e_raw.min(li) }) as usize;
+                    let esize = kind.elem_size();
+                    if let HeapObj::ArrayBuffer(ab) = heap.get_mut(buf) {
+                        for i in start..end {
+                            let off = bo + i * esize;
+                            if off + esize <= ab.data.len() {
+                                write_ta_elem_f64(&mut ab.data, off, kind, f);
+                            }
+                        }
+                    }
+                    return Ok(this_val);
+                }
+            }
+            Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "TypedArray.prototype.fill called on incompatible receiver"))
+        }
+        B_TA_SET => {
+            if let Some(r) = this_val.as_obj() {
+                if let HeapObj::TypedArray(t) = heap.get(r) {
+                    let (buf, kind, bo, len) = (t.buffer, t.kind, t.byte_offset, t.length);
+                    let offset = if args.len() >= 2 { value_to_f64(arg(1), strings).max(0.0) as usize } else { 0 };
+                    let src_vals: Vec<f64> = if let Some(sr) = arg(0).as_obj() {
+                        match heap.get(sr) {
+                            HeapObj::Array(a) => a.elements.iter().map(|&v| value_to_f64(v, strings)).collect(),
+                            _ => Vec::new(),
+                        }
+                    } else { Vec::new() };
+                    if offset + src_vals.len() > len {
+                        return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "offset is out of bounds"));
+                    }
+                    let esize = kind.elem_size();
+                    if let HeapObj::ArrayBuffer(ab) = heap.get_mut(buf) {
+                        for (i, f) in src_vals.into_iter().enumerate() {
+                            let off = bo + (offset + i) * esize;
+                            if off + esize <= ab.data.len() {
+                                write_ta_elem_f64(&mut ab.data, off, kind, f);
+                            }
+                        }
+                    }
+                    return Ok(JsValue::UNDEFINED);
+                }
+            }
+            Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "TypedArray.prototype.set called on incompatible receiver"))
+        }
+        B_DV_CTOR => {
+            let Some(br) = arg(0).as_obj() else {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "First argument to DataView constructor must be an ArrayBuffer"));
+            };
+            let HeapObj::ArrayBuffer(ab) = heap.get(br) else {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "First argument to DataView constructor must be an ArrayBuffer"));
+            };
+            let ab_len = ab.data.len();
+            let byte_offset = if args.len() >= 2 && !arg(1).is_undefined() {
+                let f = value_to_f64(arg(1), strings);
+                if f < 0.0 || f as usize > ab_len {
+                    return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Start offset is outside the bounds of the buffer"));
+                }
+                f as usize
+            } else { 0 };
+            let byte_length = if args.len() >= 3 && !arg(2).is_undefined() {
+                let f = value_to_f64(arg(2), strings);
+                if f < 0.0 || byte_offset + (f as usize) > ab_len {
+                    return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Invalid DataView length"));
+                }
+                f as usize
+            } else { ab_len - byte_offset };
+            Ok(JsValue::from_obj(heap.alloc(HeapObj::DataView(JsDataView {
+                buffer: br,
+                byte_offset,
+                byte_length,
+                proto: Some(realm.data_view_proto),
+            }))))
+        }
+        B_DV_BYTE_LENGTH_GET | B_DV_BYTE_OFFSET_GET | B_DV_BUFFER_GET => {
+            if let Some(r) = this_val.as_obj() {
+                if let HeapObj::DataView(dv) = heap.get(r) {
+                    return Ok(match id {
+                        B_DV_BYTE_LENGTH_GET => JsValue::from_i32(dv.byte_length as i32),
+                        B_DV_BYTE_OFFSET_GET => JsValue::from_i32(dv.byte_offset as i32),
+                        _ => JsValue::from_obj(dv.buffer),
+                    });
+                }
+            }
+            Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "DataView.prototype getter called on incompatible receiver"))
+        }
+        B_DV_GET_I8 | B_DV_GET_U8 | B_DV_GET_I16 | B_DV_GET_U16
+        | B_DV_GET_I32 | B_DV_GET_U32 | B_DV_GET_F32 | B_DV_GET_F64 => {
+            let Some(r) = this_val.as_obj() else {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "DataView method called on incompatible receiver"));
+            };
+            let HeapObj::DataView(dv) = heap.get(r) else {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "DataView method called on incompatible receiver"));
+            };
+            let (buf, bo, blen) = (dv.buffer, dv.byte_offset, dv.byte_length);
+            let off_f = value_to_f64(arg(0), strings);
+            let esize = match id {
+                B_DV_GET_I8 | B_DV_GET_U8 => 1,
+                B_DV_GET_I16 | B_DV_GET_U16 => 2,
+                B_DV_GET_I32 | B_DV_GET_U32 | B_DV_GET_F32 => 4,
+                _ => 8,
+            };
+            if off_f < 0.0 || (off_f as usize) + esize > blen {
+                return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Offset is outside the bounds of the DataView"));
+            }
+            let le = args.len() >= 2 && arg(1).is_bool() && arg(1).as_bool_unchecked();
+            let off = bo + (off_f as usize);
+            let HeapObj::ArrayBuffer(ab) = heap.get(buf) else { return Ok(JsValue::UNDEFINED); };
+            let v = match id {
+                B_DV_GET_I8 => JsValue::from_i32(ab.data[off] as i8 as i32),
+                B_DV_GET_U8 => JsValue::from_i32(ab.data[off] as i32),
+                B_DV_GET_I16 => {
+                    let b: [u8; 2] = ab.data[off..off + 2].try_into().unwrap();
+                    JsValue::from_i32((if le { i16::from_le_bytes(b) } else { i16::from_be_bytes(b) }) as i32)
+                }
+                B_DV_GET_U16 => {
+                    let b: [u8; 2] = ab.data[off..off + 2].try_into().unwrap();
+                    JsValue::from_i32((if le { u16::from_le_bytes(b) } else { u16::from_be_bytes(b) }) as i32)
+                }
+                B_DV_GET_I32 => {
+                    let b: [u8; 4] = ab.data[off..off + 4].try_into().unwrap();
+                    JsValue::from_i32(if le { i32::from_le_bytes(b) } else { i32::from_be_bytes(b) })
+                }
+                B_DV_GET_U32 => {
+                    let b: [u8; 4] = ab.data[off..off + 4].try_into().unwrap();
+                    JsValue::from_number((if le { u32::from_le_bytes(b) } else { u32::from_be_bytes(b) }) as f64)
+                }
+                B_DV_GET_F32 => {
+                    let b: [u8; 4] = ab.data[off..off + 4].try_into().unwrap();
+                    JsValue::from_f64((if le { f32::from_le_bytes(b) } else { f32::from_be_bytes(b) }) as f64)
+                }
+                _ => {
+                    let b: [u8; 8] = ab.data[off..off + 8].try_into().unwrap();
+                    JsValue::from_f64(if le { f64::from_le_bytes(b) } else { f64::from_be_bytes(b) })
+                }
+            };
+            Ok(v)
+        }
+        B_DV_SET_I8 | B_DV_SET_U8 | B_DV_SET_I16 | B_DV_SET_U16
+        | B_DV_SET_I32 | B_DV_SET_U32 | B_DV_SET_F32 | B_DV_SET_F64 => {
+            let Some(r) = this_val.as_obj() else {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "DataView method called on incompatible receiver"));
+            };
+            let HeapObj::DataView(dv) = heap.get(r) else {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "DataView method called on incompatible receiver"));
+            };
+            let (buf, bo, blen) = (dv.buffer, dv.byte_offset, dv.byte_length);
+            let off_f = value_to_f64(arg(0), strings);
+            let f = value_to_f64(arg(1), strings);
+            let le = args.len() >= 3 && arg(2).is_bool() && arg(2).as_bool_unchecked();
+            let esize = match id {
+                B_DV_SET_I8 | B_DV_SET_U8 => 1,
+                B_DV_SET_I16 | B_DV_SET_U16 => 2,
+                B_DV_SET_I32 | B_DV_SET_U32 | B_DV_SET_F32 => 4,
+                _ => 8,
+            };
+            if off_f < 0.0 || (off_f as usize) + esize > blen {
+                return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Offset is outside the bounds of the DataView"));
+            }
+            let off = bo + (off_f as usize);
+            if let HeapObj::ArrayBuffer(ab) = heap.get_mut(buf) {
+                match id {
+                    B_DV_SET_I8 => ab.data[off] = to_int32_f64(f) as i8 as u8,
+                    B_DV_SET_U8 => ab.data[off] = to_int32_f64(f) as u8,
+                    B_DV_SET_I16 => {
+                        let v = to_int32_f64(f) as i16;
+                        ab.data[off..off + 2].copy_from_slice(&if le { v.to_le_bytes() } else { v.to_be_bytes() });
+                    }
+                    B_DV_SET_U16 => {
+                        let v = to_int32_f64(f) as u16;
+                        ab.data[off..off + 2].copy_from_slice(&if le { v.to_le_bytes() } else { v.to_be_bytes() });
+                    }
+                    B_DV_SET_I32 => {
+                        let v = to_int32_f64(f);
+                        ab.data[off..off + 4].copy_from_slice(&if le { v.to_le_bytes() } else { v.to_be_bytes() });
+                    }
+                    B_DV_SET_U32 => {
+                        let v = to_int32_f64(f) as u32;
+                        ab.data[off..off + 4].copy_from_slice(&if le { v.to_le_bytes() } else { v.to_be_bytes() });
+                    }
+                    B_DV_SET_F32 => {
+                        let v = f as f32;
+                        ab.data[off..off + 4].copy_from_slice(&if le { v.to_le_bytes() } else { v.to_be_bytes() });
+                    }
+                    _ => {
+                        ab.data[off..off + 8].copy_from_slice(&if le { f.to_le_bytes() } else { f.to_be_bytes() });
+                    }
+                }
+            }
+            Ok(JsValue::UNDEFINED)
         }
         B_INT8_ARRAY_CTOR
         | B_UINT8_ARRAY_CTOR
@@ -4332,6 +4838,24 @@ impl<'a> JsonParser<'a> {
             }
         }
         Err("Unterminated string")
+    }
+}
+
+fn write_ta_elem_f64(data: &mut [u8], off: usize, kind: TypedArrayKind, f: f64) {
+    match kind {
+        TypedArrayKind::Int8 => data[off] = to_int32_f64(f) as i8 as u8,
+        TypedArrayKind::Uint8 => data[off] = to_int32_f64(f) as u8,
+        TypedArrayKind::Uint8Clamped => {
+            data[off] = if f.is_nan() || f <= 0.0 { 0 } else if f >= 255.0 { 255 } else { f.round() as u8 };
+        }
+        TypedArrayKind::Int16 => data[off..off + 2].copy_from_slice(&(to_int32_f64(f) as i16).to_le_bytes()),
+        TypedArrayKind::Uint16 => data[off..off + 2].copy_from_slice(&(to_int32_f64(f) as u16).to_le_bytes()),
+        TypedArrayKind::Int32 => data[off..off + 4].copy_from_slice(&to_int32_f64(f).to_le_bytes()),
+        TypedArrayKind::Uint32 => data[off..off + 4].copy_from_slice(&(to_int32_f64(f) as u32).to_le_bytes()),
+        TypedArrayKind::Float32 => data[off..off + 4].copy_from_slice(&(f as f32).to_le_bytes()),
+        TypedArrayKind::Float64 => data[off..off + 8].copy_from_slice(&f.to_le_bytes()),
+        TypedArrayKind::BigInt64 => data[off..off + 8].copy_from_slice(&(f as i64).to_le_bytes()),
+        TypedArrayKind::BigUint64 => data[off..off + 8].copy_from_slice(&(f as u64).to_le_bytes()),
     }
 }
 

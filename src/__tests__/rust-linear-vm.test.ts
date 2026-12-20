@@ -598,6 +598,38 @@ describe('Rust linear-memory Wasm VM conformance', () => {
         `)
     })
 
+    test('DataView, ArrayBuffer.slice, TypedArray methods, String.split(RegExp), Math.f16round/sumPrecise, URI, WeakRef, prototype getters', () => {
+        expectSameAsNode(`
+            const ab = new ArrayBuffer(16);
+            const dv = new DataView(ab, 2, 12);
+            dv.setInt16(0, 0x1234, false);
+            dv.setFloat32(4, 3.5, true);
+            const ta = new Uint8Array(ab, 2, 4);
+            const sub = ta.subarray(0, 2);
+            const splitRes = "a1b22c".split(/\\d+/).join("-");
+            const enc = encodeURIComponent("a b+c");
+            const dec = decodeURIComponent(enc);
+            const wr = new WeakRef({ k: 7 });
+            const mapSizeGetter = Object.getOwnPropertyDescriptor(Map.prototype, "size").get;
+            const m = new Map([["a", 1], ["b", 2]]);
+            [
+                dv.getInt16(0, false),
+                dv.getFloat32(4, true),
+                sub[0],
+                sub[1],
+                ArrayBuffer.isView(dv),
+                ab.slice(2, 4).byteLength,
+                splitRes,
+                enc,
+                dec,
+                wr.deref().k,
+                mapSizeGetter.call(m),
+                Math.f16round(1.337),
+            ].join("|")
+        `)
+        expect(evalRustVm(`Math.sumPrecise([1e20, 1, -1e20])`)).toBe(1)
+    })
+
     test('GC reclaims short-lived allocations under loop pressure', () => {
         const sess = new RustVmSession()
         try {
