@@ -1627,6 +1627,19 @@ impl Vm {
                 }
                 Ok(PropGet::Value(JsValue::UNDEFINED))
             }
+            HeapObj::PromiseResolver(_) => {
+                let k = self.to_property_key(key);
+                if k == PropKey::Str(self.wk.length) {
+                    return Ok(PropGet::Value(JsValue::from_i32(1)));
+                }
+                if k == PropKey::Str(self.wk.name) {
+                    return Ok(PropGet::Value(JsValue::from_str(self.wk.empty)));
+                }
+                if let Some(d) = self.lookup_proto_prop(Some(r), k) {
+                    return Ok(self.desc_to_prop_get(d, target));
+                }
+                Ok(PropGet::Value(JsValue::UNDEFINED))
+            }
             HeapObj::SuperRef(sr) => {
                 let receiver = sr.receiver;
                 let proto = sr.proto;

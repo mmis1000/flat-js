@@ -969,26 +969,218 @@
     def(globalThis, "[import.source]", makeDynamicImport("source"));
     def(globalThis, "[import.defer]", makeDynamicImport("defer"));
 
-    // --- Promise.try (ES2025) ---
-    def(PromiseCtor, "try", function tryFn(callbackfn) {
-        if (this == null || typeof this !== "function") {
-            throw new TypeErrorCtor("Promise.try requires a constructor receiver");
+    // --- Promise.try, Promise.resolve/reject, Promise.prototype.catch/finally, Promise.all/race/allSettled/any ---
+    function newPromiseCapability(C) {
+        if (typeof C !== "function") {
+            throw new TypeErrorCtor("Promise constructor must be a function");
         }
-        const args = [];
-        for (let i = 1; i < arguments.length; i++) args.push(arguments[i]);
-        const C = this;
         let resFn, rejFn;
-        const p = new C(function (resolve, reject) {
+        const promise = new C(function (resolve, reject) {
+            if (resFn !== undefined || rejFn !== undefined) {
+                throw new TypeErrorCtor("Promise executor already invoked with resolve/reject");
+            }
             resFn = resolve;
             rejFn = reject;
         });
+        if (typeof resFn !== "function" || typeof rejFn !== "function") {
+            throw new TypeErrorCtor("Promise resolve or reject function is not callable");
+        }
+        return { promise: promise, resolve: resFn, reject: rejFn };
+    }
+
+    def(PromiseCtor, "try", function tryFn(callbackfn) {
+        if (this == null || typeof this !== "object" && typeof this !== "function") {
+            throw new TypeErrorCtor("Promise.try requires a constructor receiver");
+        }
+        const cap = newPromiseCapability(this);
+        const args = [];
+        for (let i = 1; i < arguments.length; i++) args.push(arguments[i]);
         try {
             const val = callbackfn.apply(undefined, args);
-            resFn(val);
+            cap.resolve(val);
         } catch (e) {
-            rejFn(e);
+            cap.reject(e);
         }
-        return p;
+        return cap.promise;
+    });
+
+    def(PromiseCtor, "resolve", function resolve(x) {
+        if (this == null || (typeof this !== "object" && typeof this !== "function")) {
+            throw new TypeErrorCtor("Promise.resolve requires an object receiver");
+        }
+        if (x instanceof PromiseCtor && x.constructor === this) {
+            return x;
+        }
+        const cap = newPromiseCapability(this);
+        cap.resolve(x);
+        return cap.promise;
+    });
+
+    def(PromiseCtor, "reject", function reject(r) {
+        if (this == null || (typeof this !== "object" && typeof this !== "function")) {
+            throw new TypeErrorCtor("Promise.reject requires an object receiver");
+        }
+        const cap = newPromiseCapability(this);
+        cap.reject(r);
+        return cap.promise;
+    });
+
+    def(PromiseCtor.prototype, "catch", function catchFn(onRejected) {
+        return this.then(undefined, onRejected);
+    });
+
+    def(PromiseCtor.prototype, "finally", function finallyFn(onFinally) {
+        const promise = this;
+        if (promise == null || (typeof promise !== "object" && typeof promise !== "function")) {
+            throw new TypeErrorCtor("Promise.prototype.finally requires an object receiver");
+        }
+        const C = (promise.constructor !== undefined && promise.constructor[Symbol.species] !== undefined && promise.constructor[Symbol.species] !== null)
+            ? promise.constructor[Symbol.species]
+            : (typeof promise.constructor === "function" ? promise.constructor : PromiseCtor);
+        if (typeof onFinally !== "function") {
+            return promise.then(onFinally, onFinally);
+        }
+        return promise.then(
+            function (value) {
+                return PromiseCtor.resolve.call(C, onFinally()).then(function () { return value; });
+            },
+            function (reason) {
+                return PromiseCtor.resolve.call(C, onFinally()).then(function () { throw reason; });
+            }
+        );
+    });
+
+    def(PromiseCtor, "all", function all(iterable) {
+        const C = this;
+        const cap = newPromiseCapability(C);
+        let promiseResolve;
+        try {
+            promiseResolve = C.resolve;
+            if (typeof promiseResolve !== "function") {
+                throw new TypeErrorCtor("Promise.resolve is not a function");
+            }
+            const values = [];
+            let remaining = 1;
+            let index = 0;
+            for (const nextValue of iterable) {
+                const curIdx = index++;
+                values.push(undefined);
+                remaining++;
+                const nextPromise = fnCall.call(promiseResolve, C, nextValue);
+                let alreadyCalled = false;
+                nextPromise.then(
+                    function (x) {
+                        if (alreadyCalled) return;
+                        alreadyCalled = true;
+                        values[curIdx] = x;
+                        remaining--;
+                        if (remaining === 0) cap.resolve(values);
+                    },
+                    cap.reject
+                );
+            }
+            remaining--;
+            if (remaining === 0) cap.resolve(values);
+        } catch (e) {
+            cap.reject(e);
+        }
+        return cap.promise;
+    });
+
+    def(PromiseCtor, "race", function race(iterable) {
+        const C = this;
+        const cap = newPromiseCapability(C);
+        try {
+            const promiseResolve = C.resolve;
+            if (typeof promiseResolve !== "function") {
+                throw new TypeErrorCtor("Promise.resolve is not a function");
+            }
+            for (const nextValue of iterable) {
+                const nextPromise = fnCall.call(promiseResolve, C, nextValue);
+                nextPromise.then(cap.resolve, cap.reject);
+            }
+        } catch (e) {
+            cap.reject(e);
+        }
+        return cap.promise;
+    });
+
+    def(PromiseCtor, "allSettled", function allSettled(iterable) {
+        const C = this;
+        const cap = newPromiseCapability(C);
+        try {
+            const promiseResolve = C.resolve;
+            if (typeof promiseResolve !== "function") {
+                throw new TypeErrorCtor("Promise.resolve is not a function");
+            }
+            const values = [];
+            let remaining = 1;
+            let index = 0;
+            for (const nextValue of iterable) {
+                const curIdx = index++;
+                values.push(undefined);
+                remaining++;
+                const nextPromise = fnCall.call(promiseResolve, C, nextValue);
+                let alreadyCalled = false;
+                nextPromise.then(
+                    function (x) {
+                        if (alreadyCalled) return;
+                        alreadyCalled = true;
+                        values[curIdx] = { status: "fulfilled", value: x };
+                        remaining--;
+                        if (remaining === 0) cap.resolve(values);
+                    },
+                    function (r) {
+                        if (alreadyCalled) return;
+                        alreadyCalled = true;
+                        values[curIdx] = { status: "rejected", reason: r };
+                        remaining--;
+                        if (remaining === 0) cap.resolve(values);
+                    }
+                );
+            }
+            remaining--;
+            if (remaining === 0) cap.resolve(values);
+        } catch (e) {
+            cap.reject(e);
+        }
+        return cap.promise;
+    });
+
+    def(PromiseCtor, "any", function any(iterable) {
+        const C = this;
+        const cap = newPromiseCapability(C);
+        try {
+            const promiseResolve = C.resolve;
+            if (typeof promiseResolve !== "function") {
+                throw new TypeErrorCtor("Promise.resolve is not a function");
+            }
+            const errors = [];
+            let remaining = 1;
+            let index = 0;
+            for (const nextValue of iterable) {
+                const curIdx = index++;
+                errors.push(undefined);
+                remaining++;
+                const nextPromise = fnCall.call(promiseResolve, C, nextValue);
+                let alreadyCalled = false;
+                nextPromise.then(
+                    cap.resolve,
+                    function (r) {
+                        if (alreadyCalled) return;
+                        alreadyCalled = true;
+                        errors[curIdx] = r;
+                        remaining--;
+                        if (remaining === 0) cap.reject(new AggregateError(errors, "All promises were rejected"));
+                    }
+                );
+            }
+            remaining--;
+            if (remaining === 0) cap.reject(new AggregateError(errors, "All promises were rejected"));
+        } catch (e) {
+            cap.reject(e);
+        }
+        return cap.promise;
     });
 
     // --- JSON.rawJSON / JSON.isRawJSON / JSON.parse(reviver) / JSON.stringify(replacer, space) ---

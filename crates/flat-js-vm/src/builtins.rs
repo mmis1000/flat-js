@@ -2184,6 +2184,9 @@ pub fn call_leaf_builtin(
                     HeapObj::Fn(f) => {
                         f.props.as_deref().map_or(false, |p| prop_list_get(p, key).is_some())
                     }
+                    HeapObj::PromiseResolver(_) => {
+                        key == PropKey::Str(wk.length) || key == PropKey::Str(wk.name)
+                    }
                     _ => heap.own_props(r).map_or(false, |p| prop_list_get(p, key).is_some()),
                 }
             } else {
@@ -2306,6 +2309,13 @@ pub fn call_leaf_builtin(
                             } else { None }
                         } else { None }
                     }
+                    HeapObj::PromiseResolver(_) => {
+                        if key == PropKey::Str(wk.length) {
+                            Some(PropDesc::readonly(JsValue::from_i32(1), false, true))
+                        } else if key == PropKey::Str(wk.name) {
+                            Some(PropDesc::readonly(JsValue::from_str(wk.empty), false, true))
+                        } else { None }
+                    }
                     _ => None,
                 }
             };
@@ -2340,6 +2350,11 @@ pub fn call_leaf_builtin(
                         str_keys.push((strings.intern_str(&i.to_string()), ()));
                     }
                     str_keys.push((wk.length, ()));
+                } else if matches!(heap.get(r), HeapObj::PromiseResolver(_)) {
+                    str_keys.push((wk.length, ()));
+                    str_keys.push((wk.empty, ()));
+                    str_keys.pop();
+                    str_keys.push((wk.name, ()));
                 }
                 if let Some(props) = heap.own_props(r).cloned() {
                     for (k, _) in props {
@@ -2720,7 +2735,7 @@ pub fn call_leaf_builtin(
                 }
                 match heap.get(r) {
                     HeapObj::Array(_) => "[object Array]",
-                    HeapObj::Fn(_) | HeapObj::NativeFn(_) | HeapObj::BoundFn(_) => "[object Function]",
+                    HeapObj::Fn(_) | HeapObj::NativeFn(_) | HeapObj::BoundFn(_) | HeapObj::PromiseResolver(_) => "[object Function]",
                     HeapObj::Map(_) => "[object Map]",
                     HeapObj::Set(_) => "[object Set]",
                     HeapObj::WeakMap(_) => "[object WeakMap]",
