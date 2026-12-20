@@ -3522,6 +3522,16 @@ impl Vm {
                 )
             }
             Dispatch::Js { prog_id, entry, body_offset, capture, fn_type } => {
+                if invoke_type == INVOKE_CONSTRUCT && !matches!(fn_type, 3 | 4 | 9 | FN_TYPE_DERIVED_CTOR) {
+                    return CallOutcome::Throw(make_error_obj(
+                        &mut self.heap,
+                        &mut self.strings,
+                        &self.wk,
+                        self.realm.type_error_proto,
+                        "TypeError",
+                        "Value is not a constructor",
+                    ));
+                }
                 // Generator (sync or async) function call evaluates its parameter prologue
                 // synchronously (`entry..body_offset`) and suspends at `body_offset` returning the Generator!
                 if matches!(
@@ -3937,7 +3947,7 @@ impl Vm {
                         let check_ctor = |v: JsValue, heap: &Heap| -> bool {
                             let Some(r) = v.as_obj() else { return false; };
                             match heap.get(r) {
-                                HeapObj::Fn(f) => f.fn_type != FN_TYPE_ARROW && f.fn_type != FN_TYPE_ASYNC_ARROW && f.fn_type != FN_TYPE_GETTER && f.fn_type != FN_TYPE_SETTER,
+                                HeapObj::Fn(f) => matches!(f.fn_type, 3 | 4 | 9 | FN_TYPE_DERIVED_CTOR),
                                 HeapObj::NativeFn(nf) => is_native_constructor(nf.id),
                                 HeapObj::BoundFn(_) | HeapObj::Proxy(_) => true,
                                 _ => false,
@@ -6222,7 +6232,7 @@ impl Vm {
                     // Create `.prototype` for constructible functions & generators
                     if matches!(
                         fn_type,
-                        3 | 4 | 6
+                        3 | 4 | 9
                             | FN_TYPE_GEN_DECL
                             | FN_TYPE_GEN_EXPR
                             | FN_TYPE_GEN_METHOD
