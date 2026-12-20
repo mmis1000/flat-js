@@ -4,16 +4,18 @@
 
 use crate::bigint::JsBigInt;
 use crate::builtins::{
-    call_leaf_builtin, init_realm, make_error_obj, value_to_f64, value_to_string, Realm,
-    WellKnownStrings, B_ARRAY_EVERY, B_ARRAY_FILTER, B_ARRAY_FIND, B_ARRAY_FIND_INDEX,
-    B_ARRAY_FOR_EACH, B_ARRAY_MAP, B_ARRAY_REDUCE, B_ARRAY_SOME, B_BOOLEAN_CTOR, B_FN_APPLY,
-    B_FN_CALL, B_FUNCTION_CTOR, B_GLOBAL_EVAL, B_NUMBER_CTOR, B_OBJECT_PROTO_VALUE_OF,
-    B_STRING_CTOR,
+    advance_builtin_iterator, call_leaf_builtin, init_realm, make_error_obj, value_to_f64,
+    value_to_string, Realm, WellKnownStrings, B_ARRAY_EVERY, B_ARRAY_FILTER, B_ARRAY_FIND,
+    B_ARRAY_FIND_INDEX, B_ARRAY_FOR_EACH, B_ARRAY_MAP, B_ARRAY_REDUCE, B_ARRAY_SOME,
+    B_BOOLEAN_CTOR, B_FN_APPLY, B_FN_CALL, B_FUNCTION_CTOR, B_GEN_NEXT, B_GEN_RETURN, B_GEN_THROW,
+    B_GLOBAL_EVAL, B_NUMBER_CTOR, B_OBJECT_PROTO_VALUE_OF, B_STRING_CTOR,
 };
 use crate::heap::{
     prop_list_define, prop_list_delete, prop_list_get, prop_list_set_data, Heap, HeapObj, JsArray,
-    JsEnv, JsFn, JsIterKind, JsIterator, JsObject, JsSuperRef, PropDesc, PropKey, PropKind,
-    StringPool, SymbolTable, TypedArrayKind, SLOT_FROZEN, SLOT_TDZ, SYM_TO_PRIMITIVE,
+    JsEnv, JsFn, JsGenerator, JsIterKind, JsIterator, JsObject, JsSuperRef, PropDesc, PropKey,
+    PropKind, StringPool, SymbolTable, TypedArrayKind, GEN_COMPLETED, GEN_EXECUTING,
+    GEN_RESUME_NEXT, GEN_RESUME_RETURN, GEN_RESUME_THROW, GEN_SUSPENDED_START, GEN_SUSPENDED_YIELD,
+    SLOT_FROZEN, SLOT_TDZ, SYM_ITERATOR, SYM_TO_PRIMITIVE,
 };
 use crate::value::{
     js_string_to_number, to_int32_f64, to_uint32_f64, GcRef, JsValue, StrRef,
@@ -26,7 +28,31 @@ const INVOKE_APPLY: u8 = 0;
 const INVOKE_CONSTRUCT: u8 = 1;
 
 const FN_TYPE_ARROW: u8 = 5;
+const FN_TYPE_GEN_DECL: u8 = 10;
+const FN_TYPE_GEN_EXPR: u8 = 11;
+const FN_TYPE_GEN_METHOD: u8 = 12;
 const FN_TYPE_DERIVED_CTOR: u8 = 20;
+
+#[derive(Copy, Clone, Debug)]
+struct GenCallerFrame {
+    gen_ref: GcRef,
+    gen_sp_base: usize,
+    gen_frame_base: usize,
+    gen_try_base: usize,
+    ret_dst: usize,
+    caller_prog_id: usize,
+    caller_pc: usize,
+    caller_scope: GcRef,
+    caller_arg_base: usize,
+    caller_arg_count: usize,
+    caller_is_top_level: bool,
+    caller_is_eval: bool,
+    caller_this_val: JsValue,
+    caller_callee: JsValue,
+    caller_invoke_type: u8,
+    caller_strict: bool,
+    caller_try_base: usize,
+}
 
 const VAR_TYPE_LET: i32 = 2;
 const VAR_TYPE_CONST: i32 = 3;
@@ -175,6 +201,7 @@ pub struct Vm {
     pub(crate) frames: Vec<CallFrame>,
     pub(crate) try_frames: Vec<TryFrame>,
     pub(crate) callback_frames: Vec<ArrayCallbackFrame>,
+    gen_callers: Vec<GenCallerFrame>,
     pub(crate) root_env: GcRef,
     pub(crate) scope: GcRef,
     pub(crate) pc: usize,
@@ -230,6 +257,7 @@ impl Vm {
             frames: Vec::with_capacity(64),
             try_frames: Vec::with_capacity(16),
             callback_frames: Vec::new(),
+            gen_callers: Vec::new(),
             root_env,
             scope: root_env,
             pc: 0,
@@ -496,6 +524,7 @@ impl Vm {
         self.frames.clear();
         self.try_frames.clear();
         self.callback_frames.clear();
+        self.gen_callers.clear();
         self.extra_programs.clear();
         self.prog_id = 0;
         self.pc = 0;
@@ -573,6 +602,12 @@ impl Vm {
             if let Some(r) = cf.acc.as_obj() { self.root_refs_scratch.push(r); }
             if let Some(r) = cf.caller_this_val.as_obj() { self.root_refs_scratch.push(r); }
             if let Some(r) = cf.caller_callee.as_obj() { self.root_refs_scratch.push(r); }
+        }
+        for gc in &self.gen_callers {
+            self.root_refs_scratch.push(gc.gen_ref);
+            self.root_refs_scratch.push(gc.caller_scope);
+            if let Some(r) = gc.caller_this_val.as_gc_ref() { self.root_refs_scratch.push(r); }
+            if let Some(r) = gc.caller_callee.as_gc_ref() { self.root_refs_scratch.push(r); }
         }
         for v in [self.eval_result, self.this_val, self.callee, self.last_result, self.last_error] {
             if let Some(r) = v.as_obj() { self.root_refs_scratch.push(r); }
@@ -1299,6 +1334,31 @@ impl Vm {
                 }
             }
 
+            // Check if unwinding out of an active generator base frame
+            if let Some(gc) = self.gen_callers.last().copied() {
+                if self.frames.len() == gc.gen_frame_base {
+                    self.gen_callers.pop();
+                    if let HeapObj::Generator(g) = self.heap.get_mut(gc.gen_ref) {
+                        g.state = GEN_COMPLETED;
+                        g.saved_stack.clear();
+                    }
+                    self.prog_id = gc.caller_prog_id;
+                    self.pc = gc.caller_pc;
+                    self.scope = gc.caller_scope;
+                    self.arg_base = gc.caller_arg_base;
+                    self.arg_count = gc.caller_arg_count;
+                    self.is_top_level = gc.caller_is_top_level;
+                    self.is_eval = gc.caller_is_eval;
+                    self.this_val = gc.caller_this_val;
+                    self.callee = gc.caller_callee;
+                    self.invoke_type = gc.caller_invoke_type;
+                    self.strict = gc.caller_strict;
+                    self.try_base = gc.caller_try_base;
+                    self.sp = gc.ret_dst;
+                    continue;
+                }
+            }
+
             // No TryFrame in current function — unwind to caller frame (or callback frame).
             if let Some(caller) = self.frames.pop() {
                 self.prog_id = caller.prog_id;
@@ -1373,6 +1433,35 @@ impl Vm {
         } else {
             value
         };
+
+        // Check if returning from a generator's base frame!
+        if let Some(gc) = self.gen_callers.last().copied() {
+            if self.frames.len() == gc.gen_frame_base {
+                self.gen_callers.pop();
+                if let HeapObj::Generator(g) = self.heap.get_mut(gc.gen_ref) {
+                    g.state = GEN_COMPLETED;
+                    g.saved_stack.clear();
+                }
+                let res_obj = self.make_iter_result(effective, true);
+                self.sp = gc.ret_dst;
+                self.ensure_stack(self.sp + 1);
+                self.stack[self.sp] = res_obj;
+                self.sp += 1;
+                self.prog_id = gc.caller_prog_id;
+                self.pc = gc.caller_pc;
+                self.scope = gc.caller_scope;
+                self.arg_base = gc.caller_arg_base;
+                self.arg_count = gc.caller_arg_count;
+                self.is_top_level = gc.caller_is_top_level;
+                self.is_eval = gc.caller_is_eval;
+                self.this_val = gc.caller_this_val;
+                self.callee = gc.caller_callee;
+                self.invoke_type = gc.caller_invoke_type;
+                self.strict = gc.caller_strict;
+                self.try_base = gc.caller_try_base;
+                return None;
+            }
+        }
 
         // Check if returning to a non-reentrant Array callback continuation!
         if !self.callback_frames.is_empty() && self.frames.is_empty() || self.is_returning_to_callback() {
@@ -1645,7 +1734,7 @@ impl Vm {
         };
 
         enum Dispatch {
-            Js { prog_id: usize, entry: usize, capture: GcRef },
+            Js { prog_id: usize, entry: usize, capture: GcRef, fn_type: u8 },
             Native(u16),
             Bound { target: GcRef, bound_this: JsValue, bound_args: Vec<JsValue> },
             NotCallable,
@@ -1655,6 +1744,7 @@ impl Vm {
                 prog_id: f.prog_id,
                 entry: f.entry,
                 capture: f.capture,
+                fn_type: f.fn_type,
             },
             HeapObj::NativeFn(nf) => Dispatch::Native(nf.id),
             HeapObj::BoundFn(bf) => Dispatch::Bound {
@@ -1685,7 +1775,30 @@ impl Vm {
                     false,
                 )
             }
-            Dispatch::Js { prog_id, entry, capture } => {
+            Dispatch::Js { prog_id, entry, capture, fn_type } => {
+                // Generator function call returns a suspended Generator object immediately!
+                if matches!(fn_type, FN_TYPE_GEN_DECL | FN_TYPE_GEN_EXPR | FN_TYPE_GEN_METHOD) {
+                    let saved_args = self.stack[arg_start..arg_start + arg_count].to_vec();
+                    let gen_ref = self.heap.alloc(HeapObj::Generator(JsGenerator {
+                        state: GEN_SUSPENDED_START,
+                        prog_id,
+                        pc: entry,
+                        scope: capture,
+                        this_val,
+                        callee: callee_val,
+                        strict: self.strict,
+                        saved_args,
+                        saved_stack: Vec::new(),
+                        pending_resume_kind: GEN_RESUME_NEXT,
+                        pending_resume_val: JsValue::UNDEFINED,
+                        proto: Some(self.realm.generator_proto),
+                    }));
+                    self.sp = ret_dst;
+                    self.ensure_stack(self.sp + 1);
+                    self.stack[self.sp] = JsValue::from_obj(gen_ref);
+                    self.sp += 1;
+                    return CallOutcome::Returned;
+                }
                 let effective_this = if invoke_type == INVOKE_CONSTRUCT {
                     let proto = self
                         .lookup_proto_prop(Some(cr), PropKey::Str(self.wk.prototype))
@@ -1780,6 +1893,17 @@ impl Vm {
                         staging_neg_zero: Vec::new(),
                     });
                     return CallOutcome::CompileRequest;
+                }
+
+                // Generator.prototype.next / return / throw
+                if matches!(id, B_GEN_NEXT | B_GEN_RETURN | B_GEN_THROW) {
+                    let arg_val = if arg_count >= 1 { self.stack[arg_start] } else { JsValue::UNDEFINED };
+                    let kind = match id {
+                        B_GEN_THROW => GEN_RESUME_THROW,
+                        B_GEN_RETURN => GEN_RESUME_RETURN,
+                        _ => GEN_RESUME_NEXT,
+                    };
+                    return self.resume_generator(this_val, kind, arg_val, ret_dst);
                 }
 
                 // Handle Function.prototype.call / apply non-reentrantly
@@ -1877,6 +2001,130 @@ impl Vm {
                 CallOutcome::Throw(err)
             }
         }
+    }
+
+    fn make_iter_result(&mut self, value: JsValue, done: bool) -> JsValue {
+        let mut entry = JsObject::new(Some(self.realm.object_proto));
+        prop_list_define(&mut entry.props, PropKey::Str(self.wk.value), PropDesc::data(value));
+        prop_list_define(&mut entry.props, PropKey::Str(self.wk.done), PropDesc::data(JsValue::from_bool(done)));
+        JsValue::from_obj(self.heap.alloc(HeapObj::Object(entry)))
+    }
+
+    fn resume_generator(&mut self, this_val: JsValue, resume_kind: u8, arg_val: JsValue, ret_dst: usize) -> CallOutcome {
+        let Some(gen_ref) = this_val.as_obj() else {
+            return CallOutcome::Throw(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Method Generator.prototype.next called on incompatible receiver"));
+        };
+        let (state, prog_id, gpc, gscope, gthis, gcallee, gstrict, gargs, gstack) = match self.heap.get(gen_ref) {
+            HeapObj::Generator(g) => (
+                g.state,
+                g.prog_id,
+                g.pc,
+                g.scope,
+                g.this_val,
+                g.callee,
+                g.strict,
+                g.saved_args.clone(),
+                g.saved_stack.clone(),
+            ),
+            _ => {
+                return CallOutcome::Throw(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Method Generator.prototype.next called on incompatible receiver"));
+            }
+        };
+
+        if state == GEN_EXECUTING {
+            return CallOutcome::Throw(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Generator is already running"));
+        }
+        if state == GEN_COMPLETED {
+            if resume_kind == GEN_RESUME_THROW {
+                return CallOutcome::Throw(arg_val);
+            }
+            let v = if resume_kind == GEN_RESUME_RETURN { arg_val } else { JsValue::UNDEFINED };
+            let res = self.make_iter_result(v, true);
+            self.sp = ret_dst;
+            self.ensure_stack(self.sp + 1);
+            self.stack[self.sp] = res;
+            self.sp += 1;
+            return CallOutcome::Returned;
+        }
+        if state == GEN_SUSPENDED_START {
+            if resume_kind == GEN_RESUME_THROW {
+                if let HeapObj::Generator(g) = self.heap.get_mut(gen_ref) {
+                    g.state = GEN_COMPLETED;
+                }
+                return CallOutcome::Throw(arg_val);
+            }
+            if resume_kind == GEN_RESUME_RETURN {
+                if let HeapObj::Generator(g) = self.heap.get_mut(gen_ref) {
+                    g.state = GEN_COMPLETED;
+                }
+                let res = self.make_iter_result(arg_val, true);
+                self.sp = ret_dst;
+                self.ensure_stack(self.sp + 1);
+                self.stack[self.sp] = res;
+                self.sp += 1;
+                return CallOutcome::Returned;
+            }
+        }
+
+        // Save caller state and enter generator
+        let gen_sp_base = self.sp;
+        self.gen_callers.push(GenCallerFrame {
+            gen_ref,
+            gen_sp_base,
+            gen_frame_base: self.frames.len(),
+            gen_try_base: self.try_frames.len(),
+            ret_dst,
+            caller_prog_id: self.prog_id,
+            caller_pc: self.pc,
+            caller_scope: self.scope,
+            caller_arg_base: self.arg_base,
+            caller_arg_count: self.arg_count,
+            caller_is_top_level: self.is_top_level,
+            caller_is_eval: self.is_eval,
+            caller_this_val: self.this_val,
+            caller_callee: self.callee,
+            caller_invoke_type: self.invoke_type,
+            caller_strict: self.strict,
+            caller_try_base: self.try_base,
+        });
+
+        if let HeapObj::Generator(g) = self.heap.get_mut(gen_ref) {
+            g.state = GEN_EXECUTING;
+            g.pending_resume_kind = resume_kind;
+            g.pending_resume_val = arg_val;
+        }
+
+        self.prog_id = prog_id;
+        self.pc = gpc;
+        self.scope = gscope;
+        self.this_val = gthis;
+        self.callee = gcallee;
+        self.strict = gstrict;
+        self.invoke_type = INVOKE_APPLY;
+        self.is_top_level = false;
+        self.is_eval = false;
+        self.try_base = self.try_frames.len();
+
+        if state == GEN_SUSPENDED_START {
+            self.ensure_stack(gen_sp_base + gargs.len() + 4);
+            for (i, &a) in gargs.iter().enumerate() {
+                self.stack[gen_sp_base + i] = a;
+            }
+            self.arg_base = gen_sp_base;
+            self.arg_count = gargs.len();
+            self.sp = gen_sp_base + gargs.len();
+        } else {
+            self.ensure_stack(gen_sp_base + gstack.len() + 4);
+            for (i, &v) in gstack.iter().enumerate() {
+                self.stack[gen_sp_base + i] = v;
+            }
+            self.sp = gen_sp_base + gstack.len();
+            self.stack[self.sp] = arg_val;
+            self.sp += 1;
+            self.arg_base = gen_sp_base;
+            self.arg_count = 0;
+        }
+        CallOutcome::EnteredFrame
     }
 
     fn start_array_callback(
@@ -2020,14 +2268,27 @@ impl Vm {
             return CoerceOutcome::Ready;
         };
 
-        // Stage 0: Check `[Symbol.toPrimitive]` first
-        if stage == 0 {
+        // Stage 4 means a `[Symbol.toPrimitive]` getter just returned the method into `self.stack[slot]`
+        if stage == 4 {
+            let f = self.stack[slot];
+            self.stack[slot] = val;
+            if !f.is_nullish() {
+                if !f.is_obj() {
+                    self.coerce_stage = (usize::MAX, usize::MAX, usize::MAX, 0);
+                    let err = make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Symbol.toPrimitive is not a function");
+                    return CoerceOutcome::Throw(err);
+                }
+                let hs = JsValue::from_str(self.strings.intern_str(hint_str));
+                return self.push_coerce_call(f, val, &[hs], slot, op_pc, 3);
+            }
+            // Getter returned null/undefined -> fall through to OrdinaryToPrimitive (valueOf/toString)
+        } else if stage == 0 {
             if let Some(desc) = self.lookup_proto_prop(Some(obj_ref), PropKey::Sym(SYM_TO_PRIMITIVE)) {
                 let exotic = match desc.kind {
                     PropKind::Data { value, .. } => Some(value),
                     PropKind::Accessor { get, .. } => {
                         if let Some(g) = get {
-                            return self.push_coerce_call(JsValue::from_obj(g), val, &[], slot, op_pc, 0);
+                            return self.push_coerce_call(JsValue::from_obj(g), val, &[], slot, op_pc, 4);
                         }
                         None
                     }
@@ -2045,19 +2306,20 @@ impl Vm {
             }
         }
         // Stage 3 means `[Symbol.toPrimitive]` returned an object -> TypeError per ES262!
-        if stage >= 3 {
+        if stage == 3 {
             self.coerce_stage = (usize::MAX, usize::MAX, usize::MAX, 0);
             let err = make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Cannot convert object to primitive value");
             return CoerceOutcome::Throw(err);
         }
 
+        let effective_stage = if stage == 4 { 0 } else { stage };
         let prefer_string = hint_str == "string";
         let first_key = if prefer_string { self.wk.to_string } else { self.wk.value_of };
         let second_key = if prefer_string { self.wk.value_of } else { self.wk.to_string };
 
         let try_keys: [(u8, StrRef); 2] = [(0, first_key), (1, second_key)];
         for (req_stage, key) in try_keys {
-            if stage > req_stage {
+            if effective_stage > req_stage {
                 continue;
             }
             let next_stage = req_stage + 1;
@@ -3247,139 +3509,104 @@ impl Vm {
                         kind: JsIterKind::Keys(keys),
                         index: 0,
                         done: false,
+                        proto: Some(self.realm.iterator_proto),
                     }));
                     self.stack[sp - 1] = JsValue::from_obj(it);
                 }
-                // 65: GetIterator (for..of)
+                // 65: GetIterator (for..of — supports custom `[Symbol.iterator]` + built-ins)
                 65 => {
                     let iterable = self.stack[sp - 1];
-                    let iter_kind = if iterable.is_str() {
-                        Some(JsIterKind::String(iterable.as_str_unchecked()))
-                    } else if let Some(r) = iterable.as_obj() {
-                        match self.heap.get(r) {
-                            HeapObj::Array(_) => Some(JsIterKind::Array(r)),
-                            HeapObj::Map(_) => Some(JsIterKind::Map(r)),
-                            HeapObj::Set(_) => Some(JsIterKind::Set(r)),
-                            _ => None,
-                        }
-                    } else {
-                        None
+                    let iter_method = match self.get_property_or_env(iterable, JsValue::from_sym(SYM_ITERATOR)) {
+                        Ok(PropGet::Value(v)) => v,
+                        Ok(PropGet::Getter(_, _)) => JsValue::UNDEFINED,
+                        Err(err) => handle_throw!(err),
                     };
-                    match iter_kind {
-                        Some(kind) => {
-                            let it = self.heap.alloc(HeapObj::Iterator(JsIterator {
-                                kind,
-                                index: 0,
-                                done: false,
-                            }));
-                            self.stack[sp - 1] = JsValue::from_obj(it);
-                        }
-                        None => {
-                            let err = make_error_obj(
-                                &mut self.heap,
-                                &mut self.strings,
-                                &self.wk,
-                                self.realm.type_error_proto,
-                                "TypeError",
-                                "Value is not iterable",
-                            );
-                            handle_throw!(err);
-                        }
+                    if iter_method.is_nullish() || !iter_method.is_obj() {
+                        let err = make_error_obj(
+                            &mut self.heap,
+                            &mut self.strings,
+                            &self.wk,
+                            self.realm.type_error_proto,
+                            "TypeError",
+                            "Value is not iterable",
+                        );
+                        handle_throw!(err);
+                    }
+                    let slot = sp - 1;
+                    sync_to_self!();
+                    match self.invoke_callable(iter_method, iterable, sp, 0, slot, INVOKE_APPLY, false) {
+                        CallOutcome::EnteredFrame | CallOutcome::Returned => sync_from_self!(),
+                        CallOutcome::HostCall(id) => return StepResult::HostCall(id),
+                        CallOutcome::CompileRequest => return StepResult::CompileRequest,
+                        CallOutcome::Throw(err) => handle_throw!(err),
                     }
                 }
                 // 67: IteratorNext | 70: NextEntry
                 67 | 70 => {
                     let iter_val = self.stack[sp - 1];
-                    let (done, val) = if let Some(ir) = iter_val.as_obj() {
-                        let step_info = match self.heap.get_mut(ir) {
-                            HeapObj::Iterator(it) => {
-                                let idx = it.index;
-                                it.index += 1;
-                                match &it.kind {
-                                    JsIterKind::Keys(ks) => {
-                                        if idx < ks.len() {
-                                            Some((false, JsValue::from_str(ks[idx])))
-                                        } else {
-                                            it.done = true;
-                                            Some((true, JsValue::UNDEFINED))
-                                        }
-                                    }
-                                    JsIterKind::String(sr) => {
-                                        let sr = *sr;
-                                        if let Some(u) = self.strings.get(sr).code_unit_at(idx) {
-                                            Some((false, JsValue::from_str(self.strings.intern_utf16(&[u]))))
-                                        } else {
-                                            it.done = true;
-                                            Some((true, JsValue::UNDEFINED))
-                                        }
-                                    }
-                                    JsIterKind::Array(ar) => Some((false, JsValue::from_obj(*ar))), // resolved below
-                                    JsIterKind::Map(mr) => Some((false, JsValue::from_obj(*mr))),
-                                    JsIterKind::Set(sr) => Some((false, JsValue::from_obj(*sr))),
-                                }
-                            }
-                            _ => None,
-                        };
-                        match self.heap.get(ir) {
-                            HeapObj::Iterator(it) => match &it.kind {
-                                JsIterKind::Array(ar) => {
-                                    let idx = it.index - 1;
-                                    let ar = *ar;
-                                    if let HeapObj::Array(a) = self.heap.get(ar) {
-                                        if idx < a.elements.len() {
-                                            (false, a.elements[idx])
-                                        } else {
-                                            (true, JsValue::UNDEFINED)
-                                        }
-                                    } else {
-                                        (true, JsValue::UNDEFINED)
-                                    }
-                                }
-                                JsIterKind::Set(sr) => {
-                                    let idx = it.index - 1;
-                                    let sr = *sr;
-                                    if let HeapObj::Set(s) = self.heap.get(sr) {
-                                        if idx < s.entries.len() {
-                                            (false, s.entries[idx])
-                                        } else {
-                                            (true, JsValue::UNDEFINED)
-                                        }
-                                    } else {
-                                        (true, JsValue::UNDEFINED)
-                                    }
-                                }
-                                JsIterKind::Map(mr) => {
-                                    let idx = it.index - 1;
-                                    let mr = *mr;
-                                    let pair = if let HeapObj::Map(m) = self.heap.get(mr) {
-                                        m.entries.get(idx).copied()
-                                    } else {
-                                        None
-                                    };
-                                    if let Some((k, v)) = pair {
-                                        let mut arr = JsArray::new(Some(self.realm.array_proto));
-                                        arr.elements.push(k);
-                                        arr.elements.push(v);
-                                        (false, JsValue::from_obj(self.heap.alloc(HeapObj::Array(arr))))
-                                    } else {
-                                        (true, JsValue::UNDEFINED)
-                                    }
-                                }
-                                _ => step_info.unwrap_or((true, JsValue::UNDEFINED)),
-                            },
-                            _ => (true, JsValue::UNDEFINED),
+                    // Fast path for built-in JsIterator (no frame push!)
+                    if let Some(ir) = iter_val.as_obj() {
+                        if matches!(self.heap.get(ir), HeapObj::Iterator(_)) {
+                            let (done, val) = advance_builtin_iterator(ir, &mut self.heap, &mut self.strings, &self.realm);
+                            self.stack[sp - 1] = self.make_iter_result(val, done);
+                            continue;
                         }
-                    } else {
-                        (true, JsValue::UNDEFINED)
+                    }
+                    // General path: invoke `iter.next()` non-reentrantly (covers Generators & custom iterators!)
+                    let next_fn = match self.get_property_or_env(iter_val, JsValue::from_str(self.wk.next)) {
+                        Ok(PropGet::Value(v)) => v,
+                        Ok(PropGet::Getter(_, _)) => JsValue::UNDEFINED,
+                        Err(err) => handle_throw!(err),
                     };
-                    let mut entry = JsObject::new(Some(self.realm.object_proto));
-                    prop_list_define(&mut entry.props, PropKey::Str(self.wk.done), PropDesc::data(JsValue::from_bool(done)));
-                    prop_list_define(&mut entry.props, PropKey::Str(self.wk.value), PropDesc::data(val));
-                    self.stack[sp - 1] = JsValue::from_obj(self.heap.alloc(HeapObj::Object(entry)));
+                    let slot = sp - 1;
+                    sync_to_self!();
+                    match self.invoke_callable(next_fn, iter_val, sp, 0, slot, INVOKE_APPLY, false) {
+                        CallOutcome::EnteredFrame | CallOutcome::Returned => sync_from_self!(),
+                        CallOutcome::HostCall(id) => return StepResult::HostCall(id),
+                        CallOutcome::CompileRequest => return StepResult::CompileRequest,
+                        CallOutcome::Throw(err) => handle_throw!(err),
+                    }
                 }
                 // 69: IteratorClose
                 69 => {
                     sp -= 2; // iteratorRecord, suppressErrors
+                    let iter_val = self.stack[sp];
+                    let suppress = self.is_truthy(self.stack[sp + 1]);
+                    let ret_key = JsValue::from_str(self.strings.intern_str("return"));
+                    if let Ok(PropGet::Value(ret_fn)) = self.get_property_or_env(iter_val, ret_key) {
+                        if !ret_fn.is_nullish() {
+                            if !ret_fn.is_obj() {
+                                if !suppress {
+                                    let err = make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Iterator return is not a function");
+                                    handle_throw!(err);
+                                }
+                            } else {
+                                let saved_sp = sp;
+                                sync_to_self!();
+                                let before_frames = self.frames.len();
+                                match self.invoke_callable(ret_fn, iter_val, saved_sp, 0, saved_sp, INVOKE_APPLY, false) {
+                                    CallOutcome::EnteredFrame => {
+                                        if let Some(f) = self.frames.get_mut(before_frames) {
+                                            f.restore_sp = saved_sp;
+                                        }
+                                        sync_from_self!();
+                                    }
+                                    CallOutcome::Returned => {
+                                        self.sp = saved_sp;
+                                        sync_from_self!();
+                                    }
+                                    CallOutcome::HostCall(id) => return StepResult::HostCall(id),
+                                    CallOutcome::CompileRequest => return StepResult::CompileRequest,
+                                    CallOutcome::Throw(err) => {
+                                        if !suppress {
+                                            handle_throw!(err);
+                                        }
+                                        sync_from_self!();
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 // 71: EntryIsDone
                 71 => {
@@ -4193,6 +4420,65 @@ impl Vm {
                     }
                     self.stack[sp] = obj;
                     sp += 1;
+                }
+                // 137: Yield
+                137 => {
+                    sp -= 1;
+                    let yielded_val = self.stack[sp];
+                    let gc = self.gen_callers.pop().expect("yield outside generator");
+                    let saved_stack = self.stack[gc.gen_sp_base..sp].to_vec();
+                    // Truncate generator's try_frames if any were active (saved in gen_try_base)
+                    self.try_frames.truncate(gc.gen_try_base);
+                    if let HeapObj::Generator(g) = self.heap.get_mut(gc.gen_ref) {
+                        g.state = GEN_SUSPENDED_YIELD;
+                        g.prog_id = self.prog_id;
+                        g.pc = pc;
+                        g.scope = scope;
+                        g.strict = self.strict;
+                        g.saved_stack = saved_stack;
+                    }
+                    let res_obj = self.make_iter_result(yielded_val, false);
+                    sp = gc.ret_dst;
+                    self.ensure_stack(sp + 1);
+                    self.stack[sp] = res_obj;
+                    sp += 1;
+                    self.prog_id = gc.caller_prog_id;
+                    pc = gc.caller_pc;
+                    scope = gc.caller_scope;
+                    self.arg_base = gc.caller_arg_base;
+                    self.arg_count = gc.caller_arg_count;
+                    self.is_top_level = gc.caller_is_top_level;
+                    self.is_eval = gc.caller_is_eval;
+                    self.this_val = gc.caller_this_val;
+                    self.callee = gc.caller_callee;
+                    self.invoke_type = gc.caller_invoke_type;
+                    self.strict = gc.caller_strict;
+                    self.try_base = gc.caller_try_base;
+                }
+                // 138: YieldResume
+                138 => {
+                    if let Some(gc) = self.gen_callers.last().copied() {
+                        let (kind, val) = match self.heap.get_mut(gc.gen_ref) {
+                            HeapObj::Generator(g) => {
+                                let k = g.pending_resume_kind;
+                                let v = g.pending_resume_val;
+                                g.pending_resume_kind = GEN_RESUME_NEXT;
+                                (k, v)
+                            }
+                            _ => (GEN_RESUME_NEXT, JsValue::UNDEFINED),
+                        };
+                        if kind == GEN_RESUME_THROW {
+                            sp -= 1;
+                            handle_throw!(val);
+                        } else if kind == GEN_RESUME_RETURN {
+                            sp -= 1;
+                            sync_to_self!();
+                            if let Some(final_val) = self.execute_return(val) {
+                                return StepResult::Done(final_val);
+                            }
+                            sync_from_self!();
+                        }
+                    }
                 }
                 // 141: SuperCall
                 141 => {

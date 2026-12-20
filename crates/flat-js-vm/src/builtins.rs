@@ -3,10 +3,11 @@
 use crate::bigint::JsBigInt;
 use crate::heap::{
     prop_list_define, prop_list_get, prop_list_set_data, Heap, HeapObj, JsArray, JsArrayBuffer,
-    JsBoundFn, JsMap, JsNativeFn, JsObject, JsSet, JsTypedArray, JsWeakMap, PropDesc, PropKey,
-    PropKind, StringPool, SymbolTable, TypedArrayKind, SYM_ASYNC_ITERATOR, SYM_HAS_INSTANCE,
-    SYM_IS_CONCAT_SPREADABLE, SYM_ITERATOR, SYM_MATCH, SYM_REPLACE, SYM_SEARCH, SYM_SPECIES,
-    SYM_SPLIT, SYM_TO_PRIMITIVE, SYM_TO_STRING_TAG, SYM_UNSCOPABLES,
+    JsBoundFn, JsIterKind, JsIterator, JsMap, JsNativeFn, JsObject, JsSet, JsTypedArray,
+    JsWeakMap, PropDesc, PropKey, PropKind, StringPool, SymbolTable, TypedArrayKind,
+    SYM_ASYNC_ITERATOR, SYM_HAS_INSTANCE, SYM_IS_CONCAT_SPREADABLE, SYM_ITERATOR, SYM_MATCH,
+    SYM_REPLACE, SYM_SEARCH, SYM_SPECIES, SYM_SPLIT, SYM_TO_PRIMITIVE, SYM_TO_STRING_TAG,
+    SYM_UNSCOPABLES,
 };
 use crate::value::{
     js_number_to_string, js_string_to_number, to_int32_f64, GcRef, JsValue, StrRef,
@@ -118,6 +119,8 @@ pub struct Realm {
     pub weakmap_proto: GcRef,
     pub array_buffer_proto: GcRef,
     pub typed_array_proto: GcRef,
+    pub iterator_proto: GcRef,
+    pub generator_proto: GcRef,
 }
 
 impl Realm {
@@ -142,6 +145,8 @@ impl Realm {
             self.weakmap_proto,
             self.array_buffer_proto,
             self.typed_array_proto,
+            self.iterator_proto,
+            self.generator_proto,
         ]);
     }
 }
@@ -175,6 +180,17 @@ pub const B_DATE_CTOR: u16 = 166;
 pub const B_DATE_VALUE_OF: u16 = 167;
 pub const B_STRING_PROTO_TO_STRING: u16 = 168;
 pub const B_BOOL_PROTO_TO_STRING: u16 = 169;
+pub const B_ITER_SELF: u16 = 170;
+pub const B_ITER_NEXT: u16 = 171;
+pub const B_ARRAY_VALUES: u16 = 172;
+pub const B_ARRAY_KEYS: u16 = 173;
+pub const B_ARRAY_ENTRIES: u16 = 174;
+pub const B_STRING_ITER: u16 = 175;
+pub const B_MAP_ITER: u16 = 176;
+pub const B_SET_ITER: u16 = 177;
+pub const B_GEN_NEXT: u16 = 178;
+pub const B_GEN_RETURN: u16 = 179;
+pub const B_GEN_THROW: u16 = 180;
 pub const B_OBJECT_GET_OWN_PROP_DESC: u16 = 24;
 pub const B_OBJECT_GET_OWN_PROP_NAMES: u16 = 25;
 pub const B_OBJECT_GET_OWN_PROP_SYMS: u16 = 26;
@@ -362,7 +378,17 @@ pub fn init_realm(
     let weakmap_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
     let array_buffer_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
     let typed_array_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
+    let iterator_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
+    let generator_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(iterator_proto))));
     let global_obj = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
+
+    // Iterator.prototype & Generator.prototype
+    let iter_self_fn = make_native_fn(heap, strings, function_proto, B_ITER_SELF, "[Symbol.iterator]", 0);
+    heap.define_own_prop(iterator_proto, PropKey::Sym(SYM_ITERATOR), PropDesc::method(JsValue::from_obj(iter_self_fn), false));
+    def_method(heap, strings, function_proto, iterator_proto, "next", B_ITER_NEXT, 0);
+    def_method(heap, strings, function_proto, generator_proto, "next", B_GEN_NEXT, 1);
+    def_method(heap, strings, function_proto, generator_proto, "return", B_GEN_RETURN, 1);
+    def_method(heap, strings, function_proto, generator_proto, "throw", B_GEN_THROW, 1);
 
     // Error prototype names
     for (p, n) in [
@@ -467,9 +493,14 @@ pub fn init_realm(
         ("every", B_ARRAY_EVERY, 1),
         ("find", B_ARRAY_FIND, 1),
         ("findIndex", B_ARRAY_FIND_INDEX, 1),
+        ("values", B_ARRAY_VALUES, 0),
+        ("keys", B_ARRAY_KEYS, 0),
+        ("entries", B_ARRAY_ENTRIES, 0),
     ] {
         def_method(heap, strings, function_proto, array_proto, name, id, len);
     }
+    let arr_iter_fn = make_native_fn(heap, strings, function_proto, B_ARRAY_VALUES, "values", 0);
+    heap.define_own_prop(array_proto, PropKey::Sym(SYM_ITERATOR), PropDesc::method(JsValue::from_obj(arr_iter_fn), false));
 
     // String.prototype & String
     let string_ctor = make_native_fn(heap, strings, function_proto, B_STRING_CTOR, "String", 1);
@@ -495,6 +526,8 @@ pub fn init_realm(
     ] {
         def_method(heap, strings, function_proto, string_proto, name, id, len);
     }
+    let str_iter_fn = make_native_fn(heap, strings, function_proto, B_STRING_ITER, "[Symbol.iterator]", 0);
+    heap.define_own_prop(string_proto, PropKey::Sym(SYM_ITERATOR), PropDesc::method(JsValue::from_obj(str_iter_fn), false));
 
     // Number & Boolean
     let number_ctor = make_native_fn(heap, strings, function_proto, B_NUMBER_CTOR, "Number", 1);
@@ -585,6 +618,8 @@ pub fn init_realm(
     def_method(heap, strings, function_proto, map_proto, "has", B_MAP_HAS, 1);
     def_method(heap, strings, function_proto, map_proto, "delete", B_MAP_DELETE, 1);
     def_method(heap, strings, function_proto, map_proto, "clear", B_MAP_CLEAR, 0);
+    let map_iter_fn = make_native_fn(heap, strings, function_proto, B_MAP_ITER, "entries", 0);
+    heap.define_own_prop(map_proto, PropKey::Sym(SYM_ITERATOR), PropDesc::method(JsValue::from_obj(map_iter_fn), false));
 
     let set_ctor = make_native_fn(heap, strings, function_proto, B_SET_CTOR, "Set", 0);
     wire_ctor(heap, wk, set_ctor, set_proto);
@@ -592,6 +627,8 @@ pub fn init_realm(
     def_method(heap, strings, function_proto, set_proto, "has", B_SET_HAS, 1);
     def_method(heap, strings, function_proto, set_proto, "delete", B_SET_DELETE, 1);
     def_method(heap, strings, function_proto, set_proto, "clear", B_SET_CLEAR, 0);
+    let set_iter_fn = make_native_fn(heap, strings, function_proto, B_SET_ITER, "values", 0);
+    heap.define_own_prop(set_proto, PropKey::Sym(SYM_ITERATOR), PropDesc::method(JsValue::from_obj(set_iter_fn), false));
 
     let weakmap_ctor = make_native_fn(heap, strings, function_proto, B_WEAKMAP_CTOR, "WeakMap", 0);
     wire_ctor(heap, wk, weakmap_ctor, weakmap_proto);
@@ -693,6 +730,8 @@ pub fn init_realm(
         weakmap_proto,
         array_buffer_proto,
         typed_array_proto,
+        iterator_proto,
+        generator_proto,
     }
 }
 
@@ -2129,8 +2168,168 @@ pub fn call_leaf_builtin(
             }
         }
 
+        B_ITER_SELF => Ok(this_val),
+        B_ARRAY_VALUES | B_ARRAY_KEYS | B_ARRAY_ENTRIES => {
+            let Some(ar) = this_val.as_obj() else {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Array iterator requires an object"));
+            };
+            let kind = match id {
+                B_ARRAY_KEYS => JsIterKind::ArrayKeys(ar),
+                B_ARRAY_ENTRIES => JsIterKind::ArrayEntries(ar),
+                _ => JsIterKind::Array(ar),
+            };
+            Ok(JsValue::from_obj(heap.alloc(HeapObj::Iterator(JsIterator {
+                kind,
+                index: 0,
+                done: false,
+                proto: Some(realm.iterator_proto),
+            }))))
+        }
+        B_STRING_ITER => {
+            let sr = value_to_string(this_val, heap, strings, wk);
+            Ok(JsValue::from_obj(heap.alloc(HeapObj::Iterator(JsIterator {
+                kind: JsIterKind::String(sr),
+                index: 0,
+                done: false,
+                proto: Some(realm.iterator_proto),
+            }))))
+        }
+        B_MAP_ITER => {
+            let Some(mr) = this_val.as_obj() else {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Map iterator requires a Map"));
+            };
+            Ok(JsValue::from_obj(heap.alloc(HeapObj::Iterator(JsIterator {
+                kind: JsIterKind::Map(mr),
+                index: 0,
+                done: false,
+                proto: Some(realm.iterator_proto),
+            }))))
+        }
+        B_SET_ITER => {
+            let Some(sr) = this_val.as_obj() else {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Set iterator requires a Set"));
+            };
+            Ok(JsValue::from_obj(heap.alloc(HeapObj::Iterator(JsIterator {
+                kind: JsIterKind::Set(sr),
+                index: 0,
+                done: false,
+                proto: Some(realm.iterator_proto),
+            }))))
+        }
+        B_ITER_NEXT => {
+            let (done, val) = if let Some(ir) = this_val.as_obj() {
+                advance_builtin_iterator(ir, heap, strings, realm)
+            } else {
+                (true, JsValue::UNDEFINED)
+            };
+            let mut entry = JsObject::new(Some(realm.object_proto));
+            prop_list_define(&mut entry.props, PropKey::Str(wk.value), PropDesc::data(val));
+            prop_list_define(&mut entry.props, PropKey::Str(wk.done), PropDesc::data(JsValue::from_bool(done)));
+            Ok(JsValue::from_obj(heap.alloc(HeapObj::Object(entry))))
+        }
+
         _ => Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Unknown native builtin")),
     }
+}
+
+pub fn advance_builtin_iterator(
+    ir: GcRef,
+    heap: &mut Heap,
+    strings: &mut StringPool,
+    realm: &Realm,
+) -> (bool, JsValue) {
+    let idx = match heap.get_mut(ir) {
+        HeapObj::Iterator(it) => {
+            if it.done {
+                return (true, JsValue::UNDEFINED);
+            }
+            let cur = it.index;
+            it.index += 1;
+            cur
+        }
+        _ => return (true, JsValue::UNDEFINED),
+    };
+    enum Action {
+        Done,
+        Val(JsValue),
+        Str(StrRef),
+        Array(GcRef),
+        ArrayKeys(GcRef),
+        ArrayEntries(GcRef),
+        Set(GcRef),
+        Map(GcRef),
+    }
+    let action = match heap.get(ir) {
+        HeapObj::Iterator(it) => match &it.kind {
+            JsIterKind::Keys(ks) => {
+                if idx < ks.len() { Action::Val(JsValue::from_str(ks[idx])) } else { Action::Done }
+            }
+            JsIterKind::String(sr) => Action::Str(*sr),
+            JsIterKind::Array(ar) => Action::Array(*ar),
+            JsIterKind::ArrayKeys(ar) => Action::ArrayKeys(*ar),
+            JsIterKind::ArrayEntries(ar) => Action::ArrayEntries(*ar),
+            JsIterKind::Set(sr) => Action::Set(*sr),
+            JsIterKind::Map(mr) => Action::Map(*mr),
+        },
+        _ => Action::Done,
+    };
+    let res = match action {
+        Action::Done => (true, JsValue::UNDEFINED),
+        Action::Val(v) => (false, v),
+        Action::Str(sr) => {
+            if let Some(u) = strings.get(sr).code_unit_at(idx) {
+                (false, JsValue::from_str(strings.intern_utf16(&[u])))
+            } else {
+                (true, JsValue::UNDEFINED)
+            }
+        }
+        Action::Array(ar) => match heap.get(ar) {
+            HeapObj::Array(a) if idx < a.elements.len() => (false, a.elements[idx]),
+            _ => (true, JsValue::UNDEFINED),
+        },
+        Action::ArrayKeys(ar) => match heap.get(ar) {
+            HeapObj::Array(a) if idx < a.elements.len() => (false, JsValue::from_i32(idx as i32)),
+            _ => (true, JsValue::UNDEFINED),
+        },
+        Action::ArrayEntries(ar) => {
+            let elem = match heap.get(ar) {
+                HeapObj::Array(a) if idx < a.elements.len() => Some(a.elements[idx]),
+                _ => None,
+            };
+            if let Some(v) = elem {
+                let mut pair = JsArray::new(Some(realm.array_proto));
+                pair.elements.push(JsValue::from_i32(idx as i32));
+                pair.elements.push(v);
+                (false, JsValue::from_obj(heap.alloc(HeapObj::Array(pair))))
+            } else {
+                (true, JsValue::UNDEFINED)
+            }
+        }
+        Action::Set(sr) => match heap.get(sr) {
+            HeapObj::Set(s) if idx < s.entries.len() => (false, s.entries[idx]),
+            _ => (true, JsValue::UNDEFINED),
+        },
+        Action::Map(mr) => {
+            let pair = match heap.get(mr) {
+                HeapObj::Map(m) => m.entries.get(idx).copied(),
+                _ => None,
+            };
+            if let Some((k, v)) = pair {
+                let mut arr = JsArray::new(Some(realm.array_proto));
+                arr.elements.push(k);
+                arr.elements.push(v);
+                (false, JsValue::from_obj(heap.alloc(HeapObj::Array(arr))))
+            } else {
+                (true, JsValue::UNDEFINED)
+            }
+        }
+    };
+    if res.0 {
+        if let HeapObj::Iterator(it) = heap.get_mut(ir) {
+            it.done = true;
+        }
+    }
+    res
 }
 
 fn json_stringify_val(v: JsValue, heap: &Heap, strings: &StringPool, out: &mut String) -> bool {

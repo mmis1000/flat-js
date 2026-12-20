@@ -682,6 +682,8 @@ pub struct JsTypedArray {
 pub enum JsIterKind {
     Keys(Vec<StrRef>),
     Array(GcRef),
+    ArrayKeys(GcRef),
+    ArrayEntries(GcRef),
     String(StrRef),
     Map(GcRef),
     Set(GcRef),
@@ -691,6 +693,31 @@ pub struct JsIterator {
     pub kind: JsIterKind,
     pub index: usize,
     pub done: bool,
+    pub proto: Option<GcRef>,
+}
+
+pub const GEN_SUSPENDED_START: u8 = 0;
+pub const GEN_SUSPENDED_YIELD: u8 = 1;
+pub const GEN_EXECUTING: u8 = 2;
+pub const GEN_COMPLETED: u8 = 3;
+
+pub const GEN_RESUME_NEXT: u8 = 0;
+pub const GEN_RESUME_THROW: u8 = 1;
+pub const GEN_RESUME_RETURN: u8 = 2;
+
+pub struct JsGenerator {
+    pub state: u8,
+    pub prog_id: usize,
+    pub pc: usize,
+    pub scope: GcRef,
+    pub this_val: JsValue,
+    pub callee: JsValue,
+    pub strict: bool,
+    pub saved_args: Vec<JsValue>,
+    pub saved_stack: Vec<JsValue>,
+    pub pending_resume_kind: u8,
+    pub pending_resume_val: JsValue,
+    pub proto: Option<GcRef>,
 }
 
 /// `super` property reference carrier.
@@ -736,6 +763,7 @@ pub enum HeapObj {
     ArrayBuffer(JsArrayBuffer),
     TypedArray(JsTypedArray),
     Iterator(JsIterator),
+    Generator(JsGenerator),
     SuperRef(JsSuperRef),
     Native(NativeFinalizer),
 }
@@ -910,6 +938,8 @@ impl Heap {
             HeapObj::WeakMap(w) => w.proto,
             HeapObj::ArrayBuffer(b) => b.proto,
             HeapObj::TypedArray(t) => t.proto,
+            HeapObj::Iterator(it) => it.proto,
+            HeapObj::Generator(g) => g.proto,
             _ => None,
         }
     }
@@ -926,6 +956,8 @@ impl Heap {
             HeapObj::WeakMap(w) => w.proto = proto,
             HeapObj::ArrayBuffer(b) => b.proto = proto,
             HeapObj::TypedArray(t) => t.proto = proto,
+            HeapObj::Iterator(it) => it.proto = proto,
+            HeapObj::Generator(g) => g.proto = proto,
             _ => {}
         }
     }
@@ -1137,12 +1169,32 @@ impl Heap {
                         child_refs.push(p);
                     }
                 }
-                Some(HeapObj::Iterator(it)) => match it.kind {
-                    JsIterKind::Array(a) | JsIterKind::Map(a) | JsIterKind::Set(a) => {
-                        child_refs.push(a);
+                Some(HeapObj::Iterator(it)) => {
+                    if let Some(p) = it.proto { child_refs.push(p); }
+                    match it.kind {
+                        JsIterKind::Array(a)
+                        | JsIterKind::ArrayKeys(a)
+                        | JsIterKind::ArrayEntries(a)
+                        | JsIterKind::Map(a)
+                        | JsIterKind::Set(a) => {
+                            child_refs.push(a);
+                        }
+                        JsIterKind::Keys(_) | JsIterKind::String(_) => {}
                     }
-                    JsIterKind::Keys(_) | JsIterKind::String(_) => {}
-                },
+                }
+                Some(HeapObj::Generator(g)) => {
+                    child_refs.push(g.scope);
+                    if let Some(p) = g.proto { child_refs.push(p); }
+                    if let Some(r) = g.this_val.as_gc_ref() { child_refs.push(r); }
+                    if let Some(r) = g.callee.as_gc_ref() { child_refs.push(r); }
+                    if let Some(r) = g.pending_resume_val.as_gc_ref() { child_refs.push(r); }
+                    for &v in &g.saved_args {
+                        if let Some(r) = v.as_gc_ref() { child_refs.push(r); }
+                    }
+                    for &v in &g.saved_stack {
+                        if let Some(r) = v.as_gc_ref() { child_refs.push(r); }
+                    }
+                }
                 Some(HeapObj::SuperRef(sr)) => {
                     if let Some(cr) = sr.receiver.as_obj() {
                         child_refs.push(cr);

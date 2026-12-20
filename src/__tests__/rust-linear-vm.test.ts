@@ -363,6 +363,52 @@ describe('Rust linear-memory Wasm VM conformance', () => {
         `)
     })
 
+    test('custom Symbol.iterator, Array iterators, and Generators (yield/next/return/throw)', () => {
+        expectSameAsNode(`
+            const range = {
+                from: 1,
+                to: 4,
+                [Symbol.iterator]() {
+                    let cur = this.from;
+                    const end = this.to;
+                    return {
+                        next() {
+                            return cur <= end ? { value: cur++, done: false } : { value: undefined, done: true };
+                        }
+                    };
+                }
+            };
+            let s = 0;
+            for (const x of range) s += x;
+            const keys = [];
+            for (const k of ["a", "b"].keys()) keys.push(k);
+            const entries = [];
+            for (const [i, v] of ["x", "y"].entries()) entries.push(i + ":" + v);
+            s + "|" + keys.join(",") + "|" + entries.join(",")
+        `)
+        expectSameAsNode(`
+            function* gen(start) {
+                const a = yield start;
+                const b = yield start + a;
+                return a * b;
+            }
+            const g = gen(10);
+            const r1 = g.next();
+            const r2 = g.next(5);
+            const r3 = g.next(3);
+            const r4 = g.next();
+            JSON.stringify([r1, r2, r3, r4])
+        `)
+        expectSameAsNode(`
+            function* count(n) {
+                for (let i = 0; i < n; i++) yield i * 2;
+            }
+            const out = [];
+            for (const v of count(5)) out.push(v);
+            out.join(",")
+        `)
+    })
+
     test('GC reclaims short-lived allocations under loop pressure', () => {
         const sess = new RustVmSession()
         try {

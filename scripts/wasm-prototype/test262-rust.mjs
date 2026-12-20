@@ -47,7 +47,7 @@ function parseFrontmatter(src) {
     }
 }
 
-function runRustVm(source, fuelLimit = 2_000_000) {
+function runRustVm(source, fuelLimit = 500_000) {
     let words
     try {
         ;[words] = compile(source, { evalMode: true })
@@ -60,11 +60,13 @@ function runRustVm(source, fuelLimit = 2_000_000) {
         if (exp.vm_prepare(h, words.length) !== 0) {
             return { ok: false, phase: 'runtime', error: 'vm_prepare failed' }
         }
+        let compileCount = 0
         while (true) {
             const st = exp.vm_step(h, fuelLimit)
             if (st === 0) return { ok: true }
             if (st === 1) return { ok: false, phase: 'runtime', error: 'FuelExhausted' }
             if (st === 4) {
+                if (++compileCount > 40) return { ok: false, phase: 'runtime', error: 'CompileLoopLimit' }
                 const len = exp.vm_compile_source(h)
                 const ptr = exp.vm_io_buf_ptr(h)
                 const evalSrc = dec.decode(new Uint8Array(exp.memory.buffer, ptr, len))

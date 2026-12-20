@@ -6,9 +6,9 @@
 
 use crate::bigint::JsBigInt;
 use crate::heap::{
-    HeapObj, JsArray, JsArrayBuffer, JsBoundFn, JsEnv, JsFn, JsIterKind, JsIterator, JsMap,
-    JsNativeFn, JsObject, JsSet, JsString, JsSuperRef, JsTypedArray, JsWeakMap, PropDesc, PropKey,
-    PropKind, PropList, TypedArrayKind,
+    HeapObj, JsArray, JsArrayBuffer, JsBoundFn, JsEnv, JsFn, JsGenerator, JsIterKind, JsIterator,
+    JsMap, JsNativeFn, JsObject, JsSet, JsString, JsSuperRef, JsTypedArray, JsWeakMap, PropDesc,
+    PropKey, PropKind, PropList, TypedArrayKind,
 };
 use crate::value::{GcRef, JsValue, StrRef};
 use crate::vm::{ArrayCallbackFrame, CallFrame, ResolveKind, TryFrame, TryState, Vm, VmError};
@@ -257,6 +257,7 @@ impl Vm {
                     w.u8(11);
                     w.u32(it.index as u32);
                     w.bool(it.done);
+                    w.opt_ref(it.proto);
                     match &it.kind {
                         JsIterKind::Keys(ks) => {
                             w.u8(0);
@@ -267,7 +268,26 @@ impl Vm {
                         JsIterKind::String(s) => { w.u8(2); w.u32(s.0); }
                         JsIterKind::Map(r) => { w.u8(3); w.u32(r.0); }
                         JsIterKind::Set(r) => { w.u8(4); w.u32(r.0); }
+                        JsIterKind::ArrayKeys(r) => { w.u8(5); w.u32(r.0); }
+                        JsIterKind::ArrayEntries(r) => { w.u8(6); w.u32(r.0); }
                     }
+                }
+                Some(HeapObj::Generator(g)) => {
+                    w.u8(15);
+                    w.u8(g.state);
+                    w.u32(g.prog_id as u32);
+                    w.u32(g.pc as u32);
+                    w.u32(g.scope.0);
+                    w.val(g.this_val);
+                    w.val(g.callee);
+                    w.bool(g.strict);
+                    w.u32(g.saved_args.len() as u32);
+                    for &v in &g.saved_args { w.val(v); }
+                    w.u32(g.saved_stack.len() as u32);
+                    for &v in &g.saved_stack { w.val(v); }
+                    w.u8(g.pending_resume_kind);
+                    w.val(g.pending_resume_val);
+                    w.opt_ref(g.proto);
                 }
                 Some(HeapObj::SuperRef(sr)) => {
                     w.u8(12);
@@ -516,6 +536,7 @@ impl Vm {
                 11 => {
                     let index = r.u32()? as usize;
                     let done = r.bool()?;
+                    let proto = r.opt_ref()?;
                     let kind = match r.u8()? {
                         0 => {
                             let len = r.u32()? as usize;
@@ -527,9 +548,33 @@ impl Vm {
                         2 => JsIterKind::String(StrRef(r.u32()?)),
                         3 => JsIterKind::Map(GcRef(r.u32()?)),
                         4 => JsIterKind::Set(GcRef(r.u32()?)),
+                        5 => JsIterKind::ArrayKeys(GcRef(r.u32()?)),
+                        6 => JsIterKind::ArrayEntries(GcRef(r.u32()?)),
                         _ => return Err(VmError::SnapshotError),
                     };
-                    Some(HeapObj::Iterator(JsIterator { kind, index, done }))
+                    Some(HeapObj::Iterator(JsIterator { kind, index, done, proto }))
+                }
+                15 => {
+                    let state = r.u8()?;
+                    let prog_id = r.u32()? as usize;
+                    let pc = r.u32()? as usize;
+                    let scope = GcRef(r.u32()?);
+                    let this_val = r.val()?;
+                    let callee = r.val()?;
+                    let strict = r.bool()?;
+                    let alen = r.u32()? as usize;
+                    let mut saved_args = Vec::with_capacity(alen);
+                    for _ in 0..alen { saved_args.push(r.val()?); }
+                    let slen = r.u32()? as usize;
+                    let mut saved_stack = Vec::with_capacity(slen);
+                    for _ in 0..slen { saved_stack.push(r.val()?); }
+                    let pending_resume_kind = r.u8()?;
+                    let pending_resume_val = r.val()?;
+                    let proto = r.opt_ref()?;
+                    Some(HeapObj::Generator(JsGenerator {
+                        state, prog_id, pc, scope, this_val, callee, strict,
+                        saved_args, saved_stack, pending_resume_kind, pending_resume_val, proto,
+                    }))
                 }
                 12 => Some(HeapObj::SuperRef(JsSuperRef {
                     receiver: r.val()?,
