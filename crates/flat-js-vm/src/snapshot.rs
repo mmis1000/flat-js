@@ -198,6 +198,7 @@ impl Vm {
                 }
                 Some(HeapObj::Fn(f)) => {
                     w.u8(4);
+                    w.u32(f.prog_id as u32);
                     w.u32(f.entry as u32);
                     w.u32(f.body_offset as u32);
                     w.u32(f.capture.0);
@@ -297,6 +298,7 @@ impl Vm {
 
         w.u32(self.frames.len() as u32);
         for f in &self.frames {
+            w.u32(f.prog_id as u32);
             w.u32(f.pc as u32);
             w.u32(f.scope.0);
             w.u32(f.arg_base as u32);
@@ -438,6 +440,7 @@ impl Vm {
                     Some(HeapObj::Array(JsArray { elements, proto, props }))
                 }
                 4 => Some(HeapObj::Fn(JsFn {
+                    prog_id: r.u32()? as usize,
                     entry: r.u32()? as usize,
                     body_offset: r.u32()? as usize,
                     capture: GcRef(r.u32()?),
@@ -554,12 +557,15 @@ impl Vm {
         vm.frames.clear();
         for _ in 0..flen {
             vm.frames.push(CallFrame {
+                prog_id: r.u32()? as usize,
                 pc: r.u32()? as usize,
                 scope: GcRef(r.u32()?),
                 arg_base: r.u32()? as usize,
                 arg_count: r.u32()? as usize,
                 ret_dst: r.u32()? as usize,
                 is_top_level: r.bool()?,
+                is_eval: false,
+                saved_eval_result: JsValue::UNDEFINED,
                 this_val: r.val()?,
                 callee: r.val()?,
                 invoke_type: r.u8()?,

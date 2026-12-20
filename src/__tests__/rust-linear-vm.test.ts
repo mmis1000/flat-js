@@ -340,6 +340,18 @@ describe('Rust linear-memory Wasm VM conformance', () => {
         `)
     })
 
+    test('eval() and Function() dynamic compilation trampoline', () => {
+        expectSameAsNode(`
+            let x = 10;
+            const r1 = eval("x + 32");
+            const fn = new Function("a", "b", "return a * b + 1");
+            const r2 = fn(6, 7);
+            let caught = "";
+            try { eval("function ("); } catch (e) { caught = e.name; }
+            r1 + "|" + r2 + "|" + caught
+        `)
+    })
+
     test('GC reclaims short-lived allocations under loop pressure', () => {
         const sess = new RustVmSession()
         try {

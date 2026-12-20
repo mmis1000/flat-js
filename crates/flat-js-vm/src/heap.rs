@@ -551,6 +551,7 @@ impl JsArray {
 /// JS function closure capturing a bytecode entry point and lexical `Env`.
 #[derive(Clone)]
 pub struct JsFn {
+    pub prog_id: usize,
     pub entry: usize,
     pub body_offset: usize,
     pub capture: GcRef,

@@ -6,6 +6,7 @@ export const RUST_VM_STATUS_DONE = 0
 export const RUST_VM_STATUS_YIELD_FUEL = 1
 export const RUST_VM_STATUS_HOST_CALL = 2
 export const RUST_VM_STATUS_THROWN = 3
+export const RUST_VM_STATUS_COMPILE_REQUEST = 4
 export const RUST_VM_STATUS_ERROR = -1
 
 const QNAN_TAG_BASE = 0xfff8000000000000n
@@ -26,6 +27,11 @@ export interface RustVmWasmExports {
     vm_result_f64(handle: number): number
     vm_format_result(handle: number): number
     vm_format_error(handle: number): number
+    vm_format_vm_error(handle: number): number
+    vm_compile_source(handle: number): number
+    vm_compile_put_word(handle: number, idx: number, word: number): void
+    vm_compile_finish(handle: number, end: number): number
+    vm_compile_fail(handle: number, msgLen: number): number
     vm_io_buf_ptr(handle: number): number
     vm_io_buf_alloc(handle: number, len: number): number
     vm_define_host_global(handle: number, nameLen: number, hostId: number): void
@@ -173,10 +179,36 @@ export class RustVmSession {
                 this.exp.vm_host_return_bits(this.handle, encodeNanBoxedPrimitive(ret))
                 continue
             }
+            if (status === RUST_VM_STATUS_COMPILE_REQUEST) {
+                const len = this.exp.vm_compile_source(this.handle)
+                const ptr = this.exp.vm_io_buf_ptr(this.handle)
+                const src = textDecoder.decode(new Uint8Array(this.exp.memory.buffer, ptr, len))
+                try {
+                    const [words] = compile(src, { evalMode: true })
+                    for (let i = 0; i < words.length; i++) {
+                        this.exp.vm_compile_put_word(this.handle, i, words[i])
+                    }
+                    if (this.exp.vm_compile_finish(this.handle, words.length) !== 0) {
+                        throw new Error('vm_compile_finish failed')
+                    }
+                } catch (err: any) {
+                    const msgBytes = textEncoder.encode(String(err?.message || err))
+                    const msgPtr = this.exp.vm_io_buf_alloc(this.handle, msgBytes.length)
+                    new Uint8Array(this.exp.memory.buffer, msgPtr, msgBytes.length).set(msgBytes)
+                    const failStatus = this.exp.vm_compile_fail(this.handle, msgBytes.length)
+                    if (failStatus === RUST_VM_STATUS_THROWN) {
+                        throw new Error(this.readErrorString())
+                    }
+                }
+                continue
+            }
             if (status === RUST_VM_STATUS_THROWN) {
                 throw new Error(this.readErrorString())
             }
-            throw new Error(`Rust VM execution error (status=${status})`)
+            const errLen = this.exp.vm_format_vm_error(this.handle)
+            const errPtr = this.exp.vm_io_buf_ptr(this.handle)
+            const errStr = textDecoder.decode(new Uint8Array(this.exp.memory.buffer, errPtr, errLen))
+            throw new Error(`Rust VM execution error (status=${status}: ${errStr})`)
         }
     }
 

@@ -151,6 +151,7 @@ pub const B_GLOBAL_IS_NAN: u16 = 1;
 pub const B_GLOBAL_IS_FINITE: u16 = 2;
 pub const B_GLOBAL_PARSE_INT: u16 = 3;
 pub const B_GLOBAL_PARSE_FLOAT: u16 = 4;
+pub const B_GLOBAL_EVAL: u16 = 5;
 
 pub const B_OBJECT_CTOR: u16 = 10;
 pub const B_OBJECT_KEYS: u16 = 11;
@@ -593,6 +594,7 @@ pub fn init_realm(
     let is_finite_fn = make_native_fn(heap, strings, function_proto, B_GLOBAL_IS_FINITE, "isFinite", 1);
     let parse_int_fn = make_native_fn(heap, strings, function_proto, B_GLOBAL_PARSE_INT, "parseInt", 2);
     let parse_float_fn = make_native_fn(heap, strings, function_proto, B_GLOBAL_PARSE_FLOAT, "parseFloat", 1);
+    let eval_fn = make_native_fn(heap, strings, function_proto, B_GLOBAL_EVAL, "eval", 1);
 
     // Bind globals on both `root_env` and `global_obj` (`globalThis`)
     let globals: [(&str, JsValue); 27] = [
@@ -635,6 +637,7 @@ pub fn init_realm(
         ("Function", JsValue::from_obj(function_ctor)),
         ("Symbol", JsValue::from_obj(symbol_ctor)),
         ("BigInt", JsValue::from_obj(bigint_ctor)),
+        ("eval", JsValue::from_obj(eval_fn)),
     ] {
         let k = strings.intern_str(name);
         heap.get_env_mut(root_env).push_binding(k, val, 0);
@@ -735,14 +738,15 @@ pub fn value_to_string(
                 return strings.intern_str(&out);
             }
             HeapObj::Object(_) => {
-                // Error objects (including Test262Error whose `name` is on its prototype)
-                if let (Some(nv), Some(mv)) = (
-                    lookup_data_prop_chain(heap, r, PropKey::Str(wk.name)),
-                    lookup_data_prop_chain(heap, r, PropKey::Str(wk.message)),
-                ) {
-                    let ns = value_to_string(nv, heap, strings, wk);
+                // Error objects (including Test262Error which only defines `.message`)
+                if let Some(mv) = lookup_data_prop_chain(heap, r, PropKey::Str(wk.message)) {
+                    let nstr = if let Some(nv) = lookup_data_prop_chain(heap, r, PropKey::Str(wk.name)) {
+                        let ns = value_to_string(nv, heap, strings, wk);
+                        strings.get(ns).to_rust_string()
+                    } else {
+                        "Error".to_string()
+                    };
                     let ms = value_to_string(mv, heap, strings, wk);
-                    let nstr = strings.get(ns).to_rust_string();
                     let mstr = strings.get(ms).to_rust_string();
                     let full = if mstr.is_empty() { nstr } else { format!("{nstr}: {mstr}") };
                     return strings.intern_str(&full);

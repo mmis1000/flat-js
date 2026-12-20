@@ -7,6 +7,7 @@ use crate::builtins::{
     call_leaf_builtin, init_realm, make_error_obj, value_to_f64, value_to_string, Realm,
     WellKnownStrings, B_ARRAY_EVERY, B_ARRAY_FILTER, B_ARRAY_FIND, B_ARRAY_FIND_INDEX,
     B_ARRAY_FOR_EACH, B_ARRAY_MAP, B_ARRAY_REDUCE, B_ARRAY_SOME, B_FN_APPLY, B_FN_CALL,
+    B_FUNCTION_CTOR, B_GLOBAL_EVAL,
 };
 use crate::heap::{
     prop_list_define, prop_list_delete, prop_list_get, prop_list_set_data, Heap, HeapObj, JsArray,
@@ -34,8 +35,24 @@ pub enum StepResult {
     Done(JsValue),
     Yielded,
     HostCall(u32),
+    CompileRequest,
     Thrown(JsValue),
     Error(VmError),
+}
+
+pub struct CompiledProgram {
+    pub code: Vec<i32>,
+    pub negative_zero: Vec<bool>,
+    pub pool: Vec<JsValue>,
+}
+
+#[derive(Clone, Debug)]
+pub struct PendingCompile {
+    pub source: String,
+    pub direct: bool,
+    pub ret_dst: usize,
+    pub staging_code: Vec<i32>,
+    pub staging_neg_zero: Vec<bool>,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -67,12 +84,15 @@ pub(crate) enum ResolveKind {
 
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct CallFrame {
+    pub prog_id: usize,
     pub pc: usize,
     pub scope: GcRef,
     pub arg_base: usize,
     pub arg_count: usize,
     pub ret_dst: usize,
     pub is_top_level: bool,
+    pub is_eval: bool,
+    pub saved_eval_result: JsValue,
     pub this_val: JsValue,
     pub callee: JsValue,
     pub invoke_type: u8,
@@ -134,6 +154,11 @@ pub struct Vm {
     pub(crate) negative_zero: Vec<bool>,
     pub(crate) code_len: usize,
     pub(crate) pool: Vec<JsValue>,
+    pub(crate) extra_programs: Vec<CompiledProgram>,
+    pub(crate) prog_id: usize,
+    pub(crate) is_eval: bool,
+    pub(crate) pending_compile: Option<PendingCompile>,
+    pub(crate) last_vm_error: Option<VmError>,
     pub strings: StringPool,
     pub symbols: SymbolTable,
     pub wk: WellKnownStrings,
@@ -184,6 +209,11 @@ impl Vm {
             negative_zero: vec![false; INITIAL_CODE_CAP],
             code_len: 0,
             pool: Vec::new(),
+            extra_programs: Vec::new(),
+            prog_id: 0,
+            is_eval: false,
+            pending_compile: None,
+            last_vm_error: None,
             strings,
             symbols,
             wk,
@@ -334,16 +364,139 @@ impl Vm {
         Ok(())
     }
 
+    pub fn pending_compile_source(&self) -> Option<&str> {
+        self.pending_compile.as_ref().map(|p| p.source.as_str())
+    }
+
+    pub fn compile_put_word(&mut self, idx: usize, word: f64) {
+        if let Some(p) = &mut self.pending_compile {
+            if idx >= p.staging_code.len() {
+                p.staging_code.resize(idx + 1, 0);
+                p.staging_neg_zero.resize(idx + 1, false);
+            }
+            p.staging_code[idx] = word as i32;
+            p.staging_neg_zero[idx] = word.to_bits() == 0x8000_0000_0000_0000;
+        }
+    }
+
+    pub fn compile_finish(&mut self, end: usize) -> Result<(), VmError> {
+        let pending = self.pending_compile.take().ok_or(VmError::TypeError)?;
+        if end < 8 || end > pending.staging_code.len() {
+            return Err(VmError::InvalidProgram);
+        }
+        let code = pending.staging_code;
+        let negative_zero = pending.staging_neg_zero;
+        let mut pool = vec![JsValue::UNDEFINED; end];
+        let decode_at = |i: usize| -> i32 {
+            let iu = i as u32;
+            let x = iu.wrapping_mul(0x9e37_79b9) ^ (iu >> 1) ^ (iu << 3);
+            (code[i] as u32 ^ x ^ (x >> 15) ^ (x << 15)) as i32
+        };
+        let mut p = (code[7] & 0x7fff_ffff) as usize;
+        let mut utf16_buf: Vec<u16> = Vec::new();
+        while p < end {
+            let tag = decode_at(p);
+            let len = decode_at(p + 1) as usize;
+            let val = match tag {
+                1 => JsValue::from_bool(decode_at(p + 2) != 0),
+                2 => {
+                    let lo = decode_at(p + 2) as u32 as u64;
+                    let hi = decode_at(p + 3) as u32 as u64;
+                    JsValue::from_number(f64::from_bits((hi << 32) | lo))
+                }
+                3 => {
+                    utf16_buf.clear();
+                    for j in 0..len {
+                        utf16_buf.push(decode_at(p + 2 + j) as u16);
+                    }
+                    JsValue::from_str(self.strings.intern_utf16(&utf16_buf))
+                }
+                4 => {
+                    let mut text = String::with_capacity(len);
+                    for j in 0..len {
+                        text.push((decode_at(p + 2 + j) as u8) as char);
+                    }
+                    let bi = JsBigInt::parse_str(&text).unwrap_or_else(JsBigInt::zero);
+                    JsValue::from_bigint(self.heap.alloc(HeapObj::BigInt(bi)))
+                }
+                other => return Err(VmError::UnsupportedLiteral(other)),
+            };
+            pool[p] = val;
+            p += 2 + len;
+        }
+        if p != end {
+            return Err(VmError::InvalidProgram);
+        }
+        self.extra_programs.push(CompiledProgram { code, negative_zero, pool });
+        let new_prog_id = self.extra_programs.len();
+
+        // Push caller frame and enter the newly compiled eval/Function program
+        self.frames.push(CallFrame {
+            prog_id: self.prog_id,
+            pc: self.pc,
+            scope: self.scope,
+            arg_base: self.arg_base,
+            arg_count: self.arg_count,
+            ret_dst: pending.ret_dst,
+            is_top_level: self.is_top_level,
+            is_eval: self.is_eval,
+            saved_eval_result: self.eval_result,
+            this_val: self.this_val,
+            callee: self.callee,
+            invoke_type: self.invoke_type,
+            strict: self.strict,
+            try_base: self.try_base,
+        });
+        self.prog_id = new_prog_id;
+        self.pc = 0;
+        if !pending.direct {
+            self.scope = self.root_env;
+            self.this_val = JsValue::from_obj(self.realm.global_obj);
+        }
+        self.arg_base = pending.ret_dst;
+        self.arg_count = 0;
+        self.is_top_level = false;
+        self.is_eval = true;
+        self.eval_result = JsValue::UNDEFINED;
+        self.try_base = self.try_frames.len();
+        Ok(())
+    }
+
+    pub fn compile_fail(&mut self, msg: &str) -> StepResult {
+        self.pending_compile = None;
+        let err = make_error_obj(
+            &mut self.heap,
+            &mut self.strings,
+            &self.wk,
+            self.realm.syntax_error_proto,
+            "SyntaxError",
+            msg,
+        );
+        if self.throw_value(err) {
+            StepResult::Yielded
+        } else {
+            self.last_error = err;
+            StepResult::Thrown(err)
+        }
+    }
+
+    pub fn last_vm_error(&self) -> Option<VmError> {
+        self.last_vm_error
+    }
+
     pub fn reset_execution(&mut self) {
         self.sp = 0;
         self.frames.clear();
         self.try_frames.clear();
         self.callback_frames.clear();
+        self.extra_programs.clear();
+        self.prog_id = 0;
         self.pc = 0;
         self.scope = self.root_env;
         self.arg_base = 0;
         self.arg_count = 0;
         self.is_top_level = true;
+        self.is_eval = false;
         self.this_val = JsValue::from_obj(self.realm.global_obj);
         self.callee = JsValue::UNDEFINED;
         self.invoke_type = INVOKE_APPLY;
@@ -352,6 +505,8 @@ impl Vm {
         self.eval_result = JsValue::UNDEFINED;
         self.temp_roots.clear();
         self.pending_host_call = None;
+        self.pending_compile = None;
+        self.last_vm_error = None;
     }
 
     pub fn run_once(&mut self) -> Result<JsValue, VmError> {
@@ -361,6 +516,7 @@ impl Vm {
                 StepResult::Done(v) => return Ok(v),
                 StepResult::Yielded => continue,
                 StepResult::HostCall(_) => return Err(VmError::TypeError),
+                StepResult::CompileRequest => return Err(VmError::TypeError),
                 StepResult::Thrown(_) => return Err(VmError::TypeError),
                 StepResult::Error(e) => return Err(e),
             }
@@ -423,6 +579,11 @@ impl Vm {
         }
         for &v in &self.pool {
             if let Some(r) = v.as_gc_ref() { self.root_refs_scratch.push(r); }
+        }
+        for ep in &self.extra_programs {
+            for &v in &ep.pool {
+                if let Some(r) = v.as_gc_ref() { self.root_refs_scratch.push(r); }
+            }
         }
         let sp = self.sp;
         self.heap.collect(&self.root_refs_scratch, &self.stack[..sp]);
@@ -1131,11 +1292,14 @@ impl Vm {
 
             // No TryFrame in current function — unwind to caller frame (or callback frame).
             if let Some(caller) = self.frames.pop() {
+                self.prog_id = caller.prog_id;
                 self.pc = caller.pc;
                 self.scope = caller.scope;
                 self.arg_base = caller.arg_base;
                 self.arg_count = caller.arg_count;
                 self.is_top_level = caller.is_top_level;
+                self.is_eval = caller.is_eval;
+                self.eval_result = caller.saved_eval_result;
                 self.this_val = caller.this_val;
                 self.callee = caller.callee;
                 self.invoke_type = caller.invoke_type;
@@ -1193,7 +1357,9 @@ impl Vm {
             return Some(self.eval_result);
         }
 
-        let effective = if self.invoke_type == INVOKE_CONSTRUCT && !value.is_obj() {
+        let effective = if self.is_eval {
+            self.eval_result
+        } else if self.invoke_type == INVOKE_CONSTRUCT && !value.is_obj() {
             self.this_val
         } else {
             value
@@ -1210,11 +1376,16 @@ impl Vm {
         self.ensure_stack(self.sp + 1);
         self.stack[self.sp] = effective;
         self.sp += 1;
+        self.prog_id = caller.prog_id;
         self.pc = caller.pc;
         self.scope = caller.scope;
         self.arg_base = caller.arg_base;
         self.arg_count = caller.arg_count;
         self.is_top_level = caller.is_top_level;
+        if self.is_eval {
+            self.eval_result = caller.saved_eval_result;
+        }
+        self.is_eval = caller.is_eval;
         self.this_val = caller.this_val;
         self.callee = caller.callee;
         self.invoke_type = caller.invoke_type;
@@ -1331,8 +1502,8 @@ impl Vm {
             HeapObj::Array(a) => a.get(idx),
             _ => JsValue::UNDEFINED,
         };
-        let (entry, capture) = match self.heap.get(cf.callback) {
-            HeapObj::Fn(f) => (f.entry, f.capture),
+        let (prog_id, entry, capture) = match self.heap.get(cf.callback) {
+            HeapObj::Fn(f) => (f.prog_id, f.entry, f.capture),
             _ => {
                 self.finish_callback_frame(cf, JsValue::UNDEFINED);
                 return;
@@ -1360,18 +1531,22 @@ impl Vm {
         self.callback_frames.push(cf);
         // Push a sentinel frame so `is_returning_to_callback()` triggers on Return.
         self.frames.push(CallFrame {
+            prog_id: self.prog_id,
             pc: usize::MAX,
             scope: self.scope,
             arg_base: self.arg_base,
             arg_count: self.arg_count,
             ret_dst: arg_start,
             is_top_level: false,
+            is_eval: false,
+            saved_eval_result: self.eval_result,
             this_val: self.this_val,
             callee: self.callee,
             invoke_type: INVOKE_APPLY,
             strict: self.strict,
             try_base: self.try_base,
         });
+        self.prog_id = prog_id;
         self.pc = entry;
         self.scope = capture;
         self.arg_base = arg_start;
@@ -1426,6 +1601,7 @@ impl Vm {
         arg_count: usize,
         ret_dst: usize,
         invoke_type: u8,
+        direct_eval: bool,
     ) -> CallOutcome {
         // Host capability trampoline!
         if callee_val.is_host() {
@@ -1453,12 +1629,13 @@ impl Vm {
         };
 
         enum Dispatch {
-            Js { entry: usize, capture: GcRef },
+            Js { prog_id: usize, entry: usize, capture: GcRef },
             Native(u16),
             NotCallable,
         }
         let disp = match self.heap.get(cr) {
             HeapObj::Fn(f) => Dispatch::Js {
+                prog_id: f.prog_id,
                 entry: f.entry,
                 capture: f.capture,
             },
@@ -1467,7 +1644,7 @@ impl Vm {
         };
 
         match disp {
-            Dispatch::Js { entry, capture } => {
+            Dispatch::Js { prog_id, entry, capture } => {
                 let effective_this = if invoke_type == INVOKE_CONSTRUCT {
                     let proto = self
                         .lookup_proto_prop(Some(cr), PropKey::Str(self.wk.prototype))
@@ -1482,23 +1659,28 @@ impl Vm {
                 };
 
                 self.frames.push(CallFrame {
+                    prog_id: self.prog_id,
                     pc: self.pc,
                     scope: self.scope,
                     arg_base: self.arg_base,
                     arg_count: self.arg_count,
                     ret_dst,
                     is_top_level: self.is_top_level,
+                    is_eval: self.is_eval,
+                    saved_eval_result: self.eval_result,
                     this_val: self.this_val,
                     callee: self.callee,
                     invoke_type: self.invoke_type,
                     strict: self.strict,
                     try_base: self.try_base,
                 });
+                self.prog_id = prog_id;
                 self.pc = entry;
                 self.scope = capture;
                 self.arg_base = arg_start;
                 self.arg_count = arg_count;
                 self.is_top_level = false;
+                self.is_eval = false;
                 self.this_val = effective_this;
                 self.callee = callee_val;
                 self.invoke_type = invoke_type;
@@ -1506,12 +1688,64 @@ impl Vm {
                 CallOutcome::EnteredFrame
             }
             Dispatch::Native(id) => {
+                // Dynamic compilation trampoline for `eval(str)` and `Function(...args, body)`
+                if id == B_GLOBAL_EVAL {
+                    if arg_count == 0 {
+                        self.sp = ret_dst;
+                        self.stack[self.sp] = JsValue::UNDEFINED;
+                        self.sp += 1;
+                        return CallOutcome::Returned;
+                    }
+                    let first = self.stack[arg_start];
+                    if !first.is_str() {
+                        self.sp = ret_dst;
+                        self.stack[self.sp] = first;
+                        self.sp += 1;
+                        return CallOutcome::Returned;
+                    }
+                    let src = self.strings.get(first.as_str_unchecked()).to_rust_string();
+                    let full_src = if direct_eval && self.strict {
+                        format!("\"use strict\";\n{src}")
+                    } else {
+                        src
+                    };
+                    self.pending_compile = Some(PendingCompile {
+                        source: full_src,
+                        direct: direct_eval,
+                        ret_dst,
+                        staging_code: Vec::new(),
+                        staging_neg_zero: Vec::new(),
+                    });
+                    return CallOutcome::CompileRequest;
+                }
+                if id == B_FUNCTION_CTOR {
+                    let mut params = Vec::new();
+                    let mut body = String::new();
+                    if arg_count > 0 {
+                        for i in 0..arg_count - 1 {
+                            let sr = value_to_string(self.stack[arg_start + i], &self.heap, &mut self.strings, &self.wk);
+                            params.push(self.strings.get(sr).to_rust_string());
+                        }
+                        let bsr = value_to_string(self.stack[arg_start + arg_count - 1], &self.heap, &mut self.strings, &self.wk);
+                        body = self.strings.get(bsr).to_rust_string();
+                    }
+                    let src = format!("(function anonymous({}) {{\n{}\n}})", params.join(","), body);
+                    self.pending_compile = Some(PendingCompile {
+                        source: src,
+                        direct: false,
+                        ret_dst,
+                        staging_code: Vec::new(),
+                        staging_neg_zero: Vec::new(),
+                    });
+                    return CallOutcome::CompileRequest;
+                }
+
                 // Handle Function.prototype.call / apply non-reentrantly
                 if id == B_FN_CALL {
                     let target_this = if arg_count >= 1 { self.stack[arg_start] } else { JsValue::UNDEFINED };
                     let new_arg_start = arg_start + if arg_count >= 1 { 1 } else { 0 };
                     let new_arg_count = arg_count.saturating_sub(1);
-                    return self.invoke_callable(this_val, target_this, new_arg_start, new_arg_count, ret_dst, INVOKE_APPLY);
+                    return self.invoke_callable(this_val, target_this, new_arg_start, new_arg_count, ret_dst, INVOKE_APPLY, false);
                 }
                 if id == B_FN_APPLY {
                     let target_this = if arg_count >= 1 { self.stack[arg_start] } else { JsValue::UNDEFINED };
@@ -1529,7 +1763,7 @@ impl Vm {
                         self.stack[new_arg_start + i] = v;
                     }
                     self.sp = new_arg_start + expanded.len();
-                    return self.invoke_callable(this_val, target_this, new_arg_start, expanded.len(), ret_dst, INVOKE_APPLY);
+                    return self.invoke_callable(this_val, target_this, new_arg_start, expanded.len(), ret_dst, INVOKE_APPLY, false);
                 }
 
                 // Handle callback-taking Array.prototype methods non-reentrantly
@@ -1864,7 +2098,11 @@ impl Vm {
             }
             fuel -= 1;
 
-            let op = self.code[pc];
+            let op = if self.prog_id == 0 {
+                self.code[pc]
+            } else {
+                self.extra_programs[self.prog_id - 1].code[pc]
+            };
             pc += 1;
 
             match op {
@@ -1872,15 +2110,29 @@ impl Vm {
                 0 => {}
                 // 1: Literal
                 1 => {
-                    let word = self.code[pc];
-                    let v = if word >= 0 {
-                        if word == 0 && self.negative_zero[pc] {
-                            JsValue::from_f64(-0.0)
+                    let v = if self.prog_id == 0 {
+                        let word = self.code[pc];
+                        if word >= 0 {
+                            if word == 0 && self.negative_zero[pc] {
+                                JsValue::from_f64(-0.0)
+                            } else {
+                                JsValue::from_i32(word)
+                            }
                         } else {
-                            JsValue::from_i32(word)
+                            self.pool[(word & 0x7fff_ffff) as usize]
                         }
                     } else {
-                        self.pool[(word & 0x7fff_ffff) as usize]
+                        let ep = &self.extra_programs[self.prog_id - 1];
+                        let word = ep.code[pc];
+                        if word >= 0 {
+                            if word == 0 && ep.negative_zero[pc] {
+                                JsValue::from_f64(-0.0)
+                            } else {
+                                JsValue::from_i32(word)
+                            }
+                        } else {
+                            ep.pool[(word & 0x7fff_ffff) as usize]
+                        }
                     };
                     pc += 1;
                     self.stack[sp] = v;
@@ -2185,11 +2437,13 @@ impl Vm {
                                 1,
                                 arg_start,
                                 INVOKE_APPLY,
+                                false,
                             ) {
                                 CallOutcome::EnteredFrame | CallOutcome::Returned => {
                                     sync_from_self!();
                                 }
                                 CallOutcome::HostCall(id) => return StepResult::HostCall(id),
+                                CallOutcome::CompileRequest => return StepResult::CompileRequest,
                                 CallOutcome::Throw(err) => handle_throw!(err),
                             }
                         }
@@ -2288,11 +2542,13 @@ impl Vm {
                                 0,
                                 ret_dst,
                                 INVOKE_APPLY,
+                                false,
                             ) {
                                 CallOutcome::EnteredFrame | CallOutcome::Returned => {
                                     sync_from_self!();
                                 }
                                 CallOutcome::HostCall(id) => return StepResult::HostCall(id),
+                                CallOutcome::CompileRequest => return StepResult::CompileRequest,
                                 CallOutcome::Throw(err) => handle_throw!(err),
                             }
                         }
@@ -2329,9 +2585,11 @@ impl Vm {
                                     0,
                                     ret_dst,
                                     INVOKE_APPLY,
+                                    false,
                                 ) {
                                     CallOutcome::EnteredFrame | CallOutcome::Returned => sync_from_self!(),
                                     CallOutcome::HostCall(id) => return StepResult::HostCall(id),
+                                    CallOutcome::CompileRequest => return StepResult::CompileRequest,
                                     CallOutcome::Throw(err) => handle_throw!(err),
                                 }
                             }
@@ -2401,6 +2659,7 @@ impl Vm {
                     };
                     maybe_gc!();
                     let fn_ref = self.heap.alloc(HeapObj::Fn(JsFn {
+                        prog_id: self.prog_id,
                         entry,
                         body_offset,
                         capture: scope,
@@ -2566,9 +2825,10 @@ impl Vm {
                         target
                     };
                     sync_to_self!();
-                    match self.invoke_callable(callee, this_for_call, arg_start, count, ret_dst, INVOKE_APPLY) {
+                    match self.invoke_callable(callee, this_for_call, arg_start, count, ret_dst, INVOKE_APPLY, op == 53) {
                         CallOutcome::EnteredFrame | CallOutcome::Returned => sync_from_self!(),
                         CallOutcome::HostCall(id) => return StepResult::HostCall(id),
+                        CallOutcome::CompileRequest => return StepResult::CompileRequest,
                         CallOutcome::Throw(err) => handle_throw!(err),
                     }
                 }
@@ -2592,9 +2852,10 @@ impl Vm {
                         target
                     };
                     sync_to_self!();
-                    match self.invoke_callable(callee, this_for_call, arg_start, count, ret_dst, INVOKE_APPLY) {
+                    match self.invoke_callable(callee, this_for_call, arg_start, count, ret_dst, INVOKE_APPLY, op == 54) {
                         CallOutcome::EnteredFrame | CallOutcome::Returned => sync_from_self!(),
                         CallOutcome::HostCall(id) => return StepResult::HostCall(id),
+                        CallOutcome::CompileRequest => return StepResult::CompileRequest,
                         CallOutcome::Throw(err) => handle_throw!(err),
                     }
                 }
@@ -2606,9 +2867,10 @@ impl Vm {
                     let callee = self.stack[arg_start - 1];
                     let ret_dst = arg_start - 1;
                     sync_to_self!();
-                    match self.invoke_callable(callee, JsValue::UNDEFINED, arg_start, count, ret_dst, INVOKE_CONSTRUCT) {
+                    match self.invoke_callable(callee, JsValue::UNDEFINED, arg_start, count, ret_dst, INVOKE_CONSTRUCT, false) {
                         CallOutcome::EnteredFrame | CallOutcome::Returned => sync_from_self!(),
                         CallOutcome::HostCall(id) => return StepResult::HostCall(id),
+                        CallOutcome::CompileRequest => return StepResult::CompileRequest,
                         CallOutcome::Throw(err) => handle_throw!(err),
                     }
                 }
@@ -2620,9 +2882,10 @@ impl Vm {
                     let callee = self.stack[arg_start - 1];
                     let ret_dst = arg_start - 1;
                     sync_to_self!();
-                    match self.invoke_callable(callee, JsValue::UNDEFINED, arg_start, count, ret_dst, INVOKE_APPLY) {
+                    match self.invoke_callable(callee, JsValue::UNDEFINED, arg_start, count, ret_dst, INVOKE_APPLY, false) {
                         CallOutcome::EnteredFrame | CallOutcome::Returned => sync_from_self!(),
                         CallOutcome::HostCall(id) => return StepResult::HostCall(id),
+                        CallOutcome::CompileRequest => return StepResult::CompileRequest,
                         CallOutcome::Throw(err) => handle_throw!(err),
                     }
                 }
@@ -3690,7 +3953,7 @@ impl Vm {
                     let cur_this = self.this_val;
                     sync_to_self!();
                     // Call super constructor on the derived instance
-                    match self.invoke_callable(super_fn, cur_this, arg_start, count, ret_dst, INVOKE_APPLY) {
+                    match self.invoke_callable(super_fn, cur_this, arg_start, count, ret_dst, INVOKE_APPLY, false) {
                         CallOutcome::EnteredFrame | CallOutcome::Returned => {
                             if self.pc == pc {
                                 // Native returned immediately; return cur_this if not object
@@ -3705,6 +3968,7 @@ impl Vm {
                             sync_from_self!();
                         }
                         CallOutcome::HostCall(id) => return StepResult::HostCall(id),
+                        CallOutcome::CompileRequest => return StepResult::CompileRequest,
                         CallOutcome::Throw(err) => handle_throw!(err),
                     }
                 }
@@ -3781,7 +4045,9 @@ impl Vm {
                 }
                 other => {
                     sync_to_self!();
-                    return StepResult::Error(VmError::UnsupportedOpcode(other));
+                    let err = VmError::UnsupportedOpcode(other);
+                    self.last_vm_error = Some(err);
+                    return StepResult::Error(err);
                 }
             }
         }
@@ -3802,6 +4068,7 @@ enum CallOutcome {
     EnteredFrame,
     Returned,
     HostCall(u32),
+    CompileRequest,
     Throw(JsValue),
 }
 

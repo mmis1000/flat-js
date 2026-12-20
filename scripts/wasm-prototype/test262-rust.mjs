@@ -19,6 +19,7 @@ const wasmBytes = readFileSync(WASM_PATH)
 const mod = new WebAssembly.Module(wasmBytes)
 const exp = new WebAssembly.Instance(mod).exports
 const dec = new TextDecoder()
+const enc = new TextEncoder()
 
 function parseFrontmatter(src) {
     const m = src.match(/\/\*---([\s\S]*?)---\*\//)
@@ -59,15 +60,42 @@ function runRustVm(source, fuelLimit = 2_000_000) {
         if (exp.vm_prepare(h, words.length) !== 0) {
             return { ok: false, phase: 'runtime', error: 'vm_prepare failed' }
         }
-        const st = exp.vm_step(h, fuelLimit)
-        if (st === 0) return { ok: true }
-        if (st === 1) return { ok: false, phase: 'runtime', error: 'FuelExhausted' }
-        if (st === 3) {
-            const len = exp.vm_format_error(h)
-            const ptr = exp.vm_io_buf_ptr(h)
-            return { ok: false, phase: 'runtime', error: dec.decode(new Uint8Array(exp.memory.buffer, ptr, len)) }
+        while (true) {
+            const st = exp.vm_step(h, fuelLimit)
+            if (st === 0) return { ok: true }
+            if (st === 1) return { ok: false, phase: 'runtime', error: 'FuelExhausted' }
+            if (st === 4) {
+                const len = exp.vm_compile_source(h)
+                const ptr = exp.vm_io_buf_ptr(h)
+                const evalSrc = dec.decode(new Uint8Array(exp.memory.buffer, ptr, len))
+                try {
+                    const [evalWords] = compile(evalSrc, { evalMode: true })
+                    for (let i = 0; i < evalWords.length; i++) exp.vm_compile_put_word(h, i, evalWords[i])
+                    if (exp.vm_compile_finish(h, evalWords.length) !== 0) {
+                        return { ok: false, phase: 'runtime', error: 'vm_compile_finish failed' }
+                    }
+                } catch (e) {
+                    const msgBytes = enc.encode(String(e?.message || e))
+                    const msgPtr = exp.vm_io_buf_alloc(h, msgBytes.length)
+                    new Uint8Array(exp.memory.buffer, msgPtr, msgBytes.length).set(msgBytes)
+                    const fst = exp.vm_compile_fail(h, msgBytes.length)
+                    if (fst === 3) {
+                        const elen = exp.vm_format_error(h)
+                        const eptr = exp.vm_io_buf_ptr(h)
+                        return { ok: false, phase: 'runtime', error: dec.decode(new Uint8Array(exp.memory.buffer, eptr, elen)) }
+                    }
+                }
+                continue
+            }
+            if (st === 3) {
+                const len = exp.vm_format_error(h)
+                const ptr = exp.vm_io_buf_ptr(h)
+                return { ok: false, phase: 'runtime', error: dec.decode(new Uint8Array(exp.memory.buffer, ptr, len)) }
+            }
+            const elen = exp.vm_format_vm_error(h)
+            const eptr = exp.vm_io_buf_ptr(h)
+            return { ok: false, phase: 'runtime', error: dec.decode(new Uint8Array(exp.memory.buffer, eptr, elen)) }
         }
-        return { ok: false, phase: 'runtime', error: `VmError(status=${st})` }
     } finally {
         exp.vm_free(h)
     }

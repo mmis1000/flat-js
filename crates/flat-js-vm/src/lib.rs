@@ -17,6 +17,7 @@ pub const STATUS_DONE: i32 = 0;
 pub const STATUS_YIELD_FUEL: i32 = 1;
 pub const STATUS_HOST_CALL: i32 = 2;
 pub const STATUS_THROWN: i32 = 3;
+pub const STATUS_COMPILE_REQUEST: i32 = 4;
 pub const STATUS_ERROR: i32 = -1;
 
 // --- Single-instance Benchmark ABI (matches `scripts/wasm-prototype/bench-core.mjs`) ---
@@ -137,6 +138,7 @@ pub extern "C" fn vm_step(handle: u32, fuel: u32) -> i32 {
                 }
                 StepResult::Yielded => STATUS_YIELD_FUEL,
                 StepResult::HostCall(_) => STATUS_HOST_CALL,
+                StepResult::CompileRequest => STATUS_COMPILE_REQUEST,
                 StepResult::Thrown(_) => STATUS_THROWN,
                 StepResult::Error(_) => STATUS_ERROR,
             },
@@ -184,6 +186,73 @@ pub extern "C" fn vm_format_error(handle: u32) -> u32 {
         slot.io_buf.clear();
         slot.io_buf.extend_from_slice(s.as_bytes());
         slot.io_buf.len() as u32
+    }
+}
+
+/// Format the last internal `VmError` (e.g. `UnsupportedOpcode(77)`) into `io_buf`.
+#[no_mangle]
+pub extern "C" fn vm_format_vm_error(handle: u32) -> u32 {
+    unsafe {
+        let Some(slot) = get_slot_mut(handle) else { return 0; };
+        let s = match slot.vm.last_vm_error() {
+            Some(e) => format!("{e:?}"),
+            None => "VmError".to_string(),
+        };
+        slot.io_buf.clear();
+        slot.io_buf.extend_from_slice(s.as_bytes());
+        slot.io_buf.len() as u32
+    }
+}
+
+/// Copy pending `eval`/`Function` source string into `io_buf` and return its byte length.
+#[no_mangle]
+pub extern "C" fn vm_compile_source(handle: u32) -> u32 {
+    unsafe {
+        let Some(slot) = get_slot_mut(handle) else { return 0; };
+        let bytes = match slot.vm.pending_compile_source() {
+            Some(s) => s.as_bytes().to_vec(),
+            None => return 0,
+        };
+        slot.io_buf.clear();
+        slot.io_buf.extend_from_slice(&bytes);
+        slot.io_buf.len() as u32
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn vm_compile_put_word(handle: u32, idx: u32, word: f64) {
+    unsafe {
+        if let Some(slot) = get_slot_mut(handle) {
+            slot.vm.compile_put_word(idx as usize, word);
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn vm_compile_finish(handle: u32, end: u32) -> i32 {
+    unsafe {
+        match get_slot_mut(handle) {
+            Some(slot) => match slot.vm.compile_finish(end as usize) {
+                Ok(()) => 0,
+                Err(_) => -1,
+            },
+            None => -1,
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn vm_compile_fail(handle: u32, msg_len: u32) -> i32 {
+    unsafe {
+        let Some(slot) = get_slot_mut(handle) else { return STATUS_ERROR; };
+        let msg = core::str::from_utf8(&slot.io_buf[..msg_len as usize])
+            .unwrap_or("SyntaxError")
+            .to_string();
+        match slot.vm.compile_fail(&msg) {
+            StepResult::Yielded => STATUS_YIELD_FUEL,
+            StepResult::Thrown(_) => STATUS_THROWN,
+            _ => STATUS_ERROR,
+        }
     }
 }
 
