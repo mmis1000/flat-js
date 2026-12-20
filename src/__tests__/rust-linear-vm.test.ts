@@ -539,6 +539,42 @@ describe('Rust linear-memory Wasm VM conformance', () => {
         `)
     })
 
+    test('class public/private fields, private methods/accessors, static blocks, and #in', () => {
+        expectSameAsNode(`
+            class Counter {
+                static total = 0;
+                static #secret = 100;
+                static {
+                    Counter.total += 10;
+                    Counter.#secret += 5;
+                }
+                count = 1;
+                #value = 2;
+                constructor(delta) {
+                    this.#value += delta;
+                }
+                #double() {
+                    return this.#value * 2;
+                }
+                get #extra() {
+                    return this.#value + 1;
+                }
+                set #extra(v) {
+                    this.#value = v;
+                }
+                read() {
+                    this.#extra = this.#extra + 1;
+                    return this.count + this.#double();
+                }
+                static hasPrivate(obj) {
+                    return (#value in obj) + "|" + Counter.#secret + "|" + Counter.total;
+                }
+            }
+            const c = new Counter(3);
+            c.read() + "|" + Counter.hasPrivate(c) + "|" + Counter.hasPrivate({})
+        `)
+    })
+
     test('GC reclaims short-lived allocations under loop pressure', () => {
         const sess = new RustVmSession()
         try {

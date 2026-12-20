@@ -823,6 +823,23 @@ pub struct JsProxy {
     pub handler: Option<GcRef>,
 }
 
+/// Private field / method / accessor brand storage (`#name`).
+pub struct JsPrivateBrand {
+    pub entries: Vec<(GcRef, JsValue)>,
+    pub is_method_or_accessor: bool,
+    pub method: Option<GcRef>,
+    pub get: Option<GcRef>,
+    pub set: Option<GcRef>,
+}
+
+/// Getter/setter native closure for ES class `accessor x = init`.
+#[derive(Copy, Clone, Debug)]
+pub struct JsAutoAccessorFn {
+    pub storage: GcRef, // GcRef to a HeapObj::PrivateBrand
+    pub is_setter: bool,
+    pub proto: Option<GcRef>,
+}
+
 pub struct JsGenerator {
     pub state: u8,
     pub prog_id: usize,
@@ -948,6 +965,8 @@ pub enum HeapObj {
     PromiseCombinator(JsPromiseCombinator),
     Proxy(JsProxy),
     ProxyRevoker(GcRef),
+    PrivateBrand(JsPrivateBrand),
+    AutoAccessorFn(JsAutoAccessorFn),
     SuperRef(JsSuperRef),
     Native(NativeFinalizer),
 }
@@ -1434,6 +1453,19 @@ impl Heap {
                 }
                 Some(HeapObj::ProxyRevoker(pr)) => {
                     child_refs.push(*pr);
+                }
+                Some(HeapObj::PrivateBrand(pb)) => {
+                    for &(k, v) in &pb.entries {
+                        child_refs.push(k);
+                        if let Some(vr) = v.as_gc_ref() { child_refs.push(vr); }
+                    }
+                    if let Some(m) = pb.method { child_refs.push(m); }
+                    if let Some(g) = pb.get { child_refs.push(g); }
+                    if let Some(s) = pb.set { child_refs.push(s); }
+                }
+                Some(HeapObj::AutoAccessorFn(af)) => {
+                    child_refs.push(af.storage);
+                    if let Some(p) = af.proto { child_refs.push(p); }
                 }
                 Some(HeapObj::SuperRef(sr)) => {
                     if let Some(cr) = sr.receiver.as_obj() {

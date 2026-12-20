@@ -18,12 +18,13 @@ use crate::builtins::{
 };
 use crate::heap::{
     prop_list_define, prop_list_delete, prop_list_get, prop_list_set_data, Heap, HeapObj, JsArray,
-    JsEnv, JsFn, JsGenerator, JsIterKind, JsIterator, JsObject, JsPromise, JsPromiseCombinator,
-    JsPromiseResolver, JsProxy, JsRegExp, JsSuperRef, PromiseReaction, PropDesc, PropKey, PropKind,
-    StringPool, SymbolTable, TypedArrayKind, COMB_ALL, COMB_ALL_SETTLED, COMB_ANY, COMB_RACE,
-    GEN_COMPLETED, GEN_EXECUTING, GEN_RESUME_NEXT, GEN_RESUME_RETURN, GEN_RESUME_THROW,
-    GEN_SUSPENDED_START, GEN_SUSPENDED_YIELD, PROMISE_FULFILLED, PROMISE_PENDING, PROMISE_REJECTED,
-    SLOT_FROZEN, SLOT_TDZ, SYM_ITERATOR, SYM_TO_PRIMITIVE, SYM_TO_STRING_TAG,
+    JsAutoAccessorFn, JsEnv, JsFn, JsGenerator, JsIterKind, JsIterator, JsObject, JsPrivateBrand,
+    JsPromise, JsPromiseCombinator, JsPromiseResolver, JsProxy, JsRegExp, JsSuperRef,
+    PromiseReaction, PropDesc, PropKey, PropKind, StringPool, SymbolTable, TypedArrayKind,
+    COMB_ALL, COMB_ALL_SETTLED, COMB_ANY, COMB_RACE, GEN_COMPLETED, GEN_EXECUTING,
+    GEN_RESUME_NEXT, GEN_RESUME_RETURN, GEN_RESUME_THROW, GEN_SUSPENDED_START,
+    GEN_SUSPENDED_YIELD, PROMISE_FULFILLED, PROMISE_PENDING, PROMISE_REJECTED, SLOT_FROZEN,
+    SLOT_TDZ, SYM_ITERATOR, SYM_TO_PRIMITIVE, SYM_TO_STRING_TAG,
 };
 pub(crate) use crate::heap::{ResolveKind, TryFrame, TryState};
 use crate::value::{
@@ -37,6 +38,8 @@ const INVOKE_APPLY: u8 = 0;
 const INVOKE_CONSTRUCT: u8 = 1;
 
 const FN_TYPE_ARROW: u8 = 5;
+const FN_TYPE_GETTER: u8 = 7;
+const FN_TYPE_SETTER: u8 = 8;
 const FN_TYPE_GEN_DECL: u8 = 10;
 const FN_TYPE_GEN_EXPR: u8 = 11;
 const FN_TYPE_GEN_METHOD: u8 = 12;
@@ -47,6 +50,42 @@ const FN_TYPE_ASYNC_METHOD: u8 = 19;
 const FN_TYPE_DERIVED_CTOR: u8 = 20;
 
 #[derive(Copy, Clone, Debug)]
+enum ClassInitItem {
+    Field {
+        name: JsValue,
+        storage: Option<GcRef>,
+        initializer: GcRef,
+    },
+    PrivateBrandInstall {
+        brand: GcRef,
+    },
+    StaticBlock {
+        block_fn: GcRef,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct ClassInitFrame {
+    receiver: GcRef,
+    items: Vec<ClassInitItem>,
+    index: usize,
+    ret_dst: usize,
+    restore_sp: usize,
+    push_receiver: bool,
+    caller_prog_id: usize,
+    caller_pc: usize,
+    caller_scope: GcRef,
+    caller_arg_base: usize,
+    caller_arg_count: usize,
+    caller_is_top_level: bool,
+    caller_is_eval: bool,
+    caller_this_val: JsValue,
+    caller_callee: JsValue,
+    caller_invoke_type: u8,
+    caller_strict: bool,
+    caller_try_base: usize,
+}
+
 struct Microtask {
     reaction: PromiseReaction,
     is_rejected: bool,
@@ -192,6 +231,9 @@ pub struct Vm {
     microtasks: VecDeque<Microtask>,
     active_microtask_target: Option<GcRef>,
     active_microtask_running: bool,
+    class_static_inits: Vec<(GcRef, Vec<ClassInitItem>)>,
+    class_instance_inits: Vec<(GcRef, Vec<ClassInitItem>)>,
+    class_init_frames: Vec<ClassInitFrame>,
     pub(crate) root_env: GcRef,
     pub(crate) scope: GcRef,
     pub(crate) pc: usize,
@@ -251,6 +293,9 @@ impl Vm {
             microtasks: VecDeque::new(),
             active_microtask_target: None,
             active_microtask_running: false,
+            class_static_inits: Vec::new(),
+            class_instance_inits: Vec::new(),
+            class_init_frames: Vec::new(),
             root_env,
             scope: root_env,
             pc: 0,
@@ -605,6 +650,37 @@ impl Vm {
         if let Some(t) = self.active_microtask_target {
             self.root_refs_scratch.push(t);
         }
+        for (ctor, items) in self.class_static_inits.iter().chain(self.class_instance_inits.iter()) {
+            self.root_refs_scratch.push(*ctor);
+            for it in items {
+                match it {
+                    ClassInitItem::Field { name, storage, initializer } => {
+                        if let Some(r) = name.as_gc_ref() { self.root_refs_scratch.push(r); }
+                        if let Some(s) = storage { self.root_refs_scratch.push(*s); }
+                        self.root_refs_scratch.push(*initializer);
+                    }
+                    ClassInitItem::PrivateBrandInstall { brand } => self.root_refs_scratch.push(*brand),
+                    ClassInitItem::StaticBlock { block_fn } => self.root_refs_scratch.push(*block_fn),
+                }
+            }
+        }
+        for cif in &self.class_init_frames {
+            self.root_refs_scratch.push(cif.receiver);
+            self.root_refs_scratch.push(cif.caller_scope);
+            if let Some(r) = cif.caller_this_val.as_gc_ref() { self.root_refs_scratch.push(r); }
+            if let Some(r) = cif.caller_callee.as_gc_ref() { self.root_refs_scratch.push(r); }
+            for it in &cif.items {
+                match it {
+                    ClassInitItem::Field { name, storage, initializer } => {
+                        if let Some(r) = name.as_gc_ref() { self.root_refs_scratch.push(r); }
+                        if let Some(s) = storage { self.root_refs_scratch.push(*s); }
+                        self.root_refs_scratch.push(*initializer);
+                    }
+                    ClassInitItem::PrivateBrandInstall { brand } => self.root_refs_scratch.push(*brand),
+                    ClassInitItem::StaticBlock { block_fn } => self.root_refs_scratch.push(*block_fn),
+                }
+            }
+        }
         for mt in &self.microtasks {
             if let Some(r) = mt.value.as_gc_ref() { self.root_refs_scratch.push(r); }
             match mt.reaction {
@@ -938,6 +1014,26 @@ impl Vm {
                 "Cannot read properties of null or undefined",
             ));
         }
+        if let Some(br) = key.as_obj() {
+            if let HeapObj::PrivateBrand(pb) = self.heap.get(br) {
+                let Some(tr) = target.as_obj() else {
+                    return Err(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Invalid private field receiver"));
+                };
+                if let Some(&(_, v)) = pb.entries.iter().find(|(k, _)| *k == tr) {
+                    if !pb.is_method_or_accessor {
+                        return Ok(PropGet::Value(v));
+                    }
+                    if let Some(m) = pb.method {
+                        return Ok(PropGet::Value(JsValue::from_obj(m)));
+                    }
+                    if let Some(g) = pb.get {
+                        return Ok(PropGet::Getter(g, target));
+                    }
+                    return Err(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Private accessor was defined without a getter"));
+                }
+                return Err(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Cannot read private member from an object whose class did not declare it"));
+            }
+        }
         if target.is_str() {
             let sr = target.as_str_unchecked();
             if let Some(idx) = self.parse_array_index(key) {
@@ -1245,6 +1341,33 @@ impl Vm {
         let Some(r) = target.as_obj() else {
             return Ok(PropSet::Done);
         };
+        if let Some(br) = key.as_obj() {
+            if matches!(self.heap.get(br), HeapObj::PrivateBrand(_)) {
+                let (is_ma, set_fn, found) = match self.heap.get_mut(br) {
+                    HeapObj::PrivateBrand(pb) => {
+                        if let Some(entry) = pb.entries.iter_mut().find(|(k, _)| *k == r) {
+                            if !pb.is_method_or_accessor {
+                                entry.1 = val;
+                                return Ok(PropSet::Done);
+                            }
+                            (true, pb.set, true)
+                        } else {
+                            (pb.is_method_or_accessor, pb.set, false)
+                        }
+                    }
+                    _ => unreachable!(),
+                };
+                if !found {
+                    return Err(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Cannot write private member to an object whose class did not declare it"));
+                }
+                if is_ma {
+                    if let Some(s) = set_fn {
+                        return Ok(PropSet::Setter(s, target, val));
+                    }
+                    return Err(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Private method or accessor is not writable"));
+                }
+            }
+        }
         match self.heap.get(r) {
             HeapObj::Env(_) => {
                 let name = self.to_str_key(key);
@@ -1673,6 +1796,12 @@ impl Vm {
             }
         }
 
+        // Check if returning to a non-reentrant ClassInitFrame continuation!
+        if self.is_returning_to_class_init() {
+            self.advance_class_init_frame(effective);
+            return None;
+        }
+
         // Check if returning to a non-reentrant Array callback continuation!
         if !self.callback_frames.is_empty() && self.frames.is_empty() || self.is_returning_to_callback() {
             self.advance_callback_frame(effective);
@@ -1722,6 +1851,178 @@ impl Vm {
                 .frames
                 .last()
                 .map_or(false, |f| f.pc == usize::MAX && !f.is_top_level)
+    }
+
+    #[inline(always)]
+    fn is_returning_to_class_init(&self) -> bool {
+        !self.class_init_frames.is_empty()
+            && self
+                .frames
+                .last()
+                .map_or(false, |f| f.pc == usize::MAX - 1 && !f.is_top_level)
+    }
+
+    fn register_class_init(&mut self, ctor: GcRef, is_static: bool, item: ClassInitItem, prepend: bool) {
+        let table = if is_static { &mut self.class_static_inits } else { &mut self.class_instance_inits };
+        if let Some((_, list)) = table.iter_mut().find(|(c, _)| *c == ctor) {
+            if prepend { list.insert(0, item); } else { list.push(item); }
+        } else {
+            table.push((ctor, vec![item]));
+        }
+    }
+
+    fn take_class_static_inits(&mut self, ctor: GcRef) -> Vec<ClassInitItem> {
+        if let Some(pos) = self.class_static_inits.iter().position(|(c, _)| *c == ctor) {
+            self.class_static_inits.swap_remove(pos).1
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn clone_class_instance_inits(&self, ctor: GcRef) -> Vec<ClassInitItem> {
+        self.class_instance_inits
+            .iter()
+            .find(|(c, _)| *c == ctor)
+            .map_or_else(Vec::new, |(_, list)| list.clone())
+    }
+
+    fn finalize_class_init_item(&mut self, receiver: GcRef, item: &ClassInitItem, val: JsValue) -> Result<(), JsValue> {
+        if let ClassInitItem::Field { name, storage, .. } = item {
+            if let Some(brand_ref) = *storage {
+                if let HeapObj::PrivateBrand(pb) = self.heap.get_mut(brand_ref) {
+                    if pb.entries.iter().any(|(k, _)| *k == receiver) {
+                        return Err(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Cannot initialize private field twice on the same object"));
+                    }
+                    pb.entries.push((receiver, val));
+                }
+            } else {
+                let k = self.to_property_key(*name);
+                self.heap.define_own_prop(receiver, k, PropDesc::data(val));
+            }
+        }
+        Ok(())
+    }
+
+    fn advance_class_init_frame(&mut self, init_ret: JsValue) {
+        self.frames.pop(); // pop sentinel
+        let mut cif = self.class_init_frames.pop().unwrap();
+        let item = cif.items[cif.index].clone();
+        if let Err(err) = self.finalize_class_init_item(cif.receiver, &item, init_ret) {
+            if !self.throw_value(err) {
+                self.last_error = err;
+            }
+            return;
+        }
+        cif.index += 1;
+        match self.drive_class_init_frame(cif) {
+            CallOutcome::EnteredFrame | CallOutcome::Returned => {}
+            CallOutcome::Throw(err) => {
+                if !self.throw_value(err) {
+                    self.last_error = err;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn drive_class_init_frame(&mut self, mut cif: ClassInitFrame) -> CallOutcome {
+        while cif.index < cif.items.len() {
+            let item = cif.items[cif.index].clone();
+            match item {
+                ClassInitItem::PrivateBrandInstall { brand } => {
+                    if let HeapObj::PrivateBrand(pb) = self.heap.get_mut(brand) {
+                        if !pb.entries.iter().any(|(k, _)| *k == cif.receiver) {
+                            pb.entries.push((cif.receiver, JsValue::UNDEFINED));
+                        }
+                    }
+                    cif.index += 1;
+                }
+                ClassInitItem::Field { name, initializer, .. } => {
+                    let receiver = cif.receiver;
+                    let arg_start = self.sp;
+                    self.ensure_stack(arg_start + 3);
+                    self.stack[arg_start] = name;
+                    self.sp = arg_start + 1;
+                    self.class_init_frames.push(cif);
+                    self.pc = usize::MAX - 1;
+                    self.is_top_level = false;
+                    match self.invoke_callable(
+                        JsValue::from_obj(initializer),
+                        JsValue::from_obj(receiver),
+                        arg_start,
+                        1,
+                        arg_start,
+                        INVOKE_APPLY,
+                        false,
+                    ) {
+                        CallOutcome::EnteredFrame => return CallOutcome::EnteredFrame,
+                        CallOutcome::Returned => {
+                            let val = self.stack[arg_start];
+                            cif = self.class_init_frames.pop().unwrap();
+                            if let Err(err) = self.finalize_class_init_item(cif.receiver, &item, val) {
+                                return CallOutcome::Throw(err);
+                            }
+                            cif.index += 1;
+                        }
+                        CallOutcome::Throw(err) => {
+                            self.class_init_frames.pop();
+                            return CallOutcome::Throw(err);
+                        }
+                        other => return other,
+                    }
+                }
+                ClassInitItem::StaticBlock { block_fn } => {
+                    let receiver = cif.receiver;
+                    let arg_start = self.sp;
+                    self.ensure_stack(arg_start + 2);
+                    self.class_init_frames.push(cif);
+                    self.pc = usize::MAX - 1;
+                    self.is_top_level = false;
+                    match self.invoke_callable(
+                        JsValue::from_obj(block_fn),
+                        JsValue::from_obj(receiver),
+                        arg_start,
+                        0,
+                        arg_start,
+                        INVOKE_APPLY,
+                        false,
+                    ) {
+                        CallOutcome::EnteredFrame => return CallOutcome::EnteredFrame,
+                        CallOutcome::Returned => {
+                            cif = self.class_init_frames.pop().unwrap();
+                            cif.index += 1;
+                        }
+                        CallOutcome::Throw(err) => {
+                            self.class_init_frames.pop();
+                            return CallOutcome::Throw(err);
+                        }
+                        other => return other,
+                    }
+                }
+            }
+        }
+        // All items finished; restore caller state
+        self.prog_id = cif.caller_prog_id;
+        self.pc = cif.caller_pc;
+        self.scope = cif.caller_scope;
+        self.arg_base = cif.caller_arg_base;
+        self.arg_count = cif.caller_arg_count;
+        self.is_top_level = cif.caller_is_top_level;
+        self.is_eval = cif.caller_is_eval;
+        self.this_val = cif.caller_this_val;
+        self.callee = cif.caller_callee;
+        self.invoke_type = cif.caller_invoke_type;
+        self.strict = cif.caller_strict;
+        self.try_base = cif.caller_try_base;
+        if cif.push_receiver {
+            self.sp = cif.ret_dst;
+            self.ensure_stack(self.sp + 1);
+            self.stack[self.sp] = JsValue::from_obj(cif.receiver);
+            self.sp += 1;
+        } else {
+            self.sp = cif.restore_sp;
+        }
+        CallOutcome::Returned
     }
 
     fn advance_callback_frame(&mut self, cb_ret: JsValue) {
@@ -1959,6 +2260,7 @@ impl Vm {
             PromiseResolver { promise: GcRef, is_reject: bool },
             Proxy { target: GcRef, handler: Option<GcRef> },
             ProxyRevoker(GcRef),
+            AutoAccessor { storage: GcRef, is_setter: bool },
             NotCallable,
         }
         let disp = match self.heap.get(cr) {
@@ -1983,10 +2285,44 @@ impl Vm {
                 handler: px.handler,
             },
             HeapObj::ProxyRevoker(pr) => Dispatch::ProxyRevoker(*pr),
+            HeapObj::AutoAccessorFn(af) => Dispatch::AutoAccessor {
+                storage: af.storage,
+                is_setter: af.is_setter,
+            },
             _ => Dispatch::NotCallable,
         };
 
         match disp {
+            Dispatch::AutoAccessor { storage, is_setter } => {
+                let Some(tr) = this_val.as_obj() else {
+                    return CallOutcome::Throw(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Invalid accessor receiver"));
+                };
+                if is_setter {
+                    let v = if arg_count >= 1 { self.stack[arg_start] } else { JsValue::UNDEFINED };
+                    if let HeapObj::PrivateBrand(pb) = self.heap.get_mut(storage) {
+                        if let Some(entry) = pb.entries.iter_mut().find(|(k, _)| *k == tr) {
+                            entry.1 = v;
+                            self.sp = ret_dst;
+                            self.ensure_stack(self.sp + 1);
+                            self.stack[self.sp] = JsValue::UNDEFINED;
+                            self.sp += 1;
+                            return CallOutcome::Returned;
+                        }
+                    }
+                    return CallOutcome::Throw(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Invalid accessor receiver"));
+                } else {
+                    if let HeapObj::PrivateBrand(pb) = self.heap.get(storage) {
+                        if let Some(&(_, v)) = pb.entries.iter().find(|(k, _)| *k == tr) {
+                            self.sp = ret_dst;
+                            self.ensure_stack(self.sp + 1);
+                            self.stack[self.sp] = v;
+                            self.sp += 1;
+                            return CallOutcome::Returned;
+                        }
+                    }
+                    return CallOutcome::Throw(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Invalid accessor receiver"));
+                }
+            }
             Dispatch::ProxyRevoker(proxy_ref) => {
                 if let HeapObj::Proxy(px) = self.heap.get_mut(proxy_ref) {
                     px.handler = None;
@@ -2167,6 +2503,34 @@ impl Vm {
                 self.callee = callee_val;
                 self.invoke_type = invoke_type;
                 self.try_base = self.try_frames.len();
+                if invoke_type == INVOKE_CONSTRUCT && fn_type != FN_TYPE_DERIVED_CTOR {
+                    let inst_inits = self.clone_class_instance_inits(cr);
+                    if !inst_inits.is_empty() {
+                        if let Some(inst_ref) = effective_this.as_obj() {
+                            let cif = ClassInitFrame {
+                                receiver: inst_ref,
+                                items: inst_inits,
+                                index: 0,
+                                ret_dst: self.sp,
+                                restore_sp: self.sp,
+                                push_receiver: false,
+                                caller_prog_id: self.prog_id,
+                                caller_pc: self.pc,
+                                caller_scope: self.scope,
+                                caller_arg_base: self.arg_base,
+                                caller_arg_count: self.arg_count,
+                                caller_is_top_level: self.is_top_level,
+                                caller_is_eval: self.is_eval,
+                                caller_this_val: self.this_val,
+                                caller_callee: self.callee,
+                                caller_invoke_type: self.invoke_type,
+                                caller_strict: self.strict,
+                                caller_try_base: self.try_base,
+                            };
+                            let _ = self.drive_class_init_frame(cif);
+                        }
+                    }
+                }
                 CallOutcome::EnteredFrame
             }
             Dispatch::Native(id) => {
@@ -2242,6 +2606,30 @@ impl Vm {
                         })
                         .or(Some(self.realm.object_proto));
                     let inst = self.heap.alloc(HeapObj::Object(JsObject::new(proto)));
+                    let inst_inits = self.clone_class_instance_inits(cr);
+                    if !inst_inits.is_empty() {
+                        let cif = ClassInitFrame {
+                            receiver: inst,
+                            items: inst_inits,
+                            index: 0,
+                            ret_dst,
+                            restore_sp: ret_dst + 1,
+                            push_receiver: true,
+                            caller_prog_id: self.prog_id,
+                            caller_pc: self.pc,
+                            caller_scope: self.scope,
+                            caller_arg_base: self.arg_base,
+                            caller_arg_count: self.arg_count,
+                            caller_is_top_level: self.is_top_level,
+                            caller_is_eval: self.is_eval,
+                            caller_this_val: self.this_val,
+                            caller_callee: self.callee,
+                            caller_invoke_type: self.invoke_type,
+                            caller_strict: self.strict,
+                            caller_try_base: self.try_base,
+                        };
+                        return self.drive_class_init_frame(cif);
+                    }
                     self.sp = ret_dst;
                     self.ensure_stack(self.sp + 1);
                     self.stack[self.sp] = JsValue::from_obj(inst);
@@ -5065,6 +5453,13 @@ impl Vm {
                         );
                         handle_throw!(err);
                     };
+                    if let Some(br) = left.as_obj() {
+                        if let HeapObj::PrivateBrand(pb) = self.heap.get(br) {
+                            let has = pb.entries.iter().any(|(k, _)| *k == rr);
+                            self.stack[sp - 1] = JsValue::from_bool(has);
+                            continue;
+                        }
+                    }
                     let has = match self.heap.get(rr) {
                         HeapObj::Array(a) => {
                             if let Some(idx) = self.parse_array_index(left) {
@@ -6003,6 +6398,230 @@ impl Vm {
                     }));
                     self.stack[sp - 2] = JsValue::from_obj(sr);
                     self.stack[sp - 1] = prop_key;
+                }
+                // 145: DefineClassField | 153: DefineAutoAccessor
+                145 | 153 => {
+                    sp -= 4;
+                    let name = self.stack[sp];
+                    let is_private = self.is_truthy(self.stack[sp + 1]);
+                    let init_fn = self.stack[sp + 2];
+                    let is_static = self.is_truthy(self.stack[sp + 3]);
+                    let ctor_val = self.stack[sp - 1];
+                    let (Some(ctor_ref), Some(init_ref)) = (ctor_val.as_obj(), init_fn.as_obj()) else {
+                        continue;
+                    };
+                    let brand: Option<GcRef> = if is_private {
+                        let nstr = self.to_str_key(name);
+                        self.heap.env_resolve_opt(scope, nstr)
+                            .and_then(|(er, slot)| self.heap.get_env(er).get_slot(slot).as_obj())
+                    } else {
+                        None
+                    };
+                    // Set homeObject on initializer
+                    let home = if is_static {
+                        Some(ctor_ref)
+                    } else {
+                        self.lookup_proto_prop(Some(ctor_ref), PropKey::Str(self.wk.prototype))
+                            .and_then(|d| match d.kind {
+                                PropKind::Data { value, .. } => value.as_obj(),
+                                _ => None,
+                            })
+                    };
+                    if let HeapObj::Fn(f) = self.heap.get_mut(init_ref) {
+                        f.home_object = home;
+                    }
+                    let storage = if op == 153 {
+                        // DefineAutoAccessor: allocate private storage + getter/setter pair
+                        let slots = self.heap.alloc(HeapObj::PrivateBrand(JsPrivateBrand {
+                            entries: Vec::new(),
+                            is_method_or_accessor: false,
+                            method: None,
+                            get: None,
+                            set: None,
+                        }));
+                        let getter = self.heap.alloc(HeapObj::AutoAccessorFn(JsAutoAccessorFn {
+                            storage: slots,
+                            is_setter: false,
+                            proto: Some(self.realm.function_proto),
+                        }));
+                        let setter = self.heap.alloc(HeapObj::AutoAccessorFn(JsAutoAccessorFn {
+                            storage: slots,
+                            is_setter: true,
+                            proto: Some(self.realm.function_proto),
+                        }));
+                        if let Some(br) = brand {
+                            if let HeapObj::PrivateBrand(pb) = self.heap.get_mut(br) {
+                                pb.is_method_or_accessor = true;
+                                pb.get = Some(getter);
+                                pb.set = Some(setter);
+                            }
+                            if is_static {
+                                if let HeapObj::PrivateBrand(pb) = self.heap.get_mut(br) {
+                                    pb.entries.push((ctor_ref, JsValue::UNDEFINED));
+                                }
+                            } else {
+                                self.register_class_init(ctor_ref, false, ClassInitItem::PrivateBrandInstall { brand: br }, true);
+                            }
+                        } else if let Some(target_obj) = home {
+                            let pk = self.to_property_key(name);
+                            self.heap.define_own_prop(
+                                target_obj,
+                                pk,
+                                PropDesc {
+                                    kind: PropKind::Accessor { get: Some(getter), set: Some(setter) },
+                                    enumerable: false,
+                                    configurable: true,
+                                },
+                            );
+                        }
+                        Some(slots)
+                    } else {
+                        brand
+                    };
+                    self.register_class_init(
+                        ctor_ref,
+                        is_static,
+                        ClassInitItem::Field {
+                            name,
+                            storage,
+                            initializer: init_ref,
+                        },
+                        false,
+                    );
+                }
+                // 146: InitializeStaticElements
+                146 => {
+                    let ctor_val = self.stack[sp - 1];
+                    if let Some(ctor_ref) = ctor_val.as_obj() {
+                        let items = self.take_class_static_inits(ctor_ref);
+                        if !items.is_empty() {
+                            sync_to_self!();
+                            let cif = ClassInitFrame {
+                                receiver: ctor_ref,
+                                items,
+                                index: 0,
+                                ret_dst: sp,
+                                restore_sp: sp,
+                                push_receiver: false,
+                                caller_prog_id: self.prog_id,
+                                caller_pc: self.pc,
+                                caller_scope: self.scope,
+                                caller_arg_base: self.arg_base,
+                                caller_arg_count: self.arg_count,
+                                caller_is_top_level: self.is_top_level,
+                                caller_is_eval: self.is_eval,
+                                caller_this_val: self.this_val,
+                                caller_callee: self.callee,
+                                caller_invoke_type: self.invoke_type,
+                                caller_strict: self.strict,
+                                caller_try_base: self.try_base,
+                            };
+                            match self.drive_class_init_frame(cif) {
+                                CallOutcome::EnteredFrame | CallOutcome::Returned => sync_from_self!(),
+                                CallOutcome::HostCall(id) => return StepResult::HostCall(id),
+                                CallOutcome::CompileRequest => return StepResult::CompileRequest,
+                                CallOutcome::Throw(err) => handle_throw!(err),
+                            }
+                        }
+                    }
+                }
+                // 147: DefineStaticBlock
+                147 => {
+                    sp -= 1;
+                    let block_val = self.stack[sp];
+                    let ctor_val = self.stack[sp - 1];
+                    if let (Some(ctor_ref), Some(block_ref)) = (ctor_val.as_obj(), block_val.as_obj()) {
+                        if let HeapObj::Fn(f) = self.heap.get_mut(block_ref) {
+                            f.home_object = Some(ctor_ref);
+                        }
+                        self.register_class_init(
+                            ctor_ref,
+                            true,
+                            ClassInitItem::StaticBlock { block_fn: block_ref },
+                            false,
+                        );
+                    }
+                }
+                // 148: CreatePrivateName
+                148 => {
+                    sp -= 1;
+                    let name = self.to_str_key(self.stack[sp]);
+                    let brand = self.heap.alloc(HeapObj::PrivateBrand(JsPrivateBrand {
+                        entries: Vec::new(),
+                        is_method_or_accessor: false,
+                        method: None,
+                        get: None,
+                        set: None,
+                    }));
+                    if let Some((er, slot)) = self.heap.env_resolve_opt(scope, name) {
+                        let env = self.heap.get_env_mut(er);
+                        env.set_flag(slot, env.get_flag(slot) & !SLOT_TDZ);
+                        env.set_slot(slot, JsValue::from_obj(brand));
+                    } else {
+                        self.heap.get_env_mut(scope).push_binding(name, JsValue::from_obj(brand), 0);
+                    }
+                }
+                // 149: DefinePrivateMethod
+                149 => {
+                    sp -= 3;
+                    let name_val = self.stack[sp];
+                    let fn_val = self.stack[sp + 1];
+                    let is_static = self.is_truthy(self.stack[sp + 2]);
+                    let ctor_val = self.stack[sp - 1];
+                    if let (Some(ctor_ref), Some(fn_ref)) = (ctor_val.as_obj(), fn_val.as_obj()) {
+                        let nstr = self.to_str_key(name_val);
+                        let raw_name = self.strings.get(nstr).to_rust_string();
+                        let bracket_name = self.strings.intern_str(&format!("[{raw_name}]"));
+                        let brand_opt = self.heap.env_resolve_opt(scope, bracket_name)
+                            .and_then(|(er, slot)| self.heap.get_env(er).get_slot(slot).as_obj());
+                        let fn_type = match self.heap.get(fn_ref) {
+                            HeapObj::Fn(f) => f.fn_type,
+                            _ => 0,
+                        };
+                        let home = if is_static {
+                            Some(ctor_ref)
+                        } else {
+                            self.lookup_proto_prop(Some(ctor_ref), PropKey::Str(self.wk.prototype))
+                                .and_then(|d| match d.kind {
+                                    PropKind::Data { value, .. } => value.as_obj(),
+                                    _ => None,
+                                })
+                        };
+                        if let HeapObj::Fn(f) = self.heap.get_mut(fn_ref) {
+                            f.home_object = home;
+                        }
+                        if let Some(br) = brand_opt {
+                            let already_installed = match self.heap.get_mut(br) {
+                                HeapObj::PrivateBrand(pb) => {
+                                    let was = pb.is_method_or_accessor;
+                                    pb.is_method_or_accessor = true;
+                                    if fn_type == FN_TYPE_GETTER {
+                                        pb.get = Some(fn_ref);
+                                    } else if fn_type == FN_TYPE_SETTER {
+                                        pb.set = Some(fn_ref);
+                                    } else {
+                                        pb.method = Some(fn_ref);
+                                    }
+                                    was
+                                }
+                                _ => true,
+                            };
+                            if !already_installed {
+                                if is_static {
+                                    if let HeapObj::PrivateBrand(pb) = self.heap.get_mut(br) {
+                                        pb.entries.push((ctor_ref, JsValue::UNDEFINED));
+                                    }
+                                } else {
+                                    self.register_class_init(
+                                        ctor_ref,
+                                        false,
+                                        ClassInitItem::PrivateBrandInstall { brand: br },
+                                        true,
+                                    );
+                                }
+                            }
+                        }
+                    }
                 }
                 other => {
                     sync_to_self!();
