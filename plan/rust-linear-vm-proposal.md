@@ -169,3 +169,28 @@ To stay portable across Browser, Node, and standalone WASI:
 2. **String encoding**: **WTF-16** with a **Latin-1 / ASCII fast path** (interned/GC-managed string pool).
 3. **Target binary size budget**: Keep `Intl` / full Unicode normalization / `BigInt` as opt-in Cargo feature flags so the core `.wasm` stays small.
 4. **Compiler coupling**: Consume the existing `flat-js` bytecode format as-is in Phase 1; reserve internal intrinsic opcodes for Phase 2 self-hosted builtins.
+
+---
+
+## 11. Revision: Unified `FrameType` & In-VM Trampoline for Re-entrant Builtins
+
+### Motivation
+During implementation, re-entrant native-to-JS callbacks diverged from the non-reentrant design into several ad-hoc mechanisms in `crates/flat-js-vm/src/vm.rs`:
+- Separate side-stacks with magic `pc` sentinels (`ArrayCallbackFrame` with `pc == usize::MAX`, `ClassInitFrame` with `pc == usize::MAX - 1`),
+- Instruction-replay state (`coerce_stage` / `coerce_orig` for `ToPrimitive`),
+- Recursive `self.step(fuel)` calls (`YieldStar`, `ArraySpread`, `ApplyDecorators`).
+
+This creates sentinel collisions (e.g. `usize::MAX` shared between nested `step()`, callback returns, and generator prologues), breaks fuel yielding and mid-callback snapshotting inside recursive `step()` calls, and forces every new callback-taking or implicitly coercing feature (`String.prototype.replace(re, fn)`, `JSON.stringify` with `toJSON`/replacer/getters, `Array.prototype.sort(cmp)`, `Map`/`Set.forEach`, `Iterator` helpers, `Proxy` traps) to invent another custom continuation.
+
+### Required Architecture
+1. **Explicit `FrameType` on `CallFrame` (no magic `pc` sentinels)**
+   - Add a `FrameType` tag to `CallFrame` (mirroring `FrameType` in `src/runtime/execution.ts`), distinguishing normal JS frames, top-level/eval frames, generator/async boundaries, and in-VM native continuations.
+   - Remove all `pc == usize::MAX` / `pc == usize::MAX - 1` sentinel checks.
+2. **Single In-VM Trampoline (`NativeContinuation` enum)**
+   - Replace `callback_frames`, `class_init_frames`, `coerce_stage`, and all recursive `self.step(fuel)` calls with a single `NativeContinuation` enum stored on `FrameType::NativeContinuation(...)` (or an indexed arena referenced by the frame).
+   - When any VM opcode or builtin needs to call user JS (including `Array`/`Map`/`Set`/`TypedArray` callbacks, `String.prototype.replace` replacer functions, `Array.prototype.sort` comparators, `JSON.stringify` `toJSON`/replacer/getters, `[Symbol.toPrimitive]`/`valueOf`/`toString`, `Proxy` traps, `ClassInit`, `YieldStar`, `ArraySpread`, `ApplyDecorators`, `Iterator` helpers), it pushes its continuation state as a `CallFrame` and pushes the target JS `CallFrame` above it, returning control to the **single top-level `step()` loop**.
+3. **Unified Return, Exception, GC, and Snapshot Handling**
+   - `execute_return` and `unwind_exception` dispatch on `frame.kind` in one place, invoking `resume_native_continuation(cont, Ok(val) | Err(err))` so continuations can either push the next JS call, finish with a result, or propagate/intercept exceptions (e.g. `IteratorClose`).
+   - All `JsValue` / `GcRef` fields inside `NativeContinuation` are traced in a single `mark_roots` pass and serialized in a single snapshot path — guaranteeing 100% non-reentrant execution, accurate fuel metering, and mid-callback snapshotting.
+4. **Relationship to Section 5.2 (Self-Hosted Builtins)**
+   - The `FrameType` in-VM trampoline is mandatory for all implicit language hooks (`ToPrimitive`, getters/setters, `Proxy` traps, `YieldStar`, `ClassInit`, `JSON.stringify`, `replace`) and Rust-backed builtins. Section 5.2 self-hosted bytecode builtins remain complementary where expressing a builtin in JS bytecode is cleaner.
