@@ -91,10 +91,15 @@ if (parentPort) {
                     if (pst === 1 && pfuel < 2_000_000) continue
                     return { ok: false, phase: 'runtime', error: 'prelude failed' }
                 }
-            }
-            for (let i = 0; i < words.length; i++) exp.vm_put_word(h, i, words[i])
-            if (exp.vm_prepare(h, words.length) !== 0) {
-                return { ok: false, phase: 'runtime', error: 'vm_prepare failed' }
+                for (let i = 0; i < words.length; i++) exp.vm_put_extra_word(h, i, words[i])
+                if (exp.vm_prepare_extra(h, words.length) !== 0) {
+                    return { ok: false, phase: 'runtime', error: 'vm_prepare_extra failed' }
+                }
+            } else {
+                for (let i = 0; i < words.length; i++) exp.vm_put_word(h, i, words[i])
+                if (exp.vm_prepare(h, words.length) !== 0) {
+                    return { ok: false, phase: 'runtime', error: 'vm_prepare failed' }
+                }
             }
             let compileCount = 0
             let totalFuel = 0

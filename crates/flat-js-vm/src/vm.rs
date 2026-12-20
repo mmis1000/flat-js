@@ -320,6 +320,8 @@ pub struct Vm {
     pub(crate) code_len: usize,
     pub(crate) pool: Vec<JsValue>,
     pub(crate) extra_programs: Vec<CompiledProgram>,
+    staging_extra_code: Vec<i32>,
+    staging_extra_neg_zero: Vec<bool>,
     stdlib_prog_count: usize,
     pub(crate) prog_id: usize,
     pub(crate) is_eval: bool,
@@ -386,6 +388,8 @@ impl Vm {
             code_len: 0,
             pool: Vec::new(),
             extra_programs: Vec::new(),
+            staging_extra_code: Vec::new(),
+            staging_extra_neg_zero: Vec::new(),
             stdlib_prog_count: 0,
             prog_id: 0,
             is_eval: false,
@@ -605,6 +609,91 @@ impl Vm {
             return Err(VmError::InvalidProgram);
         }
         self.reset_execution();
+        Ok(())
+    }
+
+    pub fn put_extra_word(&mut self, idx: usize, word: f64) {
+        if idx >= self.staging_extra_code.len() {
+            self.staging_extra_code.resize(idx + 1, 0);
+            self.staging_extra_neg_zero.resize(idx + 1, false);
+        }
+        self.staging_extra_code[idx] = word as i32;
+        self.staging_extra_neg_zero[idx] = word.to_bits() == 0x8000_0000_0000_0000;
+    }
+
+    pub fn prepare_extra(&mut self, end: usize) -> Result<(), VmError> {
+        if end < 8 || end > self.staging_extra_code.len() {
+            return Err(VmError::InvalidProgram);
+        }
+        let code = core::mem::take(&mut self.staging_extra_code);
+        let negative_zero = core::mem::take(&mut self.staging_extra_neg_zero);
+        let mut pool = vec![JsValue::UNDEFINED; end];
+        let decode_at = |i: usize| -> i32 {
+            let iu = i as u32;
+            let x = iu.wrapping_mul(0x9e37_79b9) ^ (iu >> 1) ^ (iu << 3);
+            (code[i] as u32 ^ x ^ (x >> 15) ^ (x << 15)) as i32
+        };
+        let mut p = (code[7] & 0x7fff_ffff) as usize;
+        let mut utf16_buf: Vec<u16> = Vec::new();
+        while p < end {
+            let tag = decode_at(p);
+            let len = decode_at(p + 1) as usize;
+            let val = match tag {
+                1 => JsValue::from_bool(decode_at(p + 2) != 0),
+                2 => {
+                    let lo = decode_at(p + 2) as u32 as u64;
+                    let hi = decode_at(p + 3) as u32 as u64;
+                    JsValue::from_number(f64::from_bits((hi << 32) | lo))
+                }
+                3 => {
+                    utf16_buf.clear();
+                    for j in 0..len {
+                        utf16_buf.push(decode_at(p + 2 + j) as u16);
+                    }
+                    JsValue::from_str(self.strings.intern_utf16(&utf16_buf))
+                }
+                4 => {
+                    let mut text = String::with_capacity(len);
+                    for j in 0..len {
+                        text.push((decode_at(p + 2 + j) as u8) as char);
+                    }
+                    let bi = JsBigInt::parse_str(&text).unwrap_or_else(JsBigInt::zero);
+                    JsValue::from_bigint(self.heap.alloc(HeapObj::BigInt(bi)))
+                }
+                other => return Err(VmError::UnsupportedLiteral(other)),
+            };
+            pool[p] = val;
+            p += 2 + len;
+        }
+        if p != end {
+            return Err(VmError::InvalidProgram);
+        }
+        self.extra_programs.push(CompiledProgram { code, negative_zero, pool });
+        let new_prog_id = self.extra_programs.len();
+        self.sp = 0;
+        self.frames.clear();
+        self.try_frames.clear();
+        self.continuations.clear();
+        self.gen_callers.clear();
+        self.prog_id = new_prog_id;
+        self.pc = 0;
+        self.scope = self.root_env;
+        self.arg_base = 0;
+        self.arg_count = 0;
+        self.is_top_level = true;
+        self.is_eval = false;
+        self.this_val = JsValue::from_obj(self.realm.global_obj);
+        self.callee = JsValue::UNDEFINED;
+        self.invoke_type = INVOKE_APPLY;
+        self.strict = false;
+        self.try_base = 0;
+        self.eval_result = JsValue::UNDEFINED;
+        self.temp_roots.clear();
+        self.pending_host_call = None;
+        self.pending_compile = None;
+        self.last_vm_error = None;
+        self.coerce_stage = (usize::MAX, usize::MAX, usize::MAX, 0);
+        self.coerce_orig = JsValue::UNDEFINED;
         Ok(())
     }
 

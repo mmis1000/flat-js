@@ -131,6 +131,28 @@ pub extern "C" fn vm_prepare(handle: u32, end: u32) -> i32 {
 }
 
 #[no_mangle]
+pub extern "C" fn vm_put_extra_word(handle: u32, idx: u32, word: f64) {
+    unsafe {
+        if let Some(slot) = get_slot_mut(handle) {
+            slot.vm.put_extra_word(idx as usize, word);
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn vm_prepare_extra(handle: u32, end: u32) -> i32 {
+    unsafe {
+        match get_slot_mut(handle) {
+            Some(slot) => match slot.vm.prepare_extra(end as usize) {
+                Ok(()) => 0,
+                Err(_) => -1,
+            },
+            None => -1,
+        }
+    }
+}
+
+#[no_mangle]
 pub extern "C" fn vm_step(handle: u32, fuel: u32) -> i32 {
     unsafe {
         match get_slot_mut(handle) {
