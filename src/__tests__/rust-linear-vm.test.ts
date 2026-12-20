@@ -653,6 +653,50 @@ describe('Rust linear-memory Wasm VM conformance', () => {
         expect(res).toBe('14|class:Calc')
     })
 
+    test('AsyncGenerator (.next() returning Promises) and custom [Symbol.iterator] array spread', () => {
+        const sess = new RustVmSession()
+        try {
+            const log: unknown[] = []
+            sess.defineHostCapability('record', (v) => {
+                log.push(v)
+                return undefined
+            })
+            sess.loadSource(`
+                const custom = {
+                    [Symbol.iterator]() {
+                        let i = 0;
+                        return { next() { return i < 3 ? { value: ++i * 10, done: false } : { value: undefined, done: true }; } };
+                    }
+                };
+                const spread = [...custom];
+                record(spread[0] + spread[1] + spread[2]);
+
+                async function* agen() {
+                    const a = await Promise.resolve(5);
+                    yield a;
+                    yield a + 10;
+                    return 99;
+                }
+                const g = agen();
+                g.next().then(r1 => {
+                    record(r1.value);
+                    return g.next();
+                }).then(r2 => {
+                    record(r2.value);
+                    return g.next();
+                }).then(r3 => {
+                    record(r3.done ? r3.value : -1);
+                });
+                0
+            `)
+            sess.runToCompletion()
+            sess.drainMicrotasks()
+            expect(log).toEqual([60, 5, 15, 99])
+        } finally {
+            sess.dispose()
+        }
+    })
+
     test('GC reclaims short-lived allocations under loop pressure', () => {
         const sess = new RustVmSession()
         try {
