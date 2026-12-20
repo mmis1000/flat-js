@@ -355,11 +355,66 @@ pub fn js_number_to_string(n: f64) -> String {
             "Infinity".to_string()
         };
     }
-    let i = n as i64;
-    if (i as f64) == n && i.abs() < 1_000_000_000_000_000_000 {
-        return i.to_string();
+    let neg = n.is_sign_negative();
+    let abs_n = n.abs();
+    // Fast path for exact small integers
+    let i = abs_n as i64;
+    if (i as f64) == abs_n && i < 1_000_000_000_000_000_000 {
+        return if neg { format!("-{i}") } else { i.to_string() };
     }
-    format!("{n}")
+    // Exact ES262 Number::toString (6.1.6.1.20) using Rust's shortest-decimal {:e}
+    let sci = format!("{abs_n:e}");
+    let (mantissa, exp_str) = sci.split_once('e').unwrap_or((&sci, "0"));
+    let exp: i32 = exp_str.parse().unwrap_or(0);
+    let mut digits = String::with_capacity(mantissa.len());
+    for b in mantissa.bytes() {
+        if b != b'.' {
+            digits.push(b as char);
+        }
+    }
+    while digits.len() > 1 && digits.ends_with('0') {
+        digits.pop();
+    }
+    let k = digits.len() as i32;
+    let dec_pos = exp + 1; // ES262 `n`
+    let mut out = String::with_capacity(28);
+    if neg {
+        out.push('-');
+    }
+    if k <= dec_pos && dec_pos <= 21 {
+        out.push_str(&digits);
+        for _ in 0..(dec_pos - k) {
+            out.push('0');
+        }
+    } else if 0 < dec_pos && dec_pos <= 21 {
+        let split = dec_pos as usize;
+        out.push_str(&digits[..split]);
+        out.push('.');
+        out.push_str(&digits[split..]);
+    } else if -6 < dec_pos && dec_pos <= 0 {
+        out.push_str("0.");
+        for _ in 0..(-dec_pos) {
+            out.push('0');
+        }
+        out.push_str(&digits);
+    } else if k == 1 {
+        out.push_str(&digits);
+        out.push('e');
+        if exp >= 0 {
+            out.push('+');
+        }
+        out.push_str(&exp.to_string());
+    } else {
+        out.push_str(&digits[..1]);
+        out.push('.');
+        out.push_str(&digits[1..]);
+        out.push('e');
+        if exp >= 0 {
+            out.push('+');
+        }
+        out.push_str(&exp.to_string());
+    }
+    out
 }
 
 /// Parse a JS string to `f64` per ES262 `StringNumericLiteral`.

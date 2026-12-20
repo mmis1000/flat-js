@@ -2098,7 +2098,30 @@ pub fn call_leaf_builtin(
         }
         B_OBJECT_KEYS | B_OBJECT_VALUES | B_OBJECT_ENTRIES => {
             let target = arg(0);
+            if target.is_nullish() {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot convert undefined or null to object"));
+            }
             let mut out = JsArray::new(Some(realm.array_proto));
+            if target.is_str() {
+                let units = strings.get(target.as_str_unchecked()).to_utf16();
+                for (i, &u) in units.iter().enumerate() {
+                    let k = strings.intern_str(&i.to_string());
+                    let v = JsValue::from_str(strings.intern_utf16(&[u]));
+                    match id {
+                        B_OBJECT_KEYS => out.elements.push(JsValue::from_str(k)),
+                        B_OBJECT_VALUES => out.elements.push(v),
+                        B_OBJECT_ENTRIES => {
+                            let mut pair = JsArray::new(Some(realm.array_proto));
+                            pair.elements.push(JsValue::from_str(k));
+                            pair.elements.push(v);
+                            let pr = heap.alloc(HeapObj::Array(pair));
+                            out.elements.push(JsValue::from_obj(pr));
+                        }
+                        _ => {}
+                    }
+                }
+                return Ok(JsValue::from_obj(heap.alloc(HeapObj::Array(out))));
+            }
             if let Some(r) = target.as_obj() {
                 let mut items: Vec<(StrRef, JsValue)> = match heap.get(r) {
                     HeapObj::Object(o) => o
@@ -2394,6 +2417,9 @@ pub fn call_leaf_builtin(
         }
         B_OBJECT_GET_OWN_PROP_DESC => {
             let target = arg(0);
+            if target.is_nullish() {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot convert undefined or null to object"));
+            }
             let key_v = arg(1);
             let key = if key_v.is_sym() {
                 PropKey::Sym(key_v.as_sym_unchecked())
@@ -2504,6 +2530,9 @@ pub fn call_leaf_builtin(
             Ok(JsValue::from_obj(heap.alloc(HeapObj::Object(out))))
         }
         B_OBJECT_GET_OWN_PROP_NAMES => {
+            if arg(0).is_nullish() {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot convert undefined or null to object"));
+            }
             let mut out = JsArray::new(Some(realm.array_proto));
             if arg(0).is_str() {
                 let len = strings.get(arg(0).as_str_unchecked()).len();
@@ -2542,6 +2571,9 @@ pub fn call_leaf_builtin(
             Ok(JsValue::from_obj(heap.alloc(HeapObj::Array(out))))
         }
         B_OBJECT_GET_OWN_PROP_SYMS => {
+            if arg(0).is_nullish() {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot convert undefined or null to object"));
+            }
             let mut out = JsArray::new(Some(realm.array_proto));
             if let Some(r) = arg(0).as_obj() {
                 if let Some(props) = heap.own_props(r).cloned() {
