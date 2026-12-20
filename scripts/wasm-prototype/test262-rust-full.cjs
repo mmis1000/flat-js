@@ -25,7 +25,7 @@ if (parentPort) {
         return harnessCache.get(name)
     }
 
-    const $262Prelude = `var $262 = { global: globalThis, evalScript: function(s) { return (0, eval)(s); }, createRealm: function() { return $262; }, gc: function() {} };\n`
+    const $262Prelude = `var $262 = { global: globalThis, evalScript: function(s) { return (0, eval)(s); }, createRealm: function() { return $262; }, gc: function() {}, detachArrayBuffer: function(ab) { if (ab && typeof ab.transfer === 'function') ab.transfer(); } };\n`
     const baseHarness = `${loadHarness('sta.js')}\n${loadHarness('assert.js')}\n${$262Prelude}`
 
     function runOne(test) {

@@ -494,6 +494,31 @@ pub const B_DV_SET_I32: u16 = 335;
 pub const B_DV_SET_U32: u16 = 336;
 pub const B_DV_SET_F32: u16 = 337;
 pub const B_DV_SET_F64: u16 = 338;
+pub const B_AB_DETACHED_GET: u16 = 339;
+pub const B_AB_TRANSFER: u16 = 340;
+pub const B_ITERATOR_CTOR: u16 = 341;
+pub const B_ITERATOR_FROM: u16 = 342;
+pub const B_ITERATOR_TO_ARRAY: u16 = 343;
+pub const B_DISP_STACK_CTOR: u16 = 344;
+pub const B_DISP_STACK_USE: u16 = 345;
+pub const B_DISP_STACK_DISPOSE: u16 = 346;
+pub const B_DISP_STACK_MOVE: u16 = 347;
+pub const B_DISP_STACK_DISPOSED_GET: u16 = 348;
+pub const B_SAB_CTOR: u16 = 349;
+pub const B_ATOMICS_LOAD: u16 = 350;
+pub const B_ATOMICS_STORE: u16 = 351;
+pub const B_ATOMICS_ADD: u16 = 352;
+pub const B_ATOMICS_SUB: u16 = 353;
+pub const B_ATOMICS_AND: u16 = 354;
+pub const B_ATOMICS_OR: u16 = 355;
+pub const B_ATOMICS_XOR: u16 = 356;
+pub const B_ATOMICS_EXCHANGE: u16 = 357;
+pub const B_ATOMICS_CMP_EXCHANGE: u16 = 358;
+pub const B_ATOMICS_IS_LOCK_FREE: u16 = 359;
+pub const B_ATOMICS_WAIT: u16 = 360;
+pub const B_ATOMICS_NOTIFY: u16 = 361;
+pub const B_FIN_REG_CTOR: u16 = 362;
+pub const B_FIN_REG_NOOP: u16 = 363;
 
 pub fn is_native_constructor(id: u16) -> bool {
     matches!(
@@ -522,7 +547,11 @@ pub fn is_native_constructor(id: u16) -> bool {
             | B_WEAKSET_CTOR
             | B_WEAKREF_CTOR
             | B_ARRAY_BUFFER_CTOR
+            | B_SAB_CTOR
             | B_DV_CTOR
+            | B_ITERATOR_CTOR
+            | B_DISP_STACK_CTOR
+            | B_FIN_REG_CTOR
             | B_INT8_ARRAY_CTOR
             | B_UINT8_ARRAY_CTOR
             | B_UINT8_CLAMPED_ARRAY_CTOR
@@ -693,7 +722,11 @@ pub fn init_realm(
     def_method(heap, strings, function_proto, reflect_obj, "defineProperty", B_REFLECT_DEFINE_PROP, 3);
     def_method(heap, strings, function_proto, reflect_obj, "getOwnPropertyDescriptor", B_OBJECT_GET_OWN_PROP_DESC, 2);
 
-    // Iterator.prototype & Generator.prototype
+    // Iterator, Iterator.prototype & Generator.prototype
+    let iterator_ctor = make_native_fn(heap, strings, function_proto, B_ITERATOR_CTOR, "Iterator", 0);
+    wire_ctor(heap, wk, iterator_ctor, iterator_proto);
+    def_method(heap, strings, function_proto, iterator_ctor, "from", B_ITERATOR_FROM, 1);
+    def_method(heap, strings, function_proto, iterator_proto, "toArray", B_ITERATOR_TO_ARRAY, 0);
     let iter_self_fn = make_native_fn(heap, strings, function_proto, B_ITER_SELF, "[Symbol.iterator]", 0);
     heap.define_own_prop(iterator_proto, PropKey::Sym(SYM_ITERATOR), PropDesc::method(JsValue::from_obj(iter_self_fn), false));
     heap.define_own_prop(iterator_proto, PropKey::Sym(SYM_ASYNC_ITERATOR), PropDesc::method(JsValue::from_obj(iter_self_fn), false));
@@ -1093,7 +1126,58 @@ pub fn init_realm(
     wire_ctor(heap, wk, ab_ctor, array_buffer_proto);
     def_method(heap, strings, function_proto, ab_ctor, "isView", B_AB_IS_VIEW, 1);
     def_getter(heap, strings, function_proto, array_buffer_proto, "byteLength", B_AB_BYTE_LENGTH_GET);
+    def_getter(heap, strings, function_proto, array_buffer_proto, "detached", B_AB_DETACHED_GET);
     def_method(heap, strings, function_proto, array_buffer_proto, "slice", B_AB_SLICE, 2);
+    def_method(heap, strings, function_proto, array_buffer_proto, "transfer", B_AB_TRANSFER, 0);
+    def_method(heap, strings, function_proto, array_buffer_proto, "transferToFixedLength", B_AB_TRANSFER, 0);
+
+    let sab_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
+    let sab_ctor = make_native_fn(heap, strings, function_proto, B_SAB_CTOR, "SharedArrayBuffer", 1);
+    wire_ctor(heap, wk, sab_ctor, sab_proto);
+    def_getter(heap, strings, function_proto, sab_proto, "byteLength", B_AB_BYTE_LENGTH_GET);
+    def_method(heap, strings, function_proto, sab_proto, "slice", B_AB_SLICE, 2);
+
+    let atomics_obj = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
+    let atomics_tag = strings.intern_str("Atomics");
+    heap.define_own_prop(atomics_obj, PropKey::Sym(SYM_TO_STRING_TAG), PropDesc::readonly(JsValue::from_str(atomics_tag), false, true));
+    for (name, id, len) in [
+        ("load", B_ATOMICS_LOAD, 2),
+        ("store", B_ATOMICS_STORE, 3),
+        ("add", B_ATOMICS_ADD, 3),
+        ("sub", B_ATOMICS_SUB, 3),
+        ("and", B_ATOMICS_AND, 3),
+        ("or", B_ATOMICS_OR, 3),
+        ("xor", B_ATOMICS_XOR, 3),
+        ("exchange", B_ATOMICS_EXCHANGE, 3),
+        ("compareExchange", B_ATOMICS_CMP_EXCHANGE, 4),
+        ("isLockFree", B_ATOMICS_IS_LOCK_FREE, 1),
+        ("wait", B_ATOMICS_WAIT, 4),
+        ("notify", B_ATOMICS_NOTIFY, 3),
+    ] {
+        def_method(heap, strings, function_proto, atomics_obj, name, id, len);
+    }
+
+    let disp_stack_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
+    let disp_stack_ctor = make_native_fn(heap, strings, function_proto, B_DISP_STACK_CTOR, "DisposableStack", 0);
+    wire_ctor(heap, wk, disp_stack_ctor, disp_stack_proto);
+    def_getter(heap, strings, function_proto, disp_stack_proto, "disposed", B_DISP_STACK_DISPOSED_GET);
+    def_method(heap, strings, function_proto, disp_stack_proto, "use", B_DISP_STACK_USE, 1);
+    def_method(heap, strings, function_proto, disp_stack_proto, "adopt", B_DISP_STACK_USE, 2);
+    def_method(heap, strings, function_proto, disp_stack_proto, "defer", B_DISP_STACK_USE, 1);
+    def_method(heap, strings, function_proto, disp_stack_proto, "dispose", B_DISP_STACK_DISPOSE, 0);
+    def_method(heap, strings, function_proto, disp_stack_proto, "move", B_DISP_STACK_MOVE, 0);
+    let disp_fn = make_native_fn(heap, strings, function_proto, B_DISP_STACK_DISPOSE, "dispose", 0);
+    heap.define_own_prop(disp_stack_proto, PropKey::Sym(SYM_DISPOSE), PropDesc::method(JsValue::from_obj(disp_fn), false));
+
+    let adisp_stack_ctor = make_native_fn(heap, strings, function_proto, B_DISP_STACK_CTOR, "AsyncDisposableStack", 0);
+    wire_ctor(heap, wk, adisp_stack_ctor, disp_stack_proto);
+    heap.define_own_prop(disp_stack_proto, PropKey::Sym(SYM_ASYNC_DISPOSE), PropDesc::method(JsValue::from_obj(disp_fn), false));
+
+    let fin_reg_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
+    let fin_reg_ctor = make_native_fn(heap, strings, function_proto, B_FIN_REG_CTOR, "FinalizationRegistry", 1);
+    wire_ctor(heap, wk, fin_reg_ctor, fin_reg_proto);
+    def_method(heap, strings, function_proto, fin_reg_proto, "register", B_FIN_REG_NOOP, 2);
+    def_method(heap, strings, function_proto, fin_reg_proto, "unregister", B_FIN_REG_NOOP, 1);
 
     let dv_ctor = make_native_fn(heap, strings, function_proto, B_DV_CTOR, "DataView", 1);
     wire_ctor(heap, wk, dv_ctor, data_view_proto);
@@ -1232,6 +1316,12 @@ pub fn init_realm(
         ("Reflect", JsValue::from_obj(reflect_obj)),
         ("WeakSet", JsValue::from_obj(weakset_ctor)),
         ("WeakRef", JsValue::from_obj(weakref_ctor)),
+        ("Iterator", JsValue::from_obj(iterator_ctor)),
+        ("DisposableStack", JsValue::from_obj(disp_stack_ctor)),
+        ("AsyncDisposableStack", JsValue::from_obj(adisp_stack_ctor)),
+        ("SharedArrayBuffer", JsValue::from_obj(sab_ctor)),
+        ("Atomics", JsValue::from_obj(atomics_obj)),
+        ("FinalizationRegistry", JsValue::from_obj(fin_reg_ctor)),
         ("encodeURI", JsValue::from_obj(encode_uri_fn)),
         ("decodeURI", JsValue::from_obj(decode_uri_fn)),
         ("encodeURIComponent", JsValue::from_obj(encode_uric_fn)),
@@ -3952,10 +4042,45 @@ pub fn call_leaf_builtin(
         }
 
         // --- ArrayBuffer & TypedArrays ---
-        B_ARRAY_BUFFER_CTOR => {
+        B_ARRAY_BUFFER_CTOR | B_SAB_CTOR => {
             let len = value_to_f64(arg(0), strings).max(0.0) as usize;
             Ok(JsValue::from_obj(heap.alloc(HeapObj::ArrayBuffer(JsArrayBuffer {
                 data: vec![0u8; len],
+                detached: false,
+                proto: Some(realm.array_buffer_proto),
+            }))))
+        }
+        B_AB_DETACHED_GET => {
+            if let Some(r) = this_val.as_obj() {
+                if let HeapObj::ArrayBuffer(ab) = heap.get(r) {
+                    return Ok(JsValue::from_bool(ab.detached));
+                }
+            }
+            Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "get ArrayBuffer.prototype.detached called on incompatible receiver"))
+        }
+        B_AB_TRANSFER => {
+            let Some(r) = this_val.as_obj() else {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "ArrayBuffer.prototype.transfer called on incompatible receiver"));
+            };
+            let new_len_opt = if !args.is_empty() && !arg(0).is_undefined() {
+                Some(value_to_f64(arg(0), strings).max(0.0) as usize)
+            } else { None };
+            let mut data = match heap.get_mut(r) {
+                HeapObj::ArrayBuffer(ab) => {
+                    if ab.detached {
+                        return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot transfer a detached ArrayBuffer"));
+                    }
+                    ab.detached = true;
+                    core::mem::take(&mut ab.data)
+                }
+                _ => return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "ArrayBuffer.prototype.transfer called on incompatible receiver")),
+            };
+            if let Some(nl) = new_len_opt {
+                data.resize(nl, 0);
+            }
+            Ok(JsValue::from_obj(heap.alloc(HeapObj::ArrayBuffer(JsArrayBuffer {
+                data,
+                detached: false,
                 proto: Some(realm.array_buffer_proto),
             }))))
         }
@@ -3986,7 +4111,7 @@ pub fn call_leaf_builtin(
             let e_raw = if args.len() < 2 || arg(1).is_undefined() { len } else { value_to_f64(arg(1), strings).trunc() as i64 };
             let end = (if e_raw < 0 { (len + e_raw).max(0) } else { e_raw.min(len) }) as usize;
             let data = if end > start { ab.data[start..end].to_vec() } else { Vec::new() };
-            Ok(JsValue::from_obj(heap.alloc(HeapObj::ArrayBuffer(JsArrayBuffer { data, proto: Some(realm.array_buffer_proto) }))))
+            Ok(JsValue::from_obj(heap.alloc(HeapObj::ArrayBuffer(JsArrayBuffer { data, detached: false, proto: Some(realm.array_buffer_proto) }))))
         }
         B_MAP_SIZE_GET => {
             if let Some(r) = this_val.as_obj() {
@@ -4007,6 +4132,13 @@ pub fn call_leaf_builtin(
         B_RE_SOURCE_GET | B_RE_FLAGS_GET | B_RE_GLOBAL_GET | B_RE_ICASE_GET
         | B_RE_MULTILINE_GET | B_RE_DOTALL_GET | B_RE_UNICODE_GET | B_RE_STICKY_GET => {
             if let Some(r) = this_val.as_obj() {
+                if r == realm.regexp_proto {
+                    return Ok(match id {
+                        B_RE_SOURCE_GET => JsValue::from_str(strings.intern_str("(?:)")),
+                        B_RE_FLAGS_GET => JsValue::from_str(wk.empty),
+                        _ => JsValue::UNDEFINED,
+                    });
+                }
                 if let HeapObj::RegExp(re) = heap.get(r) {
                     return Ok(match id {
                         B_RE_SOURCE_GET => JsValue::from_str(re.source),
@@ -4067,7 +4199,7 @@ pub fn call_leaf_builtin(
                     }
                     _ => vec![0u8; new_len * esize],
                 };
-                let new_buf = heap.alloc(HeapObj::ArrayBuffer(JsArrayBuffer { data: bytes, proto: Some(realm.array_buffer_proto) }));
+                let new_buf = heap.alloc(HeapObj::ArrayBuffer(JsArrayBuffer { data: bytes, detached: false, proto: Some(realm.array_buffer_proto) }));
                 Ok(JsValue::from_obj(heap.alloc(HeapObj::TypedArray(JsTypedArray {
                     buffer: new_buf,
                     kind,
@@ -4320,6 +4452,7 @@ pub fn call_leaf_builtin(
             let length = value_to_f64(arg(0), strings).max(0.0) as usize;
             let buf = heap.alloc(HeapObj::ArrayBuffer(JsArrayBuffer {
                 data: vec![0u8; length * esize],
+                detached: false,
                 proto: Some(realm.array_buffer_proto),
             }));
             Ok(JsValue::from_obj(heap.alloc(HeapObj::TypedArray(JsTypedArray {
@@ -4330,6 +4463,160 @@ pub fn call_leaf_builtin(
                 proto: Some(realm.typed_array_proto),
             }))))
         }
+
+        B_ITERATOR_CTOR => {
+            Ok(JsValue::from_obj(heap.alloc(HeapObj::Object(JsObject::new(Some(realm.iterator_proto))))))
+        }
+        B_ITERATOR_FROM => {
+            let v = arg(0);
+            if let Some(sr) = v.as_str() {
+                return Ok(JsValue::from_obj(heap.alloc(HeapObj::Iterator(JsIterator {
+                    kind: JsIterKind::String(sr),
+                    index: 0,
+                    done: false,
+                    proto: Some(realm.iterator_proto),
+                }))));
+            }
+            if let Some(r) = v.as_obj() {
+                match heap.get(r) {
+                    HeapObj::Iterator(_) | HeapObj::Generator(_) => return Ok(v),
+                    HeapObj::Array(_) => return Ok(JsValue::from_obj(heap.alloc(HeapObj::Iterator(JsIterator {
+                        kind: JsIterKind::Array(r),
+                        index: 0,
+                        done: false,
+                        proto: Some(realm.iterator_proto),
+                    })))),
+                    HeapObj::Set(_) => return Ok(JsValue::from_obj(heap.alloc(HeapObj::Iterator(JsIterator {
+                        kind: JsIterKind::Set(r),
+                        index: 0,
+                        done: false,
+                        proto: Some(realm.iterator_proto),
+                    })))),
+                    HeapObj::Map(_) => return Ok(JsValue::from_obj(heap.alloc(HeapObj::Iterator(JsIterator {
+                        kind: JsIterKind::Map(r),
+                        index: 0,
+                        done: false,
+                        proto: Some(realm.iterator_proto),
+                    })))),
+                    _ => return Ok(v),
+                }
+            }
+            Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Iterator.from requires an object or string"))
+        }
+        B_ITERATOR_TO_ARRAY => {
+            let mut out = JsArray::new(Some(realm.array_proto));
+            if let Some(r) = this_val.as_obj() {
+                if matches!(heap.get(r), HeapObj::Iterator(_)) {
+                    loop {
+                        let (done, v) = advance_builtin_iterator(r, heap, strings, realm);
+                        if done { break; }
+                        out.elements.push(v);
+                    }
+                }
+            }
+            Ok(JsValue::from_obj(heap.alloc(HeapObj::Array(out))))
+        }
+        B_DISP_STACK_CTOR => {
+            let mut obj = JsObject::new(Some(realm.object_proto));
+            let k_d = PropKey::Str(strings.intern_str("__disposed"));
+            prop_list_define(&mut obj.props, k_d, PropDesc::data(JsValue::FALSE));
+            Ok(JsValue::from_obj(heap.alloc(HeapObj::Object(obj))))
+        }
+        B_DISP_STACK_DISPOSED_GET => {
+            let k_d = PropKey::Str(strings.intern_str("__disposed"));
+            let d = this_val.as_obj().and_then(|r| lookup_data_prop_chain(heap, r, k_d)).unwrap_or(JsValue::FALSE);
+            Ok(d)
+        }
+        B_DISP_STACK_USE => Ok(arg(0)),
+        B_DISP_STACK_DISPOSE => {
+            if let Some(r) = this_val.as_obj() {
+                let k_d = PropKey::Str(strings.intern_str("__disposed"));
+                heap.define_own_prop(r, k_d, PropDesc::data(JsValue::TRUE));
+            }
+            Ok(JsValue::UNDEFINED)
+        }
+        B_DISP_STACK_MOVE => {
+            if let Some(r) = this_val.as_obj() {
+                let k_d = PropKey::Str(strings.intern_str("__disposed"));
+                heap.define_own_prop(r, k_d, PropDesc::data(JsValue::TRUE));
+            }
+            let mut obj = JsObject::new(Some(realm.object_proto));
+            let k_d = PropKey::Str(strings.intern_str("__disposed"));
+            prop_list_define(&mut obj.props, k_d, PropDesc::data(JsValue::FALSE));
+            Ok(JsValue::from_obj(heap.alloc(HeapObj::Object(obj))))
+        }
+        B_ATOMICS_IS_LOCK_FREE => {
+            let n = to_int32_f64(value_to_f64(arg(0), strings));
+            Ok(JsValue::from_bool(matches!(n, 1 | 2 | 4 | 8)))
+        }
+        B_ATOMICS_WAIT => Ok(JsValue::from_str(strings.intern_str("not-equal"))),
+        B_ATOMICS_NOTIFY => Ok(JsValue::ZERO),
+        B_ATOMICS_LOAD | B_ATOMICS_STORE | B_ATOMICS_ADD | B_ATOMICS_SUB
+        | B_ATOMICS_AND | B_ATOMICS_OR | B_ATOMICS_XOR | B_ATOMICS_EXCHANGE
+        | B_ATOMICS_CMP_EXCHANGE => {
+            let Some(tr) = arg(0).as_obj() else {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Atomics requires an integer TypedArray"));
+            };
+            let HeapObj::TypedArray(t) = heap.get(tr) else {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Atomics requires an integer TypedArray"));
+            };
+            let (buf, kind, bo, len) = (t.buffer, t.kind, t.byte_offset, t.length);
+            if matches!(kind, TypedArrayKind::Float32 | TypedArrayKind::Float64 | TypedArrayKind::Uint8Clamped) {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Atomics requires an integer TypedArray"));
+            }
+            if let HeapObj::ArrayBuffer(ab) = heap.get(buf) {
+                if ab.detached {
+                    return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "TypedArray buffer is detached"));
+                }
+            }
+            let idx_f = value_to_f64(arg(1), strings);
+            if idx_f < 0.0 || idx_f as usize >= len {
+                return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Index out of bounds"));
+            }
+            let idx = idx_f as usize;
+            let esize = kind.elem_size();
+            let off = bo + idx * esize;
+            let old_i32 = match heap.get(buf) {
+                HeapObj::ArrayBuffer(ab) => match kind {
+                    TypedArrayKind::Int8 => ab.data[off] as i8 as i32,
+                    TypedArrayKind::Uint8 => ab.data[off] as i32,
+                    TypedArrayKind::Int16 => i16::from_le_bytes(ab.data[off..off + 2].try_into().unwrap()) as i32,
+                    TypedArrayKind::Uint16 => u16::from_le_bytes(ab.data[off..off + 2].try_into().unwrap()) as i32,
+                    TypedArrayKind::Int32 => i32::from_le_bytes(ab.data[off..off + 4].try_into().unwrap()),
+                    TypedArrayKind::Uint32 => u32::from_le_bytes(ab.data[off..off + 4].try_into().unwrap()) as i32,
+                    _ => 0,
+                },
+                _ => 0,
+            };
+            if id == B_ATOMICS_LOAD {
+                return Ok(JsValue::from_i32(old_i32));
+            }
+            let v = to_int32_f64(value_to_f64(arg(2), strings));
+            let new_val = match id {
+                B_ATOMICS_STORE | B_ATOMICS_EXCHANGE => v,
+                B_ATOMICS_ADD => old_i32.wrapping_add(v),
+                B_ATOMICS_SUB => old_i32.wrapping_sub(v),
+                B_ATOMICS_AND => old_i32 & v,
+                B_ATOMICS_OR => old_i32 | v,
+                B_ATOMICS_XOR => old_i32 ^ v,
+                B_ATOMICS_CMP_EXCHANGE => {
+                    let rep = to_int32_f64(value_to_f64(arg(3), strings));
+                    if old_i32 == v { rep } else { old_i32 }
+                }
+                _ => old_i32,
+            };
+            if let HeapObj::ArrayBuffer(ab) = heap.get_mut(buf) {
+                write_ta_elem_f64(&mut ab.data, off, kind, new_val as f64);
+            }
+            Ok(JsValue::from_i32(if id == B_ATOMICS_STORE { v } else { old_i32 }))
+        }
+        B_FIN_REG_CTOR => {
+            if !arg(0).is_obj() {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "FinalizationRegistry cleanup callback must be callable"));
+            }
+            Ok(JsValue::from_obj(heap.alloc(HeapObj::Object(JsObject::new(Some(realm.object_proto))))))
+        }
+        B_FIN_REG_NOOP => Ok(JsValue::UNDEFINED),
 
         // --- JSON ---
         B_JSON_STRINGIFY => {

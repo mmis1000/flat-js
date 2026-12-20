@@ -672,6 +672,7 @@ impl JsWeakMap {
 /// Raw linear-memory `ArrayBuffer`.
 pub struct JsArrayBuffer {
     pub data: Vec<u8>,
+    pub detached: bool,
     pub proto: Option<GcRef>,
 }
 

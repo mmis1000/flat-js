@@ -534,7 +534,7 @@ impl Vm {
                     let proto = r.opt_ref()?;
                     let len = r.u32()? as usize;
                     let data = r.take(len)?.to_vec();
-                    Some(HeapObj::ArrayBuffer(JsArrayBuffer { data, proto }))
+                    Some(HeapObj::ArrayBuffer(JsArrayBuffer { data, detached: false, proto }))
                 }
                 10 => {
                     let buffer = GcRef(r.u32()?);
