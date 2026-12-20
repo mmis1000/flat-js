@@ -5,9 +5,9 @@ use crate::heap::{
     prop_list_define, prop_list_delete, prop_list_get, prop_list_set_data, Heap, HeapObj, JsArray,
     JsArrayBuffer, JsBoundFn, JsIterKind, JsIterator, JsMap, JsNativeFn, JsObject, JsRegExp, JsSet,
     JsTypedArray, JsWeakMap, PropDesc, PropKey, PropKind, StringPool, SymbolTable, TypedArrayKind,
-    SYM_ASYNC_ITERATOR, SYM_HAS_INSTANCE, SYM_IS_CONCAT_SPREADABLE, SYM_ITERATOR, SYM_MATCH,
-    SYM_REPLACE, SYM_SEARCH, SYM_SPECIES, SYM_SPLIT, SYM_TO_PRIMITIVE, SYM_TO_STRING_TAG,
-    SYM_UNSCOPABLES,
+    SYM_ASYNC_DISPOSE, SYM_ASYNC_ITERATOR, SYM_DISPOSE, SYM_HAS_INSTANCE,
+    SYM_IS_CONCAT_SPREADABLE, SYM_ITERATOR, SYM_MATCH, SYM_REPLACE, SYM_SEARCH, SYM_SPECIES,
+    SYM_SPLIT, SYM_TO_PRIMITIVE, SYM_TO_STRING_TAG, SYM_UNSCOPABLES,
 };
 use crate::value::{
     js_number_to_string, js_string_to_number, to_int32_f64, GcRef, JsValue, StrRef,
@@ -117,6 +117,7 @@ pub struct Realm {
     pub eval_error_proto: GcRef,
     pub uri_error_proto: GcRef,
     pub aggregate_error_proto: GcRef,
+    pub suppressed_error_proto: GcRef,
     pub map_proto: GcRef,
     pub set_proto: GcRef,
     pub weakmap_proto: GcRef,
@@ -149,6 +150,7 @@ impl Realm {
             self.eval_error_proto,
             self.uri_error_proto,
             self.aggregate_error_proto,
+            self.suppressed_error_proto,
             self.map_proto,
             self.set_proto,
             self.weakmap_proto,
@@ -384,6 +386,7 @@ pub const B_OBJECT_GET_OWN_PROP_DESCS: u16 = 231;
 pub const B_OBJECT_FROM_ENTRIES: u16 = 232;
 pub const B_OBJECT_PROTO_IS_PROTO_OF: u16 = 233;
 pub const B_OBJECT_PROTO_PROP_IS_ENUM: u16 = 234;
+pub const B_SUPPRESSED_ERROR_CTOR: u16 = 235;
 
 pub const B_JSON_STRINGIFY: u16 = 160;
 pub const B_JSON_PARSE: u16 = 161;
@@ -452,6 +455,7 @@ pub fn init_realm(
     let eval_error_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(error_proto))));
     let uri_error_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(error_proto))));
     let aggregate_error_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(error_proto))));
+    let suppressed_error_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(error_proto))));
     let map_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
     let set_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
     let weakmap_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
@@ -507,6 +511,7 @@ pub fn init_realm(
     // Iterator.prototype & Generator.prototype
     let iter_self_fn = make_native_fn(heap, strings, function_proto, B_ITER_SELF, "[Symbol.iterator]", 0);
     heap.define_own_prop(iterator_proto, PropKey::Sym(SYM_ITERATOR), PropDesc::method(JsValue::from_obj(iter_self_fn), false));
+    heap.define_own_prop(iterator_proto, PropKey::Sym(SYM_ASYNC_ITERATOR), PropDesc::method(JsValue::from_obj(iter_self_fn), false));
     def_method(heap, strings, function_proto, iterator_proto, "next", B_ITER_NEXT, 0);
     def_method(heap, strings, function_proto, generator_proto, "next", B_GEN_NEXT, 1);
     def_method(heap, strings, function_proto, generator_proto, "return", B_GEN_RETURN, 1);
@@ -522,6 +527,7 @@ pub fn init_realm(
         (eval_error_proto, "EvalError"),
         (uri_error_proto, "URIError"),
         (aggregate_error_proto, "AggregateError"),
+        (suppressed_error_proto, "SuppressedError"),
     ] {
         let ns = strings.intern_str(n);
         heap.define_own_str_prop(p, wk.name, PropDesc::method(JsValue::from_str(ns), false));
@@ -588,6 +594,8 @@ pub fn init_realm(
         ("replace", SYM_REPLACE),
         ("search", SYM_SEARCH),
         ("split", SYM_SPLIT),
+        ("dispose", SYM_DISPOSE),
+        ("asyncDispose", SYM_ASYNC_DISPOSE),
     ] {
         let ks = strings.intern_str(name);
         heap.define_own_str_prop(symbol_ctor, ks, PropDesc::readonly(JsValue::from_sym(id), false, false));
@@ -774,6 +782,8 @@ pub fn init_realm(
     wire_ctor(heap, wk, uri_error_ctor, uri_error_proto);
     let agg_error_ctor = make_native_fn(heap, strings, function_proto, B_AGGREGATE_ERROR_CTOR, "AggregateError", 2);
     wire_ctor(heap, wk, agg_error_ctor, aggregate_error_proto);
+    let sup_error_ctor = make_native_fn(heap, strings, function_proto, B_SUPPRESSED_ERROR_CTOR, "SuppressedError", 3);
+    wire_ctor(heap, wk, sup_error_ctor, suppressed_error_proto);
 
     // Map / Set / WeakMap
     let map_ctor = make_native_fn(heap, strings, function_proto, B_MAP_CTOR, "Map", 0);
@@ -884,6 +894,7 @@ pub fn init_realm(
         ("EvalError", JsValue::from_obj(eval_error_ctor)),
         ("URIError", JsValue::from_obj(uri_error_ctor)),
         ("AggregateError", JsValue::from_obj(agg_error_ctor)),
+        ("SuppressedError", JsValue::from_obj(sup_error_ctor)),
         ("Promise", JsValue::from_obj(promise_ctor)),
         ("JSON", JsValue::from_obj(json_obj)),
         ("Function", JsValue::from_obj(function_ctor)),
@@ -918,6 +929,7 @@ pub fn init_realm(
         eval_error_proto,
         uri_error_proto,
         aggregate_error_proto,
+        suppressed_error_proto,
         map_proto,
         set_proto,
         weakmap_proto,
@@ -2657,6 +2669,18 @@ pub fn call_leaf_builtin(
         }
 
         // --- Errors ---
+        B_SUPPRESSED_ERROR_CTOR => {
+            let mut obj = JsObject::new(Some(realm.suppressed_error_proto));
+            let k_err = PropKey::Str(strings.intern_str("error"));
+            let k_sup = PropKey::Str(strings.intern_str("suppressed"));
+            prop_list_define(&mut obj.props, k_err, PropDesc::data(arg(0)));
+            prop_list_define(&mut obj.props, k_sup, PropDesc::data(arg(1)));
+            if args.len() >= 3 && !arg(2).is_undefined() {
+                let ms = value_to_string(arg(2), heap, strings, wk);
+                prop_list_define(&mut obj.props, PropKey::Str(wk.message), PropDesc::data(JsValue::from_str(ms)));
+            }
+            Ok(JsValue::from_obj(heap.alloc(HeapObj::Object(obj))))
+        }
         B_ERROR_CTOR
         | B_TYPE_ERROR_CTOR
         | B_REF_ERROR_CTOR

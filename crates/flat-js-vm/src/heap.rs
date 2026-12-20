@@ -27,6 +27,8 @@ pub const SYM_MATCH: u32 = 8;
 pub const SYM_REPLACE: u32 = 9;
 pub const SYM_SEARCH: u32 = 10;
 pub const SYM_SPLIT: u32 = 11;
+pub const SYM_DISPOSE: u32 = 12;
+pub const SYM_ASYNC_DISPOSE: u32 = 13;
 
 pub struct SymbolTable {
     pub(crate) descriptions: Vec<Option<StrRef>>,
@@ -52,6 +54,8 @@ impl SymbolTable {
             "Symbol.replace",
             "Symbol.search",
             "Symbol.split",
+            "Symbol.dispose",
+            "Symbol.asyncDispose",
         ];
         for name in well_known {
             let sr = strings.intern_str(name);
@@ -854,6 +858,8 @@ pub struct JsGenerator {
     pub pending_resume_kind: u8,
     pub pending_resume_val: JsValue,
     pub async_promise: Option<GcRef>,
+    pub delegate: Option<GcRef>,
+    pub is_async_gen: bool,
     pub proto: Option<GcRef>,
 }
 
@@ -1398,6 +1404,7 @@ impl Heap {
                     child_refs.push(g.scope);
                     if let Some(p) = g.proto { child_refs.push(p); }
                     if let Some(ap) = g.async_promise { child_refs.push(ap); }
+                    if let Some(dl) = g.delegate { child_refs.push(dl); }
                     if let Some(r) = g.this_val.as_gc_ref() { child_refs.push(r); }
                     if let Some(r) = g.callee.as_gc_ref() { child_refs.push(r); }
                     if let Some(r) = g.pending_resume_val.as_gc_ref() { child_refs.push(r); }

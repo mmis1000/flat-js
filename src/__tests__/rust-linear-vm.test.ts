@@ -575,6 +575,29 @@ describe('Rust linear-memory Wasm VM conformance', () => {
         `)
     })
 
+    test('yield*, for-await-of, and Explicit Resource Management (using / Symbol.dispose / SuppressedError)', () => {
+        expectSameAsNode(`
+            function* inner() { yield 2; yield 3; return 99; }
+            function* outer() {
+                yield 1;
+                yield* [10, 20];
+                const ret = yield* inner();
+                yield ret;
+            }
+            const ys = [];
+            for (const x of outer()) ys.push(x);
+
+            const order = [];
+            {
+                using a = { [Symbol.dispose]() { order.push("A"); } };
+                using b = { [Symbol.dispose]() { order.push("B"); } };
+                order.push("body");
+            }
+            const sup = new SuppressedError("e2", "e1", "both");
+            ys.join(",") + "|" + order.join(",") + "|" + sup.error + "|" + sup.suppressed + "|" + sup.message
+        `)
+    })
+
     test('GC reclaims short-lived allocations under loop pressure', () => {
         const sess = new RustVmSession()
         try {
