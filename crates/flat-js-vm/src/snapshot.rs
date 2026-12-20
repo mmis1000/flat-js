@@ -7,8 +7,8 @@
 use crate::bigint::JsBigInt;
 use crate::heap::{
     HeapObj, JsArray, JsArrayBuffer, JsBoundFn, JsEnv, JsFn, JsGenerator, JsIterKind, JsIterator,
-    JsMap, JsNativeFn, JsObject, JsSet, JsString, JsSuperRef, JsTypedArray, JsWeakMap, PropDesc,
-    PropKey, PropKind, PropList, TypedArrayKind,
+    JsMap, JsNativeFn, JsObject, JsRegExp, JsSet, JsString, JsSuperRef, JsTypedArray, JsWeakMap,
+    PropDesc, PropKey, PropKind, PropList, TypedArrayKind,
 };
 use crate::value::{GcRef, JsValue, StrRef};
 use crate::vm::{ArrayCallbackFrame, CallFrame, ResolveKind, TryFrame, TryState, Vm, VmError};
@@ -175,6 +175,7 @@ impl Vm {
                 Some(HeapObj::Env(e)) => {
                     w.u8(1);
                     w.opt_ref(e.parent);
+                    w.opt_ref(e.with_obj);
                     let len = e.len();
                     w.u32(len as u32);
                     for j in 0..len {
@@ -288,6 +289,13 @@ impl Vm {
                     w.u8(g.pending_resume_kind);
                     w.val(g.pending_resume_val);
                     w.opt_ref(g.proto);
+                }
+                Some(HeapObj::RegExp(re)) => {
+                    w.u8(16);
+                    w.u32(re.source.0);
+                    w.u32(re.flags.0);
+                    w.u32(re.last_index as u32);
+                    w.opt_ref(re.proto);
                 }
                 Some(HeapObj::SuperRef(sr)) => {
                     w.u8(12);
@@ -442,6 +450,7 @@ impl Vm {
                 0 => None,
                 1 => {
                     let parent = r.opt_ref()?;
+                    let with_obj = r.opt_ref()?;
                     let len = r.u32()? as usize;
                     let mut names = Vec::with_capacity(len);
                     let mut vals = Vec::with_capacity(len);
@@ -452,6 +461,7 @@ impl Vm {
                         flags.push(r.u8()?);
                     }
                     let mut env = JsEnv::new_with_flags(parent, &names, &flags);
+                    env.with_obj = with_obj;
                     for (j, v) in vals.into_iter().enumerate() {
                         env.set_slot(j, v);
                     }
@@ -575,6 +585,18 @@ impl Vm {
                         state, prog_id, pc, scope, this_val, callee, strict,
                         saved_args, saved_stack, pending_resume_kind, pending_resume_val, proto,
                     }))
+                }
+                16 => {
+                    let src = StrRef(r.u32()?);
+                    let flg = StrRef(r.u32()?);
+                    let last_index = r.u32()? as usize;
+                    let proto = r.opt_ref()?;
+                    let s_str = vm.strings.get(src).to_rust_string();
+                    let f_str = vm.strings.get(flg).to_rust_string();
+                    let mut re = JsRegExp::compile(&s_str, &f_str, &mut vm.strings, proto)
+                        .map_err(|_| VmError::SnapshotError)?;
+                    re.last_index = last_index;
+                    Some(HeapObj::RegExp(re))
                 }
                 12 => Some(HeapObj::SuperRef(JsSuperRef {
                     receiver: r.val()?,

@@ -2,9 +2,9 @@
 
 use crate::bigint::JsBigInt;
 use crate::heap::{
-    prop_list_define, prop_list_get, prop_list_set_data, Heap, HeapObj, JsArray, JsArrayBuffer,
-    JsBoundFn, JsIterKind, JsIterator, JsMap, JsNativeFn, JsObject, JsSet, JsTypedArray,
-    JsWeakMap, PropDesc, PropKey, PropKind, StringPool, SymbolTable, TypedArrayKind,
+    prop_list_define, prop_list_delete, prop_list_get, prop_list_set_data, Heap, HeapObj, JsArray,
+    JsArrayBuffer, JsBoundFn, JsIterKind, JsIterator, JsMap, JsNativeFn, JsObject, JsRegExp, JsSet,
+    JsTypedArray, JsWeakMap, PropDesc, PropKey, PropKind, StringPool, SymbolTable, TypedArrayKind,
     SYM_ASYNC_ITERATOR, SYM_HAS_INSTANCE, SYM_IS_CONCAT_SPREADABLE, SYM_ITERATOR, SYM_MATCH,
     SYM_REPLACE, SYM_SEARCH, SYM_SPECIES, SYM_SPLIT, SYM_TO_PRIMITIVE, SYM_TO_STRING_TAG,
     SYM_UNSCOPABLES,
@@ -121,6 +121,7 @@ pub struct Realm {
     pub typed_array_proto: GcRef,
     pub iterator_proto: GcRef,
     pub generator_proto: GcRef,
+    pub regexp_proto: GcRef,
 }
 
 impl Realm {
@@ -147,6 +148,7 @@ impl Realm {
             self.typed_array_proto,
             self.iterator_proto,
             self.generator_proto,
+            self.regexp_proto,
         ]);
     }
 }
@@ -191,6 +193,15 @@ pub const B_SET_ITER: u16 = 177;
 pub const B_GEN_NEXT: u16 = 178;
 pub const B_GEN_RETURN: u16 = 179;
 pub const B_GEN_THROW: u16 = 180;
+pub const B_REGEXP_CTOR: u16 = 181;
+pub const B_REGEXP_TEST: u16 = 182;
+pub const B_REGEXP_EXEC: u16 = 183;
+pub const B_REGEXP_TO_STRING: u16 = 184;
+pub const B_STRING_MATCH: u16 = 185;
+pub const B_STRING_SEARCH: u16 = 186;
+pub const B_REFLECT_HAS: u16 = 187;
+pub const B_REFLECT_DELETE: u16 = 188;
+pub const B_REFLECT_OWN_KEYS: u16 = 189;
 pub const B_OBJECT_GET_OWN_PROP_DESC: u16 = 24;
 pub const B_OBJECT_GET_OWN_PROP_NAMES: u16 = 25;
 pub const B_OBJECT_GET_OWN_PROP_SYMS: u16 = 26;
@@ -380,7 +391,27 @@ pub fn init_realm(
     let typed_array_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
     let iterator_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
     let generator_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(iterator_proto))));
+    let regexp_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
     let global_obj = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
+
+    // RegExp & RegExp.prototype
+    let regexp_ctor = make_native_fn(heap, strings, function_proto, B_REGEXP_CTOR, "RegExp", 2);
+    wire_ctor(heap, wk, regexp_ctor, regexp_proto);
+    def_method(heap, strings, function_proto, regexp_proto, "test", B_REGEXP_TEST, 1);
+    def_method(heap, strings, function_proto, regexp_proto, "exec", B_REGEXP_EXEC, 1);
+    def_method(heap, strings, function_proto, regexp_proto, "toString", B_REGEXP_TO_STRING, 0);
+
+    // Reflect
+    let reflect_obj = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
+    def_method(heap, strings, function_proto, reflect_obj, "has", B_REFLECT_HAS, 2);
+    def_method(heap, strings, function_proto, reflect_obj, "deleteProperty", B_REFLECT_DELETE, 2);
+    def_method(heap, strings, function_proto, reflect_obj, "ownKeys", B_REFLECT_OWN_KEYS, 1);
+    def_method(heap, strings, function_proto, reflect_obj, "getPrototypeOf", B_OBJECT_GET_PROTO, 1);
+    def_method(heap, strings, function_proto, reflect_obj, "setPrototypeOf", B_OBJECT_SET_PROTO, 2);
+    def_method(heap, strings, function_proto, reflect_obj, "isExtensible", B_OBJECT_IS_EXTENSIBLE, 1);
+    def_method(heap, strings, function_proto, reflect_obj, "preventExtensions", B_OBJECT_PREVENT_EXT, 1);
+    def_method(heap, strings, function_proto, reflect_obj, "defineProperty", B_OBJECT_DEFINE_PROP, 3);
+    def_method(heap, strings, function_proto, reflect_obj, "getOwnPropertyDescriptor", B_OBJECT_GET_OWN_PROP_DESC, 2);
 
     // Iterator.prototype & Generator.prototype
     let iter_self_fn = make_native_fn(heap, strings, function_proto, B_ITER_SELF, "[Symbol.iterator]", 0);
@@ -521,6 +552,8 @@ pub fn init_realm(
         ("toUpperCase", B_STRING_TO_UPPER, 0),
         ("repeat", B_STRING_REPEAT, 1),
         ("replace", B_STRING_REPLACE, 2),
+        ("match", B_STRING_MATCH, 1),
+        ("search", B_STRING_SEARCH, 1),
         ("valueOf", B_PRIMITIVE_VALUE_OF, 0),
         ("toString", B_STRING_PROTO_TO_STRING, 0),
     ] {
@@ -704,6 +737,8 @@ pub fn init_realm(
         ("BigInt", JsValue::from_obj(bigint_ctor)),
         ("eval", JsValue::from_obj(eval_fn)),
         ("Date", JsValue::from_obj(date_ctor)),
+        ("RegExp", JsValue::from_obj(regexp_ctor)),
+        ("Reflect", JsValue::from_obj(reflect_obj)),
     ] {
         let k = strings.intern_str(name);
         heap.get_env_mut(root_env).push_binding(k, val, 0);
@@ -732,6 +767,7 @@ pub fn init_realm(
         typed_array_proto,
         iterator_proto,
         generator_proto,
+        regexp_proto,
     }
 }
 
@@ -1813,13 +1849,188 @@ pub fn call_leaf_builtin(
         }
         B_STRING_REPLACE => {
             let sr = value_to_string(this_val, heap, strings, wk);
-            let find_sr = value_to_string(arg(0), heap, strings, wk);
-            let repl_sr = value_to_string(arg(1), heap, strings, wk);
             let hay = strings.get(sr).to_rust_string();
-            let find = strings.get(find_sr).to_rust_string();
+            let repl_sr = value_to_string(arg(1), heap, strings, wk);
             let repl = strings.get(repl_sr).to_rust_string();
+            if let Some(rr) = arg(0).as_obj() {
+                if let HeapObj::RegExp(re) = heap.get(rr) {
+                    let mut out = String::new();
+                    let mut last_end = 0;
+                    if re.global {
+                        for m in re.regex.find_iter(&hay) {
+                            out.push_str(&hay[last_end..m.range().start]);
+                            out.push_str(&repl);
+                            last_end = m.range().end;
+                        }
+                        out.push_str(&hay[last_end..]);
+                    } else if let Some(m) = re.regex.find(&hay) {
+                        out.push_str(&hay[..m.range().start]);
+                        out.push_str(&repl);
+                        out.push_str(&hay[m.range().end..]);
+                    } else {
+                        out = hay;
+                    }
+                    return Ok(JsValue::from_str(strings.intern_str(&out)));
+                }
+            }
+            let find_sr = value_to_string(arg(0), heap, strings, wk);
+            let find = strings.get(find_sr).to_rust_string();
             let out = hay.replacen(&find, &repl, 1);
             Ok(JsValue::from_str(strings.intern_str(&out)))
+        }
+        B_STRING_MATCH => {
+            let sr = value_to_string(this_val, heap, strings, wk);
+            let hay = strings.get(sr).to_rust_string();
+            let re_ref = if let Some(rr) = arg(0).as_obj() {
+                if matches!(heap.get(rr), HeapObj::RegExp(_)) {
+                    rr
+                } else {
+                    let pat_sr = value_to_string(arg(0), heap, strings, wk);
+                    let pat = strings.get(pat_sr).to_rust_string();
+                    let re = JsRegExp::compile(&pat, "", strings, Some(realm.regexp_proto))
+                        .map_err(|e| make_error_obj(heap, strings, wk, realm.syntax_error_proto, "SyntaxError", &e))?;
+                    heap.alloc(HeapObj::RegExp(re))
+                }
+            } else {
+                let pat = if arg(0).is_undefined() { String::new() } else {
+                    let pat_sr = value_to_string(arg(0), heap, strings, wk);
+                    strings.get(pat_sr).to_rust_string()
+                };
+                let re = JsRegExp::compile(&pat, "", strings, Some(realm.regexp_proto))
+                    .map_err(|e| make_error_obj(heap, strings, wk, realm.syntax_error_proto, "SyntaxError", &e))?;
+                heap.alloc(HeapObj::RegExp(re))
+            };
+            let is_global = match heap.get(re_ref) {
+                HeapObj::RegExp(re) => re.global,
+                _ => false,
+            };
+            if is_global {
+                let matches: Vec<String> = match heap.get(re_ref) {
+                    HeapObj::RegExp(re) => re.regex.find_iter(&hay).map(|m| hay[m.range()].to_string()).collect(),
+                    _ => Vec::new(),
+                };
+                if matches.is_empty() {
+                    Ok(JsValue::NULL)
+                } else {
+                    let mut arr = JsArray::new(Some(realm.array_proto));
+                    for m in matches {
+                        arr.elements.push(JsValue::from_str(strings.intern_str(&m)));
+                    }
+                    Ok(JsValue::from_obj(heap.alloc(HeapObj::Array(arr))))
+                }
+            } else {
+                regexp_exec_impl(re_ref, &hay, heap, strings, wk, realm)
+            }
+        }
+        B_STRING_SEARCH => {
+            let sr = value_to_string(this_val, heap, strings, wk);
+            let hay = strings.get(sr).to_rust_string();
+            let pos = if let Some(rr) = arg(0).as_obj() {
+                if let HeapObj::RegExp(re) = heap.get(rr) {
+                    re.regex.find(&hay).map_or(-1, |m| m.range().start as i32)
+                } else { -1 }
+            } else {
+                let pat = if arg(0).is_undefined() { String::new() } else {
+                    let pat_sr = value_to_string(arg(0), heap, strings, wk);
+                    strings.get(pat_sr).to_rust_string()
+                };
+                let re = JsRegExp::compile(&pat, "", strings, Some(realm.regexp_proto))
+                    .map_err(|e| make_error_obj(heap, strings, wk, realm.syntax_error_proto, "SyntaxError", &e))?;
+                re.regex.find(&hay).map_or(-1, |m| m.range().start as i32)
+            };
+            Ok(JsValue::from_i32(pos))
+        }
+        B_REGEXP_CTOR => {
+            let pat = if arg(0).is_undefined() {
+                String::new()
+            } else if let Some(rr) = arg(0).as_obj() {
+                if let HeapObj::RegExp(re) = heap.get(rr) {
+                    strings.get(re.source).to_rust_string()
+                } else {
+                    let sr = value_to_string(arg(0), heap, strings, wk);
+                    strings.get(sr).to_rust_string()
+                }
+            } else {
+                let sr = value_to_string(arg(0), heap, strings, wk);
+                strings.get(sr).to_rust_string()
+            };
+            let flg = if args.len() < 2 || arg(1).is_undefined() {
+                if let Some(rr) = arg(0).as_obj() {
+                    if let HeapObj::RegExp(re) = heap.get(rr) {
+                        strings.get(re.flags).to_rust_string()
+                    } else { String::new() }
+                } else { String::new() }
+            } else {
+                let sr = value_to_string(arg(1), heap, strings, wk);
+                strings.get(sr).to_rust_string()
+            };
+            let re = JsRegExp::compile(&pat, &flg, strings, Some(realm.regexp_proto))
+                .map_err(|e| make_error_obj(heap, strings, wk, realm.syntax_error_proto, "SyntaxError", &e))?;
+            Ok(JsValue::from_obj(heap.alloc(HeapObj::RegExp(re))))
+        }
+        B_REGEXP_TEST => {
+            let Some(rr) = this_val.as_obj() else {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "RegExp.prototype.test requires a RegExp"));
+            };
+            let sr = value_to_string(arg(0), heap, strings, wk);
+            let hay = strings.get(sr).to_rust_string();
+            let res = regexp_exec_impl(rr, &hay, heap, strings, wk, realm)?;
+            Ok(JsValue::from_bool(!res.is_null()))
+        }
+        B_REGEXP_EXEC => {
+            let Some(rr) = this_val.as_obj() else {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "RegExp.prototype.exec requires a RegExp"));
+            };
+            let sr = value_to_string(arg(0), heap, strings, wk);
+            let hay = strings.get(sr).to_rust_string();
+            regexp_exec_impl(rr, &hay, heap, strings, wk, realm)
+        }
+        B_REGEXP_TO_STRING => {
+            if let Some(rr) = this_val.as_obj() {
+                if let HeapObj::RegExp(re) = heap.get(rr) {
+                    let s = format!("/{}/{}", strings.get(re.source).to_rust_string(), strings.get(re.flags).to_rust_string());
+                    return Ok(JsValue::from_str(strings.intern_str(&s)));
+                }
+            }
+            Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "RegExp.prototype.toString requires a RegExp"))
+        }
+        B_REFLECT_HAS => {
+            let Some(r) = arg(0).as_obj() else {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Reflect.has called on non-object"));
+            };
+            let key = if arg(1).is_sym() {
+                PropKey::Sym(arg(1).as_sym_unchecked())
+            } else {
+                PropKey::Str(value_to_string(arg(1), heap, strings, wk))
+            };
+            Ok(JsValue::from_bool(lookup_data_prop_chain(heap, r, key).is_some()))
+        }
+        B_REFLECT_DELETE => {
+            let Some(r) = arg(0).as_obj() else {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Reflect.deleteProperty called on non-object"));
+            };
+            let key = if arg(1).is_sym() {
+                PropKey::Sym(arg(1).as_sym_unchecked())
+            } else {
+                PropKey::Str(value_to_string(arg(1), heap, strings, wk))
+            };
+            let ok = heap.own_props_mut(r).map_or(true, |p| prop_list_delete(p, key));
+            Ok(JsValue::from_bool(ok))
+        }
+        B_REFLECT_OWN_KEYS => {
+            let Some(r) = arg(0).as_obj() else {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Reflect.ownKeys called on non-object"));
+            };
+            let mut out = JsArray::new(Some(realm.array_proto));
+            if let Some(props) = heap.own_props(r).cloned() {
+                for (k, _) in props {
+                    match k {
+                        PropKey::Str(sr) => out.elements.push(JsValue::from_str(sr)),
+                        PropKey::Sym(id) => out.elements.push(JsValue::from_sym(id)),
+                    }
+                }
+            }
+            Ok(JsValue::from_obj(heap.alloc(HeapObj::Array(out))))
         }
 
         // --- Number & Boolean ---
@@ -2330,6 +2541,73 @@ pub fn advance_builtin_iterator(
         }
     }
     res
+}
+
+fn regexp_exec_impl(
+    re_ref: GcRef,
+    hay: &str,
+    heap: &mut Heap,
+    strings: &mut StringPool,
+    wk: &WellKnownStrings,
+    realm: &Realm,
+) -> Result<JsValue, JsValue> {
+    let (global, sticky, last_idx) = match heap.get(re_ref) {
+        HeapObj::RegExp(re) => (re.global, re.sticky, re.last_index),
+        _ => return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Expected RegExp")),
+    };
+    let start_pos = if global || sticky { last_idx } else { 0 };
+    if start_pos > hay.len() {
+        if let HeapObj::RegExp(re) = heap.get_mut(re_ref) {
+            if global || sticky { re.last_index = 0; }
+        }
+        return Ok(JsValue::NULL);
+    }
+    let found: Option<(usize, usize, Vec<Option<String>>)> = match heap.get(re_ref) {
+        HeapObj::RegExp(re) => re.regex.find_from(hay, start_pos).next().and_then(|m| {
+            let r = m.range();
+            if sticky && r.start != start_pos {
+                return None;
+            }
+            let mut groups = Vec::with_capacity(1 + m.captures.len());
+            groups.push(Some(hay[r.clone()].to_string()));
+            for g in &m.captures {
+                groups.push(g.as_ref().map(|gr| hay[gr.clone()].to_string()));
+            }
+            Some((r.start, r.end, groups))
+        }),
+        _ => None,
+    };
+    match found {
+        Some((start, end, groups)) => {
+            if global || sticky {
+                if let HeapObj::RegExp(re) = heap.get_mut(re_ref) {
+                    re.last_index = end;
+                }
+            }
+            let mut arr = JsArray::new(Some(realm.array_proto));
+            for g in groups {
+                match g {
+                    Some(s) => arr.elements.push(JsValue::from_str(strings.intern_str(&s))),
+                    None => arr.elements.push(JsValue::UNDEFINED),
+                }
+            }
+            let arr_ref = heap.alloc(HeapObj::Array(arr));
+            let k_idx = strings.intern_str("index");
+            let k_inp = strings.intern_str("input");
+            let inp_sr = strings.intern_str(hay);
+            heap.define_own_str_prop(arr_ref, k_idx, PropDesc::data(JsValue::from_i32(start as i32)));
+            heap.define_own_str_prop(arr_ref, k_inp, PropDesc::data(JsValue::from_str(inp_sr)));
+            Ok(JsValue::from_obj(arr_ref))
+        }
+        None => {
+            if global || sticky {
+                if let HeapObj::RegExp(re) = heap.get_mut(re_ref) {
+                    re.last_index = 0;
+                }
+            }
+            Ok(JsValue::NULL)
+        }
+    }
 }
 
 fn json_stringify_val(v: JsValue, heap: &Heap, strings: &StringPool, out: &mut String) -> bool {

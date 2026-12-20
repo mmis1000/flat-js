@@ -7,13 +7,13 @@ use crate::builtins::{
     advance_builtin_iterator, call_leaf_builtin, init_realm, make_error_obj, value_to_f64,
     value_to_string, Realm, WellKnownStrings, B_ARRAY_EVERY, B_ARRAY_FILTER, B_ARRAY_FIND,
     B_ARRAY_FIND_INDEX, B_ARRAY_FOR_EACH, B_ARRAY_MAP, B_ARRAY_REDUCE, B_ARRAY_SOME,
-    B_BOOLEAN_CTOR, B_FN_APPLY, B_FN_CALL, B_FUNCTION_CTOR, B_GEN_NEXT, B_GEN_RETURN, B_GEN_THROW,
-    B_GLOBAL_EVAL, B_NUMBER_CTOR, B_OBJECT_PROTO_VALUE_OF, B_STRING_CTOR,
+    B_BOOLEAN_CTOR, B_DATE_CTOR, B_FN_APPLY, B_FN_CALL, B_FUNCTION_CTOR, B_GEN_NEXT, B_GEN_RETURN,
+    B_GEN_THROW, B_GLOBAL_EVAL, B_NUMBER_CTOR, B_OBJECT_PROTO_VALUE_OF, B_STRING_CTOR,
 };
 use crate::heap::{
     prop_list_define, prop_list_delete, prop_list_get, prop_list_set_data, Heap, HeapObj, JsArray,
-    JsEnv, JsFn, JsGenerator, JsIterKind, JsIterator, JsObject, JsSuperRef, PropDesc, PropKey,
-    PropKind, StringPool, SymbolTable, TypedArrayKind, GEN_COMPLETED, GEN_EXECUTING,
+    JsEnv, JsFn, JsGenerator, JsIterKind, JsIterator, JsObject, JsRegExp, JsSuperRef, PropDesc,
+    PropKey, PropKind, StringPool, SymbolTable, TypedArrayKind, GEN_COMPLETED, GEN_EXECUTING,
     GEN_RESUME_NEXT, GEN_RESUME_RETURN, GEN_RESUME_THROW, GEN_SUSPENDED_START, GEN_SUSPENDED_YIELD,
     SLOT_FROZEN, SLOT_TDZ, SYM_ITERATOR, SYM_TO_PRIMITIVE,
 };
@@ -947,20 +947,32 @@ impl Vm {
         match self.heap.get(r) {
             HeapObj::Env(_) => {
                 let name = self.to_str_key(key);
-                if let Some((env_ref, slot)) = self.heap.env_resolve_opt(r, name) {
-                    let env = self.heap.get_env(env_ref);
-                    if (env.get_flag(slot) & SLOT_TDZ) != 0 {
-                        let nstr = self.strings.get(name).to_rust_string();
-                        return Err(make_error_obj(
-                            &mut self.heap,
-                            &mut self.strings,
-                            &self.wk,
-                            self.realm.reference_error_proto,
-                            "ReferenceError",
-                            &format!("Cannot access '{nstr}' before initialization"),
-                        ));
+                // Walk scope chain supporting `with` object environments
+                let mut cur = Some(r);
+                while let Some(er) = cur {
+                    let env = self.heap.get_env(er);
+                    if let Some(wo) = env.with_obj {
+                        if let Some(d) = self.lookup_proto_prop(Some(wo), PropKey::Str(name)) {
+                            return Ok(self.desc_to_prop_get(d, JsValue::from_obj(wo)));
+                        }
+                        cur = env.parent;
+                        continue;
                     }
-                    return Ok(PropGet::Value(env.get_slot(slot)));
+                    if let Some(slot) = env.resolve_index(name) {
+                        if (env.get_flag(slot) & SLOT_TDZ) != 0 {
+                            let nstr = self.strings.get(name).to_rust_string();
+                            return Err(make_error_obj(
+                                &mut self.heap,
+                                &mut self.strings,
+                                &self.wk,
+                                self.realm.reference_error_proto,
+                                "ReferenceError",
+                                &format!("Cannot access '{nstr}' before initialization"),
+                            ));
+                        }
+                        return Ok(PropGet::Value(env.get_slot(slot)));
+                    }
+                    cur = env.parent;
                 }
                 // Check globalThis object properties as fallback
                 if let Some(d) = self.lookup_proto_prop(Some(self.realm.global_obj), PropKey::Str(name)) {
@@ -975,6 +987,31 @@ impl Vm {
                     "ReferenceError",
                     &format!("{nstr} is not defined"),
                 ))
+            }
+            HeapObj::RegExp(re) => {
+                let (src, flg, li, g, ic, ml, da, u) = (
+                    re.source, re.flags, re.last_index, re.global, re.ignore_case,
+                    re.multiline, re.dot_all, re.unicode,
+                );
+                let k = self.to_property_key(key);
+                if let PropKey::Str(sr) = k {
+                    let s = self.strings.get(sr).to_rust_string();
+                    match s.as_str() {
+                        "source" => return Ok(PropGet::Value(JsValue::from_str(src))),
+                        "flags" => return Ok(PropGet::Value(JsValue::from_str(flg))),
+                        "lastIndex" => return Ok(PropGet::Value(JsValue::from_i32(li as i32))),
+                        "global" => return Ok(PropGet::Value(JsValue::from_bool(g))),
+                        "ignoreCase" => return Ok(PropGet::Value(JsValue::from_bool(ic))),
+                        "multiline" => return Ok(PropGet::Value(JsValue::from_bool(ml))),
+                        "dotAll" => return Ok(PropGet::Value(JsValue::from_bool(da))),
+                        "unicode" => return Ok(PropGet::Value(JsValue::from_bool(u))),
+                        _ => {}
+                    }
+                }
+                if let Some(d) = self.lookup_proto_prop(Some(r), k) {
+                    return Ok(self.desc_to_prop_get(d, target));
+                }
+                Ok(PropGet::Value(JsValue::UNDEFINED))
             }
             HeapObj::Array(arr) => {
                 if let Some(idx) = self.parse_array_index(key) {
@@ -1202,6 +1239,19 @@ impl Vm {
             HeapObj::TypedArray(_) => {
                 if let Some(idx) = self.parse_array_index(key) {
                     self.write_typed_array(r, idx, val);
+                }
+                Ok(PropSet::Done)
+            }
+            HeapObj::RegExp(_) => {
+                let k = self.to_property_key(key);
+                if let PropKey::Str(sr) = k {
+                    if self.strings.get(sr).to_rust_string() == "lastIndex" {
+                        let li = value_to_f64(val, &self.strings).max(0.0) as usize;
+                        if let HeapObj::RegExp(re) = self.heap.get_mut(r) {
+                            re.last_index = li;
+                        }
+                        return Ok(PropSet::Done);
+                    }
                 }
                 Ok(PropSet::Done)
             }
@@ -1977,6 +2027,8 @@ impl Vm {
                                 ))),
                                 _ => v,
                             }
+                        } else if id == B_DATE_CTOR {
+                            JsValue::from_str(self.strings.intern_str("Thu Jan 01 1970 00:00:00 GMT+0000"))
                         } else {
                             v
                         };
@@ -2449,6 +2501,72 @@ impl Vm {
         Ok(JsValue::from_f64(value_to_f64(a, &self.strings) + value_to_f64(b, &self.strings)))
     }
 
+    fn compare_bigint_f64(bi: &JsBigInt, f: f64) -> Option<core::cmp::Ordering> {
+        use core::cmp::Ordering;
+        if f.is_nan() { return None; }
+        if f == f64::INFINITY { return Some(Ordering::Less); }
+        if f == f64::NEG_INFINITY { return Some(Ordering::Greater); }
+        let bf = bi.to_f64();
+        if bf.is_infinite() {
+            return Some(if bi.neg { Ordering::Less } else { Ordering::Greater });
+        }
+        if bf < f {
+            Some(Ordering::Less)
+        } else if bf > f {
+            Some(Ordering::Greater)
+        } else {
+            // Exact equality check when magnitude fits in i64
+            let trunc = f.trunc();
+            let frac = f - trunc;
+            if frac != 0.0 {
+                return Some(if frac > 0.0 { Ordering::Less } else { Ordering::Greater });
+            }
+            Some(Ordering::Equal)
+        }
+    }
+
+    fn relational_cmp(&mut self, a: JsValue, b: JsValue) -> Result<Option<core::cmp::Ordering>, JsValue> {
+        use core::cmp::Ordering;
+        if a.is_sym() || b.is_sym() {
+            return Err(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Cannot convert a Symbol value to a number"));
+        }
+        if a.is_bigint() || b.is_bigint() {
+            if let (Some(ar), Some(br)) = (a.as_bigint(), b.as_bigint()) {
+                if let (HeapObj::BigInt(ab), HeapObj::BigInt(bb)) = (self.heap.get(ar), self.heap.get(br)) {
+                    return Ok(Some(ab.cmp(bb)));
+                }
+            }
+            if let Some(ar) = a.as_bigint() {
+                let ab = match self.heap.get(ar) { HeapObj::BigInt(x) => x.clone(), _ => JsBigInt::zero() };
+                if b.is_str() {
+                    let s = self.strings.get(b.as_str_unchecked()).to_rust_string();
+                    return Ok(JsBigInt::parse_str(&s).map(|bb| ab.cmp(&bb)));
+                }
+                if b.is_bool() {
+                    return Ok(Some(ab.cmp(&JsBigInt::from_i64(b.as_bool_unchecked() as i64))));
+                }
+                return Ok(Self::compare_bigint_f64(&ab, value_to_f64(b, &self.strings)));
+            }
+            if let Some(br) = b.as_bigint() {
+                let bb = match self.heap.get(br) { HeapObj::BigInt(x) => x.clone(), _ => JsBigInt::zero() };
+                if a.is_str() {
+                    let s = self.strings.get(a.as_str_unchecked()).to_rust_string();
+                    return Ok(JsBigInt::parse_str(&s).map(|ab| ab.cmp(&bb)));
+                }
+                if a.is_bool() {
+                    return Ok(Some(JsBigInt::from_i64(a.as_bool_unchecked() as i64).cmp(&bb)));
+                }
+                return Ok(Self::compare_bigint_f64(&bb, value_to_f64(a, &self.strings)).map(Ordering::reverse));
+            }
+        }
+        if a.is_str() && b.is_str() {
+            return Ok(Some(self.strings.get(a.as_str_unchecked()).cmp_utf16(self.strings.get(b.as_str_unchecked()))));
+        }
+        let af = value_to_f64(a, &self.strings);
+        let bf = value_to_f64(b, &self.strings);
+        Ok(af.partial_cmp(&bf))
+    }
+
     fn bigint_binop(&mut self, a: JsValue, b: JsValue, op: i32) -> Result<JsValue, JsValue> {
         let (Some(ar), Some(br)) = (a.as_bigint(), b.as_bigint()) else {
             return Err(make_error_obj(
@@ -2765,6 +2883,21 @@ impl Vm {
                         &self.name_scratch,
                         &self.flag_scratch,
                     )));
+                }
+                // 14: EnterWith
+                14 => {
+                    sp -= 1;
+                    let val = self.stack[sp];
+                    if val.is_nullish() {
+                        let err = make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Cannot convert undefined or null to object");
+                        handle_throw!(err);
+                    }
+                    let obj_ref = if let Some(r) = val.as_obj() {
+                        r
+                    } else {
+                        self.heap.alloc(HeapObj::Object(JsObject::new_boxed(Some(self.realm.object_proto), val)))
+                    };
+                    scope = self.heap.alloc(HeapObj::Env(JsEnv::new_with_obj(Some(scope), obj_ref)));
                 }
                 // 15: LeaveScope
                 15 => {
@@ -3689,6 +3822,25 @@ impl Vm {
                         }
                     }
                 }
+                // 77: RegexpLiteral
+                77 => {
+                    sp -= 2;
+                    let src_sr = value_to_string(self.stack[sp], &self.heap, &mut self.strings, &self.wk);
+                    let flg_sr = value_to_string(self.stack[sp + 1], &self.heap, &mut self.strings, &self.wk);
+                    let src_s = self.strings.get(src_sr).to_rust_string();
+                    let flg_s = self.strings.get(flg_sr).to_rust_string();
+                    match JsRegExp::compile(&src_s, &flg_s, &mut self.strings, Some(self.realm.regexp_proto)) {
+                        Ok(re) => {
+                            let r = self.heap.alloc(HeapObj::RegExp(re));
+                            self.stack[sp] = JsValue::from_obj(r);
+                            sp += 1;
+                        }
+                        Err(msg) => {
+                            let err = make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.syntax_error_proto, "SyntaxError", &msg);
+                            handle_throw!(err);
+                        }
+                    }
+                }
                 // 78: BIn
                 78 => {
                     sp -= 1;
@@ -3825,10 +3977,11 @@ impl Vm {
                     let a = self.stack[sp - 1];
                     let res = if JsValue::both_int32(a, b) {
                         a.as_i32_unchecked() > b.as_i32_unchecked()
-                    } else if a.is_str() && b.is_str() {
-                        self.strings.get(a.as_str_unchecked()).cmp_utf16(self.strings.get(b.as_str_unchecked())).is_gt()
                     } else {
-                        value_to_f64(a, &self.strings) > value_to_f64(b, &self.strings)
+                        match self.relational_cmp(a, b) {
+                            Ok(ord) => ord == Some(core::cmp::Ordering::Greater),
+                            Err(err) => handle_throw!(err),
+                        }
                     };
                     self.stack[sp - 1] = JsValue::from_bool(res);
                 }
@@ -3863,10 +4016,11 @@ impl Vm {
                     let a = self.stack[sp - 1];
                     let res = if JsValue::both_int32(a, b) {
                         a.as_i32_unchecked() >= b.as_i32_unchecked()
-                    } else if a.is_str() && b.is_str() {
-                        self.strings.get(a.as_str_unchecked()).cmp_utf16(self.strings.get(b.as_str_unchecked())).is_ge()
                     } else {
-                        value_to_f64(a, &self.strings) >= value_to_f64(b, &self.strings)
+                        match self.relational_cmp(a, b) {
+                            Ok(ord) => matches!(ord, Some(core::cmp::Ordering::Greater | core::cmp::Ordering::Equal)),
+                            Err(err) => handle_throw!(err),
+                        }
                     };
                     self.stack[sp - 1] = JsValue::from_bool(res);
                 }
@@ -3879,10 +4033,11 @@ impl Vm {
                     let a = self.stack[sp - 1];
                     let res = if JsValue::both_int32(a, b) {
                         a.as_i32_unchecked() < b.as_i32_unchecked()
-                    } else if a.is_str() && b.is_str() {
-                        self.strings.get(a.as_str_unchecked()).cmp_utf16(self.strings.get(b.as_str_unchecked())).is_lt()
                     } else {
-                        value_to_f64(a, &self.strings) < value_to_f64(b, &self.strings)
+                        match self.relational_cmp(a, b) {
+                            Ok(ord) => ord == Some(core::cmp::Ordering::Less),
+                            Err(err) => handle_throw!(err),
+                        }
                     };
                     self.stack[sp - 1] = JsValue::from_bool(res);
                 }
@@ -3906,10 +4061,11 @@ impl Vm {
                     let a = self.stack[sp - 1];
                     let res = if JsValue::both_int32(a, b) {
                         a.as_i32_unchecked() <= b.as_i32_unchecked()
-                    } else if a.is_str() && b.is_str() {
-                        self.strings.get(a.as_str_unchecked()).cmp_utf16(self.strings.get(b.as_str_unchecked())).is_le()
                     } else {
-                        value_to_f64(a, &self.strings) <= value_to_f64(b, &self.strings)
+                        match self.relational_cmp(a, b) {
+                            Ok(ord) => matches!(ord, Some(core::cmp::Ordering::Less | core::cmp::Ordering::Equal)),
+                            Err(err) => handle_throw!(err),
+                        }
                     };
                     self.stack[sp - 1] = JsValue::from_bool(res);
                 }

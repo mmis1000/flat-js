@@ -409,6 +409,28 @@ describe('Rust linear-memory Wasm VM conformance', () => {
         `)
     })
 
+    test('RegExp (regress), Reflect, with statement, and BigInt relational comparisons', () => {
+        expectSameAsNode(`
+            const re = /([a-z]+)(\\d+)/gi;
+            const m1 = re.exec("foo12 bar34");
+            const m2 = re.exec("foo12 bar34");
+            const m3 = re.exec("foo12 bar34");
+            const replaced = "a1b2c3".replace(/\\d/g, "#");
+            const matched = "x10 y20".match(/\\d+/g).join(",");
+            [m1[0], m1[1], m1[2], m2[0], m3 === null, replaced, matched].join("|")
+        `)
+        expectSameAsNode(`
+            const obj = { a: 10, b: 20 };
+            let sum = 0;
+            with (obj) {
+                sum = a + b;
+            }
+            const hasA = Reflect.has(obj, "a");
+            Reflect.deleteProperty(obj, "a");
+            sum + "|" + hasA + "|" + Reflect.has(obj, "a") + "|" + (0n < 1n) + "|" + (0n < 0.0001) + "|" + (1n < Infinity)
+        `)
+    })
+
     test('GC reclaims short-lived allocations under loop pressure', () => {
         const sess = new RustVmSession()
         try {

@@ -7,6 +7,9 @@ description = "Linear-memory WebAssembly / Rust execution backend for flat-js"
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[dependencies]
+regress = "0.10"
+
 [features]
 default = []
 # Future Phase 2/3 opt-in features to keep core .wasm small:

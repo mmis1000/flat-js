@@ -256,6 +256,7 @@ const INLINE_ENV_CAP: usize = 6;
 
 pub struct JsEnv {
     pub parent: Option<GcRef>,
+    pub with_obj: Option<GcRef>,
     len: usize,
     inline_names: [StrRef; INLINE_ENV_CAP],
     inline_slots: [JsValue; INLINE_ENV_CAP],
@@ -276,6 +277,7 @@ impl JsEnv {
             inline_names[..len].copy_from_slice(names);
             Self {
                 parent,
+                with_obj: None,
                 len,
                 inline_names,
                 inline_slots,
@@ -287,6 +289,7 @@ impl JsEnv {
         } else {
             Self {
                 parent,
+                with_obj: None,
                 len,
                 inline_names,
                 inline_slots,
@@ -296,6 +299,12 @@ impl JsEnv {
                 spill_flags: vec![0u8; len],
             }
         }
+    }
+
+    pub fn new_with_obj(parent: Option<GcRef>, with_obj: GcRef) -> Self {
+        let mut e = Self::new(parent, &[]);
+        e.with_obj = Some(with_obj);
+        e
     }
 
     pub fn new_with_flags(parent: Option<GcRef>, names: &[StrRef], flags: &[u8]) -> Self {
@@ -749,6 +758,64 @@ pub struct JsBoundFn {
     pub proto: Option<GcRef>,
 }
 
+/// ECMAScript `RegExp` backed by pure-Rust `regress::Regex` (freed automatically by GC sweep Drop).
+pub struct JsRegExp {
+    pub regex: regress::Regex,
+    pub source: StrRef,
+    pub flags: StrRef,
+    pub last_index: usize,
+    pub global: bool,
+    pub sticky: bool,
+    pub ignore_case: bool,
+    pub multiline: bool,
+    pub dot_all: bool,
+    pub unicode: bool,
+    pub proto: Option<GcRef>,
+}
+
+impl JsRegExp {
+    pub fn compile(
+        source_str: &str,
+        flags_str: &str,
+        strings: &mut StringPool,
+        proto: Option<GcRef>,
+    ) -> Result<Self, String> {
+        let mut flags = regress::Flags::default();
+        let (mut global, mut sticky, mut icase, mut multiline, mut dot_all, mut unicode) =
+            (false, false, false, false, false, false);
+        for ch in flags_str.chars() {
+            match ch {
+                'g' if !global => global = true,
+                'y' if !sticky => sticky = true,
+                'i' if !icase => { icase = true; flags.icase = true; }
+                'm' if !multiline => { multiline = true; flags.multiline = true; }
+                's' if !dot_all => { dot_all = true; flags.dot_all = true; }
+                'u' if !unicode => { unicode = true; flags.unicode = true; }
+                'd' | 'v' => {}
+                _ => return Err(format!("Invalid regular expression flags: '{flags_str}'")),
+            }
+        }
+        let pattern = if source_str.is_empty() { "(?:)" } else { source_str };
+        let regex = regress::Regex::with_flags(pattern, flags)
+            .map_err(|e| format!("Invalid regular expression: {e}"))?;
+        let src_ref = strings.intern_str(if source_str.is_empty() { "(?:)" } else { source_str });
+        let flg_ref = strings.intern_str(flags_str);
+        Ok(Self {
+            regex,
+            source: src_ref,
+            flags: flg_ref,
+            last_index: 0,
+            global,
+            sticky,
+            ignore_case: icase,
+            multiline,
+            dot_all,
+            unicode,
+            proto,
+        })
+    }
+}
+
 pub enum HeapObj {
     Env(JsEnv),
     Object(JsObject),
@@ -757,6 +824,7 @@ pub enum HeapObj {
     NativeFn(JsNativeFn),
     BoundFn(JsBoundFn),
     BigInt(JsBigInt),
+    RegExp(JsRegExp),
     Map(JsMap),
     Set(JsSet),
     WeakMap(JsWeakMap),
@@ -940,6 +1008,7 @@ impl Heap {
             HeapObj::TypedArray(t) => t.proto,
             HeapObj::Iterator(it) => it.proto,
             HeapObj::Generator(g) => g.proto,
+            HeapObj::RegExp(re) => re.proto,
             _ => None,
         }
     }
@@ -958,6 +1027,7 @@ impl Heap {
             HeapObj::TypedArray(t) => t.proto = proto,
             HeapObj::Iterator(it) => it.proto = proto,
             HeapObj::Generator(g) => g.proto = proto,
+            HeapObj::RegExp(re) => re.proto = proto,
             _ => {}
         }
     }
@@ -1016,6 +1086,9 @@ impl Heap {
                 Some(HeapObj::Env(env)) => {
                     if let Some(p) = env.parent {
                         child_refs.push(p);
+                    }
+                    if let Some(wo) = env.with_obj {
+                        child_refs.push(wo);
                     }
                     for &v in env.slots() {
                         if let Some(cr) = v.as_gc_ref() {
@@ -1202,6 +1275,9 @@ impl Heap {
                     if let Some(p) = sr.proto {
                         child_refs.push(p);
                     }
+                }
+                Some(HeapObj::RegExp(re)) => {
+                    if let Some(p) = re.proto { child_refs.push(p); }
                 }
                 Some(HeapObj::Native(_)) | Some(HeapObj::BigInt(_)) | None => {}
             }
