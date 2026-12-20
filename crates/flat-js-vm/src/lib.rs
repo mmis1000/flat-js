@@ -5,6 +5,7 @@ pub mod builtins;
 pub mod heap;
 pub mod intl;
 pub mod snapshot;
+pub mod temporal;
 pub mod value;
 pub mod vm;
 

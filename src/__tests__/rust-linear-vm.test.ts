@@ -719,6 +719,34 @@ describe('Rust linear-memory Wasm VM conformance', () => {
         `)
     })
 
+    test('ES2026 Temporal (PlainDate, PlainTime, PlainDateTime, Duration, Instant, PlainYearMonth, PlainMonthDay, ZonedDateTime)', () => {
+        const res = evalRustVm(`
+            const d = new Temporal.PlainDate(2024, 2, 29);
+            const t = new Temporal.PlainTime(14, 30, 15);
+            const dt = new Temporal.PlainDateTime(2024, 2, 29, 14, 30, 15);
+            const dur = new Temporal.Duration(1, 2, 0, 3, 4, 5, 6);
+            const inst = Temporal.Instant.fromEpochMilliseconds(1700000000000);
+            const ym = new Temporal.PlainYearMonth(2024, 2);
+            const md = new Temporal.PlainMonthDay(2, 29);
+            const zdt = new Temporal.ZonedDateTime(1700000000000000000n, "UTC");
+            [
+                d.toString(),
+                d.inLeapYear,
+                d.daysInMonth,
+                d.dayOfYear,
+                Temporal.PlainDate.from("2025-07-04").toString(),
+                t.toString(),
+                dt.toString(),
+                dur.toString(),
+                inst.epochMilliseconds,
+                ym.toString(),
+                md.toString(),
+                zdt.timeZoneId,
+            ].join("|")
+        `)
+        expect(res).toBe('2024-02-29|true|29|60|2025-07-04|14:30:15|2024-02-29T14:30:15|P1Y2M3DT4H5M6S|1700000000000|2024-02|02-29|UTC')
+    })
+
     test('GC reclaims short-lived allocations under loop pressure', () => {
         const sess = new RustVmSession()
         try {

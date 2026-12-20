@@ -135,6 +135,14 @@ pub struct Realm {
     pub intl_dn_proto: GcRef,
     pub intl_seg_proto: GcRef,
     pub intl_dur_proto: GcRef,
+    pub temp_instant_proto: GcRef,
+    pub temp_duration_proto: GcRef,
+    pub temp_plain_date_proto: GcRef,
+    pub temp_plain_time_proto: GcRef,
+    pub temp_plain_dt_proto: GcRef,
+    pub temp_plain_ym_proto: GcRef,
+    pub temp_plain_md_proto: GcRef,
+    pub temp_zdt_proto: GcRef,
     pub iterator_proto: GcRef,
     pub generator_proto: GcRef,
     pub regexp_proto: GcRef,
@@ -180,6 +188,14 @@ impl Realm {
             self.intl_dn_proto,
             self.intl_seg_proto,
             self.intl_dur_proto,
+            self.temp_instant_proto,
+            self.temp_duration_proto,
+            self.temp_plain_date_proto,
+            self.temp_plain_time_proto,
+            self.temp_plain_dt_proto,
+            self.temp_plain_ym_proto,
+            self.temp_plain_md_proto,
+            self.temp_zdt_proto,
             self.iterator_proto,
             self.generator_proto,
             self.regexp_proto,
@@ -563,6 +579,29 @@ pub const B_INTL_SEG_SEGMENT: u16 = 384;
 pub const B_INTL_DUR_CTOR: u16 = 385;
 pub const B_INTL_DUR_FORMAT: u16 = 386;
 pub const B_INTL_RESOLVED_OPTIONS: u16 = 387;
+pub const B_TEMP_NOW_INSTANT: u16 = 388;
+pub const B_TEMP_NOW_TZ: u16 = 389;
+pub const B_TEMP_NOW_PLAIN_DATE: u16 = 390;
+pub const B_TEMP_NOW_PLAIN_TIME: u16 = 391;
+pub const B_TEMP_INSTANT_CTOR: u16 = 392;
+pub const B_TEMP_INSTANT_FROM_MS: u16 = 393;
+pub const B_TEMP_DURATION_CTOR: u16 = 394;
+pub const B_TEMP_PLAIN_DATE_CTOR: u16 = 395;
+pub const B_TEMP_PLAIN_DATE_FROM: u16 = 396;
+pub const B_TEMP_PLAIN_DATE_TO_STR: u16 = 397;
+pub const B_TEMP_PLAIN_TIME_CTOR: u16 = 398;
+pub const B_TEMP_PLAIN_TIME_TO_STR: u16 = 399;
+pub const B_TEMP_PLAIN_DT_CTOR: u16 = 400;
+pub const B_TEMP_PLAIN_YM_CTOR: u16 = 401;
+pub const B_TEMP_PLAIN_MD_CTOR: u16 = 402;
+pub const B_TEMP_ZDT_CTOR: u16 = 403;
+pub const B_TEMP_VALUE_OF: u16 = 404;
+pub const B_TEMP_PLAIN_DATE_COMPARE: u16 = 405;
+pub const B_TEMP_PLAIN_DATE_EQUALS: u16 = 406;
+pub const B_TEMP_PLAIN_DT_TO_STR: u16 = 407;
+pub const B_TEMP_DURATION_TO_STR: u16 = 408;
+pub const B_TEMP_PLAIN_YM_TO_STR: u16 = 409;
+pub const B_TEMP_PLAIN_MD_TO_STR: u16 = 410;
 
 pub fn is_native_constructor(id: u16) -> bool {
     matches!(
@@ -606,6 +645,14 @@ pub fn is_native_constructor(id: u16) -> bool {
             | B_INTL_DN_CTOR
             | B_INTL_SEG_CTOR
             | B_INTL_DUR_CTOR
+            | B_TEMP_INSTANT_CTOR
+            | B_TEMP_DURATION_CTOR
+            | B_TEMP_PLAIN_DATE_CTOR
+            | B_TEMP_PLAIN_TIME_CTOR
+            | B_TEMP_PLAIN_DT_CTOR
+            | B_TEMP_PLAIN_YM_CTOR
+            | B_TEMP_PLAIN_MD_CTOR
+            | B_TEMP_ZDT_CTOR
             | B_INT8_ARRAY_CTOR
             | B_UINT8_ARRAY_CTOR
             | B_UINT8_CLAMPED_ARRAY_CTOR
@@ -1345,6 +1392,90 @@ pub fn init_realm(
         heap.define_own_str_prop(intl_obj, kn, PropDesc::method(JsValue::from_obj(ctor), false));
     }
 
+    // Temporal (ES2026)
+    let temporal_obj = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
+    let temp_tag = strings.intern_str("Temporal");
+    heap.define_own_prop(temporal_obj, PropKey::Sym(SYM_TO_STRING_TAG), PropDesc::readonly(JsValue::from_str(temp_tag), false, true));
+
+    let temp_now_obj = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
+    def_method(heap, strings, function_proto, temp_now_obj, "instant", B_TEMP_NOW_INSTANT, 0);
+    def_method(heap, strings, function_proto, temp_now_obj, "timeZoneId", B_TEMP_NOW_TZ, 0);
+    def_method(heap, strings, function_proto, temp_now_obj, "plainDateISO", B_TEMP_NOW_PLAIN_DATE, 0);
+    def_method(heap, strings, function_proto, temp_now_obj, "plainTimeISO", B_TEMP_NOW_PLAIN_TIME, 0);
+    let k_now = strings.intern_str("Now");
+    heap.define_own_str_prop(temporal_obj, k_now, PropDesc::method(JsValue::from_obj(temp_now_obj), false));
+
+    let temp_instant_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
+    let temp_duration_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
+    let temp_plain_date_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
+    let temp_plain_time_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
+    let temp_plain_dt_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
+    let temp_plain_ym_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
+    let temp_plain_md_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
+    let temp_zdt_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
+
+    let temp_instant_ctor = make_native_fn(heap, strings, function_proto, B_TEMP_INSTANT_CTOR, "Instant", 1);
+    wire_ctor(heap, wk, temp_instant_ctor, temp_instant_proto);
+    def_method(heap, strings, function_proto, temp_instant_ctor, "fromEpochMilliseconds", B_TEMP_INSTANT_FROM_MS, 1);
+    def_method(heap, strings, function_proto, temp_instant_proto, "valueOf", B_TEMP_VALUE_OF, 0);
+
+    let temp_duration_ctor = make_native_fn(heap, strings, function_proto, B_TEMP_DURATION_CTOR, "Duration", 0);
+    wire_ctor(heap, wk, temp_duration_ctor, temp_duration_proto);
+    def_method(heap, strings, function_proto, temp_duration_proto, "toString", B_TEMP_DURATION_TO_STR, 0);
+    def_method(heap, strings, function_proto, temp_duration_proto, "toJSON", B_TEMP_DURATION_TO_STR, 0);
+    def_method(heap, strings, function_proto, temp_duration_proto, "valueOf", B_TEMP_VALUE_OF, 0);
+
+    let temp_plain_date_ctor = make_native_fn(heap, strings, function_proto, B_TEMP_PLAIN_DATE_CTOR, "PlainDate", 3);
+    wire_ctor(heap, wk, temp_plain_date_ctor, temp_plain_date_proto);
+    def_method(heap, strings, function_proto, temp_plain_date_ctor, "from", B_TEMP_PLAIN_DATE_FROM, 1);
+    def_method(heap, strings, function_proto, temp_plain_date_ctor, "compare", B_TEMP_PLAIN_DATE_COMPARE, 2);
+    def_method(heap, strings, function_proto, temp_plain_date_proto, "equals", B_TEMP_PLAIN_DATE_EQUALS, 1);
+    def_method(heap, strings, function_proto, temp_plain_date_proto, "toString", B_TEMP_PLAIN_DATE_TO_STR, 0);
+    def_method(heap, strings, function_proto, temp_plain_date_proto, "toJSON", B_TEMP_PLAIN_DATE_TO_STR, 0);
+    def_method(heap, strings, function_proto, temp_plain_date_proto, "valueOf", B_TEMP_VALUE_OF, 0);
+
+    let temp_plain_time_ctor = make_native_fn(heap, strings, function_proto, B_TEMP_PLAIN_TIME_CTOR, "PlainTime", 0);
+    wire_ctor(heap, wk, temp_plain_time_ctor, temp_plain_time_proto);
+    def_method(heap, strings, function_proto, temp_plain_time_proto, "toString", B_TEMP_PLAIN_TIME_TO_STR, 0);
+    def_method(heap, strings, function_proto, temp_plain_time_proto, "toJSON", B_TEMP_PLAIN_TIME_TO_STR, 0);
+    def_method(heap, strings, function_proto, temp_plain_time_proto, "valueOf", B_TEMP_VALUE_OF, 0);
+
+    let temp_plain_dt_ctor = make_native_fn(heap, strings, function_proto, B_TEMP_PLAIN_DT_CTOR, "PlainDateTime", 3);
+    wire_ctor(heap, wk, temp_plain_dt_ctor, temp_plain_dt_proto);
+    def_method(heap, strings, function_proto, temp_plain_dt_proto, "toString", B_TEMP_PLAIN_DT_TO_STR, 0);
+    def_method(heap, strings, function_proto, temp_plain_dt_proto, "toJSON", B_TEMP_PLAIN_DT_TO_STR, 0);
+    def_method(heap, strings, function_proto, temp_plain_dt_proto, "valueOf", B_TEMP_VALUE_OF, 0);
+
+    let temp_plain_ym_ctor = make_native_fn(heap, strings, function_proto, B_TEMP_PLAIN_YM_CTOR, "PlainYearMonth", 2);
+    wire_ctor(heap, wk, temp_plain_ym_ctor, temp_plain_ym_proto);
+    def_method(heap, strings, function_proto, temp_plain_ym_proto, "toString", B_TEMP_PLAIN_YM_TO_STR, 0);
+    def_method(heap, strings, function_proto, temp_plain_ym_proto, "toJSON", B_TEMP_PLAIN_YM_TO_STR, 0);
+    def_method(heap, strings, function_proto, temp_plain_ym_proto, "valueOf", B_TEMP_VALUE_OF, 0);
+
+    let temp_plain_md_ctor = make_native_fn(heap, strings, function_proto, B_TEMP_PLAIN_MD_CTOR, "PlainMonthDay", 2);
+    wire_ctor(heap, wk, temp_plain_md_ctor, temp_plain_md_proto);
+    def_method(heap, strings, function_proto, temp_plain_md_proto, "toString", B_TEMP_PLAIN_MD_TO_STR, 0);
+    def_method(heap, strings, function_proto, temp_plain_md_proto, "toJSON", B_TEMP_PLAIN_MD_TO_STR, 0);
+    def_method(heap, strings, function_proto, temp_plain_md_proto, "valueOf", B_TEMP_VALUE_OF, 0);
+
+    let temp_zdt_ctor = make_native_fn(heap, strings, function_proto, B_TEMP_ZDT_CTOR, "ZonedDateTime", 2);
+    wire_ctor(heap, wk, temp_zdt_ctor, temp_zdt_proto);
+    def_method(heap, strings, function_proto, temp_zdt_proto, "valueOf", B_TEMP_VALUE_OF, 0);
+
+    for (name, c) in [
+        ("Instant", temp_instant_ctor),
+        ("Duration", temp_duration_ctor),
+        ("PlainDate", temp_plain_date_ctor),
+        ("PlainTime", temp_plain_time_ctor),
+        ("PlainDateTime", temp_plain_dt_ctor),
+        ("PlainYearMonth", temp_plain_ym_ctor),
+        ("PlainMonthDay", temp_plain_md_ctor),
+        ("ZonedDateTime", temp_zdt_ctor),
+    ] {
+        let kn = strings.intern_str(name);
+        heap.define_own_str_prop(temporal_obj, kn, PropDesc::method(JsValue::from_obj(c), false));
+    }
+
     // JSON
     let json_obj = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
     def_method(heap, strings, function_proto, json_obj, "stringify", B_JSON_STRINGIFY, 3);
@@ -1423,6 +1554,7 @@ pub fn init_realm(
         ("Atomics", JsValue::from_obj(atomics_obj)),
         ("FinalizationRegistry", JsValue::from_obj(fin_reg_ctor)),
         ("Intl", JsValue::from_obj(intl_obj)),
+        ("Temporal", JsValue::from_obj(temporal_obj)),
         ("encodeURI", JsValue::from_obj(encode_uri_fn)),
         ("decodeURI", JsValue::from_obj(decode_uri_fn)),
         ("encodeURIComponent", JsValue::from_obj(encode_uric_fn)),
@@ -1469,6 +1601,14 @@ pub fn init_realm(
         intl_dn_proto,
         intl_seg_proto,
         intl_dur_proto,
+        temp_instant_proto,
+        temp_duration_proto,
+        temp_plain_date_proto,
+        temp_plain_time_proto,
+        temp_plain_dt_proto,
+        temp_plain_ym_proto,
+        temp_plain_md_proto,
+        temp_zdt_proto,
         iterator_proto,
         generator_proto,
         regexp_proto,
@@ -4814,6 +4954,96 @@ pub fn call_leaf_builtin(
             }))))
         }
         B_INTL_DUR_FORMAT => Ok(JsValue::from_str(wk.empty)),
+
+        // --- Temporal (ES2026) ---
+        B_TEMP_VALUE_OF => crate::temporal::temporal_value_of_err(heap, strings, wk, realm),
+        B_TEMP_NOW_INSTANT => Ok(crate::temporal::temporal_instant_from_ms(0.0, realm.temp_instant_proto, heap, strings)),
+        B_TEMP_NOW_TZ => Ok(JsValue::from_str(strings.intern_str("UTC"))),
+        B_TEMP_NOW_PLAIN_DATE => crate::temporal::make_plain_date(1970, 1, 1, "iso8601", realm.temp_plain_date_proto, heap, strings, wk, realm),
+        B_TEMP_NOW_PLAIN_TIME => crate::temporal::make_plain_time(0, 0, 0, 0, 0, 0, realm.temp_plain_time_proto, heap, strings, wk, realm),
+        B_TEMP_INSTANT_CTOR => {
+            let ms = if let Some(br) = arg(0).as_bigint() {
+                match heap.get(br) { HeapObj::BigInt(bi) => (bi.to_f64() / 1_000_000.0).trunc(), _ => 0.0 }
+            } else {
+                value_to_f64(arg(0), strings) / 1_000_000.0
+            };
+            Ok(crate::temporal::temporal_instant_from_ms(ms, realm.temp_instant_proto, heap, strings))
+        }
+        B_TEMP_INSTANT_FROM_MS => {
+            let ms = value_to_f64(arg(0), strings);
+            Ok(crate::temporal::temporal_instant_from_ms(ms, realm.temp_instant_proto, heap, strings))
+        }
+        B_TEMP_DURATION_CTOR => {
+            let mut vals = [0.0_f64; 10];
+            for i in 0..10 {
+                if i < args.len() && !arg(i).is_undefined() {
+                    vals[i] = value_to_f64(arg(i), strings);
+                }
+            }
+            Ok(crate::temporal::make_duration(vals, realm.temp_duration_proto, heap, strings))
+        }
+        B_TEMP_PLAIN_DATE_CTOR => {
+            let y = value_to_f64(arg(0), strings) as i64;
+            let m = value_to_f64(arg(1), strings) as i64;
+            let d = value_to_f64(arg(2), strings) as i64;
+            let cal = if args.len() >= 4 && !arg(3).is_undefined() {
+                crate::temporal::temporal_str_or_empty(arg(3), heap, strings, wk)
+            } else { "iso8601".to_string() };
+            crate::temporal::make_plain_date(y, m, d, &cal, realm.temp_plain_date_proto, heap, strings, wk, realm)
+        }
+        B_TEMP_PLAIN_DATE_FROM => {
+            crate::temporal::temporal_plain_date_from(arg(0), realm.temp_plain_date_proto, heap, strings, wk, realm)
+        }
+        B_TEMP_PLAIN_DATE_TO_STR => Ok(crate::temporal::temporal_plain_date_to_string(this_val, heap, strings)),
+        B_TEMP_PLAIN_TIME_CTOR => {
+            let g = |i: usize| if i < args.len() && !arg(i).is_undefined() { value_to_f64(arg(i), strings) as i64 } else { 0 };
+            crate::temporal::make_plain_time(g(0), g(1), g(2), g(3), g(4), g(5), realm.temp_plain_time_proto, heap, strings, wk, realm)
+        }
+        B_TEMP_PLAIN_TIME_TO_STR => Ok(crate::temporal::temporal_plain_time_to_string(this_val, heap, strings)),
+        B_TEMP_PLAIN_DT_CTOR => {
+            let mut vals = [0i64; 9];
+            for i in 0..9 {
+                if i < args.len() && !arg(i).is_undefined() {
+                    vals[i] = value_to_f64(arg(i), strings) as i64;
+                }
+            }
+            let cal = if args.len() >= 10 && !arg(9).is_undefined() {
+                crate::temporal::temporal_str_or_empty(arg(9), heap, strings, wk)
+            } else { "iso8601".to_string() };
+            crate::temporal::make_plain_datetime(vals[0], vals[1], vals[2], vals[3], vals[4], vals[5], vals[6], vals[7], vals[8], &cal, realm.temp_plain_dt_proto, heap, strings, wk, realm)
+        }
+        B_TEMP_PLAIN_YM_CTOR => {
+            let y = value_to_f64(arg(0), strings) as i64;
+            let m = value_to_f64(arg(1), strings) as i64;
+            crate::temporal::make_plain_date(y, m, 1, "iso8601", realm.temp_plain_ym_proto, heap, strings, wk, realm)
+        }
+        B_TEMP_PLAIN_MD_CTOR => {
+            let m = value_to_f64(arg(0), strings) as i64;
+            let d = value_to_f64(arg(1), strings) as i64;
+            crate::temporal::make_plain_date(1972, m, d, "iso8601", realm.temp_plain_md_proto, heap, strings, wk, realm)
+        }
+        B_TEMP_ZDT_CTOR => {
+            let ms = if let Some(br) = arg(0).as_bigint() {
+                match heap.get(br) { HeapObj::BigInt(bi) => (bi.to_f64() / 1_000_000.0).trunc(), _ => 0.0 }
+            } else { 0.0 };
+            let tz = if args.len() >= 2 && !arg(1).is_undefined() {
+                crate::temporal::temporal_str_or_empty(arg(1), heap, strings, wk)
+            } else { "UTC".to_string() };
+            let cal = if args.len() >= 3 && !arg(2).is_undefined() {
+                crate::temporal::temporal_str_or_empty(arg(2), heap, strings, wk)
+            } else { "iso8601".to_string() };
+            Ok(crate::temporal::make_zoned_datetime(ms, &tz, &cal, realm.temp_zdt_proto, heap, strings))
+        }
+        B_TEMP_PLAIN_DATE_COMPARE => {
+            crate::temporal::temporal_plain_date_compare(arg(0), arg(1), realm.temp_plain_date_proto, heap, strings, wk, realm)
+        }
+        B_TEMP_PLAIN_DATE_EQUALS => {
+            crate::temporal::temporal_plain_date_equals(this_val, arg(0), realm.temp_plain_date_proto, heap, strings, wk, realm)
+        }
+        B_TEMP_PLAIN_DT_TO_STR => Ok(crate::temporal::temporal_plain_dt_to_string(this_val, heap, strings)),
+        B_TEMP_DURATION_TO_STR => Ok(crate::temporal::temporal_duration_to_string(this_val, heap, strings)),
+        B_TEMP_PLAIN_YM_TO_STR => Ok(crate::temporal::temporal_plain_ym_to_string(this_val, heap, strings)),
+        B_TEMP_PLAIN_MD_TO_STR => Ok(crate::temporal::temporal_plain_md_to_string(this_val, heap, strings)),
 
         // --- JSON ---
         B_JSON_STRINGIFY => {
