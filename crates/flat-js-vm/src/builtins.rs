@@ -2064,7 +2064,7 @@ pub fn call_leaf_builtin(
             let target = arg(0);
             let mut out = JsArray::new(Some(realm.array_proto));
             if let Some(r) = target.as_obj() {
-                let items: Vec<(StrRef, JsValue)> = match heap.get(r) {
+                let mut items: Vec<(StrRef, JsValue)> = match heap.get(r) {
                     HeapObj::Object(o) => o
                         .props
                         .iter()
@@ -2082,6 +2082,7 @@ pub fn call_leaf_builtin(
                         .collect(),
                     _ => Vec::new(),
                 };
+                sort_ordinary_str_keys(&mut items, strings);
                 for (k, v) in items {
                     match id {
                         B_OBJECT_KEYS => out.elements.push(JsValue::from_str(k)),
@@ -2332,19 +2333,24 @@ pub fn call_leaf_builtin(
         B_OBJECT_GET_OWN_PROP_NAMES => {
             let mut out = JsArray::new(Some(realm.array_proto));
             if let Some(r) = arg(0).as_obj() {
+                let mut str_keys: Vec<(StrRef, ())> = Vec::new();
                 if let HeapObj::Array(a) = heap.get(r) {
                     let len = a.elements.len();
                     for i in 0..len {
-                        out.elements.push(JsValue::from_str(strings.intern_str(&i.to_string())));
+                        str_keys.push((strings.intern_str(&i.to_string()), ()));
                     }
-                    out.elements.push(JsValue::from_str(wk.length));
+                    str_keys.push((wk.length, ()));
                 }
                 if let Some(props) = heap.own_props(r).cloned() {
                     for (k, _) in props {
                         if let PropKey::Str(sr) = k {
-                            out.elements.push(JsValue::from_str(sr));
+                            str_keys.push((sr, ()));
                         }
                     }
+                }
+                sort_ordinary_str_keys(&mut str_keys, strings);
+                for (sr, _) in str_keys {
+                    out.elements.push(JsValue::from_str(sr));
                 }
             }
             Ok(JsValue::from_obj(heap.alloc(HeapObj::Array(out))))
@@ -5942,4 +5948,28 @@ fn same_value_zero_heap(a: JsValue, b: JsValue, heap: &Heap) -> bool {
         }
     }
     false
+}
+
+fn parse_array_index_str(s: &str) -> Option<u32> {
+    if s.is_empty() || (s.len() > 1 && s.starts_with('0')) {
+        return None;
+    }
+    let v: u32 = s.parse().ok()?;
+    if v == u32::MAX { None } else { Some(v) }
+}
+
+fn sort_ordinary_str_keys<T>(items: &mut Vec<(StrRef, T)>, strings: &StringPool) {
+    let mut indices: Vec<(u32, (StrRef, T))> = Vec::new();
+    let mut others: Vec<(StrRef, T)> = Vec::new();
+    for item in items.drain(..) {
+        let s = strings.get(item.0).to_rust_string();
+        if let Some(idx) = parse_array_index_str(&s) {
+            indices.push((idx, item));
+        } else {
+            others.push(item);
+        }
+    }
+    indices.sort_by_key(|(idx, _)| *idx);
+    items.extend(indices.into_iter().map(|(_, it)| it));
+    items.extend(others);
 }
