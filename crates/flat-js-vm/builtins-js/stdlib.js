@@ -2206,4 +2206,198 @@
     def(setProto, "entries", function* entries() {
         for (const v of this) yield [v, v];
     }, 0);
+
+    // --- RegExp.prototype[@@split] & [@@replace] + String.prototype.{split, replace, match, search} dispatch ---
+    const symSplit = Symbol.split;
+    const symReplace = Symbol.replace;
+    const symMatch = Symbol.match;
+    const symSearch = Symbol.search;
+    const nativeStrSplit = strProto.split;
+    const nativeStrReplace = strProto.replace;
+
+    function getSubstitution(matched, str, pos, captures, repl) {
+        let out = "";
+        const len = repl.length;
+        for (let i = 0; i < len; i++) {
+            const ch = repl.charAt(i);
+            if (ch === "$" && i + 1 < len) {
+                const next = repl.charAt(i + 1);
+                if (next === "$") { out += "$"; i++; continue; }
+                if (next === "&") { out += matched; i++; continue; }
+                if (next === "`") { out += str.slice(0, pos); i++; continue; }
+                if (next === "'") { out += str.slice(pos + matched.length); i++; continue; }
+                if (next >= "0" && next <= "9") {
+                    let n = Number(next);
+                    let consumed = 1;
+                    if (i + 2 < len) {
+                        const d2 = repl.charAt(i + 2);
+                        if (d2 >= "0" && d2 <= "9") {
+                            const nn = n * 10 + Number(d2);
+                            if (nn > 0 && nn <= captures.length) {
+                                n = nn;
+                                consumed = 2;
+                            }
+                        }
+                    }
+                    if (n > 0 && n <= captures.length) {
+                        const cap = captures[n - 1];
+                        if (cap !== undefined) out += cap;
+                        i += consumed;
+                        continue;
+                    }
+                }
+            }
+            out += ch;
+        }
+        return out;
+    }
+
+    if (typeof symSplit !== "undefined") {
+        def(RegExp.prototype, symSplit, function splitSym(string, limit) {
+            if (this === null || typeof this !== "object") throw new TypeErrorCtor("RegExp.prototype[@@split] requires an object");
+            const S = "" + string;
+            const lim = limit === undefined ? 4294967295 : (limit >>> 0);
+            const A = [];
+            if (lim === 0) return A;
+            const flags = String(this.flags);
+            const splitter = new RegExp(this.source, flags.indexOf("g") >= 0 ? flags : flags + "g");
+            const size = S.length;
+            if (size === 0) {
+                if (splitter.exec(S) !== null) return A;
+                A.push(S);
+                return A;
+            }
+            let p = 0;
+            let q = 0;
+            while (q < size) {
+                splitter.lastIndex = q;
+                const z = splitter.exec(S);
+                if (z === null) break;
+                const e = splitter.lastIndex;
+                if (e === p) {
+                    q = q + 1;
+                } else {
+                    A.push(S.slice(p, z.index));
+                    if (A.length === lim) return A;
+                    for (let i = 1; i < z.length; i++) {
+                        A.push(z[i]);
+                        if (A.length === lim) return A;
+                    }
+                    p = e;
+                    q = e;
+                }
+            }
+            A.push(S.slice(p));
+            return A;
+        }, 2);
+    }
+
+    if (typeof symReplace !== "undefined") {
+        def(RegExp.prototype, symReplace, function replaceSym(string, replaceValue) {
+            if (this === null || typeof this !== "object") throw new TypeErrorCtor("RegExp.prototype[@@replace] requires an object");
+            const S = "" + string;
+            const functional = typeof replaceValue === "function";
+            const replStr = functional ? "" : "" + replaceValue;
+            const global = !!this.global;
+            if (global) this.lastIndex = 0;
+            const results = [];
+            while (true) {
+                const m = this.exec(S);
+                if (m === null) break;
+                results.push(m);
+                if (!global) break;
+                if (String(m[0]) === "") this.lastIndex++;
+            }
+            let out = "";
+            let nextSrcPos = 0;
+            for (let i = 0; i < results.length; i++) {
+                const m = results[i];
+                const matched = String(m[0]);
+                const pos = Math.max(Math.min(m.index, S.length), 0);
+                const captures = [];
+                for (let n = 1; n < m.length; n++) {
+                    captures.push(m[n] === undefined ? undefined : String(m[n]));
+                }
+                let replacement;
+                if (functional) {
+                    const args = [matched];
+                    for (let n = 0; n < captures.length; n++) args.push(captures[n]);
+                    args.push(pos, S);
+                    replacement = "" + replaceValue.apply(undefined, args);
+                } else {
+                    replacement = getSubstitution(matched, S, pos, captures, replStr);
+                }
+                if (pos >= nextSrcPos) {
+                    out += S.slice(nextSrcPos, pos) + replacement;
+                    nextSrcPos = pos + matched.length;
+                }
+            }
+            if (nextSrcPos < S.length) out += S.slice(nextSrcPos);
+            return out;
+        }, 2);
+    }
+
+    def(strProto, "split", function split(separator, limit) {
+        if (this === null || this === undefined) throw new TypeErrorCtor("String.prototype.split called on null or undefined");
+        if (separator !== undefined && separator !== null) {
+            const splitter = separator[symSplit];
+            if (splitter !== undefined && splitter !== null) {
+                return fnCall.call(splitter, separator, this, limit);
+            }
+        }
+        const S = "" + this;
+        const lim = limit === undefined ? 4294967295 : (limit >>> 0);
+        if (lim === 0) return [];
+        if (separator === undefined) return [S];
+        const R = "" + separator;
+        const res = nativeStrSplit.call(S, R);
+        if (res.length > lim) res.length = lim;
+        return res;
+    }, 2);
+
+    def(strProto, "replace", function replace(searchValue, replaceValue) {
+        if (this === null || this === undefined) throw new TypeErrorCtor("String.prototype.replace called on null or undefined");
+        if (searchValue !== undefined && searchValue !== null) {
+            const replacer = searchValue[symReplace];
+            if (replacer !== undefined && replacer !== null) {
+                return fnCall.call(replacer, searchValue, this, replaceValue);
+            }
+        }
+        const S = "" + this;
+        const searchStr = "" + searchValue;
+        const functional = typeof replaceValue === "function";
+        const replStr = functional ? "" : "" + replaceValue;
+        const pos = S.indexOf(searchStr);
+        if (pos < 0) return S;
+        const replacement = functional
+            ? "" + replaceValue(searchStr, pos, S)
+            : getSubstitution(searchStr, S, pos, [], replStr);
+        return S.slice(0, pos) + replacement + S.slice(pos + searchStr.length);
+    }, 2);
+
+    def(strProto, "match", function match(regexp) {
+        if (this === null || this === undefined) throw new TypeErrorCtor("String.prototype.match called on null or undefined");
+        if (regexp !== undefined && regexp !== null) {
+            const matcher = regexp[symMatch];
+            if (matcher !== undefined && matcher !== null) {
+                return fnCall.call(matcher, regexp, this);
+            }
+        }
+        const S = "" + this;
+        const rx = new RegExp(regexp, undefined);
+        return rx[symMatch](S);
+    }, 1);
+
+    def(strProto, "search", function search(regexp) {
+        if (this === null || this === undefined) throw new TypeErrorCtor("String.prototype.search called on null or undefined");
+        if (regexp !== undefined && regexp !== null) {
+            const searcher = regexp[symSearch];
+            if (searcher !== undefined && searcher !== null) {
+                return fnCall.call(searcher, regexp, this);
+            }
+        }
+        const S = "" + this;
+        const rx = new RegExp(regexp, undefined);
+        return rx[symSearch](S);
+    }, 1);
 })();

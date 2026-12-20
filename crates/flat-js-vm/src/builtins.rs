@@ -628,6 +628,10 @@ pub const B_AB_RESIZABLE_GET: u16 = 418;
 pub const B_AB_MAX_BYTE_LENGTH_GET: u16 = 419;
 pub const B_AB_RESIZE: u16 = 420;
 pub const B_STRING_NORMALIZE: u16 = 421;
+pub const B_DV_GET_BI64: u16 = 422;
+pub const B_DV_GET_BU64: u16 = 423;
+pub const B_DV_SET_BI64: u16 = 424;
+pub const B_DV_SET_BU64: u16 = 425;
 
 pub fn is_native_constructor(id: u16) -> bool {
     matches!(
@@ -1340,6 +1344,10 @@ pub fn init_realm(
         ("setUint32", B_DV_SET_U32, 2),
         ("setFloat32", B_DV_SET_F32, 2),
         ("setFloat64", B_DV_SET_F64, 2),
+        ("getBigInt64", B_DV_GET_BI64, 1),
+        ("getBigUint64", B_DV_GET_BU64, 1),
+        ("setBigInt64", B_DV_SET_BI64, 2),
+        ("setBigUint64", B_DV_SET_BU64, 2),
     ] {
         def_method(heap, strings, function_proto, data_view_proto, name, id, len);
     }
@@ -5085,7 +5093,8 @@ pub fn call_leaf_builtin(
             Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "DataView.prototype getter called on incompatible receiver"))
         }
         B_DV_GET_I8 | B_DV_GET_U8 | B_DV_GET_I16 | B_DV_GET_U16
-        | B_DV_GET_I32 | B_DV_GET_U32 | B_DV_GET_F32 | B_DV_GET_F64 => {
+        | B_DV_GET_I32 | B_DV_GET_U32 | B_DV_GET_F32 | B_DV_GET_F64
+        | B_DV_GET_BI64 | B_DV_GET_BU64 => {
             let Some(r) = this_val.as_obj() else {
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "DataView method called on incompatible receiver"));
             };
@@ -5093,54 +5102,78 @@ pub fn call_leaf_builtin(
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "DataView method called on incompatible receiver"));
             };
             let (buf, bo, blen) = (dv.buffer, dv.byte_offset, dv.byte_length);
-            let off_f = to_number_checked(arg(0), heap, strings, wk, realm)?;
+            let off_f = if args.is_empty() || arg(0).is_undefined() {
+                0.0
+            } else {
+                let n = to_number_checked(arg(0), heap, strings, wk, realm)?;
+                if n.is_nan() { 0.0 } else { n.trunc() }
+            };
+            if !off_f.is_finite() || off_f < 0.0 || off_f > 9007199254740991.0 {
+                return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Offset is outside the bounds of the DataView"));
+            }
             let esize = match id {
                 B_DV_GET_I8 | B_DV_GET_U8 => 1,
                 B_DV_GET_I16 | B_DV_GET_U16 => 2,
                 B_DV_GET_I32 | B_DV_GET_U32 | B_DV_GET_F32 => 4,
                 _ => 8,
             };
-            let HeapObj::ArrayBuffer(ab) = heap.get(buf) else { return Ok(JsValue::UNDEFINED); };
-            if ab.detached {
+            let (detached, ab_len) = match heap.get(buf) {
+                HeapObj::ArrayBuffer(ab) => (ab.detached, ab.data.len()),
+                _ => (true, 0),
+            };
+            if detached {
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot perform DataView operation on a detached ArrayBuffer"));
             }
-            if !off_f.is_finite() || off_f < 0.0 || (off_f as usize) + esize > blen || bo + (off_f as usize) + esize > ab.data.len() {
+            let off_u = off_f as usize;
+            if off_u + esize > blen || bo + off_u + esize > ab_len {
                 return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Offset is outside the bounds of the DataView"));
             }
             let le = args.len() >= 2 && arg(1).is_bool() && arg(1).as_bool_unchecked();
-            let off = bo + (off_f as usize);
+            let off = bo + off_u;
+            let bytes: [u8; 8] = {
+                let HeapObj::ArrayBuffer(ab) = heap.get(buf) else { return Ok(JsValue::UNDEFINED); };
+                let mut tmp = [0u8; 8];
+                tmp[..esize].copy_from_slice(&ab.data[off..off + esize]);
+                tmp
+            };
             let v = match id {
-                B_DV_GET_I8 => JsValue::from_i32(ab.data[off] as i8 as i32),
-                B_DV_GET_U8 => JsValue::from_i32(ab.data[off] as i32),
+                B_DV_GET_I8 => JsValue::from_i32(bytes[0] as i8 as i32),
+                B_DV_GET_U8 => JsValue::from_i32(bytes[0] as i32),
                 B_DV_GET_I16 => {
-                    let b: [u8; 2] = ab.data[off..off + 2].try_into().unwrap();
+                    let b: [u8; 2] = [bytes[0], bytes[1]];
                     JsValue::from_i32((if le { i16::from_le_bytes(b) } else { i16::from_be_bytes(b) }) as i32)
                 }
                 B_DV_GET_U16 => {
-                    let b: [u8; 2] = ab.data[off..off + 2].try_into().unwrap();
+                    let b: [u8; 2] = [bytes[0], bytes[1]];
                     JsValue::from_i32((if le { u16::from_le_bytes(b) } else { u16::from_be_bytes(b) }) as i32)
                 }
                 B_DV_GET_I32 => {
-                    let b: [u8; 4] = ab.data[off..off + 4].try_into().unwrap();
+                    let b: [u8; 4] = [bytes[0], bytes[1], bytes[2], bytes[3]];
                     JsValue::from_i32(if le { i32::from_le_bytes(b) } else { i32::from_be_bytes(b) })
                 }
                 B_DV_GET_U32 => {
-                    let b: [u8; 4] = ab.data[off..off + 4].try_into().unwrap();
+                    let b: [u8; 4] = [bytes[0], bytes[1], bytes[2], bytes[3]];
                     JsValue::from_number((if le { u32::from_le_bytes(b) } else { u32::from_be_bytes(b) }) as f64)
                 }
                 B_DV_GET_F32 => {
-                    let b: [u8; 4] = ab.data[off..off + 4].try_into().unwrap();
+                    let b: [u8; 4] = [bytes[0], bytes[1], bytes[2], bytes[3]];
                     JsValue::from_f64((if le { f32::from_le_bytes(b) } else { f32::from_be_bytes(b) }) as f64)
                 }
-                _ => {
-                    let b: [u8; 8] = ab.data[off..off + 8].try_into().unwrap();
-                    JsValue::from_f64(if le { f64::from_le_bytes(b) } else { f64::from_be_bytes(b) })
+                B_DV_GET_BI64 => {
+                    let n = if le { i64::from_le_bytes(bytes) } else { i64::from_be_bytes(bytes) };
+                    JsValue::from_bigint(heap.alloc(HeapObj::BigInt(JsBigInt::from_i64(n))))
                 }
+                B_DV_GET_BU64 => {
+                    let n = if le { u64::from_le_bytes(bytes) } else { u64::from_be_bytes(bytes) };
+                    JsValue::from_bigint(heap.alloc(HeapObj::BigInt(JsBigInt::from_u64(n))))
+                }
+                _ => JsValue::from_f64(if le { f64::from_le_bytes(bytes) } else { f64::from_be_bytes(bytes) }),
             };
             Ok(v)
         }
         B_DV_SET_I8 | B_DV_SET_U8 | B_DV_SET_I16 | B_DV_SET_U16
-        | B_DV_SET_I32 | B_DV_SET_U32 | B_DV_SET_F32 | B_DV_SET_F64 => {
+        | B_DV_SET_I32 | B_DV_SET_U32 | B_DV_SET_F32 | B_DV_SET_F64
+        | B_DV_SET_BI64 | B_DV_SET_BU64 => {
             let Some(r) = this_val.as_obj() else {
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "DataView method called on incompatible receiver"));
             };
@@ -5148,8 +5181,30 @@ pub fn call_leaf_builtin(
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "DataView method called on incompatible receiver"));
             };
             let (buf, bo, blen) = (dv.buffer, dv.byte_offset, dv.byte_length);
-            let off_f = to_number_checked(arg(0), heap, strings, wk, realm)?;
-            let f = to_number_checked(arg(1), heap, strings, wk, realm)?;
+            let off_f = if args.is_empty() || arg(0).is_undefined() {
+                0.0
+            } else {
+                let n = to_number_checked(arg(0), heap, strings, wk, realm)?;
+                if n.is_nan() { 0.0 } else { n.trunc() }
+            };
+            if !off_f.is_finite() || off_f < 0.0 || off_f > 9007199254740991.0 {
+                return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Offset is outside the bounds of the DataView"));
+            }
+            let is_bi = id == B_DV_SET_BI64 || id == B_DV_SET_BU64;
+            let (f, bi_i64, bi_u64) = if is_bi {
+                if let Some(br) = arg(1).as_bigint() {
+                    if let HeapObj::BigInt(bi) = heap.get(br) {
+                        let v64 = bi.to_i64_wrapping();
+                        (0.0, v64, v64 as u64)
+                    } else {
+                        return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot convert value to BigInt"));
+                    }
+                } else {
+                    return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot convert value to BigInt"));
+                }
+            } else {
+                (to_number_checked(arg(1), heap, strings, wk, realm)?, 0i64, 0u64)
+            };
             let le = args.len() >= 3 && arg(2).is_bool() && arg(2).as_bool_unchecked();
             let esize = match id {
                 B_DV_SET_I8 | B_DV_SET_U8 => 1,
@@ -5164,11 +5219,11 @@ pub fn call_leaf_builtin(
             if detached {
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot perform DataView operation on a detached ArrayBuffer"));
             }
-            let off_trunc = if off_f.is_nan() { 0.0 } else { off_f.trunc() };
-            if !off_trunc.is_finite() || off_trunc < 0.0 || (off_trunc as usize) + esize > blen || bo + (off_trunc as usize) + esize > ab_len {
+            let off_u = off_f as usize;
+            if off_u + esize > blen || bo + off_u + esize > ab_len {
                 return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Offset is outside the bounds of the DataView"));
             }
-            let off = bo + (off_trunc as usize);
+            let off = bo + off_u;
             if let HeapObj::ArrayBuffer(ab) = heap.get_mut(buf) {
                 match id {
                     B_DV_SET_I8 => ab.data[off] = to_int32_f64(f) as i8 as u8,
@@ -5192,6 +5247,12 @@ pub fn call_leaf_builtin(
                     B_DV_SET_F32 => {
                         let v = f as f32;
                         ab.data[off..off + 4].copy_from_slice(&if le { v.to_le_bytes() } else { v.to_be_bytes() });
+                    }
+                    B_DV_SET_BI64 => {
+                        ab.data[off..off + 8].copy_from_slice(&if le { bi_i64.to_le_bytes() } else { bi_i64.to_be_bytes() });
+                    }
+                    B_DV_SET_BU64 => {
+                        ab.data[off..off + 8].copy_from_slice(&if le { bi_u64.to_le_bytes() } else { bi_u64.to_be_bytes() });
                     }
                     _ => {
                         ab.data[off..off + 8].copy_from_slice(&if le { f.to_le_bytes() } else { f.to_be_bytes() });
