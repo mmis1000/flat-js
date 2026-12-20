@@ -9,6 +9,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 regress = { version = "0.10", default-features = false, features = ["std"] }
+unicode-normalization = "0.1"
 
 [features]
 default = []

@@ -627,6 +627,7 @@ pub const B_TA_TO_STRING_TAG_GET: u16 = 417;
 pub const B_AB_RESIZABLE_GET: u16 = 418;
 pub const B_AB_MAX_BYTE_LENGTH_GET: u16 = 419;
 pub const B_AB_RESIZE: u16 = 420;
+pub const B_STRING_NORMALIZE: u16 = 421;
 
 pub fn is_native_constructor(id: u16) -> bool {
     matches!(
@@ -1039,6 +1040,7 @@ pub fn init_realm(
         ("match", B_STRING_MATCH, 1),
         ("search", B_STRING_SEARCH, 1),
         ("localeCompare", B_STRING_LOCALE_COMPARE, 1),
+        ("normalize", B_STRING_NORMALIZE, 0),
         ("valueOf", B_PRIMITIVE_VALUE_OF, 0),
         ("toString", B_STRING_PROTO_TO_STRING, 0),
     ] {
@@ -1871,6 +1873,7 @@ pub fn call_leaf_builtin(
             | B_STRING_CONCAT
             | B_STRING_MATCH
             | B_STRING_SEARCH
+            | B_STRING_NORMALIZE
             | B_STRING_LOCALE_COMPARE
     ) && this_val.is_nullish()
     {
@@ -4120,7 +4123,7 @@ pub fn call_leaf_builtin(
         B_STRING_FROM_CODE_POINT => {
             let mut units: Vec<u16> = Vec::with_capacity(args.len());
             for &a in args {
-                let f = value_to_f64(a, strings);
+                let f = to_number_checked(a, heap, strings, wk, realm)?;
                 if !f.is_finite() || f < 0.0 || f > 0x10FFFF as f64 || f.trunc() != f {
                     return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Invalid code point"));
                 }
@@ -4191,28 +4194,74 @@ pub fn call_leaf_builtin(
             let idx = hay[..bound].rfind(&needle).map_or(-1, |i| i as i32);
             Ok(JsValue::from_i32(idx))
         }
-        B_STRING_PAD_START | B_STRING_PAD_END => {
-            let sr = value_to_string(this_val, heap, strings, wk);
-            let s = strings.get(sr).to_rust_string();
-            let target_len = value_to_f64(arg(0), strings).max(0.0).min(1_000_000.0) as usize;
-            if target_len <= s.len() {
-                return Ok(JsValue::from_str(sr));
+        B_STRING_NORMALIZE => {
+            use unicode_normalization::UnicodeNormalization;
+            if this_val.is_sym() {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot convert a Symbol value to a string"));
             }
-            let fill = if args.len() < 2 || arg(1).is_undefined() {
-                " ".to_string()
+            let sr = value_to_string(this_val, heap, strings, wk);
+            let form_str = if args.is_empty() || arg(0).is_undefined() {
+                "NFC".to_string()
             } else {
-                let fsr = value_to_string(arg(1), heap, strings, wk);
+                if arg(0).is_sym() {
+                    return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot convert a Symbol value to a string"));
+                }
+                let fsr = value_to_string(arg(0), heap, strings, wk);
                 strings.get(fsr).to_rust_string()
             };
-            if fill.is_empty() { return Ok(JsValue::from_str(sr)); }
-            let pad_needed = target_len - s.len();
-            let mut pad = String::with_capacity(pad_needed);
-            while pad.len() < pad_needed {
-                pad.push_str(&fill);
+            let s = strings.get(sr).to_rust_string();
+            let norm: String = match form_str.as_str() {
+                "NFC" => s.nfc().collect(),
+                "NFD" => s.nfd().collect(),
+                "NFKC" => s.nfkc().collect(),
+                "NFKD" => s.nfkd().collect(),
+                _ => return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "The normalization form should be one of NFC, NFD, NFKC, NFKD.")),
+            };
+            Ok(JsValue::from_str(strings.intern_str(&norm)))
+        }
+        B_STRING_PAD_START | B_STRING_PAD_END => {
+            if this_val.is_sym() {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot convert a Symbol value to a string"));
             }
-            pad.truncate(pad_needed);
-            let out = if id == B_STRING_PAD_START { format!("{pad}{s}") } else { format!("{s}{pad}") };
-            Ok(JsValue::from_str(strings.intern_str(&out)))
+            let sr = value_to_string(this_val, heap, strings, wk);
+            let s_units = strings.get(sr).to_utf16();
+            let target_f = to_number_checked(arg(0), heap, strings, wk, realm)?;
+            let target_len = if target_f.is_nan() || target_f <= 0.0 {
+                0usize
+            } else {
+                target_f.trunc().min(1_000_000.0) as usize
+            };
+            if target_len <= s_units.len() {
+                return Ok(JsValue::from_str(sr));
+            }
+            let fill_units = if args.len() < 2 || arg(1).is_undefined() {
+                vec![b' ' as u16]
+            } else {
+                if arg(1).is_sym() {
+                    return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot convert a Symbol value to a string"));
+                }
+                let fsr = value_to_string(arg(1), heap, strings, wk);
+                strings.get(fsr).to_utf16()
+            };
+            if fill_units.is_empty() {
+                return Ok(JsValue::from_str(sr));
+            }
+            let pad_needed = target_len - s_units.len();
+            let mut pad: Vec<u16> = Vec::with_capacity(pad_needed);
+            while pad.len() < pad_needed {
+                let rem = pad_needed - pad.len();
+                let take = rem.min(fill_units.len());
+                pad.extend_from_slice(&fill_units[..take]);
+            }
+            let mut out: Vec<u16> = Vec::with_capacity(target_len);
+            if id == B_STRING_PAD_START {
+                out.extend_from_slice(&pad);
+                out.extend_from_slice(&s_units);
+            } else {
+                out.extend_from_slice(&s_units);
+                out.extend_from_slice(&pad);
+            }
+            Ok(JsValue::from_str(strings.intern_utf16(&out)))
         }
         B_STRING_REPLACE_ALL => {
             let sr = value_to_string(this_val, heap, strings, wk);
@@ -5008,10 +5057,17 @@ pub fn call_leaf_builtin(
         B_DV_BYTE_LENGTH_GET | B_DV_BYTE_OFFSET_GET | B_DV_BUFFER_GET => {
             if let Some(r) = this_val.as_obj() {
                 if let HeapObj::DataView(dv) = heap.get(r) {
+                    let (buf, bo, blen) = (dv.buffer, dv.byte_offset, dv.byte_length);
+                    if id != B_DV_BUFFER_GET {
+                        let detached = matches!(heap.get(buf), HeapObj::ArrayBuffer(ab) if ab.detached);
+                        if detached {
+                            return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot access detached ArrayBuffer"));
+                        }
+                    }
                     return Ok(match id {
-                        B_DV_BYTE_LENGTH_GET => JsValue::from_i32(dv.byte_length as i32),
-                        B_DV_BYTE_OFFSET_GET => JsValue::from_i32(dv.byte_offset as i32),
-                        _ => JsValue::from_obj(dv.buffer),
+                        B_DV_BYTE_LENGTH_GET => JsValue::from_i32(blen as i32),
+                        B_DV_BYTE_OFFSET_GET => JsValue::from_i32(bo as i32),
+                        _ => JsValue::from_obj(buf),
                     });
                 }
             }
@@ -5026,19 +5082,22 @@ pub fn call_leaf_builtin(
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "DataView method called on incompatible receiver"));
             };
             let (buf, bo, blen) = (dv.buffer, dv.byte_offset, dv.byte_length);
-            let off_f = value_to_f64(arg(0), strings);
+            let off_f = to_number_checked(arg(0), heap, strings, wk, realm)?;
             let esize = match id {
                 B_DV_GET_I8 | B_DV_GET_U8 => 1,
                 B_DV_GET_I16 | B_DV_GET_U16 => 2,
                 B_DV_GET_I32 | B_DV_GET_U32 | B_DV_GET_F32 => 4,
                 _ => 8,
             };
-            if off_f < 0.0 || (off_f as usize) + esize > blen {
+            let HeapObj::ArrayBuffer(ab) = heap.get(buf) else { return Ok(JsValue::UNDEFINED); };
+            if ab.detached {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot perform DataView operation on a detached ArrayBuffer"));
+            }
+            if !off_f.is_finite() || off_f < 0.0 || (off_f as usize) + esize > blen || bo + (off_f as usize) + esize > ab.data.len() {
                 return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Offset is outside the bounds of the DataView"));
             }
             let le = args.len() >= 2 && arg(1).is_bool() && arg(1).as_bool_unchecked();
             let off = bo + (off_f as usize);
-            let HeapObj::ArrayBuffer(ab) = heap.get(buf) else { return Ok(JsValue::UNDEFINED); };
             let v = match id {
                 B_DV_GET_I8 => JsValue::from_i32(ab.data[off] as i8 as i32),
                 B_DV_GET_U8 => JsValue::from_i32(ab.data[off] as i32),

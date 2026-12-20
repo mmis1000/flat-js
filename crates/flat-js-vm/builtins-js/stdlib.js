@@ -292,10 +292,10 @@
         let out = "";
         const subCount = arguments.length - 1;
         for (let i = 0; i < literalSegments; i++) {
-            out += String(rawArr[i]);
+            out += "" + rawArr[i];
             if (i + 1 === literalSegments) return out;
             if (i < subCount) {
-                out += String(arguments[i + 1]);
+                out += "" + arguments[i + 1];
             }
         }
         return out;
@@ -2188,4 +2188,22 @@
         A.length = len;
         return A;
     }, 1);
+
+    // --- Map.prototype.{keys, values, entries} & Set.prototype.{keys, values, entries} ---
+    def(mapProto, "keys", function* keys() {
+        for (const pair of this) yield pair[0];
+    }, 0);
+    def(mapProto, "values", function* values() {
+        for (const pair of this) yield pair[1];
+    }, 0);
+    if (typeof mapProto[symIterator] === "function") {
+        defineProperty(mapProto, "entries", { value: mapProto[symIterator], writable: true, enumerable: false, configurable: true });
+    }
+    if (typeof setProto[symIterator] === "function") {
+        defineProperty(setProto, "values", { value: setProto[symIterator], writable: true, enumerable: false, configurable: true });
+        defineProperty(setProto, "keys", { value: setProto[symIterator], writable: true, enumerable: false, configurable: true });
+    }
+    def(setProto, "entries", function* entries() {
+        for (const v of this) yield [v, v];
+    }, 0);
 })();
