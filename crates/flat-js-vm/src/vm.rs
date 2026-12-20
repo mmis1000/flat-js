@@ -6,8 +6,8 @@ use std::collections::VecDeque;
 
 use crate::bigint::JsBigInt;
 use crate::builtins::{
-    advance_builtin_iterator, call_leaf_builtin, init_realm, make_error_obj, value_to_f64,
-    value_to_string, Realm, WellKnownStrings, B_ARRAY_EVERY, B_ARRAY_FILTER, B_ARRAY_FIND,
+    advance_builtin_iterator, call_leaf_builtin, init_realm, is_native_constructor, make_error_obj,
+    value_to_f64, value_to_string, Realm, WellKnownStrings, B_ARRAY_EVERY, B_ARRAY_FILTER, B_ARRAY_FIND,
     B_ARRAY_FIND_INDEX, B_ARRAY_FOR_EACH, B_ARRAY_MAP, B_ARRAY_REDUCE, B_ARRAY_SOME,
     B_BOOLEAN_CTOR, B_DATE_CTOR, B_DEFAULT_CLASS_CTOR, B_FN_APPLY, B_FN_CALL, B_FUNCTION_CTOR,
     B_GEN_NEXT, B_GEN_RETURN, B_GEN_THROW, B_GLOBAL_EVAL, B_NUMBER_CTOR, B_OBJECT_PROTO_VALUE_OF,
@@ -2562,6 +2562,16 @@ impl Vm {
                 CallOutcome::EnteredFrame
             }
             Dispatch::Native(id) => {
+                if invoke_type == INVOKE_CONSTRUCT && !is_native_constructor(id) {
+                    return CallOutcome::Throw(make_error_obj(
+                        &mut self.heap,
+                        &mut self.strings,
+                        &self.wk,
+                        self.realm.type_error_proto,
+                        "TypeError",
+                        "Value is not a constructor",
+                    ));
+                }
                 // Dynamic compilation trampoline for `eval(str)` and `Function(...args, body)`
                 if id == B_GLOBAL_EVAL {
                     if arg_count == 0 {
@@ -2785,8 +2795,9 @@ impl Vm {
                         let check_ctor = |v: JsValue, heap: &Heap| -> bool {
                             let Some(r) = v.as_obj() else { return false; };
                             match heap.get(r) {
-                                HeapObj::Fn(f) => f.fn_type != FN_TYPE_ARROW && f.fn_type != FN_TYPE_ASYNC_ARROW,
-                                HeapObj::NativeFn(_) | HeapObj::BoundFn(_) | HeapObj::Proxy(_) => true,
+                                HeapObj::Fn(f) => f.fn_type != FN_TYPE_ARROW && f.fn_type != FN_TYPE_ASYNC_ARROW && f.fn_type != FN_TYPE_GETTER && f.fn_type != FN_TYPE_SETTER,
+                                HeapObj::NativeFn(nf) => is_native_constructor(nf.id),
+                                HeapObj::BoundFn(_) | HeapObj::Proxy(_) => true,
                                 _ => false,
                             }
                         };
