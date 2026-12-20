@@ -509,12 +509,22 @@ impl Vm {
             p += 2 + len;
         }
         if p != end { return; }
+        let internals = crate::builtins::make_stdlib_internals(
+            &mut self.heap,
+            &mut self.strings,
+            self.realm.function_proto,
+            self.realm.object_proto,
+        );
+        let vm_key = self.strings.intern_str("__vm__");
+        let mut boot_env_obj = JsEnv::new(Some(self.root_env), &[vm_key]);
+        boot_env_obj.set_slot(0, JsValue::from_obj(internals));
+        let boot_env = self.heap.alloc(HeapObj::Env(boot_env_obj));
         self.extra_programs.push(CompiledProgram { code, negative_zero, pool });
         let prog_id = self.extra_programs.len();
         self.stdlib_prog_count = prog_id;
         self.prog_id = prog_id;
         self.pc = 0;
-        self.scope = self.root_env;
+        self.scope = boot_env;
         self.is_top_level = true;
         let _ = self.step(2_000_000);
         self.reset_execution();
@@ -6217,12 +6227,14 @@ impl Vm {
                         PropKey::Str(self.wk.name),
                         PropDesc::readonly(JsValue::from_str(name), false, true),
                     );
+                    let is_builtin = self.prog_id > 0 && self.prog_id <= self.stdlib_prog_count;
                     let fn_ref = self.heap.alloc(HeapObj::Fn(JsFn {
                         prog_id: self.prog_id,
                         entry,
                         body_offset,
                         capture: scope,
                         fn_type,
+                        is_builtin,
                         name,
                         length,
                         proto: Some(self.realm.function_proto),

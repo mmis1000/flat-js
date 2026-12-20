@@ -8,11 +8,18 @@
     const RangeErrorCtor = RangeError;
     const symToStringTag = Symbol.toStringTag;
 
+    const vmDefineBuiltin = __vm__.defineBuiltin;
+    const vmDefineAccessor = __vm__.defineAccessor;
+    const vmSetMeta = __vm__.setMeta;
+    const DateTimeFormatCtor = Intl.DateTimeFormat;
+    const NumberFormatCtor = Intl.NumberFormat;
+    const CollatorCtor = Intl.Collator;
+
     function defMethods(obj, methods) {
         const keys = Object.keys(methods);
         for (let i = 0; i < keys.length; i++) {
             const k = keys[i];
-            defineProperty(obj, k, { value: methods[k], writable: true, enumerable: false, configurable: true });
+            vmDefineBuiltin(obj, k, methods[k], undefined, false);
         }
     }
 
@@ -62,100 +69,116 @@
     }
 
     // --- Date.prototype.toLocaleString / toLocaleDateString / toLocaleTimeString ---
-    defMethods(Date.prototype, {
-        toLocaleString(locales, options) {
-            const ms = this.getTime();
-            if (isNaN(ms)) return "Invalid Date";
-            return new Intl.DateTimeFormat(locales, options).format(this);
-        },
-        toLocaleDateString(locales, options) {
-            const ms = this.getTime();
-            if (isNaN(ms)) return "Invalid Date";
-            return new Intl.DateTimeFormat(locales, options).format(this);
-        },
-        toLocaleTimeString(locales, options) {
-            const ms = this.getTime();
-            if (isNaN(ms)) return "Invalid Date";
-            return new Intl.DateTimeFormat(locales, options).format(this);
-        },
-    });
+    vmDefineBuiltin(Date.prototype, "toLocaleString", function toLocaleString(locales, options) {
+        const ms = this.getTime();
+        if (isNaN(ms)) return "Invalid Date";
+        return new DateTimeFormatCtor(locales, options).format(this);
+    }, 0, false);
+    vmDefineBuiltin(Date.prototype, "toLocaleDateString", function toLocaleDateString(locales, options) {
+        const ms = this.getTime();
+        if (isNaN(ms)) return "Invalid Date";
+        return new DateTimeFormatCtor(locales, options).format(this);
+    }, 0, false);
+    vmDefineBuiltin(Date.prototype, "toLocaleTimeString", function toLocaleTimeString(locales, options) {
+        const ms = this.getTime();
+        if (isNaN(ms)) return "Invalid Date";
+        return new DateTimeFormatCtor(locales, options).format(this);
+    }, 0, false);
 
     // --- Intl.Collator.prototype.compare getter ---
-    if (Intl.Collator) {
-        const origCompare = Intl.Collator.prototype.compare;
-        defineProperty(Intl.Collator.prototype, "compare", {
-            get() {
-                if (!(this instanceof Intl.Collator)) {
-                    throw new TypeErrorCtor("Intl.Collator.prototype.compare getter called on incompatible receiver");
-                }
-                const self = this;
-                const fn = function (x, y) {
-                    return origCompare.call(self, x, y);
-                };
-                return fn;
-            },
-            enumerable: false,
-            configurable: true,
-        });
+    if (CollatorCtor) {
+        const origCompare = CollatorCtor.prototype.compare;
+        vmDefineAccessor(CollatorCtor.prototype, "compare", function () {
+            if (!(this instanceof CollatorCtor)) {
+                throw new TypeErrorCtor("Intl.Collator.prototype.compare getter called on incompatible receiver");
+            }
+            const self = this;
+            const fn = function (x, y) {
+                return origCompare.call(self, x, y);
+            };
+            return vmSetMeta(fn, "", 2, false);
+        }, undefined);
     }
 
-    // --- Intl.NumberFormat.prototype.{formatToParts, formatRange, formatRangeToParts} ---
-    if (Intl.NumberFormat) {
-        defMethods(Intl.NumberFormat.prototype, {
+    // --- Intl.NumberFormat.prototype.{format, formatToParts, formatRange, formatRangeToParts} ---
+    if (NumberFormatCtor) {
+        const origNumFormat = NumberFormatCtor.prototype.format;
+        vmDefineAccessor(NumberFormatCtor.prototype, "format", function () {
+            if (!(this instanceof NumberFormatCtor)) {
+                throw new TypeErrorCtor("Intl.NumberFormat.prototype.format getter called on incompatible receiver");
+            }
+            const self = this;
+            const fn = function (value) {
+                return origNumFormat.call(self, value);
+            };
+            return vmSetMeta(fn, "", 1, false);
+        }, undefined);
+        defMethods(NumberFormatCtor.prototype, {
             formatToParts(value) {
-                if (!(this instanceof Intl.NumberFormat)) throw new TypeErrorCtor("Incompatible receiver");
-                const s = this.format(value);
+                if (!(this instanceof NumberFormatCtor)) throw new TypeErrorCtor("Incompatible receiver");
+                const s = origNumFormat.call(this, value);
                 return [{ type: "integer", value: s }];
             },
             formatRange(start, end) {
-                if (!(this instanceof Intl.NumberFormat)) throw new TypeErrorCtor("Incompatible receiver");
+                if (!(this instanceof NumberFormatCtor)) throw new TypeErrorCtor("Incompatible receiver");
                 if (start === undefined || end === undefined) throw new TypeErrorCtor("start and end are required");
                 const a = Number(start);
                 const b = Number(end);
                 if (isNaN(a) || isNaN(b)) throw new RangeErrorCtor("Invalid range values");
-                return this.format(a) + " \u2013 " + this.format(b);
+                return origNumFormat.call(this, a) + " \u2013 " + origNumFormat.call(this, b);
             },
             formatRangeToParts(start, end) {
-                if (!(this instanceof Intl.NumberFormat)) throw new TypeErrorCtor("Incompatible receiver");
+                if (!(this instanceof NumberFormatCtor)) throw new TypeErrorCtor("Incompatible receiver");
                 if (start === undefined || end === undefined) throw new TypeErrorCtor("start and end are required");
                 const a = Number(start);
                 const b = Number(end);
                 if (isNaN(a) || isNaN(b)) throw new RangeErrorCtor("Invalid range values");
                 return [
-                    { type: "integer", value: this.format(a), source: "startRange" },
+                    { type: "integer", value: origNumFormat.call(this, a), source: "startRange" },
                     { type: "literal", value: " \u2013 ", source: "shared" },
-                    { type: "integer", value: this.format(b), source: "endRange" },
+                    { type: "integer", value: origNumFormat.call(this, b), source: "endRange" },
                 ];
             },
         });
     }
 
-    // --- Intl.DateTimeFormat.prototype.{formatToParts, formatRange, formatRangeToParts} ---
-    if (Intl.DateTimeFormat) {
-        defMethods(Intl.DateTimeFormat.prototype, {
+    // --- Intl.DateTimeFormat.prototype.{format, formatToParts, formatRange, formatRangeToParts} ---
+    if (DateTimeFormatCtor) {
+        const origDtFormat = DateTimeFormatCtor.prototype.format;
+        vmDefineAccessor(DateTimeFormatCtor.prototype, "format", function () {
+            if (!(this instanceof DateTimeFormatCtor)) {
+                throw new TypeErrorCtor("Intl.DateTimeFormat.prototype.format getter called on incompatible receiver");
+            }
+            const self = this;
+            const fn = function (date) {
+                return origDtFormat.call(self, date);
+            };
+            return vmSetMeta(fn, "", 1, false);
+        }, undefined);
+        defMethods(DateTimeFormatCtor.prototype, {
             formatToParts(date) {
-                if (!(this instanceof Intl.DateTimeFormat)) throw new TypeErrorCtor("Incompatible receiver");
-                const s = this.format(date);
+                if (!(this instanceof DateTimeFormatCtor)) throw new TypeErrorCtor("Incompatible receiver");
+                const s = origDtFormat.call(this, date);
                 return [{ type: "literal", value: s }];
             },
             formatRange(startDate, endDate) {
-                if (!(this instanceof Intl.DateTimeFormat)) throw new TypeErrorCtor("Incompatible receiver");
+                if (!(this instanceof DateTimeFormatCtor)) throw new TypeErrorCtor("Incompatible receiver");
                 if (startDate === undefined || endDate === undefined) throw new TypeErrorCtor("startDate and endDate are required");
                 const a = Number(startDate);
                 const b = Number(endDate);
                 if (!isFinite(a) || !isFinite(b)) throw new RangeErrorCtor("Invalid date range");
-                return this.format(a) + " \u2013 " + this.format(b);
+                return origDtFormat.call(this, a) + " \u2013 " + origDtFormat.call(this, b);
             },
             formatRangeToParts(startDate, endDate) {
-                if (!(this instanceof Intl.DateTimeFormat)) throw new TypeErrorCtor("Incompatible receiver");
+                if (!(this instanceof DateTimeFormatCtor)) throw new TypeErrorCtor("Incompatible receiver");
                 if (startDate === undefined || endDate === undefined) throw new TypeErrorCtor("startDate and endDate are required");
                 const a = Number(startDate);
                 const b = Number(endDate);
                 if (!isFinite(a) || !isFinite(b)) throw new RangeErrorCtor("Invalid date range");
                 return [
-                    { type: "literal", value: this.format(a), source: "startRange" },
+                    { type: "literal", value: origDtFormat.call(this, a), source: "startRange" },
                     { type: "literal", value: " \u2013 ", source: "shared" },
-                    { type: "literal", value: this.format(b), source: "endRange" },
+                    { type: "literal", value: origDtFormat.call(this, b), source: "endRange" },
                 ];
             },
         });

@@ -121,6 +121,7 @@ pub struct Realm {
     pub map_proto: GcRef,
     pub set_proto: GcRef,
     pub weakmap_proto: GcRef,
+    pub weakset_proto: GcRef,
     pub array_buffer_proto: GcRef,
     pub typed_array_proto: GcRef,
     pub data_view_proto: GcRef,
@@ -175,6 +176,7 @@ impl Realm {
             self.map_proto,
             self.set_proto,
             self.weakmap_proto,
+            self.weakset_proto,
             self.array_buffer_proto,
             self.typed_array_proto,
             self.data_view_proto,
@@ -605,6 +607,10 @@ pub const B_TEMP_DURATION_TO_STR: u16 = 408;
 pub const B_TEMP_PLAIN_YM_TO_STR: u16 = 409;
 pub const B_TEMP_PLAIN_MD_TO_STR: u16 = 410;
 pub const B_THROW_TYPE_ERROR: u16 = 411;
+// Internal stdlib-only VM bridge builtins (never exposed to user land / globalThis)
+pub const B_VM_SET_BUILTIN_META: u16 = 412;
+pub const B_VM_DEFINE_BUILTIN: u16 = 413;
+pub const B_VM_DEFINE_ACCESSOR: u16 = 414;
 
 pub fn is_native_constructor(id: u16) -> bool {
     matches!(
@@ -1602,6 +1608,7 @@ pub fn init_realm(
         map_proto,
         set_proto,
         weakmap_proto,
+        weakset_proto,
         array_buffer_proto,
         typed_array_proto,
         data_view_proto,
@@ -1945,9 +1952,17 @@ pub fn call_leaf_builtin(
         B_FN_PROTO_TO_STRING => {
             let s = if let Some(r) = this_val.as_obj() {
                 match heap.get(r) {
-                    HeapObj::Fn(f) => format!("function {}() {{ [bytecode] }}", strings.get(f.name).to_rust_string()),
+                    HeapObj::Fn(f) => {
+                        if f.is_builtin {
+                            format!("function {}() {{ [native code] }}", strings.get(f.name).to_rust_string())
+                        } else {
+                            format!("function {}() {{ [bytecode] }}", strings.get(f.name).to_rust_string())
+                        }
+                    }
                     HeapObj::NativeFn(nf) => format!("function {}() {{ [native code] }}", strings.get(nf.name).to_rust_string()),
-                    HeapObj::BoundFn(_) => "function () { [native code] }".to_string(),
+                    HeapObj::BoundFn(_) | HeapObj::PromiseResolver(_) | HeapObj::AutoAccessorFn(_) => {
+                        "function () { [native code] }".to_string()
+                    }
                     _ => return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Function.prototype.toString requires a function")),
                 }
             } else {
@@ -4344,7 +4359,7 @@ pub fn call_leaf_builtin(
             }
         }
         B_WEAKSET_CTOR => {
-            Ok(JsValue::from_obj(heap.alloc(HeapObj::WeakMap(JsWeakMap { entries: Vec::new(), proto: Some(realm.weakmap_proto) }))))
+            Ok(JsValue::from_obj(heap.alloc(HeapObj::WeakMap(JsWeakMap { entries: Vec::new(), proto: Some(realm.weakset_proto) }))))
         }
         B_WEAKSET_ADD => {
             if let (Some(r), Some(kr)) = (this_val.as_obj(), arg(0).as_obj()) {
@@ -5288,6 +5303,101 @@ pub fn call_leaf_builtin(
             "TypeError",
             "'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them",
         )),
+        B_VM_SET_BUILTIN_META => {
+            // __vm__.setMeta(fn, name?, length?, constructible?)
+            let fn_val = arg(0);
+            if let Some(fr) = fn_val.as_obj() {
+                let name_arg = arg(1);
+                let len_arg = arg(2);
+                let ctor_arg = arg(3);
+                let name_sr = if !name_arg.is_undefined() {
+                    Some(format_function_name(name_arg, "", heap, strings, symbols, wk))
+                } else {
+                    None
+                };
+                let len_opt = if !len_arg.is_undefined() {
+                    Some(value_to_f64(len_arg, strings).max(0.0) as u32)
+                } else {
+                    None
+                };
+                let ctor_opt = if !ctor_arg.is_undefined() {
+                    Some(ctor_arg.is_bool() && ctor_arg.as_bool_unchecked())
+                } else {
+                    None
+                };
+                apply_builtin_fn_meta(heap, wk, fr, name_sr, len_opt, ctor_opt);
+            }
+            Ok(fn_val)
+        }
+        B_VM_DEFINE_BUILTIN => {
+            // __vm__.defineBuiltin(obj, key, fn, length?, constructible?)
+            let obj_val = arg(0);
+            let key_val = arg(1);
+            let fn_val = arg(2);
+            let len_arg = arg(3);
+            let ctor_arg = arg(4);
+            let prop_key = if key_val.is_sym() {
+                PropKey::Sym(key_val.as_sym_unchecked())
+            } else {
+                PropKey::Str(value_to_string(key_val, heap, strings, wk))
+            };
+            if let Some(fr) = fn_val.as_obj() {
+                let name_sr = format_function_name(key_val, "", heap, strings, symbols, wk);
+                let len_opt = if !len_arg.is_undefined() {
+                    Some(value_to_f64(len_arg, strings).max(0.0) as u32)
+                } else {
+                    None
+                };
+                let is_ctor = if !ctor_arg.is_undefined() {
+                    ctor_arg.is_bool() && ctor_arg.as_bool_unchecked()
+                } else {
+                    false
+                };
+                apply_builtin_fn_meta(heap, wk, fr, Some(name_sr), len_opt, Some(is_ctor));
+            }
+            if let Some(or) = obj_val.as_obj() {
+                if let Some(props) = heap.own_props_mut(or) {
+                    prop_list_define(props, prop_key, PropDesc {
+                        kind: PropKind::Data { value: fn_val, writable: true },
+                        enumerable: false,
+                        configurable: true,
+                    });
+                }
+            }
+            Ok(fn_val)
+        }
+        B_VM_DEFINE_ACCESSOR => {
+            // __vm__.defineAccessor(obj, key, getFn, setFn)
+            let obj_val = arg(0);
+            let key_val = arg(1);
+            let get_val = arg(2);
+            let set_val = arg(3);
+            let prop_key = if key_val.is_sym() {
+                PropKey::Sym(key_val.as_sym_unchecked())
+            } else {
+                PropKey::Str(value_to_string(key_val, heap, strings, wk))
+            };
+            let get_ref = get_val.as_obj();
+            if let Some(gr) = get_ref {
+                let name_sr = format_function_name(key_val, "get ", heap, strings, symbols, wk);
+                apply_builtin_fn_meta(heap, wk, gr, Some(name_sr), Some(0), Some(false));
+            }
+            let set_ref = set_val.as_obj();
+            if let Some(sr) = set_ref {
+                let name_sr = format_function_name(key_val, "set ", heap, strings, symbols, wk);
+                apply_builtin_fn_meta(heap, wk, sr, Some(name_sr), Some(1), Some(false));
+            }
+            if let Some(or) = obj_val.as_obj() {
+                if let Some(props) = heap.own_props_mut(or) {
+                    prop_list_define(props, prop_key, PropDesc {
+                        kind: PropKind::Accessor { get: get_ref, set: set_ref },
+                        enumerable: false,
+                        configurable: true,
+                    });
+                }
+            }
+            Ok(obj_val)
+        }
 
         // --- JSON ---
         B_JSON_STRINGIFY => {
@@ -6099,4 +6209,83 @@ fn sort_ordinary_str_keys<T>(items: &mut Vec<(StrRef, T)>, strings: &StringPool)
     indices.sort_by_key(|(idx, _)| *idx);
     items.extend(indices.into_iter().map(|(_, it)| it));
     items.extend(others);
+}
+
+fn format_function_name(
+    key: JsValue,
+    prefix: &str,
+    heap: &Heap,
+    strings: &mut StringPool,
+    symbols: &SymbolTable,
+    wk: &WellKnownStrings,
+) -> StrRef {
+    let base = if key.is_sym() {
+        match symbols.description(key.as_sym_unchecked()) {
+            Some(desc_sr) => format!("[{}]", strings.get(desc_sr).to_rust_string()),
+            None => String::new(),
+        }
+    } else {
+        let sr = value_to_string(key, heap, strings, wk);
+        strings.get(sr).to_rust_string()
+    };
+    if prefix.is_empty() {
+        strings.intern_str(&base)
+    } else {
+        strings.intern_str(&format!("{}{}", prefix, base))
+    }
+}
+
+fn apply_builtin_fn_meta(
+    heap: &mut Heap,
+    wk: &WellKnownStrings,
+    fr: GcRef,
+    name_opt: Option<StrRef>,
+    len_opt: Option<u32>,
+    ctor_opt: Option<bool>,
+) {
+    if let HeapObj::Fn(f) = heap.get_mut(fr) {
+        f.is_builtin = true;
+        if let Some(ns) = name_opt {
+            f.name = ns;
+        }
+        if let Some(l) = len_opt {
+            f.length = l;
+        }
+        if let Some(is_ctor) = ctor_opt {
+            f.fn_type = if is_ctor { 4 } else { 6 };
+        }
+        let props = f.props.get_or_insert_with(|| Box::new(Vec::new()));
+        if let Some(ns) = name_opt {
+            prop_list_define(props, PropKey::Str(wk.name), PropDesc {
+                kind: PropKind::Data { value: JsValue::from_str(ns), writable: false },
+                enumerable: false,
+                configurable: true,
+            });
+        }
+        if let Some(l) = len_opt {
+            prop_list_define(props, PropKey::Str(wk.length), PropDesc {
+                kind: PropKind::Data { value: JsValue::from_number(l as f64), writable: false },
+                enumerable: false,
+                configurable: true,
+            });
+        }
+        if ctor_opt == Some(false) {
+            prop_list_delete(props, PropKey::Str(wk.prototype));
+        }
+    }
+}
+
+/// Internal stdlib-only VM bridge object bound exclusively inside the private
+/// `boot_env` of `boot_precompiled_builtins()` — never exposed on `globalThis`.
+pub fn make_stdlib_internals(
+    heap: &mut Heap,
+    strings: &mut StringPool,
+    function_proto: GcRef,
+    object_proto: GcRef,
+) -> GcRef {
+    let obj = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
+    def_method(heap, strings, function_proto, obj, "setMeta", B_VM_SET_BUILTIN_META, 4);
+    def_method(heap, strings, function_proto, obj, "defineBuiltin", B_VM_DEFINE_BUILTIN, 5);
+    def_method(heap, strings, function_proto, obj, "defineAccessor", B_VM_DEFINE_ACCESSOR, 4);
+    obj
 }

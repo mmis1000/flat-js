@@ -8,11 +8,13 @@
     const RangeErrorCtor = RangeError;
     const symToStringTag = Symbol.toStringTag;
 
+    const vmDefineBuiltin = __vm__.defineBuiltin;
+
     function defMethods(obj, methods) {
         const keys = Object.keys(methods);
         for (let i = 0; i < keys.length; i++) {
             const k = keys[i];
-            defineProperty(obj, k, { value: methods[k], writable: true, enumerable: false, configurable: true });
+            vmDefineBuiltin(obj, k, methods[k], undefined, false);
         }
     }
 

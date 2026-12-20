@@ -778,6 +778,43 @@ describe('Rust linear-memory Wasm VM conformance', () => {
         `)
     })
 
+    test('JS-implemented builtins behave as native functions and __vm__ is hidden from user land', () => {
+        expectSameAsNode(`
+            const toStr = Function.prototype.toString;
+            const dtfFmtGetter = Object.getOwnPropertyDescriptor(Intl.DateTimeFormat.prototype, "format").get;
+            const dtfFmt = new Intl.DateTimeFormat().format;
+            const isNative = (fn) => toStr.call(fn).includes("[native code]");
+            const notCtor = (fn) => {
+                try { Reflect.construct(function(){}, [], fn); return false; } catch (e) { return e instanceof TypeError; }
+            };
+            let evalVmBlocked = false;
+            try { eval("__vm__"); } catch (e) { evalVmBlocked = e instanceof ReferenceError; }
+            const ws = new WeakSet();
+            const obj = {};
+            ws.add(obj);
+            [
+                isNative(Array.prototype.sort),
+                isNative(Object.assign),
+                isNative(dtfFmtGetter),
+                isNative(dtfFmt),
+                !Array.prototype.sort.hasOwnProperty("prototype"),
+                !Object.assign.hasOwnProperty("prototype"),
+                !dtfFmtGetter.hasOwnProperty("prototype"),
+                !dtfFmt.hasOwnProperty("prototype"),
+                notCtor(Array.prototype.sort),
+                notCtor(Object.assign),
+                notCtor(dtfFmtGetter),
+                notCtor(dtfFmt),
+                typeof __vm__ === "undefined",
+                !("__vm__" in globalThis),
+                evalVmBlocked,
+                ws.has(obj),
+                ws.delete(obj),
+                !ws.has(obj),
+            ].join("|")
+        `)
+    })
+
     test('GC reclaims short-lived allocations under loop pressure', () => {
         const sess = new RustVmSession()
         try {

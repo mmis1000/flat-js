@@ -208,6 +208,7 @@ impl Vm {
                     w.u32(f.body_offset as u32);
                     w.u32(f.capture.0);
                     w.u8(f.fn_type);
+                    w.u8(f.is_builtin as u8);
                     w.u32(f.name.0);
                     w.u32(f.length);
                     w.opt_ref(f.proto);
@@ -510,6 +511,7 @@ impl Vm {
                     body_offset: r.u32()? as usize,
                     capture: GcRef(r.u32()?),
                     fn_type: r.u8()?,
+                    is_builtin: r.u8()? != 0,
                     name: StrRef(r.u32()?),
                     length: r.u32()?,
                     proto: r.opt_ref()?,

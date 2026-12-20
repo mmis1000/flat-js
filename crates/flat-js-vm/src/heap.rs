@@ -595,6 +595,7 @@ pub struct JsFn {
     pub body_offset: usize,
     pub capture: GcRef,
     pub fn_type: u8,
+    pub is_builtin: bool,
     pub name: StrRef,
     pub length: u32,
     pub proto: Option<GcRef>,

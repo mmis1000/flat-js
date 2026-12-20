@@ -19,13 +19,10 @@
     const setProto = Set.prototype;
     const iterProto = typeof Iterator !== "undefined" ? Iterator.prototype : null;
 
-    function def(obj, name, fn) {
-        defineProperty(obj, name, {
-            value: fn,
-            writable: true,
-            enumerable: false,
-            configurable: true,
-        });
+    const vmDefineBuiltin = __vm__.defineBuiltin;
+
+    function def(obj, name, fn, len) {
+        vmDefineBuiltin(obj, name, fn, len, false);
     }
 
     function toLength(v) {
@@ -1415,7 +1412,7 @@
         return obj;
     });
 
-    def(Object, "assign", function assign(target) {
+    def(Object, "assign", function assign(target, source) {
         if (target === null || target === undefined) {
             throw new TypeErrorCtor("Cannot convert undefined or null to object");
         }
@@ -1442,7 +1439,7 @@
             }
         }
         return to;
-    });
+    }, 2);
 
     def(Object.prototype, "__defineGetter__", function __defineGetter__(P, getter) {
         if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
