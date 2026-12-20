@@ -24,7 +24,7 @@ use crate::heap::{
     COMB_ALL, COMB_ALL_SETTLED, COMB_ANY, COMB_RACE, GEN_COMPLETED, GEN_EXECUTING,
     GEN_RESUME_NEXT, GEN_RESUME_RETURN, GEN_RESUME_THROW, GEN_SUSPENDED_START,
     GEN_SUSPENDED_YIELD, PROMISE_FULFILLED, PROMISE_PENDING, PROMISE_REJECTED, SLOT_FN_NAME,
-    SLOT_FROZEN, SLOT_TDZ, SYM_ASYNC_DISPOSE, SYM_ASYNC_ITERATOR, SYM_DISPOSE, SYM_HAS_INSTANCE,
+    SLOT_FROZEN, SLOT_FUNC_DECL, SLOT_LEXICAL, SLOT_TDZ, SLOT_VAR, SYM_ASYNC_DISPOSE, SYM_ASYNC_ITERATOR, SYM_DISPOSE, SYM_HAS_INSTANCE,
     SYM_ITERATOR, SYM_METADATA,
     SYM_TO_PRIMITIVE, SYM_TO_STRING_TAG,
 };
@@ -138,9 +138,11 @@ struct GenCallerFrame {
     cont_idx: Option<usize>,
 }
 
+const VAR_TYPE_VAR: i32 = 1;
 const VAR_TYPE_LET: i32 = 2;
 const VAR_TYPE_CONST: i32 = 3;
 const VAR_TYPE_PARAMETER: i32 = 4;
+const VAR_TYPE_FUNCTION: i32 = 5;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum StepResult {
@@ -350,6 +352,10 @@ pub struct Vm {
     stdlib_prog_count: usize,
     pub(crate) prog_id: usize,
     pub(crate) is_eval: bool,
+    pub(crate) next_eval_is_script: bool,
+    pub(crate) is_script_eval: bool,
+    pub(crate) global_lex_names: Vec<StrRef>,
+    pub(crate) global_var_names: Vec<StrRef>,
     pub(crate) pending_compile: Option<PendingCompile>,
     pub(crate) last_vm_error: Option<VmError>,
     coerce_stage: (usize, usize, usize, u8), // (prog_id, op_pc, slot, stage)
@@ -418,6 +424,10 @@ impl Vm {
             stdlib_prog_count: 0,
             prog_id: 0,
             is_eval: false,
+            next_eval_is_script: false,
+            is_script_eval: false,
+            global_lex_names: Vec::new(),
+            global_var_names: Vec::new(),
             pending_compile: None,
             last_vm_error: None,
             coerce_stage: (usize::MAX, usize::MAX, usize::MAX, 0),
@@ -717,6 +727,8 @@ impl Vm {
         self.arg_count = 0;
         self.is_top_level = true;
         self.is_eval = false;
+        self.next_eval_is_script = false;
+        self.is_script_eval = false;
         self.this_val = JsValue::from_obj(self.realm.global_obj);
         self.callee = JsValue::UNDEFINED;
         self.invoke_type = INVOKE_APPLY;
@@ -827,6 +839,8 @@ impl Vm {
         self.arg_count = 0;
         self.is_top_level = false;
         self.is_eval = true;
+        self.is_script_eval = self.next_eval_is_script;
+        self.next_eval_is_script = false;
         self.eval_result = JsValue::UNDEFINED;
         self.try_base = self.try_frames.len();
         Ok(())
@@ -869,6 +883,8 @@ impl Vm {
         self.arg_count = 0;
         self.is_top_level = true;
         self.is_eval = false;
+        self.next_eval_is_script = false;
+        self.is_script_eval = false;
         self.this_val = JsValue::from_obj(self.realm.global_obj);
         self.callee = JsValue::UNDEFINED;
         self.invoke_type = INVOKE_APPLY;
@@ -5088,7 +5104,10 @@ impl Vm {
             let var_type = self.stack[*sp + 1].to_i32_fast();
             self.name_scratch.push(name_val.as_str_unchecked());
             let flag = match var_type {
-                VAR_TYPE_LET | VAR_TYPE_CONST | VAR_TYPE_PARAMETER => SLOT_TDZ,
+                VAR_TYPE_LET | VAR_TYPE_CONST => SLOT_TDZ | SLOT_LEXICAL,
+                VAR_TYPE_PARAMETER => SLOT_TDZ,
+                VAR_TYPE_VAR => SLOT_VAR,
+                VAR_TYPE_FUNCTION => SLOT_VAR | SLOT_FUNC_DECL,
                 _ => 0,
             };
             self.flag_scratch.push(flag);
@@ -5626,11 +5645,134 @@ impl Vm {
 
                     self.pop_names_and_flags(&mut sp);
                     maybe_gc!();
-                    let new_scope = self.heap.alloc(HeapObj::Env(JsEnv::new_with_flags(
-                        Some(scope),
-                        &self.name_scratch,
-                        &self.flag_scratch,
-                    )));
+                    let is_global_script = scope == self.root_env && ((self.is_top_level && !self.is_eval) || self.is_script_eval);
+                    let new_scope = if is_global_script {
+                        self.is_script_eval = false;
+                        // ES262 16.1.7 GlobalDeclarationInstantiation validation pass
+                        let global_extensible = match self.heap.get(self.realm.global_obj) {
+                            HeapObj::Object(o) => o.extensible,
+                            _ => true,
+                        };
+                        let mut gdi_err: Option<JsValue> = None;
+                        for i in 0..self.name_scratch.len() {
+                            let name = self.name_scratch[i];
+                            let fl = self.flag_scratch[i];
+                            if (fl & SLOT_LEXICAL) != 0 {
+                                if self.global_lex_names.contains(&name) || self.global_var_names.contains(&name) {
+                                    gdi_err = Some(make_error_obj(
+                                        &mut self.heap, &mut self.strings, &self.wk,
+                                        self.realm.syntax_error_proto, "SyntaxError",
+                                        "Identifier has already been declared",
+                                    ));
+                                    break;
+                                }
+                                let non_cfg = self.heap.own_props(self.realm.global_obj)
+                                    .and_then(|p| prop_list_get(p, PropKey::Str(name)))
+                                    .map_or(false, |d| !d.configurable);
+                                if non_cfg {
+                                    gdi_err = Some(make_error_obj(
+                                        &mut self.heap, &mut self.strings, &self.wk,
+                                        self.realm.syntax_error_proto, "SyntaxError",
+                                        "Cannot declare lexical binding for non-configurable global property",
+                                    ));
+                                    break;
+                                }
+                            } else if (fl & SLOT_VAR) != 0 {
+                                if self.global_lex_names.contains(&name) {
+                                    gdi_err = Some(make_error_obj(
+                                        &mut self.heap, &mut self.strings, &self.wk,
+                                        self.realm.syntax_error_proto, "SyntaxError",
+                                        "Identifier has already been declared",
+                                    ));
+                                    break;
+                                }
+                                let existing = self.heap.own_props(self.realm.global_obj)
+                                    .and_then(|p| prop_list_get(p, PropKey::Str(name)))
+                                    .copied();
+                                if (fl & SLOT_FUNC_DECL) != 0 {
+                                    match existing {
+                                        None => {
+                                            if !global_extensible {
+                                                gdi_err = Some(make_error_obj(
+                                                    &mut self.heap, &mut self.strings, &self.wk,
+                                                    self.realm.type_error_proto, "TypeError",
+                                                    "Cannot declare global function on non-extensible global object",
+                                                ));
+                                                break;
+                                            }
+                                        }
+                                        Some(d) if !d.configurable => {
+                                            let bad = match d.kind {
+                                                PropKind::Accessor { .. } => true,
+                                                PropKind::Data { writable, .. } => !writable || !d.enumerable,
+                                            };
+                                            if bad {
+                                                gdi_err = Some(make_error_obj(
+                                                    &mut self.heap, &mut self.strings, &self.wk,
+                                                    self.realm.type_error_proto, "TypeError",
+                                                    "Cannot redeclare non-configurable global function",
+                                                ));
+                                                break;
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                } else if existing.is_none() && !global_extensible {
+                                    gdi_err = Some(make_error_obj(
+                                        &mut self.heap, &mut self.strings, &self.wk,
+                                        self.realm.type_error_proto, "TypeError",
+                                        "Cannot declare global variable on non-extensible global object",
+                                    ));
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(err) = gdi_err {
+                            handle_throw!(err);
+                        }
+                        // Commit validated global bindings directly into `root_env` and `global_obj`
+                        for i in 0..self.name_scratch.len() {
+                            let name = self.name_scratch[i];
+                            let fl = self.flag_scratch[i];
+                            if (fl & SLOT_LEXICAL) != 0 {
+                                if !self.global_lex_names.contains(&name) {
+                                    self.global_lex_names.push(name);
+                                }
+                                self.heap.get_env_mut(self.root_env).push_binding(name, JsValue::UNDEFINED, fl);
+                            } else if (fl & SLOT_VAR) != 0 {
+                                if !self.global_var_names.contains(&name) {
+                                    self.global_var_names.push(name);
+                                }
+                                let existing_val = self.heap.own_props(self.realm.global_obj)
+                                    .and_then(|p| prop_list_get(p, PropKey::Str(name)))
+                                    .and_then(|d| match d.kind {
+                                        PropKind::Data { value, .. } => Some(value),
+                                        _ => None,
+                                    });
+                                if existing_val.is_none() {
+                                    self.heap.define_own_str_prop(
+                                        self.realm.global_obj,
+                                        name,
+                                        PropDesc {
+                                            kind: PropKind::Data { value: JsValue::UNDEFINED, writable: true },
+                                            enumerable: true,
+                                            configurable: false,
+                                        },
+                                    );
+                                }
+                                self.heap.get_env_mut(self.root_env).push_binding(name, existing_val.unwrap_or(JsValue::UNDEFINED), fl);
+                            } else {
+                                self.heap.get_env_mut(self.root_env).push_binding(name, JsValue::UNDEFINED, fl);
+                            }
+                        }
+                        self.root_env
+                    } else {
+                        self.heap.alloc(HeapObj::Env(JsEnv::new_with_flags(
+                            Some(scope),
+                            &self.name_scratch,
+                            &self.flag_scratch,
+                        )))
+                    };
                     scope = new_scope;
 
                     sp -= 1;
@@ -5999,12 +6141,21 @@ impl Vm {
                         let val = self.stack[sp + 1];
                         let flag = self.stack[sp + 2].to_i32_fast();
                         let env = self.heap.get_env_mut(env_ref);
+                        let mut sync_global_var = false;
                         if let Some(slot) = env.resolve_index(name) {
                             env.set_slot(slot, val);
                             let mut f = env.get_flag(slot);
                             if (flag & 1) != 0 { f &= !SLOT_TDZ; }
                             if (flag & 2) != 0 { f |= SLOT_FROZEN; }
                             env.set_flag(slot, f);
+                            if env_ref == self.root_env && (f & SLOT_VAR) != 0 {
+                                sync_global_var = true;
+                            }
+                        }
+                        if sync_global_var {
+                            if let Some(props) = self.heap.own_props_mut(self.realm.global_obj) {
+                                prop_list_set_data(props, PropKey::Str(name), val);
+                            }
                         }
                     }
                 }

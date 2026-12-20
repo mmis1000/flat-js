@@ -267,6 +267,15 @@ pub extern "C" fn vm_compile_finish(handle: u32, end: u32) -> i32 {
 }
 
 #[no_mangle]
+pub extern "C" fn vm_set_next_eval_script(handle: u32, flag: u32) {
+    unsafe {
+        if let Some(slot) = get_slot_mut(handle) {
+            slot.vm.next_eval_is_script = flag != 0;
+        }
+    }
+}
+
+#[no_mangle]
 pub extern "C" fn vm_compile_fail(handle: u32, msg_len: u32) -> i32 {
     unsafe {
         let Some(slot) = get_slot_mut(handle) else { return STATUS_ERROR; };

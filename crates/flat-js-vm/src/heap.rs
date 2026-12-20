@@ -258,6 +258,9 @@ impl StringPool {
 pub const SLOT_TDZ: u8 = 1 << 0;
 pub const SLOT_FROZEN: u8 = 1 << 1;
 pub const SLOT_FN_NAME: u8 = 1 << 2;
+pub const SLOT_LEXICAL: u8 = 1 << 3;
+pub const SLOT_VAR: u8 = 1 << 4;
+pub const SLOT_FUNC_DECL: u8 = 1 << 5;
 
 const INLINE_ENV_CAP: usize = 6;
 

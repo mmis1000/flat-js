@@ -26,7 +26,7 @@ if (parentPort) {
         return harnessCache.get(name)
     }
 
-    const $262Prelude = `var $262 = { global: globalThis, evalScript: function(s) { return (0, eval)(s); }, createRealm: function() { return $262; }, gc: function() {}, detachArrayBuffer: function(ab) { if (ab && typeof ab.transfer === 'function') ab.transfer(); } };\n`
+    const $262Prelude = `var $262 = { global: globalThis, evalScript: function(s) { __t262_mark_script(); return (0, eval)(s); }, createRealm: function() { return $262; }, gc: function() {}, detachArrayBuffer: function(ab) { if (ab && typeof ab.transfer === 'function') ab.transfer(); } };\n`
     const baseHarness = `${loadHarness('sta.js')}\n${loadHarness('assert.js')}\n${$262Prelude}`
 
     function runOne(test) {
@@ -72,11 +72,19 @@ if (parentPort) {
 
         const h = exp.vm_new()
         try {
-            if (isAsync && typeof exp.vm_define_host_global === 'function') {
-                const nameBytes = enc.encode('__t262_done')
-                const namePtr = exp.vm_io_buf_alloc(h, nameBytes.length)
-                new Uint8Array(exp.memory.buffer, namePtr, nameBytes.length).set(nameBytes)
-                exp.vm_define_host_global(h, nameBytes.length, 1)
+            if (typeof exp.vm_define_host_global === 'function') {
+                if (isAsync) {
+                    const nameBytes = enc.encode('__t262_done')
+                    const namePtr = exp.vm_io_buf_alloc(h, nameBytes.length)
+                    new Uint8Array(exp.memory.buffer, namePtr, nameBytes.length).set(nameBytes)
+                    exp.vm_define_host_global(h, nameBytes.length, 1)
+                }
+                if (!isRaw) {
+                    const mBytes = enc.encode('__t262_mark_script')
+                    const mPtr = exp.vm_io_buf_alloc(h, mBytes.length)
+                    new Uint8Array(exp.memory.buffer, mPtr, mBytes.length).set(mBytes)
+                    exp.vm_define_host_global(h, mBytes.length, 2)
+                }
             }
             if (preludeWords) {
                 for (let i = 0; i < preludeWords.length; i++) exp.vm_put_word(h, i, preludeWords[i])
@@ -137,6 +145,8 @@ if (parentPort) {
                         const flag = Number(arg0Bits & 0xffff_ffffn)
                         asyncDoneCalled = true
                         if (flag !== 0) asyncFailed = true
+                    } else if (hostId === 2 && typeof exp.vm_set_next_eval_script === 'function') {
+                        exp.vm_set_next_eval_script(h, 1)
                     }
                     exp.vm_host_return_bits(h, 0xfff8_0000_0000_0000n)
                     continue
