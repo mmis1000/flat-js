@@ -2434,7 +2434,7 @@ pub fn call_leaf_builtin(
                     let new_len = f as usize;
                     if new_len <= 1_000_000 {
                         if let HeapObj::Array(a) = heap.get_mut(tr) {
-                            a.elements.resize(new_len, JsValue::UNDEFINED);
+                            a.elements.resize(new_len, JsValue::EMPTY);
                         }
                     }
                 }
@@ -2500,7 +2500,39 @@ pub fn call_leaf_builtin(
                     PropDesc { kind: PropKind::Data { value: val, writable }, enumerable, configurable }
                 }
             };
-            heap.define_own_prop(tr, key, desc);
+            let array_idx_opt = if matches!(heap.get(tr), HeapObj::Array(_)) {
+                if let PropKey::Str(sr) = key {
+                    let s = strings.get(sr).to_rust_string();
+                    parse_array_index_str(&s).map(|i| i as usize)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(idx) = array_idx_opt {
+                if let HeapObj::Array(a) = heap.get_mut(tr) {
+                    if idx >= a.elements.len() && idx < 1_000_000 {
+                        a.elements.resize(idx + 1, JsValue::EMPTY);
+                    }
+                    match desc.kind {
+                        PropKind::Data { value, writable: true } if desc.enumerable && desc.configurable && idx < a.elements.len() => {
+                            a.elements[idx] = value;
+                            if let Some(props) = &mut a.props {
+                                prop_list_delete(props, key);
+                            }
+                        }
+                        _ => {
+                            if idx < a.elements.len() {
+                                a.elements[idx] = JsValue::EMPTY;
+                            }
+                            heap.define_own_prop(tr, key, desc);
+                        }
+                    }
+                }
+            } else {
+                heap.define_own_prop(tr, key, desc);
+            }
             Ok(target)
         }
         B_OBJECT_GET_OWN_PROP_DESC => {

@@ -1341,7 +1341,7 @@ impl Heap {
                         for (_, d) in props.iter() {
                             match d.kind {
                                 PropKind::Data { value, .. } => {
-                                    if let Some(cr) = value.as_obj() {
+                                    if let Some(cr) = value.as_gc_ref() {
                                         child_refs.push(cr);
                                     }
                                 }
@@ -1363,9 +1363,19 @@ impl Heap {
                     }
                     if let Some(props) = &f.props {
                         for (_, d) in props.iter() {
-                            if let PropKind::Data { value, .. } = d.kind {
-                                if let Some(cr) = value.as_gc_ref() {
-                                    child_refs.push(cr);
+                            match d.kind {
+                                PropKind::Data { value, .. } => {
+                                    if let Some(cr) = value.as_gc_ref() {
+                                        child_refs.push(cr);
+                                    }
+                                }
+                                PropKind::Accessor { get, set } => {
+                                    if let Some(g) = get {
+                                        child_refs.push(g);
+                                    }
+                                    if let Some(s) = set {
+                                        child_refs.push(s);
+                                    }
                                 }
                             }
                         }

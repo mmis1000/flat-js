@@ -12,6 +12,7 @@
     const PromiseCtor = Promise;
     const symIterator = Symbol.iterator;
     const symAsyncIterator = Symbol.asyncIterator;
+    const symSpecies = Symbol.species;
     const fnCall = Function.prototype.call;
     const strProto = String.prototype;
     const arrProto = Array.prototype;
@@ -1989,15 +1990,31 @@
         }
     }, 1);
 
+    function arraySpeciesCreate(O, len) {
+        if (!ArrayCtor.isArray(O)) return new ArrayCtor(len);
+        let C = O.constructor;
+        if (C === undefined) return new ArrayCtor(len);
+        if (C === null || (typeof C !== "object" && typeof C !== "function")) {
+            throw new TypeErrorCtor("Invalid constructor");
+        }
+        C = C[symSpecies];
+        if (C === undefined || C === null) return new ArrayCtor(len);
+        if (typeof C !== "function") throw new TypeErrorCtor("Species is not a constructor");
+        return new C(len);
+    }
+
     def(arrProto, "map", function map(callbackfn) {
         if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
         const O = Object(this);
         const len = toLength(O.length);
         if (typeof callbackfn !== "function") throw new TypeErrorCtor("Callback is not a function");
         const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
-        const A = new ArrayCtor(len);
+        const A = arraySpeciesCreate(O, len);
         for (let k = 0; k < len; k++) {
-            if (k in O) A[k] = fnCall.call(callbackfn, thisArg, O[k], k, O);
+            if (k in O) {
+                const v = fnCall.call(callbackfn, thisArg, O[k], k, O);
+                defineProperty(A, k, { value: v, writable: true, enumerable: true, configurable: true });
+            }
         }
         return A;
     }, 1);
@@ -2008,11 +2025,15 @@
         const len = toLength(O.length);
         if (typeof callbackfn !== "function") throw new TypeErrorCtor("Callback is not a function");
         const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
-        const A = [];
+        const A = arraySpeciesCreate(O, 0);
+        let to = 0;
         for (let k = 0; k < len; k++) {
             if (k in O) {
                 const v = O[k];
-                if (fnCall.call(callbackfn, thisArg, v, k, O)) A.push(v);
+                if (fnCall.call(callbackfn, thisArg, v, k, O)) {
+                    defineProperty(A, to, { value: v, writable: true, enumerable: true, configurable: true });
+                    to++;
+                }
             }
         }
         return A;
@@ -2121,7 +2142,7 @@
         const relEnd = end === undefined ? len : toIntOrInf(end);
         const fin = relEnd === -Infinity ? 0 : relEnd < 0 ? Math.max(len + relEnd, 0) : Math.min(relEnd, len);
         const count = Math.max(fin - k, 0);
-        const A = new ArrayCtor(count);
+        const A = arraySpeciesCreate(O, count);
         let n = 0;
         while (k < fin) {
             if (k in O) {
