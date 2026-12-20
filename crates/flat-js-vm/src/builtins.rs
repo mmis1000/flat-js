@@ -3754,19 +3754,22 @@ pub fn call_leaf_builtin(
             Ok(JsValue::from_i32(-1))
         }
         B_STRING_FROM_CODE_POINT => {
-            let mut out = String::new();
+            let mut units: Vec<u16> = Vec::with_capacity(args.len());
             for &a in args {
                 let f = value_to_f64(a, strings);
                 if !f.is_finite() || f < 0.0 || f > 0x10FFFF as f64 || f.trunc() != f {
                     return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Invalid code point"));
                 }
-                if let Some(ch) = char::from_u32(f as u32) {
-                    out.push(ch);
+                let cp = f as u32;
+                if cp <= 0xFFFF {
+                    units.push(cp as u16);
                 } else {
-                    return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Invalid code point"));
+                    let v = cp - 0x10000;
+                    units.push((0xD800 + (v >> 10)) as u16);
+                    units.push((0xDC00 + (v & 0x3FF)) as u16);
                 }
             }
-            Ok(JsValue::from_str(strings.intern_str(&out)))
+            Ok(JsValue::from_str(strings.intern_utf16(&units)))
         }
         B_STRING_AT => {
             let sr = value_to_string(this_val, heap, strings, wk);

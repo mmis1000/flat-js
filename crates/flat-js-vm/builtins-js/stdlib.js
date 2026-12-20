@@ -968,4 +968,210 @@
     def(globalThis, "[import]", makeDynamicImport("eval"));
     def(globalThis, "[import.source]", makeDynamicImport("source"));
     def(globalThis, "[import.defer]", makeDynamicImport("defer"));
+
+    // --- Promise.try (ES2025) ---
+    def(PromiseCtor, "try", function tryFn(callbackfn) {
+        if (this == null || typeof this !== "function") {
+            throw new TypeErrorCtor("Promise.try requires a constructor receiver");
+        }
+        const args = [];
+        for (let i = 1; i < arguments.length; i++) args.push(arguments[i]);
+        const C = this;
+        let resFn, rejFn;
+        const p = new C(function (resolve, reject) {
+            resFn = resolve;
+            rejFn = reject;
+        });
+        try {
+            const val = callbackfn.apply(undefined, args);
+            resFn(val);
+        } catch (e) {
+            rejFn(e);
+        }
+        return p;
+    });
+
+    // --- JSON.rawJSON / JSON.isRawJSON / JSON.parse(reviver) / JSON.stringify(replacer, space) ---
+    const rawJsonSet = new WeakSet();
+    const nativeJsonParse = JSON.parse;
+    const nativeJsonStringify = JSON.stringify;
+
+    def(JSON, "rawJSON", function rawJSON(text) {
+        const jsonString = String(text);
+        if (jsonString.length === 0) throw new SyntaxError("JSON.rawJSON cannot be empty");
+        const first = jsonString.charCodeAt(0);
+        const last = jsonString.charCodeAt(jsonString.length - 1);
+        if (first === 0x20 || first === 0x09 || first === 0x0A || first === 0x0D ||
+            last === 0x20 || last === 0x09 || last === 0x0A || last === 0x0D ||
+            first === 0x7B || first === 0x5B) {
+            throw new SyntaxError("Invalid rawJSON value");
+        }
+        nativeJsonParse(jsonString);
+        const obj = Object.create(null);
+        defineProperty(obj, "rawJSON", { value: jsonString, writable: false, enumerable: true, configurable: false });
+        Object.freeze(obj);
+        rawJsonSet.add(obj);
+        return obj;
+    });
+
+    def(JSON, "isRawJSON", function isRawJSON(O) {
+        return O !== null && typeof O === "object" && rawJsonSet.has(O);
+    });
+
+    def(JSON, "parse", function parse(text, reviver) {
+        const root = nativeJsonParse(text);
+        if (typeof reviver !== "function") return root;
+        function walk(holder, name) {
+            const val = holder[name];
+            if (val !== null && typeof val === "object") {
+                if (ArrayCtor.isArray(val)) {
+                    const len = val.length;
+                    for (let i = 0; i < len; i++) {
+                        const key = String(i);
+                        const newEl = walk(val, key);
+                        if (newEl === undefined) delete val[key];
+                        else defineProperty(val, key, { value: newEl, writable: true, enumerable: true, configurable: true });
+                    }
+                } else {
+                    const keys = Object.keys(val);
+                    for (let i = 0; i < keys.length; i++) {
+                        const key = keys[i];
+                        const newEl = walk(val, key);
+                        if (newEl === undefined) delete val[key];
+                        else defineProperty(val, key, { value: newEl, writable: true, enumerable: true, configurable: true });
+                    }
+                }
+            }
+            return fnCall.call(reviver, holder, name, val);
+        }
+        const wrapper = { "": root };
+        return walk(wrapper, "");
+    });
+
+    def(JSON, "stringify", function stringify(value, replacer, space) {
+        if (replacer === undefined && space === undefined && !(value !== null && typeof value === "object" && rawJsonSet.has(value))) {
+            // Fast path when no replacer/space and no toJSON/rawJSON on top-level
+            if (value === null || typeof value !== "object") {
+                if (typeof value === "bigint") throw new TypeErrorCtor("Do not know how to serialize a BigInt");
+                return nativeJsonStringify(value);
+            }
+        }
+        const replacerFn = typeof replacer === "function" ? replacer : null;
+        let propList = null;
+        if (ArrayCtor.isArray(replacer)) {
+            propList = [];
+            for (let i = 0; i < replacer.length; i++) {
+                const item = replacer[i];
+                let s = null;
+                if (typeof item === "string") s = item;
+                else if (typeof item === "number") s = String(item);
+                else if (item instanceof String || item instanceof Number) s = String(item);
+                if (s !== null && propList.indexOf(s) === -1) propList.push(s);
+            }
+        }
+        let gap = "";
+        if (typeof space === "number" || space instanceof Number) {
+            const n = Math.min(10, Math.max(0, Math.floor(Number(space))));
+            for (let i = 0; i < n; i++) gap += " ";
+        } else if (typeof space === "string" || space instanceof String) {
+            gap = String(space).slice(0, 10);
+        }
+        const stack = [];
+        function ser(holder, key, indent) {
+            let val = holder[key];
+            if (val !== null && (typeof val === "object" || typeof val === "bigint")) {
+                const toJSON = val.toJSON;
+                if (typeof toJSON === "function") val = fnCall.call(toJSON, val, key);
+            }
+            if (replacerFn !== null) val = fnCall.call(replacerFn, holder, key, val);
+            if (val !== null && typeof val === "object") {
+                if (rawJsonSet.has(val)) return val.rawJSON;
+                if (val instanceof Number) val = Number(val);
+                else if (val instanceof String) val = String(val);
+                else if (val instanceof Boolean) val = val.valueOf();
+            }
+            if (val === null) return "null";
+            if (val === true) return "true";
+            if (val === false) return "false";
+            if (typeof val === "string") return nativeJsonStringify(val);
+            if (typeof val === "number") return isFinite(val) ? String(val) : "null";
+            if (typeof val === "bigint") throw new TypeErrorCtor("Do not know how to serialize a BigInt");
+            if (typeof val !== "object") return undefined;
+            for (let i = 0; i < stack.length; i++) {
+                if (stack[i] === val) throw new TypeErrorCtor("Converting circular structure to JSON");
+            }
+            stack.push(val);
+            const stepback = indent;
+            const nextIndent = indent + gap;
+            let out;
+            if (ArrayCtor.isArray(val)) {
+                const parts = [];
+                for (let i = 0; i < val.length; i++) {
+                    const p = ser(val, String(i), nextIndent);
+                    parts.push(p === undefined ? "null" : p);
+                }
+                if (parts.length === 0) out = "[]";
+                else if (gap === "") out = "[" + parts.join(",") + "]";
+                else out = "[\n" + nextIndent + parts.join(",\n" + nextIndent) + "\n" + stepback + "]";
+            } else {
+                const keys = propList !== null ? propList : Object.keys(val);
+                const parts = [];
+                for (let i = 0; i < keys.length; i++) {
+                    const k = keys[i];
+                    const p = ser(val, k, nextIndent);
+                    if (p !== undefined) {
+                        parts.push(nativeJsonStringify(k) + (gap === "" ? ":" : ": ") + p);
+                    }
+                }
+                if (parts.length === 0) out = "{}";
+                else if (gap === "") out = "{" + parts.join(",") + "}";
+                else out = "{\n" + nextIndent + parts.join(",\n" + nextIndent) + "\n" + stepback + "}";
+            }
+            stack.pop();
+            return out;
+        }
+        return ser({ "": value }, "", "");
+    });
+
+    // --- RegExp.escape (ES2025) & RegExp.prototype[@@match / @@search] ---
+    def(RegExp, "escape", function escape(S) {
+        if (typeof S !== "string") throw new TypeErrorCtor("RegExp.escape requires a string argument");
+        const syntax = "^$\\.*+?()[]{}|/";
+        let out = "";
+        for (let i = 0; i < S.length; i++) {
+            const ch = S[i];
+            if (syntax.indexOf(ch) !== -1) out += "\\" + ch;
+            else out += ch;
+        }
+        return out;
+    });
+
+    if (typeof Symbol.match !== "undefined") {
+        def(RegExp.prototype, Symbol.match, function matchSym(string) {
+            if (this == null || typeof this !== "object") throw new TypeErrorCtor("RegExp.prototype[@@match] requires an object");
+            const S = String(string);
+            if (!this.global) return this.exec(S);
+            this.lastIndex = 0;
+            const res = [];
+            while (true) {
+                const m = this.exec(S);
+                if (m === null) return res.length === 0 ? null : res;
+                const matchStr = String(m[0]);
+                res.push(matchStr);
+                if (matchStr === "") this.lastIndex++;
+            }
+        });
+    }
+
+    if (typeof Symbol.search !== "undefined") {
+        def(RegExp.prototype, Symbol.search, function searchSym(string) {
+            if (this == null || typeof this !== "object") throw new TypeErrorCtor("RegExp.prototype[@@search] requires an object");
+            const S = String(string);
+            const prev = this.lastIndex;
+            this.lastIndex = 0;
+            const m = this.exec(S);
+            this.lastIndex = prev;
+            return m === null ? -1 : m.index;
+        });
+    }
 })();
