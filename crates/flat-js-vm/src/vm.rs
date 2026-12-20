@@ -1259,18 +1259,10 @@ impl Vm {
                 }
                 Ok(PropGet::Value(JsValue::UNDEFINED))
             }
-            HeapObj::NativeFn(f) => {
-                let fname = f.name;
-                let flen = f.length;
+            HeapObj::NativeFn(_) => {
                 let k = self.to_property_key(key);
                 if let Some(d) = self.lookup_proto_prop(Some(r), k) {
                     return Ok(self.desc_to_prop_get(d, target));
-                }
-                if k == PropKey::Str(self.wk.name) {
-                    return Ok(PropGet::Value(JsValue::from_str(fname)));
-                }
-                if k == PropKey::Str(self.wk.length) {
-                    return Ok(PropGet::Value(JsValue::from_i32(flen as i32)));
                 }
                 Ok(PropGet::Value(JsValue::UNDEFINED))
             }

@@ -419,6 +419,35 @@ pub const B_SET_SYM_DIFF: u16 = 264;
 pub const B_SET_IS_SUBSET: u16 = 265;
 pub const B_SET_IS_SUPERSET: u16 = 266;
 pub const B_SET_IS_DISJOINT: u16 = 267;
+pub const B_MATH_F16ROUND: u16 = 268;
+pub const B_ARRAY_FROM: u16 = 269;
+pub const B_ARRAY_AT: u16 = 270;
+pub const B_ARRAY_FLAT: u16 = 271;
+pub const B_ARRAY_COPY_WITHIN: u16 = 272;
+pub const B_ARRAY_TO_REVERSED: u16 = 273;
+pub const B_ARRAY_TO_SPLICED: u16 = 274;
+pub const B_ARRAY_WITH: u16 = 275;
+pub const B_ARRAY_SORT: u16 = 276;
+pub const B_ARRAY_LAST_INDEX_OF: u16 = 277;
+pub const B_STRING_FROM_CODE_POINT: u16 = 278;
+pub const B_STRING_AT: u16 = 279;
+pub const B_STRING_CODE_POINT_AT: u16 = 280;
+pub const B_STRING_CONCAT: u16 = 281;
+pub const B_STRING_LAST_INDEX_OF: u16 = 282;
+pub const B_STRING_PAD_START: u16 = 283;
+pub const B_STRING_PAD_END: u16 = 284;
+pub const B_STRING_REPLACE_ALL: u16 = 285;
+pub const B_STRING_TRIM_START: u16 = 286;
+pub const B_STRING_TRIM_END: u16 = 287;
+pub const B_STRING_LOCALE_COMPARE: u16 = 288;
+pub const B_ENCODE_URI: u16 = 289;
+pub const B_DECODE_URI: u16 = 290;
+pub const B_ENCODE_URI_COMP: u16 = 291;
+pub const B_DECODE_URI_COMP: u16 = 292;
+pub const B_WEAKREF_CTOR: u16 = 293;
+pub const B_WEAKREF_DEREF: u16 = 294;
+pub const B_BIGINT_AS_INT_N: u16 = 295;
+pub const B_BIGINT_AS_UINT_N: u16 = 296;
 
 pub fn is_native_constructor(id: u16) -> bool {
     matches!(
@@ -445,6 +474,7 @@ pub fn is_native_constructor(id: u16) -> bool {
             | B_SET_CTOR
             | B_WEAKMAP_CTOR
             | B_WEAKSET_CTOR
+            | B_WEAKREF_CTOR
             | B_ARRAY_BUFFER_CTOR
             | B_INT8_ARRAY_CTOR
             | B_UINT8_ARRAY_CTOR
@@ -475,12 +505,18 @@ fn make_native_fn(
     length: u32,
 ) -> GcRef {
     let n = strings.intern_str(name);
+    let k_len = strings.intern_str("length");
+    let k_name = strings.intern_str("name");
+    let props = vec![
+        (PropKey::Str(k_len), PropDesc::readonly(JsValue::from_i32(length as i32), false, true)),
+        (PropKey::Str(k_name), PropDesc::readonly(JsValue::from_str(n), false, true)),
+    ];
     heap.alloc(HeapObj::NativeFn(JsNativeFn {
         id,
         name: n,
         length,
         proto: Some(function_proto),
-        props: None,
+        props: Some(Box::new(props)),
     }))
 }
 
@@ -679,6 +715,8 @@ pub fn init_realm(
     // BigInt
     let bigint_ctor = make_native_fn(heap, strings, function_proto, B_BIGINT_CTOR, "BigInt", 1);
     wire_ctor(heap, wk, bigint_ctor, bigint_proto);
+    def_method(heap, strings, function_proto, bigint_ctor, "asIntN", B_BIGINT_AS_INT_N, 2);
+    def_method(heap, strings, function_proto, bigint_ctor, "asUintN", B_BIGINT_AS_UINT_N, 2);
     def_method(heap, strings, function_proto, bigint_proto, "toString", B_BIGINT_TO_STRING, 0);
     def_method(heap, strings, function_proto, bigint_proto, "valueOf", B_PRIMITIVE_VALUE_OF, 0);
 
@@ -687,6 +725,7 @@ pub fn init_realm(
     wire_ctor(heap, wk, array_ctor, array_proto);
     def_method(heap, strings, function_proto, array_ctor, "isArray", B_ARRAY_IS_ARRAY, 1);
     def_method(heap, strings, function_proto, array_ctor, "of", B_ARRAY_OF, 0);
+    def_method(heap, strings, function_proto, array_ctor, "from", B_ARRAY_FROM, 1);
     for (name, id, len) in [
         ("push", B_ARRAY_PUSH, 1),
         ("pop", B_ARRAY_POP, 0),
@@ -697,9 +736,17 @@ pub fn init_realm(
         ("concat", B_ARRAY_CONCAT, 1),
         ("join", B_ARRAY_JOIN, 1),
         ("indexOf", B_ARRAY_INDEX_OF, 1),
+        ("lastIndexOf", B_ARRAY_LAST_INDEX_OF, 1),
         ("includes", B_ARRAY_INCLUDES, 1),
         ("reverse", B_ARRAY_REVERSE, 0),
         ("fill", B_ARRAY_FILL, 1),
+        ("at", B_ARRAY_AT, 1),
+        ("flat", B_ARRAY_FLAT, 0),
+        ("copyWithin", B_ARRAY_COPY_WITHIN, 2),
+        ("toReversed", B_ARRAY_TO_REVERSED, 0),
+        ("toSpliced", B_ARRAY_TO_SPLICED, 2),
+        ("with", B_ARRAY_WITH, 2),
+        ("sort", B_ARRAY_SORT, 1),
         ("map", B_ARRAY_MAP, 1),
         ("filter", B_ARRAY_FILTER, 1),
         ("reduce", B_ARRAY_REDUCE, 1),
@@ -721,23 +768,36 @@ pub fn init_realm(
     let string_ctor = make_native_fn(heap, strings, function_proto, B_STRING_CTOR, "String", 1);
     wire_ctor(heap, wk, string_ctor, string_proto);
     def_method(heap, strings, function_proto, string_ctor, "fromCharCode", B_STRING_FROM_CHAR_CODE, 1);
+    def_method(heap, strings, function_proto, string_ctor, "fromCodePoint", B_STRING_FROM_CODE_POINT, 1);
     for (name, id, len) in [
         ("charAt", B_STRING_CHAR_AT, 1),
         ("charCodeAt", B_STRING_CHAR_CODE_AT, 1),
+        ("codePointAt", B_STRING_CODE_POINT_AT, 1),
+        ("at", B_STRING_AT, 1),
+        ("concat", B_STRING_CONCAT, 1),
         ("slice", B_STRING_SLICE, 2),
         ("substring", B_STRING_SUBSTRING, 2),
         ("indexOf", B_STRING_INDEX_OF, 1),
+        ("lastIndexOf", B_STRING_LAST_INDEX_OF, 1),
         ("includes", B_STRING_INCLUDES, 1),
         ("startsWith", B_STRING_STARTS_WITH, 1),
         ("endsWith", B_STRING_ENDS_WITH, 1),
         ("split", B_STRING_SPLIT, 2),
         ("trim", B_STRING_TRIM, 0),
+        ("trimStart", B_STRING_TRIM_START, 0),
+        ("trimEnd", B_STRING_TRIM_END, 0),
+        ("trimLeft", B_STRING_TRIM_START, 0),
+        ("trimRight", B_STRING_TRIM_END, 0),
+        ("padStart", B_STRING_PAD_START, 1),
+        ("padEnd", B_STRING_PAD_END, 1),
         ("toLowerCase", B_STRING_TO_LOWER, 0),
         ("toUpperCase", B_STRING_TO_UPPER, 0),
         ("repeat", B_STRING_REPEAT, 1),
         ("replace", B_STRING_REPLACE, 2),
+        ("replaceAll", B_STRING_REPLACE_ALL, 2),
         ("match", B_STRING_MATCH, 1),
         ("search", B_STRING_SEARCH, 1),
+        ("localeCompare", B_STRING_LOCALE_COMPARE, 1),
         ("valueOf", B_PRIMITIVE_VALUE_OF, 0),
         ("toString", B_STRING_PROTO_TO_STRING, 0),
     ] {
@@ -833,6 +893,7 @@ pub fn init_realm(
         ("expm1", B_MATH_EXPM1, 1),
         ("floor", B_MATH_FLOOR, 1),
         ("fround", B_MATH_FROUND, 1),
+        ("f16round", B_MATH_F16ROUND, 1),
         ("hypot", B_MATH_HYPOT, 2),
         ("imul", B_MATH_IMUL, 2),
         ("log", B_MATH_LOG, 1),
@@ -935,6 +996,16 @@ pub fn init_realm(
     def_method(heap, strings, function_proto, weakset_proto, "has", B_WEAKSET_HAS, 1);
     def_method(heap, strings, function_proto, weakset_proto, "delete", B_WEAKSET_DELETE, 1);
 
+    let weakref_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
+    let weakref_ctor = make_native_fn(heap, strings, function_proto, B_WEAKREF_CTOR, "WeakRef", 1);
+    wire_ctor(heap, wk, weakref_ctor, weakref_proto);
+    def_method(heap, strings, function_proto, weakref_proto, "deref", B_WEAKREF_DEREF, 0);
+
+    let encode_uri_fn = make_native_fn(heap, strings, function_proto, B_ENCODE_URI, "encodeURI", 1);
+    let decode_uri_fn = make_native_fn(heap, strings, function_proto, B_DECODE_URI, "decodeURI", 1);
+    let encode_uric_fn = make_native_fn(heap, strings, function_proto, B_ENCODE_URI_COMP, "encodeURIComponent", 1);
+    let decode_uric_fn = make_native_fn(heap, strings, function_proto, B_DECODE_URI_COMP, "decodeURIComponent", 1);
+
     // ArrayBuffer & TypedArrays
     let ab_ctor = make_native_fn(heap, strings, function_proto, B_ARRAY_BUFFER_CTOR, "ArrayBuffer", 1);
     wire_ctor(heap, wk, ab_ctor, array_buffer_proto);
@@ -1029,6 +1100,11 @@ pub fn init_realm(
         ("Proxy", JsValue::from_obj(proxy_ctor)),
         ("Reflect", JsValue::from_obj(reflect_obj)),
         ("WeakSet", JsValue::from_obj(weakset_ctor)),
+        ("WeakRef", JsValue::from_obj(weakref_ctor)),
+        ("encodeURI", JsValue::from_obj(encode_uri_fn)),
+        ("decodeURI", JsValue::from_obj(decode_uri_fn)),
+        ("encodeURIComponent", JsValue::from_obj(encode_uric_fn)),
+        ("decodeURIComponent", JsValue::from_obj(decode_uric_fn)),
     ] {
         let k = strings.intern_str(name);
         heap.define_own_str_prop(global_obj, k, PropDesc::method(val, false));
@@ -1614,7 +1690,7 @@ pub fn call_leaf_builtin(
                             a.props.as_deref().map_or(false, |p| prop_list_get(p, key).is_some())
                         }
                     }
-                    HeapObj::Fn(_) | HeapObj::NativeFn(_) => {
+                    HeapObj::Fn(_) => {
                         key == PropKey::Str(wk.name)
                             || key == PropKey::Str(wk.length)
                             || heap.own_props(r).map_or(false, |p| prop_list_get(p, key).is_some())
@@ -1718,13 +1794,6 @@ pub fn call_leaf_builtin(
                         } else { None }
                     }
                     HeapObj::Fn(f) => {
-                        if key == PropKey::Str(wk.length) {
-                            Some(PropDesc::readonly(JsValue::from_i32(f.length as i32), false, true))
-                        } else if key == PropKey::Str(wk.name) {
-                            Some(PropDesc::readonly(JsValue::from_str(f.name), false, true))
-                        } else { None }
-                    }
-                    HeapObj::NativeFn(f) => {
                         if key == PropKey::Str(wk.length) {
                             Some(PropDesc::readonly(JsValue::from_i32(f.length as i32), false, true))
                         } else if key == PropKey::Str(wk.name) {
@@ -2902,6 +2971,388 @@ pub fn call_leaf_builtin(
             }
             Ok(JsValue::from_number(best))
         }
+        B_MATH_F16ROUND => {
+            let x = value_to_f64(arg(0), strings);
+            Ok(JsValue::from_number(f64_to_f16_f64(x)))
+        }
+        B_ARRAY_FROM => {
+            let src = arg(0);
+            let mut elems = Vec::new();
+            if let Some(sr) = src.as_str() {
+                let s = strings.get(sr).to_rust_string();
+                for ch in s.chars() {
+                    let mut buf = [0u8; 4];
+                    elems.push(JsValue::from_str(strings.intern_str(ch.encode_utf8(&mut buf))));
+                }
+            } else if let Some(r) = src.as_obj() {
+                match heap.get(r) {
+                    HeapObj::Array(a) => elems = a.elements.clone(),
+                    HeapObj::Set(s) => elems = s.entries.clone(),
+                    HeapObj::Map(m) => {
+                        let pairs = m.entries.clone();
+                        for (k, v) in pairs {
+                            let pair = heap.alloc(HeapObj::Array(JsArray::from_vec(vec![k, v], Some(realm.array_proto))));
+                            elems.push(JsValue::from_obj(pair));
+                        }
+                    }
+                    _ => {
+                        if let Some(lv) = lookup_data_prop_chain(heap, r, PropKey::Str(wk.length)) {
+                            let len = value_to_f64(lv, strings).max(0.0).min(1_000_000.0) as usize;
+                            for i in 0..len {
+                                let k = PropKey::Str(strings.intern_str(&i.to_string()));
+                                elems.push(lookup_data_prop_chain(heap, r, k).unwrap_or(JsValue::UNDEFINED));
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(JsValue::from_obj(heap.alloc(HeapObj::Array(JsArray::from_vec(elems, Some(realm.array_proto))))))
+        }
+        B_ARRAY_AT => {
+            if let Some(r) = this_val.as_obj() {
+                if let HeapObj::Array(a) = heap.get(r) {
+                    let len = a.elements.len() as i64;
+                    let idx_f = value_to_f64(arg(0), strings);
+                    let mut k = if idx_f.is_nan() { 0 } else { idx_f.trunc() as i64 };
+                    if k < 0 { k += len; }
+                    if k >= 0 && k < len {
+                        return Ok(a.elements[k as usize]);
+                    }
+                }
+            }
+            Ok(JsValue::UNDEFINED)
+        }
+        B_ARRAY_FLAT => {
+            let depth = if args.is_empty() || arg(0).is_undefined() {
+                1usize
+            } else {
+                let d = value_to_f64(arg(0), strings);
+                if d.is_nan() || d <= 0.0 { 0 } else if d.is_infinite() { usize::MAX } else { d.trunc() as usize }
+            };
+            let mut out = Vec::new();
+            if let Some(r) = this_val.as_obj() {
+                if let HeapObj::Array(a) = heap.get(r) {
+                    let elems = a.elements.clone();
+                    flatten_array_into(&elems, depth, heap, &mut out);
+                }
+            }
+            Ok(JsValue::from_obj(heap.alloc(HeapObj::Array(JsArray::from_vec(out, Some(realm.array_proto))))))
+        }
+        B_ARRAY_COPY_WITHIN => {
+            if let Some(r) = this_val.as_obj() {
+                if let HeapObj::Array(a) = heap.get_mut(r) {
+                    let len = a.elements.len() as i64;
+                    let norm = |v: JsValue, def: i64| -> usize {
+                        if v.is_undefined() { return def.clamp(0, len) as usize; }
+                        let f = value_to_f64(v, strings);
+                        let i = if f.is_nan() { 0 } else { f.trunc() as i64 };
+                        (if i < 0 { (len + i).max(0) } else { i.min(len) }) as usize
+                    };
+                    let to = norm(arg(0), 0);
+                    let from = norm(arg(1), 0);
+                    let end = norm(arg(2), len);
+                    let count = (end.saturating_sub(from)).min((len as usize).saturating_sub(to));
+                    if count > 0 {
+                        let slice = a.elements[from..from + count].to_vec();
+                        for (i, v) in slice.into_iter().enumerate() {
+                            a.elements[to + i] = v;
+                        }
+                    }
+                }
+            }
+            Ok(this_val)
+        }
+        B_ARRAY_TO_REVERSED => {
+            let mut elems = if let Some(r) = this_val.as_obj() {
+                match heap.get(r) { HeapObj::Array(a) => a.elements.clone(), _ => Vec::new() }
+            } else { Vec::new() };
+            elems.reverse();
+            Ok(JsValue::from_obj(heap.alloc(HeapObj::Array(JsArray::from_vec(elems, Some(realm.array_proto))))))
+        }
+        B_ARRAY_TO_SPLICED => {
+            let mut elems = if let Some(r) = this_val.as_obj() {
+                match heap.get(r) { HeapObj::Array(a) => a.elements.clone(), _ => Vec::new() }
+            } else { Vec::new() };
+            let len = elems.len() as i64;
+            let sf = value_to_f64(arg(0), strings);
+            let si = if sf.is_nan() { 0 } else { sf.trunc() as i64 };
+            let start = (if si < 0 { (len + si).max(0) } else { si.min(len) }) as usize;
+            let del = if args.len() < 2 {
+                elems.len().saturating_sub(start)
+            } else {
+                let df = value_to_f64(arg(1), strings);
+                if df.is_nan() || df <= 0.0 { 0 } else { (df.trunc() as usize).min(elems.len().saturating_sub(start)) }
+            };
+            let insert = if args.len() > 2 { &args[2..] } else { &[] };
+            elems.splice(start..start + del, insert.iter().copied());
+            Ok(JsValue::from_obj(heap.alloc(HeapObj::Array(JsArray::from_vec(elems, Some(realm.array_proto))))))
+        }
+        B_ARRAY_WITH => {
+            let mut elems = if let Some(r) = this_val.as_obj() {
+                match heap.get(r) { HeapObj::Array(a) => a.elements.clone(), _ => Vec::new() }
+            } else { Vec::new() };
+            let len = elems.len() as i64;
+            let idx_f = value_to_f64(arg(0), strings);
+            let mut k = if idx_f.is_nan() { 0 } else { idx_f.trunc() as i64 };
+            if k < 0 { k += len; }
+            if k < 0 || k >= len {
+                return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Invalid index"));
+            }
+            elems[k as usize] = arg(1);
+            Ok(JsValue::from_obj(heap.alloc(HeapObj::Array(JsArray::from_vec(elems, Some(realm.array_proto))))))
+        }
+        B_ARRAY_SORT => {
+            if let Some(r) = this_val.as_obj() {
+                let elems = match heap.get(r) { HeapObj::Array(a) => a.elements.clone(), _ => return Ok(this_val) };
+                let mut keyed: Vec<(bool, String, JsValue)> = elems.into_iter().map(|v| {
+                    if v.is_undefined() {
+                        (true, String::new(), v)
+                    } else {
+                        let sr = value_to_string(v, heap, strings, wk);
+                        (false, strings.get(sr).to_rust_string(), v)
+                    }
+                }).collect();
+                keyed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                let sorted: Vec<JsValue> = keyed.into_iter().map(|(_, _, v)| v).collect();
+                if let HeapObj::Array(a) = heap.get_mut(r) {
+                    a.elements = sorted;
+                }
+            }
+            Ok(this_val)
+        }
+        B_ARRAY_LAST_INDEX_OF => {
+            if let Some(r) = this_val.as_obj() {
+                if let HeapObj::Array(a) = heap.get(r) {
+                    if a.elements.is_empty() { return Ok(JsValue::from_i32(-1)); }
+                    let len = a.elements.len() as i64;
+                    let from = if args.len() >= 2 {
+                        let f = value_to_f64(arg(1), strings);
+                        let i = if f.is_nan() { 0 } else { f.trunc() as i64 };
+                        if i < 0 { len + i } else { i.min(len - 1) }
+                    } else { len - 1 };
+                    let needle = arg(0);
+                    let mut idx = from;
+                    while idx >= 0 {
+                        if JsValue::strict_eq(a.elements[idx as usize], needle) {
+                            return Ok(JsValue::from_i32(idx as i32));
+                        }
+                        idx -= 1;
+                    }
+                }
+            }
+            Ok(JsValue::from_i32(-1))
+        }
+        B_STRING_FROM_CODE_POINT => {
+            let mut out = String::new();
+            for &a in args {
+                let f = value_to_f64(a, strings);
+                if !f.is_finite() || f < 0.0 || f > 0x10FFFF as f64 || f.trunc() != f {
+                    return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Invalid code point"));
+                }
+                if let Some(ch) = char::from_u32(f as u32) {
+                    out.push(ch);
+                } else {
+                    return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Invalid code point"));
+                }
+            }
+            Ok(JsValue::from_str(strings.intern_str(&out)))
+        }
+        B_STRING_AT => {
+            let sr = value_to_string(this_val, heap, strings, wk);
+            let units = strings.get(sr).to_utf16();
+            let len = units.len() as i64;
+            let idx_f = value_to_f64(arg(0), strings);
+            let mut k = if idx_f.is_nan() { 0 } else { idx_f.trunc() as i64 };
+            if k < 0 { k += len; }
+            if k >= 0 && k < len {
+                Ok(JsValue::from_str(strings.intern_utf16(&[units[k as usize]])))
+            } else {
+                Ok(JsValue::UNDEFINED)
+            }
+        }
+        B_STRING_CODE_POINT_AT => {
+            let sr = value_to_string(this_val, heap, strings, wk);
+            let units = strings.get(sr).to_utf16();
+            let pf = value_to_f64(arg(0), strings);
+            let pos = if pf.is_nan() { 0 } else { pf.trunc() as i64 };
+            if pos < 0 || pos as usize >= units.len() {
+                return Ok(JsValue::UNDEFINED);
+            }
+            let p = pos as usize;
+            let first = units[p] as u32;
+            if (0xD800..=0xDBFF).contains(&first) && p + 1 < units.len() {
+                let second = units[p + 1] as u32;
+                if (0xDC00..=0xDFFF).contains(&second) {
+                    let cp = ((first - 0xD800) << 10) + (second - 0xDC00) + 0x10000;
+                    return Ok(JsValue::from_i32(cp as i32));
+                }
+            }
+            Ok(JsValue::from_i32(first as i32))
+        }
+        B_STRING_CONCAT => {
+            let sr = value_to_string(this_val, heap, strings, wk);
+            let mut out = strings.get(sr).to_rust_string();
+            for &a in args {
+                let asr = value_to_string(a, heap, strings, wk);
+                out.push_str(&strings.get(asr).to_rust_string());
+            }
+            Ok(JsValue::from_str(strings.intern_str(&out)))
+        }
+        B_STRING_LAST_INDEX_OF => {
+            let sr = value_to_string(this_val, heap, strings, wk);
+            let hay = strings.get(sr).to_rust_string();
+            let nsr = value_to_string(arg(0), heap, strings, wk);
+            let needle = strings.get(nsr).to_rust_string();
+            let pos = if args.len() >= 2 && !arg(1).is_undefined() {
+                let f = value_to_f64(arg(1), strings);
+                if f.is_nan() { hay.len() } else { f.max(0.0).min(hay.len() as f64) as usize }
+            } else { hay.len() };
+            let limit = (pos + needle.len()).min(hay.len());
+            let mut bound = limit;
+            while bound > 0 && !hay.is_char_boundary(bound) { bound -= 1; }
+            let idx = hay[..bound].rfind(&needle).map_or(-1, |i| i as i32);
+            Ok(JsValue::from_i32(idx))
+        }
+        B_STRING_PAD_START | B_STRING_PAD_END => {
+            let sr = value_to_string(this_val, heap, strings, wk);
+            let s = strings.get(sr).to_rust_string();
+            let target_len = value_to_f64(arg(0), strings).max(0.0).min(1_000_000.0) as usize;
+            if target_len <= s.len() {
+                return Ok(JsValue::from_str(sr));
+            }
+            let fill = if args.len() < 2 || arg(1).is_undefined() {
+                " ".to_string()
+            } else {
+                let fsr = value_to_string(arg(1), heap, strings, wk);
+                strings.get(fsr).to_rust_string()
+            };
+            if fill.is_empty() { return Ok(JsValue::from_str(sr)); }
+            let pad_needed = target_len - s.len();
+            let mut pad = String::with_capacity(pad_needed);
+            while pad.len() < pad_needed {
+                pad.push_str(&fill);
+            }
+            pad.truncate(pad_needed);
+            let out = if id == B_STRING_PAD_START { format!("{pad}{s}") } else { format!("{s}{pad}") };
+            Ok(JsValue::from_str(strings.intern_str(&out)))
+        }
+        B_STRING_REPLACE_ALL => {
+            let sr = value_to_string(this_val, heap, strings, wk);
+            let hay = strings.get(sr).to_rust_string();
+            let nsr = value_to_string(arg(0), heap, strings, wk);
+            let needle = strings.get(nsr).to_rust_string();
+            let rsr = value_to_string(arg(1), heap, strings, wk);
+            let rep = strings.get(rsr).to_rust_string();
+            let out = hay.replace(&needle, &rep);
+            Ok(JsValue::from_str(strings.intern_str(&out)))
+        }
+        B_STRING_TRIM_START => {
+            let sr = value_to_string(this_val, heap, strings, wk);
+            let s = strings.get(sr).to_rust_string();
+            Ok(JsValue::from_str(strings.intern_str(s.trim_start())))
+        }
+        B_STRING_TRIM_END => {
+            let sr = value_to_string(this_val, heap, strings, wk);
+            let s = strings.get(sr).to_rust_string();
+            Ok(JsValue::from_str(strings.intern_str(s.trim_end())))
+        }
+        B_STRING_LOCALE_COMPARE => {
+            let a = value_to_string(this_val, heap, strings, wk);
+            let b = value_to_string(arg(0), heap, strings, wk);
+            let ord = strings.get(a).cmp_utf16(strings.get(b));
+            let res = match ord { core::cmp::Ordering::Less => -1, core::cmp::Ordering::Equal => 0, core::cmp::Ordering::Greater => 1 };
+            Ok(JsValue::from_i32(res))
+        }
+        B_ENCODE_URI | B_ENCODE_URI_COMP => {
+            let sr = value_to_string(arg(0), heap, strings, wk);
+            let s = strings.get(sr).to_rust_string();
+            let comp = id == B_ENCODE_URI_COMP;
+            let mut out = String::with_capacity(s.len());
+            for b in s.as_bytes() {
+                let keep = b.is_ascii_alphanumeric()
+                    || matches!(b, b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')')
+                    || (!comp && matches!(b, b';' | b'/' | b'?' | b':' | b'@' | b'&' | b'=' | b'+' | b'$' | b',' | b'#'));
+                if keep {
+                    out.push(*b as char);
+                } else {
+                    out.push_str(&format!("%{:02X}", b));
+                }
+            }
+            Ok(JsValue::from_str(strings.intern_str(&out)))
+        }
+        B_DECODE_URI | B_DECODE_URI_COMP => {
+            let sr = value_to_string(arg(0), heap, strings, wk);
+            let s = strings.get(sr).to_rust_string();
+            let bytes = s.as_bytes();
+            let mut out = Vec::with_capacity(bytes.len());
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == b'%' {
+                    if i + 2 >= bytes.len() {
+                        return Err(make_error_obj(heap, strings, wk, realm.uri_error_proto, "URIError", "URI malformed"));
+                    }
+                    let hex = core::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+                    let Ok(val) = u8::from_str_radix(hex, 16) else {
+                        return Err(make_error_obj(heap, strings, wk, realm.uri_error_proto, "URIError", "URI malformed"));
+                    };
+                    out.push(val);
+                    i += 3;
+                } else {
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+            }
+            match String::from_utf8(out) {
+                Ok(decoded) => Ok(JsValue::from_str(strings.intern_str(&decoded))),
+                Err(_) => Err(make_error_obj(heap, strings, wk, realm.uri_error_proto, "URIError", "URI malformed")),
+            }
+        }
+        B_WEAKREF_CTOR => {
+            if !arg(0).is_obj() {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Invalid value used as weak ref target"));
+            }
+            let obj = JsObject::new_boxed(Some(realm.object_proto), arg(0));
+            Ok(JsValue::from_obj(heap.alloc(HeapObj::Object(obj))))
+        }
+        B_WEAKREF_DEREF => {
+            if let Some(r) = this_val.as_obj() {
+                if let HeapObj::Object(o) = heap.get(r) {
+                    if let Some(pv) = o.primitive {
+                        return Ok(pv);
+                    }
+                }
+            }
+            Ok(JsValue::UNDEFINED)
+        }
+        B_BIGINT_AS_INT_N | B_BIGINT_AS_UINT_N => {
+            let bits_f = value_to_f64(arg(0), strings);
+            if !bits_f.is_finite() || bits_f < 0.0 {
+                return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Invalid bits argument"));
+            }
+            let bits = bits_f.trunc() as u64;
+            let Some(br) = arg(1).as_bigint() else {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot convert to BigInt"));
+            };
+            let val_i128 = match heap.get(br) {
+                HeapObj::BigInt(bi) => bi.to_f64() as i128,
+                _ => 0,
+            };
+            let res = if bits == 0 {
+                JsBigInt::zero()
+            } else if bits < 128 {
+                let mask = (1u128 << bits) - 1;
+                let u = (val_i128 as u128) & mask;
+                if id == B_BIGINT_AS_INT_N && (u & (1u128 << (bits - 1))) != 0 {
+                    let signed = (u as i128) - (1i128 << bits);
+                    JsBigInt::from_i64(signed as i64)
+                } else {
+                    JsBigInt::from_u64(u as u64)
+                }
+            } else {
+                match heap.get(br) { HeapObj::BigInt(bi) => bi.clone(), _ => JsBigInt::zero() }
+            };
+            Ok(JsValue::from_bigint(heap.alloc(HeapObj::BigInt(res))))
+        }
 
         // --- Errors ---
         B_SUPPRESSED_ERROR_CTOR => {
@@ -3824,6 +4275,42 @@ impl<'a> JsonParser<'a> {
         }
         Err("Unterminated string")
     }
+}
+
+fn flatten_array_into(elems: &[JsValue], depth: usize, heap: &Heap, out: &mut Vec<JsValue>) {
+    for &e in elems {
+        if depth > 0 {
+            if let Some(r) = e.as_obj() {
+                if let HeapObj::Array(a) = heap.get(r) {
+                    flatten_array_into(&a.elements, depth - 1, heap, out);
+                    continue;
+                }
+            }
+        }
+        out.push(e);
+    }
+}
+
+/// Round an f64 to the nearest IEEE-754 binary16 value (ties-to-even) and return it as f64.
+fn f64_to_f16_f64(x: f64) -> f64 {
+    if x.is_nan() || x.is_infinite() || x == 0.0 {
+        return x;
+    }
+    let ax = x.abs();
+    if ax >= 65520.0 {
+        return if x < 0.0 { f64::NEG_INFINITY } else { f64::INFINITY };
+    }
+    // binary16: min normal 2^-14, subnormal step 2^-24, 10 mantissa bits
+    let exp = ax.log2().floor().max(-14.0);
+    let step = (2.0_f64).powf(exp - 10.0);
+    let q = ax / step;
+    let mut r = q.floor();
+    let diff = q - r;
+    if diff > 0.5 || (diff == 0.5 && (r as u64) % 2 == 1) {
+        r += 1.0;
+    }
+    let res = r * step;
+    if x < 0.0 { -res } else { res }
 }
 
 fn time_clip(t: f64) -> f64 {
