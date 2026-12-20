@@ -85,6 +85,25 @@
         return new DateTimeFormatCtor(locales, options).format(this);
     }, 0, false);
 
+    // --- String.prototype.toLocaleLowerCase / toLocaleUpperCase ---
+    const getCanonicalLocales = Intl.getCanonicalLocales;
+    vmDefineBuiltin(String.prototype, "toLocaleLowerCase", function toLocaleLowerCase(locales) {
+        if (this === null || this === undefined) {
+            throw new TypeErrorCtor("String.prototype.toLocaleLowerCase called on null or undefined");
+        }
+        const s = "" + this;
+        if (locales !== undefined) getCanonicalLocales(locales);
+        return s.toLowerCase();
+    }, 0, false);
+    vmDefineBuiltin(String.prototype, "toLocaleUpperCase", function toLocaleUpperCase(locales) {
+        if (this === null || this === undefined) {
+            throw new TypeErrorCtor("String.prototype.toLocaleUpperCase called on null or undefined");
+        }
+        const s = "" + this;
+        if (locales !== undefined) getCanonicalLocales(locales);
+        return s.toUpperCase();
+    }, 0, false);
+
     // --- Intl.Collator.prototype.compare getter ---
     if (CollatorCtor) {
         const origCompare = CollatorCtor.prototype.compare;

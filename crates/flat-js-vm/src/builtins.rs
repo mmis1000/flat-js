@@ -3481,12 +3481,23 @@ pub fn call_leaf_builtin(
             Ok(JsValue::from_str(strings.intern_str(&s)))
         }
         B_STRING_REPEAT => {
+            if this_val.is_sym() {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot convert a Symbol value to a string"));
+            }
             let sr = value_to_string(this_val, heap, strings, wk);
-            let n = value_to_f64(arg(0), strings);
-            if n < 0.0 || !n.is_finite() {
+            let n = to_number_checked(arg(0), heap, strings, wk, realm)?;
+            let count = if n.is_nan() { 0.0 } else { n.trunc() };
+            if count < 0.0 || !count.is_finite() {
                 return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Invalid count value"));
             }
-            let s = strings.get(sr).to_rust_string().repeat(n as usize);
+            let base = strings.get(sr).to_rust_string();
+            if base.is_empty() || count == 0.0 {
+                return Ok(JsValue::from_str(wk.empty));
+            }
+            if count * (base.len() as f64) > 32.0 * 1024.0 * 1024.0 {
+                return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Invalid string length"));
+            }
+            let s = base.repeat(count as usize);
             Ok(JsValue::from_str(strings.intern_str(&s)))
         }
         B_STRING_REPLACE => {
@@ -5137,8 +5148,8 @@ pub fn call_leaf_builtin(
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "DataView method called on incompatible receiver"));
             };
             let (buf, bo, blen) = (dv.buffer, dv.byte_offset, dv.byte_length);
-            let off_f = value_to_f64(arg(0), strings);
-            let f = value_to_f64(arg(1), strings);
+            let off_f = to_number_checked(arg(0), heap, strings, wk, realm)?;
+            let f = to_number_checked(arg(1), heap, strings, wk, realm)?;
             let le = args.len() >= 3 && arg(2).is_bool() && arg(2).as_bool_unchecked();
             let esize = match id {
                 B_DV_SET_I8 | B_DV_SET_U8 => 1,
@@ -5146,10 +5157,18 @@ pub fn call_leaf_builtin(
                 B_DV_SET_I32 | B_DV_SET_U32 | B_DV_SET_F32 => 4,
                 _ => 8,
             };
-            if off_f < 0.0 || (off_f as usize) + esize > blen {
+            let (detached, ab_len) = match heap.get(buf) {
+                HeapObj::ArrayBuffer(ab) => (ab.detached, ab.data.len()),
+                _ => (true, 0),
+            };
+            if detached {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot perform DataView operation on a detached ArrayBuffer"));
+            }
+            let off_trunc = if off_f.is_nan() { 0.0 } else { off_f.trunc() };
+            if !off_trunc.is_finite() || off_trunc < 0.0 || (off_trunc as usize) + esize > blen || bo + (off_trunc as usize) + esize > ab_len {
                 return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Offset is outside the bounds of the DataView"));
             }
-            let off = bo + (off_f as usize);
+            let off = bo + (off_trunc as usize);
             if let HeapObj::ArrayBuffer(ab) = heap.get_mut(buf) {
                 match id {
                     B_DV_SET_I8 => ab.data[off] = to_int32_f64(f) as i8 as u8,
