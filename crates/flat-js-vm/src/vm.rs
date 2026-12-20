@@ -133,10 +133,12 @@ struct GenCallerFrame {
     caller_invoke_type: u8,
     caller_strict: bool,
     caller_try_base: usize,
+    stop_at_pc: usize,
 }
 
 const VAR_TYPE_LET: i32 = 2;
 const VAR_TYPE_CONST: i32 = 3;
+const VAR_TYPE_PARAMETER: i32 = 4;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum StepResult {
@@ -1281,18 +1283,10 @@ impl Vm {
                 }
                 Ok(PropGet::Value(JsValue::UNDEFINED))
             }
-            HeapObj::Fn(f) => {
-                let fname = f.name;
-                let flen = f.length;
+            HeapObj::Fn(_) => {
                 let k = self.to_property_key(key);
                 if let Some(d) = self.lookup_proto_prop(Some(r), k) {
                     return Ok(self.desc_to_prop_get(d, target));
-                }
-                if k == PropKey::Str(self.wk.name) {
-                    return Ok(PropGet::Value(JsValue::from_str(fname)));
-                }
-                if k == PropKey::Str(self.wk.length) {
-                    return Ok(PropGet::Value(JsValue::from_i32(flen as i32)));
                 }
                 Ok(PropGet::Value(JsValue::UNDEFINED))
             }
@@ -2386,7 +2380,7 @@ impl Vm {
         };
 
         enum Dispatch {
-            Js { prog_id: usize, entry: usize, capture: GcRef, fn_type: u8 },
+            Js { prog_id: usize, entry: usize, body_offset: usize, capture: GcRef, fn_type: u8 },
             Native(u16),
             Bound { target: GcRef, bound_this: JsValue, bound_args: Vec<JsValue> },
             PromiseResolver { promise: GcRef, is_reject: bool },
@@ -2399,6 +2393,7 @@ impl Vm {
             HeapObj::Fn(f) => Dispatch::Js {
                 prog_id: f.prog_id,
                 entry: f.entry,
+                body_offset: f.body_offset,
                 capture: f.capture,
                 fn_type: f.fn_type,
             },
@@ -2546,8 +2541,9 @@ impl Vm {
                     false,
                 )
             }
-            Dispatch::Js { prog_id, entry, capture, fn_type } => {
-                // Generator (sync or async) function call returns a suspended Generator object immediately!
+            Dispatch::Js { prog_id, entry, body_offset, capture, fn_type } => {
+                // Generator (sync or async) function call evaluates its parameter prologue
+                // synchronously (`entry..body_offset`) and suspends at `body_offset` returning the Generator!
                 if matches!(
                     fn_type,
                     FN_TYPE_GEN_DECL
@@ -2580,6 +2576,50 @@ impl Vm {
                         is_async_gen,
                         proto: Some(self.realm.generator_proto),
                     }));
+                    if body_offset > entry {
+                        // Run prologue synchronously until `pc == body_offset` at generator base frame depth.
+                        let gen_sp_base = self.sp;
+                        self.gen_callers.push(GenCallerFrame {
+                            gen_ref,
+                            gen_sp_base,
+                            gen_frame_base: self.frames.len(),
+                            gen_try_base: self.try_frames.len(),
+                            ret_dst,
+                            caller_prog_id: self.prog_id,
+                            caller_pc: self.pc,
+                            caller_scope: self.scope,
+                            caller_arg_base: self.arg_base,
+                            caller_arg_count: self.arg_count,
+                            caller_is_top_level: self.is_top_level,
+                            caller_is_eval: self.is_eval,
+                            caller_this_val: self.this_val,
+                            caller_callee: self.callee,
+                            caller_invoke_type: self.invoke_type,
+                            caller_strict: self.strict,
+                            caller_try_base: self.try_base,
+                            stop_at_pc: body_offset,
+                        });
+                        if let HeapObj::Generator(g) = self.heap.get_mut(gen_ref) {
+                            g.state = GEN_EXECUTING;
+                        }
+                        self.prog_id = prog_id;
+                        self.pc = entry;
+                        self.scope = capture;
+                        self.this_val = this_val;
+                        self.callee = callee_val;
+                        self.invoke_type = INVOKE_APPLY;
+                        self.is_top_level = false;
+                        self.is_eval = false;
+                        self.try_base = self.try_frames.len();
+                        self.ensure_stack(gen_sp_base + arg_count + 4);
+                        for i in 0..arg_count {
+                            self.stack[gen_sp_base + i] = self.stack[arg_start + i];
+                        }
+                        self.arg_base = gen_sp_base;
+                        self.arg_count = arg_count;
+                        self.sp = gen_sp_base + arg_count;
+                        return CallOutcome::EnteredFrame;
+                    }
                     self.sp = ret_dst;
                     self.ensure_stack(self.sp + 1);
                     self.stack[self.sp] = JsValue::from_obj(gen_ref);
@@ -3826,6 +3866,7 @@ impl Vm {
             caller_invoke_type: self.invoke_type,
             caller_strict: self.strict,
             caller_try_base: self.try_base,
+            stop_at_pc: usize::MAX,
         });
 
         if let HeapObj::Generator(g) = self.heap.get_mut(gen_ref) {
@@ -4018,7 +4059,7 @@ impl Vm {
             let var_type = self.stack[*sp + 1].to_i32_fast();
             self.name_scratch.push(name_val.as_str_unchecked());
             let flag = match var_type {
-                VAR_TYPE_LET | VAR_TYPE_CONST => SLOT_TDZ,
+                VAR_TYPE_LET | VAR_TYPE_CONST | VAR_TYPE_PARAMETER => SLOT_TDZ,
                 _ => 0,
             };
             self.flag_scratch.push(flag);
@@ -4407,6 +4448,43 @@ impl Vm {
                 sync_to_self!();
                 return StepResult::Done(if sp > 0 { self.stack[0] } else { JsValue::UNDEFINED });
             }
+            if let Some(gc) = self.gen_callers.last().copied() {
+                if gc.stop_at_pc != usize::MAX && gc.stop_at_pc == pc && self.frames.len() == gc.gen_frame_base {
+                    self.gen_callers.pop();
+                    let saved_stack = self.stack[gc.gen_sp_base..sp].to_vec();
+                    let mut saved_trys = self.try_frames.split_off(gc.gen_try_base);
+                    for tf in &mut saved_trys {
+                        tf.saved_sp -= gc.gen_sp_base;
+                    }
+                    if let HeapObj::Generator(g) = self.heap.get_mut(gc.gen_ref) {
+                        g.state = GEN_SUSPENDED_START;
+                        g.pc = pc;
+                        g.scope = scope;
+                        g.strict = self.strict;
+                        g.saved_args.clear();
+                        g.saved_stack = saved_stack;
+                        g.saved_try_frames = saved_trys;
+                    }
+                    self.prog_id = gc.caller_prog_id;
+                    self.pc = gc.caller_pc;
+                    self.scope = gc.caller_scope;
+                    self.arg_base = gc.caller_arg_base;
+                    self.arg_count = gc.caller_arg_count;
+                    self.is_top_level = gc.caller_is_top_level;
+                    self.is_eval = gc.caller_is_eval;
+                    self.this_val = gc.caller_this_val;
+                    self.callee = gc.caller_callee;
+                    self.invoke_type = gc.caller_invoke_type;
+                    self.strict = gc.caller_strict;
+                    self.try_base = gc.caller_try_base;
+                    self.sp = gc.ret_dst;
+                    self.ensure_stack(self.sp + 1);
+                    self.stack[self.sp] = JsValue::from_obj(gc.gen_ref);
+                    self.sp += 1;
+                    sync_from_self!();
+                    continue;
+                }
+            }
             if sp + 8 >= self.stack.len() {
                 self.ensure_stack(sp + 64);
             }
@@ -4556,7 +4634,7 @@ impl Vm {
                     }
 
                     // Bind `[this]`, `[newTarget]`, `[super]` (for derived ctors), and `arguments`
-                    if fn_type != FN_TYPE_ARROW {
+                    if fn_type != FN_TYPE_ARROW && fn_type != FN_TYPE_ASYNC_ARROW {
                         let effective_this = if strict || !self.this_val.is_nullish() {
                             self.this_val
                         } else {
@@ -4610,12 +4688,23 @@ impl Vm {
                                     );
                                 }
                             }
+                            let callee_k = self.strings.intern_str("callee");
                             if !strict {
-                                let callee_k = self.strings.intern_str("callee");
                                 prop_list_define(
                                     &mut args_obj.props,
                                     PropKey::Str(callee_k),
                                     PropDesc::method(self.callee, false),
+                                );
+                            } else {
+                                let tte = self.realm.throw_type_error;
+                                prop_list_define(
+                                    &mut args_obj.props,
+                                    PropKey::Str(callee_k),
+                                    PropDesc {
+                                        kind: PropKind::Accessor { get: Some(tte), set: Some(tte) },
+                                        enumerable: false,
+                                        configurable: false,
+                                    },
                                 );
                             }
                             let args_ref = self.heap.alloc(HeapObj::Object(args_obj));
@@ -5090,6 +5179,17 @@ impl Vm {
                         self.wk.empty
                     };
                     maybe_gc!();
+                    let mut fn_props = Vec::with_capacity(3);
+                    prop_list_define(
+                        &mut fn_props,
+                        PropKey::Str(self.wk.length),
+                        PropDesc::readonly(JsValue::from_i32(length as i32), false, true),
+                    );
+                    prop_list_define(
+                        &mut fn_props,
+                        PropKey::Str(self.wk.name),
+                        PropDesc::readonly(JsValue::from_str(name), false, true),
+                    );
                     let fn_ref = self.heap.alloc(HeapObj::Fn(JsFn {
                         prog_id: self.prog_id,
                         entry,
@@ -5100,10 +5200,20 @@ impl Vm {
                         length,
                         proto: Some(self.realm.function_proto),
                         home_object: None,
-                        props: None,
+                        props: Some(Box::new(fn_props)),
                     }));
-                    // Create `.prototype` for constructible functions
-                    if fn_type != FN_TYPE_ARROW {
+                    // Create `.prototype` for constructible functions & generators
+                    if matches!(
+                        fn_type,
+                        3 | 4 | 6
+                            | FN_TYPE_GEN_DECL
+                            | FN_TYPE_GEN_EXPR
+                            | FN_TYPE_GEN_METHOD
+                            | FN_TYPE_ASYNC_GEN_DECL
+                            | FN_TYPE_ASYNC_GEN_EXPR
+                            | FN_TYPE_ASYNC_GEN_METHOD
+                            | FN_TYPE_DERIVED_CTOR
+                    ) {
                         let fn_proto = self
                             .heap
                             .alloc(HeapObj::Object(JsObject::new(Some(self.realm.object_proto))));

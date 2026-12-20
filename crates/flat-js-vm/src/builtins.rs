@@ -148,6 +148,7 @@ pub struct Realm {
     pub regexp_proto: GcRef,
     pub promise_proto: GcRef,
     pub date_proto: GcRef,
+    pub throw_type_error: GcRef,
 }
 
 impl Realm {
@@ -201,6 +202,7 @@ impl Realm {
             self.regexp_proto,
             self.promise_proto,
             self.date_proto,
+            self.throw_type_error,
         ]);
     }
 }
@@ -602,6 +604,7 @@ pub const B_TEMP_PLAIN_DT_TO_STR: u16 = 407;
 pub const B_TEMP_DURATION_TO_STR: u16 = 408;
 pub const B_TEMP_PLAIN_YM_TO_STR: u16 = 409;
 pub const B_TEMP_PLAIN_MD_TO_STR: u16 = 410;
+pub const B_THROW_TYPE_ERROR: u16 = 411;
 
 pub fn is_native_constructor(id: u16) -> bool {
     matches!(
@@ -1476,6 +1479,18 @@ pub fn init_realm(
         heap.define_own_str_prop(temporal_obj, kn, PropDesc::method(JsValue::from_obj(c), false));
     }
 
+    // %ThrowTypeError% + Function.prototype.{caller, arguments}
+    let throw_type_error = make_native_fn(heap, strings, function_proto, B_THROW_TYPE_ERROR, "", 0);
+    let k_caller = strings.intern_str("caller");
+    let k_arguments = strings.intern_str("arguments");
+    let tte_desc = PropDesc {
+        kind: PropKind::Accessor { get: Some(throw_type_error), set: Some(throw_type_error) },
+        enumerable: false,
+        configurable: true,
+    };
+    heap.define_own_str_prop(function_proto, k_caller, tte_desc);
+    heap.define_own_str_prop(function_proto, k_arguments, tte_desc);
+
     // JSON
     let json_obj = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
     def_method(heap, strings, function_proto, json_obj, "stringify", B_JSON_STRINGIFY, 3);
@@ -1614,6 +1629,7 @@ pub fn init_realm(
         regexp_proto,
         promise_proto,
         date_proto,
+        throw_type_error,
     }
 }
 
@@ -2164,10 +2180,8 @@ pub fn call_leaf_builtin(
                             a.props.as_deref().map_or(false, |p| prop_list_get(p, key).is_some())
                         }
                     }
-                    HeapObj::Fn(_) => {
-                        key == PropKey::Str(wk.name)
-                            || key == PropKey::Str(wk.length)
-                            || heap.own_props(r).map_or(false, |p| prop_list_get(p, key).is_some())
+                    HeapObj::Fn(f) => {
+                        f.props.as_deref().map_or(false, |p| prop_list_get(p, key).is_some())
                     }
                     _ => heap.own_props(r).map_or(false, |p| prop_list_get(p, key).is_some()),
                 }
@@ -2283,10 +2297,12 @@ pub fn call_leaf_builtin(
                         } else { None }
                     }
                     HeapObj::Fn(f) => {
-                        if key == PropKey::Str(wk.length) {
-                            Some(PropDesc::readonly(JsValue::from_i32(f.length as i32), false, true))
-                        } else if key == PropKey::Str(wk.name) {
-                            Some(PropDesc::readonly(JsValue::from_str(f.name), false, true))
+                        if f.props.is_none() {
+                            if key == PropKey::Str(wk.length) {
+                                Some(PropDesc::readonly(JsValue::from_i32(f.length as i32), false, true))
+                            } else if key == PropKey::Str(wk.name) {
+                                Some(PropDesc::readonly(JsValue::from_str(f.name), false, true))
+                            } else { None }
                         } else { None }
                     }
                     _ => None,
@@ -5044,6 +5060,14 @@ pub fn call_leaf_builtin(
         B_TEMP_DURATION_TO_STR => Ok(crate::temporal::temporal_duration_to_string(this_val, heap, strings)),
         B_TEMP_PLAIN_YM_TO_STR => Ok(crate::temporal::temporal_plain_ym_to_string(this_val, heap, strings)),
         B_TEMP_PLAIN_MD_TO_STR => Ok(crate::temporal::temporal_plain_md_to_string(this_val, heap, strings)),
+        B_THROW_TYPE_ERROR => Err(make_error_obj(
+            heap,
+            strings,
+            wk,
+            realm.type_error_proto,
+            "TypeError",
+            "'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them",
+        )),
 
         // --- JSON ---
         B_JSON_STRINGIFY => {
