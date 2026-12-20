@@ -448,6 +448,7 @@ pub const B_WEAKREF_CTOR: u16 = 293;
 pub const B_WEAKREF_DEREF: u16 = 294;
 pub const B_BIGINT_AS_INT_N: u16 = 295;
 pub const B_BIGINT_AS_UINT_N: u16 = 296;
+pub const B_MATH_SUM_PRECISE: u16 = 297;
 
 pub fn is_native_constructor(id: u16) -> bool {
     matches!(
@@ -909,6 +910,7 @@ pub fn init_realm(
         ("sin", B_MATH_SIN, 1),
         ("sinh", B_MATH_SINH, 1),
         ("sqrt", B_MATH_SQRT, 1),
+        ("sumPrecise", B_MATH_SUM_PRECISE, 1),
         ("tan", B_MATH_TAN, 1),
         ("tanh", B_MATH_TANH, 1),
         ("trunc", B_MATH_TRUNC, 1),
@@ -1029,6 +1031,16 @@ pub fn init_realm(
         heap.define_own_str_prop(c, wk.prototype, PropDesc::readonly(JsValue::from_obj(typed_array_proto), false, false));
         let k_bpe = strings.intern_str("BYTES_PER_ELEMENT");
         heap.define_own_str_prop(c, k_bpe, PropDesc::readonly(JsValue::from_i32(bpe), false, false));
+    }
+
+    // Symbol.species accessors (`get [Symbol.species]() { return this }`)
+    for c in [map_ctor, set_ctor, array_ctor, promise_ctor, regexp_ctor, ab_ctor] {
+        let getter = make_native_fn(heap, strings, function_proto, B_ITER_SELF, "get [Symbol.species]", 0);
+        heap.define_own_prop(
+            c,
+            PropKey::Sym(SYM_SPECIES),
+            PropDesc { kind: PropKind::Accessor { get: Some(getter), set: None }, enumerable: false, configurable: true },
+        );
     }
 
     // JSON
@@ -2788,7 +2800,7 @@ pub fn call_leaf_builtin(
         }
         B_NUMBER_TO_FIXED => {
             let n = this_number_value(this_val, heap, strings, wk, realm)?;
-            let df = if args.is_empty() || arg(0).is_undefined() { 0.0 } else { value_to_f64(arg(0), strings) };
+            let df = if args.is_empty() || arg(0).is_undefined() { 0.0 } else { to_number_checked(arg(0), heap, strings, wk, realm)? };
             let di = if df.is_nan() { 0.0 } else { df.trunc() };
             if !(0.0..=100.0).contains(&di) {
                 return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "toFixed() digits argument must be between 0 and 100"));
@@ -2808,13 +2820,13 @@ pub fn call_leaf_builtin(
                 let s = format!("{:e}", n).replace("e", "e+").replace("e+-", "e-");
                 return Ok(JsValue::from_str(strings.intern_str(&s)));
             }
-            let df = value_to_f64(arg(0), strings);
+            let df = to_number_checked(arg(0), heap, strings, wk, realm)?;
+            if !n.is_finite() {
+                return Ok(JsValue::from_str(strings.intern_str(&js_number_to_string(n))));
+            }
             let di = if df.is_nan() { 0.0 } else { df.trunc() };
             if !(0.0..=100.0).contains(&di) {
                 return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "toExponential() argument must be between 0 and 100"));
-            }
-            if !n.is_finite() {
-                return Ok(JsValue::from_str(strings.intern_str(&js_number_to_string(n))));
             }
             let s = format!("{:.*e}", di as usize, n).replace("e", "e+").replace("e+-", "e-");
             Ok(JsValue::from_str(strings.intern_str(&s)))
@@ -2824,13 +2836,13 @@ pub fn call_leaf_builtin(
             if args.is_empty() || arg(0).is_undefined() {
                 return Ok(JsValue::from_str(strings.intern_str(&js_number_to_string(n))));
             }
-            let pf = value_to_f64(arg(0), strings);
+            let pf = to_number_checked(arg(0), heap, strings, wk, realm)?;
+            if !n.is_finite() {
+                return Ok(JsValue::from_str(strings.intern_str(&js_number_to_string(n))));
+            }
             let pi = if pf.is_nan() { 0.0 } else { pf.trunc() };
             if !(1.0..=100.0).contains(&pi) {
                 return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "toPrecision() argument must be between 1 and 100"));
-            }
-            if !n.is_finite() {
-                return Ok(JsValue::from_str(strings.intern_str(&js_number_to_string(n))));
             }
             let s = format!("{:.*}", (pi as usize).saturating_sub(1), n);
             Ok(JsValue::from_str(strings.intern_str(&s)))
@@ -2840,7 +2852,7 @@ pub fn call_leaf_builtin(
             let radix_f = if args.is_empty() || arg(0).is_undefined() {
                 10.0
             } else {
-                let f = value_to_f64(arg(0), strings);
+                let f = to_number_checked(arg(0), heap, strings, wk, realm)?;
                 if f.is_nan() { 0.0 } else { f.trunc() }
             };
             if !(2.0..=36.0).contains(&radix_f) {
@@ -2908,6 +2920,52 @@ pub fn call_leaf_builtin(
         B_MATH_COS => Ok(JsValue::from_number(value_to_f64(arg(0), strings).cos())),
         B_MATH_TAN => Ok(JsValue::from_number(value_to_f64(arg(0), strings).tan())),
         B_MATH_ACOS => Ok(JsValue::from_number(value_to_f64(arg(0), strings).acos())),
+        B_MATH_SUM_PRECISE => {
+            let Some(r) = arg(0).as_obj() else {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Math.sumPrecise requires an iterable"));
+            };
+            let items: Vec<JsValue> = match heap.get(r) {
+                HeapObj::Array(a) => a.elements.clone(),
+                HeapObj::Set(s) => s.entries.clone(),
+                _ => return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Math.sumPrecise requires an iterable")),
+            };
+            let mut nan = false;
+            let mut pinf = false;
+            let mut ninf = false;
+            let mut all_neg_zero = true;
+            let mut partials: Vec<f64> = Vec::new();
+            for v in items {
+                if !v.is_number() {
+                    return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Math.sumPrecise: element is not a number"));
+                }
+                let x = v.to_f64();
+                if x.is_nan() { nan = true; continue; }
+                if x == f64::INFINITY { pinf = true; continue; }
+                if x == f64::NEG_INFINITY { ninf = true; continue; }
+                if !(x == 0.0 && x.is_sign_negative()) { all_neg_zero = false; }
+                let mut x = x;
+                let mut i = 0;
+                for j in 0..partials.len() {
+                    let mut y = partials[j];
+                    if x.abs() < y.abs() { core::mem::swap(&mut x, &mut y); }
+                    let hi = x + y;
+                    let lo = y - (hi - x);
+                    if lo != 0.0 { partials[i] = lo; i += 1; }
+                    x = hi;
+                }
+                partials.truncate(i);
+                partials.push(x);
+            }
+            if nan || (pinf && ninf) { return Ok(JsValue::NAN); }
+            if pinf { return Ok(JsValue::from_f64(f64::INFINITY)); }
+            if ninf { return Ok(JsValue::from_f64(f64::NEG_INFINITY)); }
+            if partials.is_empty() {
+                return Ok(JsValue::from_f64(if all_neg_zero { -0.0 } else { 0.0 }));
+            }
+            let mut total = 0.0;
+            for p in partials.iter().rev() { total += *p; }
+            Ok(JsValue::from_number(total))
+        }
         B_MATH_ACOSH => Ok(JsValue::from_number(value_to_f64(arg(0), strings).acosh())),
         B_MATH_ASIN => Ok(JsValue::from_number(value_to_f64(arg(0), strings).asin())),
         B_MATH_ASINH => Ok(JsValue::from_number(value_to_f64(arg(0), strings).asinh())),
@@ -4479,6 +4537,19 @@ fn parse_date_string(s: &str) -> f64 {
     let total_ms = days * 86_400_000.0
         + (hour * 3_600_000 + min * 60_000 + sec * 1_000 + ms - tz_offset_min * 60_000) as f64;
     time_clip(total_ms)
+}
+
+fn to_number_checked(
+    v: JsValue,
+    heap: &mut Heap,
+    strings: &mut StringPool,
+    wk: &WellKnownStrings,
+    realm: &Realm,
+) -> Result<f64, JsValue> {
+    if v.is_sym() || v.is_bigint() {
+        return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot convert a Symbol or BigInt value to a number"));
+    }
+    Ok(value_to_f64(v, strings))
 }
 
 fn this_number_value(

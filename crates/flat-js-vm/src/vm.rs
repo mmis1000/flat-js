@@ -2029,22 +2029,76 @@ impl Vm {
         CallOutcome::Returned
     }
 
+    fn array_like_len(&mut self, r: GcRef) -> usize {
+        match self.heap.get(r) {
+            HeapObj::Array(a) => return a.elements.len(),
+            HeapObj::TypedArray(t) => return t.length,
+            HeapObj::Object(o) => {
+                if let Some(pv) = o.primitive {
+                    if let Some(sr) = pv.as_str() {
+                        return self.strings.get(sr).len();
+                    }
+                }
+            }
+            _ => {}
+        }
+        if let Some(PropDesc { kind: PropKind::Data { value, .. }, .. }) =
+            self.lookup_proto_prop(Some(r), PropKey::Str(self.wk.length))
+        {
+            let f = value_to_f64(value, &self.strings);
+            if !f.is_finite() || f <= 0.0 {
+                return if f == f64::INFINITY { 100_000 } else { 0 };
+            }
+            return (f.trunc() as usize).min(100_000);
+        }
+        0
+    }
+
+    fn read_array_like_elem(&mut self, r: GcRef, idx: usize) -> Option<JsValue> {
+        match self.heap.get(r) {
+            HeapObj::Array(a) => {
+                if idx < a.elements.len() { Some(a.elements[idx]) } else { None }
+            }
+            HeapObj::TypedArray(t) => {
+                if idx < t.length { Some(self.read_typed_array(r, idx)) } else { None }
+            }
+            HeapObj::Object(o) => {
+                if let Some(pv) = o.primitive {
+                    if let Some(sr) = pv.as_str() {
+                        if let Some(u) = self.strings.get(sr).code_unit_at(idx) {
+                            return Some(JsValue::from_str(self.strings.intern_utf16(&[u])));
+                        }
+                    }
+                }
+                let k = PropKey::Str(self.strings.intern_str(&idx.to_string()));
+                self.lookup_proto_prop(Some(r), k).and_then(|d| match d.kind {
+                    PropKind::Data { value, .. } => Some(value),
+                    _ => None,
+                })
+            }
+            _ => {
+                let k = PropKey::Str(self.strings.intern_str(&idx.to_string()));
+                self.lookup_proto_prop(Some(r), k).and_then(|d| match d.kind {
+                    PropKind::Data { value, .. } => Some(value),
+                    _ => None,
+                })
+            }
+        }
+    }
+
     fn advance_callback_frame(&mut self, cb_ret: JsValue) {
         // Pop the sentinel CallFrame (pc == usize::MAX)
         self.frames.pop();
         let mut cf = self.callback_frames.pop().unwrap();
         let cur_idx = cf.index;
-        let elem = match self.heap.get(cf.array_ref) {
-            HeapObj::Array(a) => a.get(cur_idx),
-            _ => JsValue::UNDEFINED,
-        };
+        let elem = self.read_array_like_elem(cf.array_ref, cur_idx).unwrap_or(JsValue::UNDEFINED);
 
         let mut early_done: Option<JsValue> = None;
         match cf.builtin_id {
             B_ARRAY_MAP => {
                 if let Some(rr) = cf.result_arr {
                     if let HeapObj::Array(a) = self.heap.get_mut(rr) {
-                        a.elements.push(cb_ret);
+                        a.set(cur_idx, cb_ret);
                     }
                 }
             }
@@ -2124,12 +2178,31 @@ impl Vm {
         self.try_base = cf.caller_try_base;
     }
 
-    fn dispatch_callback_iteration(&mut self, cf: ArrayCallbackFrame) {
-        let idx = cf.index;
-        let elem = match self.heap.get(cf.array_ref) {
-            HeapObj::Array(a) => a.get(idx),
-            _ => JsValue::UNDEFINED,
+    fn dispatch_callback_iteration(&mut self, mut cf: ArrayCallbackFrame) {
+        let skip_holes = !matches!(cf.builtin_id, B_ARRAY_FIND | B_ARRAY_FIND_INDEX);
+        let elem = loop {
+            if cf.index >= cf.len {
+                let final_res = match cf.builtin_id {
+                    B_ARRAY_MAP | B_ARRAY_FILTER => JsValue::from_obj(cf.result_arr.unwrap()),
+                    B_ARRAY_REDUCE => cf.acc,
+                    B_ARRAY_FOR_EACH | B_ARRAY_FIND => JsValue::UNDEFINED,
+                    B_ARRAY_SOME => JsValue::FALSE,
+                    B_ARRAY_EVERY => JsValue::TRUE,
+                    B_ARRAY_FIND_INDEX => JsValue::from_i32(-1),
+                    _ => JsValue::UNDEFINED,
+                };
+                self.finish_callback_frame(cf, final_res);
+                return;
+            }
+            if let Some(v) = self.read_array_like_elem(cf.array_ref, cf.index) {
+                break v;
+            }
+            if !skip_holes {
+                break JsValue::UNDEFINED;
+            }
+            cf.index += 1;
         };
+        let idx = cf.index;
         let (prog_id, entry, capture) = match self.heap.get(cf.callback) {
             HeapObj::Fn(f) => (f.prog_id, f.entry, f.capture),
             _ => {
@@ -3712,20 +3785,31 @@ impl Vm {
         arg_count: usize,
         ret_dst: usize,
     ) -> CallOutcome {
-        let Some(arr_ref) = this_val.as_obj() else {
+        if this_val.is_nullish() {
             return CallOutcome::Throw(make_error_obj(
                 &mut self.heap,
                 &mut self.strings,
                 &self.wk,
                 self.realm.type_error_proto,
                 "TypeError",
-                "Array method called on non-array",
+                "Array.prototype method called on null or undefined",
             ));
+        }
+        let arr_ref = if let Some(r) = this_val.as_obj() {
+            r
+        } else {
+            let proto = if this_val.is_str() {
+                self.realm.string_proto
+            } else if this_val.is_number() {
+                self.realm.number_proto
+            } else if this_val.is_bool() {
+                self.realm.boolean_proto
+            } else {
+                self.realm.object_proto
+            };
+            self.heap.alloc(HeapObj::Object(JsObject::new_boxed(Some(proto), this_val)))
         };
-        let len = match self.heap.get(arr_ref) {
-            HeapObj::Array(a) => a.elements.len(),
-            _ => 0,
-        };
+        let len = self.array_like_len(arr_ref);
         let cb_val = if arg_count >= 1 { self.stack[arg_start] } else { JsValue::UNDEFINED };
         let Some(cb_ref) = cb_val.as_obj() else {
             return CallOutcome::Throw(make_error_obj(
@@ -3737,9 +3821,23 @@ impl Vm {
                 "Callback is not a function",
             ));
         };
+        if !matches!(self.heap.get(cb_ref), HeapObj::Fn(_) | HeapObj::NativeFn(_) | HeapObj::BoundFn(_) | HeapObj::Proxy(_)) {
+            return CallOutcome::Throw(make_error_obj(
+                &mut self.heap,
+                &mut self.strings,
+                &self.wk,
+                self.realm.type_error_proto,
+                "TypeError",
+                "Callback is not a function",
+            ));
+        }
 
         let result_arr = if matches!(id, B_ARRAY_MAP | B_ARRAY_FILTER) {
-            Some(self.heap.alloc(HeapObj::Array(JsArray::new(Some(self.realm.array_proto)))))
+            let mut arr = JsArray::new(Some(self.realm.array_proto));
+            if id == B_ARRAY_MAP && len <= 100_000 {
+                arr.elements.resize(len, JsValue::UNDEFINED);
+            }
+            Some(self.heap.alloc(HeapObj::Array(arr)))
         } else {
             None
         };
@@ -3747,21 +3845,26 @@ impl Vm {
         let (start_idx, acc, this_arg) = if id == B_ARRAY_REDUCE {
             if arg_count >= 2 {
                 (0, self.stack[arg_start + 1], JsValue::UNDEFINED)
-            } else if len > 0 {
-                let first = match self.heap.get(arr_ref) {
-                    HeapObj::Array(a) => a.get(0),
-                    _ => JsValue::UNDEFINED,
-                };
-                (1, first, JsValue::UNDEFINED)
             } else {
-                return CallOutcome::Throw(make_error_obj(
-                    &mut self.heap,
-                    &mut self.strings,
-                    &self.wk,
-                    self.realm.type_error_proto,
-                    "TypeError",
-                    "Reduce of empty array with no initial value",
-                ));
+                let mut found = None;
+                for i in 0..len {
+                    if let Some(v) = self.read_array_like_elem(arr_ref, i) {
+                        found = Some((i + 1, v));
+                        break;
+                    }
+                }
+                if let Some((si, first)) = found {
+                    (si, first, JsValue::UNDEFINED)
+                } else {
+                    return CallOutcome::Throw(make_error_obj(
+                        &mut self.heap,
+                        &mut self.strings,
+                        &self.wk,
+                        self.realm.type_error_proto,
+                        "TypeError",
+                        "Reduce of empty array with no initial value",
+                    ));
+                }
             }
         } else {
             let ta = if arg_count >= 2 { self.stack[arg_start + 1] } else { JsValue::UNDEFINED };
