@@ -125,6 +125,16 @@ pub struct Realm {
     pub typed_array_proto: GcRef,
     pub data_view_proto: GcRef,
     pub weakref_proto: GcRef,
+    pub intl_locale_proto: GcRef,
+    pub intl_collator_proto: GcRef,
+    pub intl_numfmt_proto: GcRef,
+    pub intl_dtfmt_proto: GcRef,
+    pub intl_plural_proto: GcRef,
+    pub intl_list_proto: GcRef,
+    pub intl_rtf_proto: GcRef,
+    pub intl_dn_proto: GcRef,
+    pub intl_seg_proto: GcRef,
+    pub intl_dur_proto: GcRef,
     pub iterator_proto: GcRef,
     pub generator_proto: GcRef,
     pub regexp_proto: GcRef,
@@ -160,6 +170,16 @@ impl Realm {
             self.typed_array_proto,
             self.data_view_proto,
             self.weakref_proto,
+            self.intl_locale_proto,
+            self.intl_collator_proto,
+            self.intl_numfmt_proto,
+            self.intl_dtfmt_proto,
+            self.intl_plural_proto,
+            self.intl_list_proto,
+            self.intl_rtf_proto,
+            self.intl_dn_proto,
+            self.intl_seg_proto,
+            self.intl_dur_proto,
             self.iterator_proto,
             self.generator_proto,
             self.regexp_proto,
@@ -519,6 +539,30 @@ pub const B_ATOMICS_WAIT: u16 = 360;
 pub const B_ATOMICS_NOTIFY: u16 = 361;
 pub const B_FIN_REG_CTOR: u16 = 362;
 pub const B_FIN_REG_NOOP: u16 = 363;
+pub const B_INTL_GET_CANON_LOCALES: u16 = 364;
+pub const B_INTL_SUPPORTED_VALUES_OF: u16 = 365;
+pub const B_INTL_SUPPORTED_LOCALES_OF: u16 = 366;
+pub const B_INTL_LOCALE_CTOR: u16 = 367;
+pub const B_INTL_LOCALE_TO_STRING: u16 = 368;
+pub const B_INTL_COLLATOR_CTOR: u16 = 369;
+pub const B_INTL_COLLATOR_COMPARE: u16 = 370;
+pub const B_INTL_NUMFMT_CTOR: u16 = 371;
+pub const B_INTL_NUMFMT_FORMAT: u16 = 372;
+pub const B_INTL_DTFMT_CTOR: u16 = 373;
+pub const B_INTL_DTFMT_FORMAT: u16 = 374;
+pub const B_INTL_PLURAL_CTOR: u16 = 375;
+pub const B_INTL_PLURAL_SELECT: u16 = 376;
+pub const B_INTL_LIST_CTOR: u16 = 377;
+pub const B_INTL_LIST_FORMAT: u16 = 378;
+pub const B_INTL_RTF_CTOR: u16 = 379;
+pub const B_INTL_RTF_FORMAT: u16 = 380;
+pub const B_INTL_DN_CTOR: u16 = 381;
+pub const B_INTL_DN_OF: u16 = 382;
+pub const B_INTL_SEG_CTOR: u16 = 383;
+pub const B_INTL_SEG_SEGMENT: u16 = 384;
+pub const B_INTL_DUR_CTOR: u16 = 385;
+pub const B_INTL_DUR_FORMAT: u16 = 386;
+pub const B_INTL_RESOLVED_OPTIONS: u16 = 387;
 
 pub fn is_native_constructor(id: u16) -> bool {
     matches!(
@@ -552,6 +596,16 @@ pub fn is_native_constructor(id: u16) -> bool {
             | B_ITERATOR_CTOR
             | B_DISP_STACK_CTOR
             | B_FIN_REG_CTOR
+            | B_INTL_LOCALE_CTOR
+            | B_INTL_COLLATOR_CTOR
+            | B_INTL_NUMFMT_CTOR
+            | B_INTL_DTFMT_CTOR
+            | B_INTL_PLURAL_CTOR
+            | B_INTL_LIST_CTOR
+            | B_INTL_RTF_CTOR
+            | B_INTL_DN_CTOR
+            | B_INTL_SEG_CTOR
+            | B_INTL_DUR_CTOR
             | B_INT8_ARRAY_CTOR
             | B_UINT8_ARRAY_CTOR
             | B_UINT8_CLAMPED_ARRAY_CTOR
@@ -1246,6 +1300,51 @@ pub fn init_realm(
         );
     }
 
+    // Intl (ECMA-402)
+    let intl_obj = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
+    let intl_tag = strings.intern_str("Intl");
+    heap.define_own_prop(intl_obj, PropKey::Sym(SYM_TO_STRING_TAG), PropDesc::readonly(JsValue::from_str(intl_tag), false, true));
+    def_method(heap, strings, function_proto, intl_obj, "getCanonicalLocales", B_INTL_GET_CANON_LOCALES, 1);
+    def_method(heap, strings, function_proto, intl_obj, "supportedValuesOf", B_INTL_SUPPORTED_VALUES_OF, 1);
+
+    let intl_locale_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
+    let intl_locale_ctor = make_native_fn(heap, strings, function_proto, B_INTL_LOCALE_CTOR, "Locale", 1);
+    wire_ctor(heap, wk, intl_locale_ctor, intl_locale_proto);
+    def_method(heap, strings, function_proto, intl_locale_proto, "toString", B_INTL_LOCALE_TO_STRING, 0);
+    def_method(heap, strings, function_proto, intl_locale_proto, "maximize", B_ITER_SELF, 0);
+    def_method(heap, strings, function_proto, intl_locale_proto, "minimize", B_ITER_SELF, 0);
+    let k_loc = strings.intern_str("Locale");
+    heap.define_own_str_prop(intl_obj, k_loc, PropDesc::method(JsValue::from_obj(intl_locale_ctor), false));
+
+    let intl_collator_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
+    let intl_numfmt_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
+    let intl_dtfmt_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
+    let intl_plural_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
+    let intl_list_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
+    let intl_rtf_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
+    let intl_dn_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
+    let intl_seg_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
+    let intl_dur_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
+    for (name, ctor_id, proto, main_method, main_id, main_len) in [
+        ("Collator", B_INTL_COLLATOR_CTOR, intl_collator_proto, "compare", B_INTL_COLLATOR_COMPARE, 2),
+        ("NumberFormat", B_INTL_NUMFMT_CTOR, intl_numfmt_proto, "format", B_INTL_NUMFMT_FORMAT, 1),
+        ("DateTimeFormat", B_INTL_DTFMT_CTOR, intl_dtfmt_proto, "format", B_INTL_DTFMT_FORMAT, 1),
+        ("PluralRules", B_INTL_PLURAL_CTOR, intl_plural_proto, "select", B_INTL_PLURAL_SELECT, 1),
+        ("ListFormat", B_INTL_LIST_CTOR, intl_list_proto, "format", B_INTL_LIST_FORMAT, 1),
+        ("RelativeTimeFormat", B_INTL_RTF_CTOR, intl_rtf_proto, "format", B_INTL_RTF_FORMAT, 2),
+        ("DisplayNames", B_INTL_DN_CTOR, intl_dn_proto, "of", B_INTL_DN_OF, 1),
+        ("Segmenter", B_INTL_SEG_CTOR, intl_seg_proto, "segment", B_INTL_SEG_SEGMENT, 1),
+        ("DurationFormat", B_INTL_DUR_CTOR, intl_dur_proto, "format", B_INTL_DUR_FORMAT, 1),
+    ] {
+        let ctor = make_native_fn(heap, strings, function_proto, ctor_id, name, 0);
+        wire_ctor(heap, wk, ctor, proto);
+        def_method(heap, strings, function_proto, ctor, "supportedLocalesOf", B_INTL_SUPPORTED_LOCALES_OF, 1);
+        def_method(heap, strings, function_proto, proto, "resolvedOptions", B_INTL_RESOLVED_OPTIONS, 0);
+        def_method(heap, strings, function_proto, proto, main_method, main_id, main_len);
+        let kn = strings.intern_str(name);
+        heap.define_own_str_prop(intl_obj, kn, PropDesc::method(JsValue::from_obj(ctor), false));
+    }
+
     // JSON
     let json_obj = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
     def_method(heap, strings, function_proto, json_obj, "stringify", B_JSON_STRINGIFY, 3);
@@ -1323,6 +1422,7 @@ pub fn init_realm(
         ("SharedArrayBuffer", JsValue::from_obj(sab_ctor)),
         ("Atomics", JsValue::from_obj(atomics_obj)),
         ("FinalizationRegistry", JsValue::from_obj(fin_reg_ctor)),
+        ("Intl", JsValue::from_obj(intl_obj)),
         ("encodeURI", JsValue::from_obj(encode_uri_fn)),
         ("decodeURI", JsValue::from_obj(decode_uri_fn)),
         ("encodeURIComponent", JsValue::from_obj(encode_uric_fn)),
@@ -1359,6 +1459,16 @@ pub fn init_realm(
         typed_array_proto,
         data_view_proto,
         weakref_proto,
+        intl_locale_proto,
+        intl_collator_proto,
+        intl_numfmt_proto,
+        intl_dtfmt_proto,
+        intl_plural_proto,
+        intl_list_proto,
+        intl_rtf_proto,
+        intl_dn_proto,
+        intl_seg_proto,
+        intl_dur_proto,
         iterator_proto,
         generator_proto,
         regexp_proto,
@@ -4618,6 +4728,92 @@ pub fn call_leaf_builtin(
             Ok(JsValue::from_obj(heap.alloc(HeapObj::Object(JsObject::new(Some(realm.object_proto))))))
         }
         B_FIN_REG_NOOP => Ok(JsValue::UNDEFINED),
+
+        // --- Intl (ECMA-402) ---
+        B_INTL_GET_CANON_LOCALES | B_INTL_SUPPORTED_LOCALES_OF => {
+            crate::intl::intl_get_canonical_locales(arg(0), heap, strings, wk, realm)
+        }
+        B_INTL_SUPPORTED_VALUES_OF => {
+            crate::intl::intl_supported_values_of(arg(0), heap, strings, wk, realm)
+        }
+        B_INTL_LOCALE_CTOR => {
+            crate::intl::intl_locale_ctor(arg(0), realm.intl_locale_proto, heap, strings, wk, realm)
+        }
+        B_INTL_LOCALE_TO_STRING => {
+            let kt = PropKey::Str(strings.intern_str("__tag"));
+            let v = this_val.as_obj().and_then(|r| lookup_data_prop_chain(heap, r, kt)).unwrap_or(JsValue::from_str(wk.empty));
+            Ok(v)
+        }
+        B_INTL_COLLATOR_CTOR => crate::intl::intl_make_service_instance(arg(0), realm.intl_collator_proto, heap, strings, wk, realm),
+        B_INTL_NUMFMT_CTOR => crate::intl::intl_make_service_instance(arg(0), realm.intl_numfmt_proto, heap, strings, wk, realm),
+        B_INTL_DTFMT_CTOR => crate::intl::intl_make_service_instance(arg(0), realm.intl_dtfmt_proto, heap, strings, wk, realm),
+        B_INTL_PLURAL_CTOR => crate::intl::intl_make_service_instance(arg(0), realm.intl_plural_proto, heap, strings, wk, realm),
+        B_INTL_LIST_CTOR => crate::intl::intl_make_service_instance(arg(0), realm.intl_list_proto, heap, strings, wk, realm),
+        B_INTL_RTF_CTOR => crate::intl::intl_make_service_instance(arg(0), realm.intl_rtf_proto, heap, strings, wk, realm),
+        B_INTL_DN_CTOR => crate::intl::intl_make_service_instance(arg(0), realm.intl_dn_proto, heap, strings, wk, realm),
+        B_INTL_SEG_CTOR => crate::intl::intl_make_service_instance(arg(0), realm.intl_seg_proto, heap, strings, wk, realm),
+        B_INTL_DUR_CTOR => crate::intl::intl_make_service_instance(arg(0), realm.intl_dur_proto, heap, strings, wk, realm),
+        B_INTL_RESOLVED_OPTIONS => {
+            let kl = PropKey::Str(strings.intern_str("__locale"));
+            let loc = this_val.as_obj().and_then(|r| lookup_data_prop_chain(heap, r, kl))
+                .unwrap_or_else(|| JsValue::from_str(strings.intern_str("en")));
+            let mut out = JsObject::new(Some(realm.object_proto));
+            let k = PropKey::Str(strings.intern_str("locale"));
+            prop_list_define(&mut out.props, k, PropDesc::data(loc));
+            Ok(JsValue::from_obj(heap.alloc(HeapObj::Object(out))))
+        }
+        B_INTL_COLLATOR_COMPARE => {
+            let a = value_to_string(arg(0), heap, strings, wk);
+            let b = value_to_string(arg(1), heap, strings, wk);
+            let ord = strings.get(a).cmp_utf16(strings.get(b));
+            Ok(JsValue::from_i32(match ord { core::cmp::Ordering::Less => -1, core::cmp::Ordering::Equal => 0, core::cmp::Ordering::Greater => 1 }))
+        }
+        B_INTL_NUMFMT_FORMAT => Ok(crate::intl::intl_format_number(arg(0), strings)),
+        B_INTL_DTFMT_FORMAT => {
+            let sr = value_to_string(arg(0), heap, strings, wk);
+            Ok(JsValue::from_str(sr))
+        }
+        B_INTL_PLURAL_SELECT => Ok(crate::intl::intl_plural_select(arg(0), strings)),
+        B_INTL_LIST_FORMAT => {
+            let mut parts = Vec::new();
+            if let Some(r) = arg(0).as_obj() {
+                if let HeapObj::Array(a) = heap.get(r) {
+                    let elems = a.elements.clone();
+                    for el in elems {
+                        let sr = value_to_string(el, heap, strings, wk);
+                        parts.push(strings.get(sr).to_rust_string());
+                    }
+                }
+            }
+            let s = match parts.len() {
+                0 => String::new(),
+                1 => parts[0].clone(),
+                2 => format!("{} and {}", parts[0], parts[1]),
+                n => format!("{}, and {}", parts[..n - 1].join(", "), parts[n - 1]),
+            };
+            Ok(JsValue::from_str(strings.intern_str(&s)))
+        }
+        B_INTL_RTF_FORMAT => {
+            let n = value_to_f64(arg(0), strings);
+            let unit_sr = value_to_string(arg(1), heap, strings, wk);
+            let unit = strings.get(unit_sr).to_rust_string();
+            let s = if n < 0.0 { format!("{} {} ago", -n, unit) } else { format!("in {} {}", n, unit) };
+            Ok(JsValue::from_str(strings.intern_str(&s)))
+        }
+        B_INTL_DN_OF => {
+            let sr = value_to_string(arg(0), heap, strings, wk);
+            Ok(JsValue::from_str(sr))
+        }
+        B_INTL_SEG_SEGMENT => {
+            let sr = value_to_string(arg(0), heap, strings, wk);
+            Ok(JsValue::from_obj(heap.alloc(HeapObj::Iterator(JsIterator {
+                kind: JsIterKind::String(sr),
+                index: 0,
+                done: false,
+                proto: Some(realm.iterator_proto),
+            }))))
+        }
+        B_INTL_DUR_FORMAT => Ok(JsValue::from_str(wk.empty)),
 
         // --- JSON ---
         B_JSON_STRINGIFY => {

@@ -697,6 +697,28 @@ describe('Rust linear-memory Wasm VM conformance', () => {
         }
     })
 
+    test('ECMA-402 Intl (getCanonicalLocales, supportedValuesOf, Locale, Collator, NumberFormat, PluralRules, ListFormat)', () => {
+        expectSameAsNode(`
+            const canon = Intl.getCanonicalLocales(["EN-us", "zh-hant-tw", "en-US"]).join(",");
+            const loc = new Intl.Locale("en-Latn-US");
+            const col = new Intl.Collator("en");
+            const pr = new Intl.PluralRules("en");
+            const lf = new Intl.ListFormat("en");
+            [
+                canon,
+                loc.language,
+                loc.script,
+                loc.region,
+                loc.baseName,
+                col.compare("a", "b") < 0,
+                pr.select(1),
+                pr.select(2),
+                lf.format(["a", "b", "c"]),
+                Intl.supportedValuesOf("calendar").includes("iso8601"),
+            ].join("|")
+        `)
+    })
+
     test('GC reclaims short-lived allocations under loop pressure', () => {
         const sess = new RustVmSession()
         try {

@@ -3,6 +3,7 @@
 pub mod bigint;
 pub mod builtins;
 pub mod heap;
+pub mod intl;
 pub mod snapshot;
 pub mod value;
 pub mod vm;
