@@ -1976,4 +1976,139 @@
         }
         return false;
     }, 1);
+
+    // --- Generic ES2023+ Array.prototype callback methods & flat ---
+    def(arrProto, "forEach", function forEach(callbackfn) {
+        if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
+        const O = Object(this);
+        const len = toLength(O.length);
+        if (typeof callbackfn !== "function") throw new TypeErrorCtor("Callback is not a function");
+        const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
+        for (let k = 0; k < len; k++) {
+            if (k in O) fnCall.call(callbackfn, thisArg, O[k], k, O);
+        }
+    }, 1);
+
+    def(arrProto, "map", function map(callbackfn) {
+        if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
+        const O = Object(this);
+        const len = toLength(O.length);
+        if (typeof callbackfn !== "function") throw new TypeErrorCtor("Callback is not a function");
+        const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
+        const A = new ArrayCtor(len);
+        for (let k = 0; k < len; k++) {
+            if (k in O) A[k] = fnCall.call(callbackfn, thisArg, O[k], k, O);
+        }
+        return A;
+    }, 1);
+
+    def(arrProto, "filter", function filter(callbackfn) {
+        if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
+        const O = Object(this);
+        const len = toLength(O.length);
+        if (typeof callbackfn !== "function") throw new TypeErrorCtor("Callback is not a function");
+        const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
+        const A = [];
+        for (let k = 0; k < len; k++) {
+            if (k in O) {
+                const v = O[k];
+                if (fnCall.call(callbackfn, thisArg, v, k, O)) A.push(v);
+            }
+        }
+        return A;
+    }, 1);
+
+    def(arrProto, "every", function every(callbackfn) {
+        if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
+        const O = Object(this);
+        const len = toLength(O.length);
+        if (typeof callbackfn !== "function") throw new TypeErrorCtor("Callback is not a function");
+        const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
+        for (let k = 0; k < len; k++) {
+            if (k in O && !fnCall.call(callbackfn, thisArg, O[k], k, O)) return false;
+        }
+        return true;
+    }, 1);
+
+    def(arrProto, "some", function some(callbackfn) {
+        if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
+        const O = Object(this);
+        const len = toLength(O.length);
+        if (typeof callbackfn !== "function") throw new TypeErrorCtor("Callback is not a function");
+        const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
+        for (let k = 0; k < len; k++) {
+            if (k in O && fnCall.call(callbackfn, thisArg, O[k], k, O)) return true;
+        }
+        return false;
+    }, 1);
+
+    def(arrProto, "find", function find(predicate) {
+        if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
+        const O = Object(this);
+        const len = toLength(O.length);
+        if (typeof predicate !== "function") throw new TypeErrorCtor("Predicate is not a function");
+        const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
+        for (let k = 0; k < len; k++) {
+            const v = O[k];
+            if (fnCall.call(predicate, thisArg, v, k, O)) return v;
+        }
+        return undefined;
+    }, 1);
+
+    def(arrProto, "findIndex", function findIndex(predicate) {
+        if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
+        const O = Object(this);
+        const len = toLength(O.length);
+        if (typeof predicate !== "function") throw new TypeErrorCtor("Predicate is not a function");
+        const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
+        for (let k = 0; k < len; k++) {
+            if (fnCall.call(predicate, thisArg, O[k], k, O)) return k;
+        }
+        return -1;
+    }, 1);
+
+    def(arrProto, "reduce", function reduce(callbackfn) {
+        if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
+        const O = Object(this);
+        const len = toLength(O.length);
+        if (typeof callbackfn !== "function") throw new TypeErrorCtor("Callback is not a function");
+        let k = 0;
+        let acc;
+        if (arguments.length >= 2) {
+            acc = arguments[1];
+        } else {
+            let found = false;
+            while (k < len && !found) {
+                if (k in O) { acc = O[k]; found = true; }
+                k++;
+            }
+            if (!found) throw new TypeErrorCtor("Reduce of empty array with no initial value");
+        }
+        for (; k < len; k++) {
+            if (k in O) acc = callbackfn(acc, O[k], k, O);
+        }
+        return acc;
+    }, 1);
+
+    def(arrProto, "flat", function flat(depth) {
+        if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
+        const O = Object(this);
+        const len = toLength(O.length);
+        const d = depth === undefined ? 1 : toIntOrInf(depth);
+        const out = [];
+        function flatten(src, srcLen, curDepth) {
+            for (let i = 0; i < srcLen; i++) {
+                if (i in src) {
+                    const el = src[i];
+                    if (curDepth > 0 && ArrayCtor.isArray(el)) {
+                        flatten(el, toLength(el.length), curDepth - 1);
+                    } else {
+                        out.push(el);
+                    }
+                }
+            }
+        }
+        flatten(O, len, d);
+        return out;
+    }, 0);
 })();

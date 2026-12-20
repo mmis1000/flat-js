@@ -7525,8 +7525,51 @@ impl Vm {
                     sp -= 2;
                     let target = self.stack[sp];
                     let key = self.stack[sp + 1];
+                    if target.is_nullish() {
+                        let err = make_error_obj(
+                            &mut self.heap, &mut self.strings, &self.wk,
+                            self.realm.type_error_proto, "TypeError",
+                            "Cannot convert undefined or null to object",
+                        );
+                        handle_throw!(err);
+                    }
                     let mut ok = true;
-                    if let Some(r) = target.as_obj() {
+                    if let Some(mut r) = target.as_obj() {
+                        if let HeapObj::Proxy(px) = self.heap.get(r) {
+                            let (pt, ph_opt) = (px.target, px.handler);
+                            let Some(ph) = ph_opt else {
+                                let err = make_error_obj(
+                                    &mut self.heap, &mut self.strings, &self.wk,
+                                    self.realm.type_error_proto, "TypeError",
+                                    "Cannot perform 'deleteProperty' on a proxy that has been revoked",
+                                );
+                                handle_throw!(err);
+                            };
+                            let k_del = self.strings.intern_str("deleteProperty");
+                            let trap_opt = self.lookup_proto_prop(Some(ph), PropKey::Str(k_del)).and_then(|d| match d.kind {
+                                PropKind::Data { value, .. } if !value.is_nullish() => value.as_obj(),
+                                _ => None,
+                            });
+                            if let Some(trap) = trap_opt {
+                                let pk = if key.is_sym() { key } else { JsValue::from_str(self.to_str_key(key)) };
+                                let arg_start = sp;
+                                self.ensure_stack(arg_start + 3);
+                                self.stack[arg_start] = JsValue::from_obj(pt);
+                                self.stack[arg_start + 1] = pk;
+                                sp = arg_start + 2;
+                                sync_to_self!();
+                                match self.invoke_callable(JsValue::from_obj(trap), JsValue::from_obj(ph), arg_start, 2, arg_start, INVOKE_APPLY, false) {
+                                    CallOutcome::EnteredFrame | CallOutcome::Returned => {
+                                        sync_from_self!();
+                                        continue;
+                                    }
+                                    CallOutcome::HostCall(id) => return StepResult::HostCall(id),
+                                    CallOutcome::CompileRequest => return StepResult::CompileRequest,
+                                    CallOutcome::Throw(err) => handle_throw!(err),
+                                }
+                            }
+                            r = pt;
+                        }
                         match self.heap.get(r) {
                             HeapObj::Env(_) => ok = false,
                             HeapObj::Array(_) => {
@@ -7538,7 +7581,9 @@ impl Vm {
                                     }
                                 } else {
                                     let k = self.to_property_key(key);
-                                    if let Some(props) = self.heap.own_props_mut(r) {
+                                    if k == PropKey::Str(self.wk.length) {
+                                        ok = false;
+                                    } else if let Some(props) = self.heap.own_props_mut(r) {
                                         ok = prop_list_delete(props, k);
                                     }
                                 }
@@ -7550,6 +7595,14 @@ impl Vm {
                                 }
                             }
                         }
+                    }
+                    if !ok && self.strict {
+                        let err = make_error_obj(
+                            &mut self.heap, &mut self.strings, &self.wk,
+                            self.realm.type_error_proto, "TypeError",
+                            "Cannot delete property",
+                        );
+                        handle_throw!(err);
                     }
                     self.stack[sp] = JsValue::from_bool(ok);
                     sp += 1;

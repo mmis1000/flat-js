@@ -419,6 +419,7 @@ impl Vm {
             }
         }
 
+        w.u32(self.prog_id as u32);
         w.buf
     }
 
@@ -779,6 +780,7 @@ impl Vm {
             }
         }
 
+        vm.prog_id = r.u32()? as usize;
         Ok(vm)
     }
 }
