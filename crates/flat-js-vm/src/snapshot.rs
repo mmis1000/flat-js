@@ -299,7 +299,9 @@ impl Vm {
                 }
                 Some(HeapObj::Promise(_))
                 | Some(HeapObj::PromiseResolver(_))
-                | Some(HeapObj::PromiseCombinator(_)) => w.u8(0),
+                | Some(HeapObj::PromiseCombinator(_))
+                | Some(HeapObj::Proxy(_))
+                | Some(HeapObj::ProxyRevoker(_)) => w.u8(0),
                 Some(HeapObj::SuperRef(sr)) => {
                     w.u8(12);
                     w.val(sr.receiver);

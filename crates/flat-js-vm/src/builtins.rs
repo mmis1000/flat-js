@@ -368,6 +368,23 @@ pub const B_DATE_GET_MS: u16 = 216;
 pub const B_DATE_GET_TZ_OFFSET: u16 = 217;
 pub const B_DATE_SET_TIME: u16 = 218;
 
+pub const B_PROXY_CTOR: u16 = 219;
+pub const B_PROXY_REVOCABLE: u16 = 220;
+pub const B_REFLECT_GET: u16 = 221;
+pub const B_REFLECT_SET: u16 = 222;
+pub const B_REFLECT_APPLY: u16 = 223;
+pub const B_REFLECT_CONSTRUCT: u16 = 224;
+pub const B_REFLECT_SET_PROTO: u16 = 225;
+pub const B_REFLECT_PREVENT_EXT: u16 = 226;
+pub const B_REFLECT_DEFINE_PROP: u16 = 227;
+pub const B_OBJECT_SEAL: u16 = 228;
+pub const B_OBJECT_IS_SEALED: u16 = 229;
+pub const B_OBJECT_DEFINE_PROPS: u16 = 230;
+pub const B_OBJECT_GET_OWN_PROP_DESCS: u16 = 231;
+pub const B_OBJECT_FROM_ENTRIES: u16 = 232;
+pub const B_OBJECT_PROTO_IS_PROTO_OF: u16 = 233;
+pub const B_OBJECT_PROTO_PROP_IS_ENUM: u16 = 234;
+
 pub const B_JSON_STRINGIFY: u16 = 160;
 pub const B_JSON_PARSE: u16 = 161;
 
@@ -467,16 +484,24 @@ pub fn init_realm(
     def_method(heap, strings, function_proto, regexp_proto, "exec", B_REGEXP_EXEC, 1);
     def_method(heap, strings, function_proto, regexp_proto, "toString", B_REGEXP_TO_STRING, 0);
 
-    // Reflect
+    // Proxy
+    let proxy_ctor = make_native_fn(heap, strings, function_proto, B_PROXY_CTOR, "Proxy", 2);
+    def_method(heap, strings, function_proto, proxy_ctor, "revocable", B_PROXY_REVOCABLE, 2);
+
+    // Reflect (all 13 ES262 methods)
     let reflect_obj = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
+    def_method(heap, strings, function_proto, reflect_obj, "get", B_REFLECT_GET, 2);
+    def_method(heap, strings, function_proto, reflect_obj, "set", B_REFLECT_SET, 3);
+    def_method(heap, strings, function_proto, reflect_obj, "apply", B_REFLECT_APPLY, 3);
+    def_method(heap, strings, function_proto, reflect_obj, "construct", B_REFLECT_CONSTRUCT, 2);
     def_method(heap, strings, function_proto, reflect_obj, "has", B_REFLECT_HAS, 2);
     def_method(heap, strings, function_proto, reflect_obj, "deleteProperty", B_REFLECT_DELETE, 2);
     def_method(heap, strings, function_proto, reflect_obj, "ownKeys", B_REFLECT_OWN_KEYS, 1);
     def_method(heap, strings, function_proto, reflect_obj, "getPrototypeOf", B_OBJECT_GET_PROTO, 1);
-    def_method(heap, strings, function_proto, reflect_obj, "setPrototypeOf", B_OBJECT_SET_PROTO, 2);
+    def_method(heap, strings, function_proto, reflect_obj, "setPrototypeOf", B_REFLECT_SET_PROTO, 2);
     def_method(heap, strings, function_proto, reflect_obj, "isExtensible", B_OBJECT_IS_EXTENSIBLE, 1);
-    def_method(heap, strings, function_proto, reflect_obj, "preventExtensions", B_OBJECT_PREVENT_EXT, 1);
-    def_method(heap, strings, function_proto, reflect_obj, "defineProperty", B_OBJECT_DEFINE_PROP, 3);
+    def_method(heap, strings, function_proto, reflect_obj, "preventExtensions", B_REFLECT_PREVENT_EXT, 1);
+    def_method(heap, strings, function_proto, reflect_obj, "defineProperty", B_REFLECT_DEFINE_PROP, 3);
     def_method(heap, strings, function_proto, reflect_obj, "getOwnPropertyDescriptor", B_OBJECT_GET_OWN_PROP_DESC, 2);
 
     // Iterator.prototype & Generator.prototype
@@ -507,6 +532,8 @@ pub fn init_realm(
     def_method(heap, strings, function_proto, object_proto, "hasOwnProperty", B_OBJECT_PROTO_HAS_OWN, 1);
     def_method(heap, strings, function_proto, object_proto, "toString", B_OBJECT_PROTO_TO_STRING, 0);
     def_method(heap, strings, function_proto, object_proto, "valueOf", B_OBJECT_PROTO_VALUE_OF, 0);
+    def_method(heap, strings, function_proto, object_proto, "isPrototypeOf", B_OBJECT_PROTO_IS_PROTO_OF, 1);
+    def_method(heap, strings, function_proto, object_proto, "propertyIsEnumerable", B_OBJECT_PROTO_PROP_IS_ENUM, 1);
 
     let object_ctor = make_native_fn(heap, strings, function_proto, B_OBJECT_CTOR, "Object", 1);
     wire_ctor(heap, wk, object_ctor, object_proto);
@@ -520,13 +547,18 @@ pub fn init_realm(
     def_method(heap, strings, function_proto, object_ctor, "hasOwn", B_OBJECT_HAS_OWN, 2);
     def_method(heap, strings, function_proto, object_ctor, "is", B_OBJECT_IS, 2);
     def_method(heap, strings, function_proto, object_ctor, "freeze", B_OBJECT_FREEZE, 1);
+    def_method(heap, strings, function_proto, object_ctor, "seal", B_OBJECT_SEAL, 1);
+    def_method(heap, strings, function_proto, object_ctor, "isSealed", B_OBJECT_IS_SEALED, 1);
     def_method(heap, strings, function_proto, object_ctor, "defineProperty", B_OBJECT_DEFINE_PROP, 3);
+    def_method(heap, strings, function_proto, object_ctor, "defineProperties", B_OBJECT_DEFINE_PROPS, 2);
     def_method(heap, strings, function_proto, object_ctor, "getOwnPropertyDescriptor", B_OBJECT_GET_OWN_PROP_DESC, 2);
+    def_method(heap, strings, function_proto, object_ctor, "getOwnPropertyDescriptors", B_OBJECT_GET_OWN_PROP_DESCS, 1);
     def_method(heap, strings, function_proto, object_ctor, "getOwnPropertyNames", B_OBJECT_GET_OWN_PROP_NAMES, 1);
     def_method(heap, strings, function_proto, object_ctor, "getOwnPropertySymbols", B_OBJECT_GET_OWN_PROP_SYMS, 1);
     def_method(heap, strings, function_proto, object_ctor, "preventExtensions", B_OBJECT_PREVENT_EXT, 1);
     def_method(heap, strings, function_proto, object_ctor, "isExtensible", B_OBJECT_IS_EXTENSIBLE, 1);
     def_method(heap, strings, function_proto, object_ctor, "isFrozen", B_OBJECT_IS_FROZEN, 1);
+    def_method(heap, strings, function_proto, object_ctor, "fromEntries", B_OBJECT_FROM_ENTRIES, 1);
 
     // Function & Function.prototype
     let function_ctor = make_native_fn(heap, strings, function_proto, B_FUNCTION_CTOR, "Function", 1);
@@ -860,6 +892,7 @@ pub fn init_realm(
         ("eval", JsValue::from_obj(eval_fn)),
         ("Date", JsValue::from_obj(date_ctor)),
         ("RegExp", JsValue::from_obj(regexp_ctor)),
+        ("Proxy", JsValue::from_obj(proxy_ctor)),
         ("Reflect", JsValue::from_obj(reflect_obj)),
     ] {
         let k = strings.intern_str(name);
@@ -1516,8 +1549,50 @@ pub fn call_leaf_builtin(
             } else {
                 PropKey::Str(value_to_string(key_v, heap, strings, wk))
             };
-            let Some(tr) = target.as_obj() else { return Ok(JsValue::UNDEFINED); };
-            let desc_opt = heap.own_props(tr).and_then(|p| prop_list_get(p, key).copied());
+            let Some(mut tr) = target.as_obj() else { return Ok(JsValue::UNDEFINED); };
+            if let HeapObj::Proxy(px) = heap.get(tr) {
+                if px.handler.is_none() {
+                    return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot perform 'getOwnPropertyDescriptor' on a proxy that has been revoked"));
+                }
+                tr = px.target;
+            }
+            let desc_opt = if let Some(d) = heap.own_props(tr).and_then(|p| prop_list_get(p, key).copied()) {
+                Some(d)
+            } else {
+                match heap.get(tr) {
+                    HeapObj::Array(a) => {
+                        if key == PropKey::Str(wk.length) {
+                            Some(PropDesc {
+                                kind: PropKind::Data { value: JsValue::from_i32(a.elements.len() as i32), writable: true },
+                                enumerable: false,
+                                configurable: false,
+                            })
+                        } else if let PropKey::Str(sr) = key {
+                            let s = strings.get(sr).to_rust_string();
+                            if let Ok(idx) = s.parse::<usize>() {
+                                if idx < a.elements.len() {
+                                    Some(PropDesc::data(a.elements[idx]))
+                                } else { None }
+                            } else { None }
+                        } else { None }
+                    }
+                    HeapObj::Fn(f) => {
+                        if key == PropKey::Str(wk.length) {
+                            Some(PropDesc::readonly(JsValue::from_i32(f.length as i32), false, true))
+                        } else if key == PropKey::Str(wk.name) {
+                            Some(PropDesc::readonly(JsValue::from_str(f.name), false, true))
+                        } else { None }
+                    }
+                    HeapObj::NativeFn(f) => {
+                        if key == PropKey::Str(wk.length) {
+                            Some(PropDesc::readonly(JsValue::from_i32(f.length as i32), false, true))
+                        } else if key == PropKey::Str(wk.name) {
+                            Some(PropDesc::readonly(JsValue::from_str(f.name), false, true))
+                        } else { None }
+                    }
+                    _ => None,
+                }
+            };
             let Some(desc) = desc_opt else { return Ok(JsValue::UNDEFINED); };
             let mut out = JsObject::new(Some(realm.object_proto));
             let k_e = PropKey::Str(strings.intern_str("enumerable"));
@@ -1599,6 +1674,232 @@ pub fn call_leaf_builtin(
                 _ => false,
             });
             Ok(JsValue::from_bool(frozen))
+        }
+        B_OBJECT_SEAL => {
+            let target = arg(0);
+            if let Some(r) = target.as_obj() {
+                if let HeapObj::Object(o) = heap.get_mut(r) {
+                    o.extensible = false;
+                    for (_, d) in o.props.iter_mut() {
+                        d.configurable = false;
+                    }
+                }
+            }
+            Ok(target)
+        }
+        B_OBJECT_IS_SEALED => {
+            let sealed = arg(0).as_obj().map_or(true, |r| match heap.get(r) {
+                HeapObj::Object(o) => !o.extensible && o.props.iter().all(|(_, d)| !d.configurable),
+                _ => false,
+            });
+            Ok(JsValue::from_bool(sealed))
+        }
+        B_OBJECT_DEFINE_PROPS => {
+            let target = arg(0);
+            let Some(tr) = target.as_obj() else {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Object.defineProperties called on non-object"));
+            };
+            if let Some(pr) = arg(1).as_obj() {
+                let entries: Vec<(PropKey, JsValue)> = heap.own_props(pr).map(|ps| {
+                    ps.iter().filter(|(_, d)| d.enumerable).filter_map(|(k, d)| {
+                        if let PropKind::Data { value, .. } = d.kind { Some((*k, value)) } else { None }
+                    }).collect()
+                }).unwrap_or_default();
+                let k_v = PropKey::Str(wk.value);
+                let k_w = PropKey::Str(strings.intern_str("writable"));
+                let k_e = PropKey::Str(strings.intern_str("enumerable"));
+                let k_c = PropKey::Str(strings.intern_str("configurable"));
+                let k_g = PropKey::Str(strings.intern_str("get"));
+                let k_s = PropKey::Str(strings.intern_str("set"));
+                for (key, desc_v) in entries {
+                    let mut val = JsValue::UNDEFINED;
+                    let mut writable = false;
+                    let mut enumerable = false;
+                    let mut configurable = false;
+                    let mut get_fn = None;
+                    let mut set_fn = None;
+                    let mut is_accessor = false;
+                    if let Some(dr) = desc_v.as_obj() {
+                        if let Some(ps) = heap.own_props(dr) {
+                            for &(k, d) in ps {
+                                if let PropKind::Data { value: pv, .. } = d.kind {
+                                    if k == k_v { val = pv; }
+                                    else if k == k_w { writable = pv.is_bool() && pv.as_bool_unchecked(); }
+                                    else if k == k_e { enumerable = pv.is_bool() && pv.as_bool_unchecked(); }
+                                    else if k == k_c { configurable = pv.is_bool() && pv.as_bool_unchecked(); }
+                                    else if k == k_g { is_accessor = true; get_fn = pv.as_obj(); }
+                                    else if k == k_s { is_accessor = true; set_fn = pv.as_obj(); }
+                                }
+                            }
+                        }
+                    }
+                    let desc = if is_accessor {
+                        PropDesc { kind: PropKind::Accessor { get: get_fn, set: set_fn }, enumerable, configurable }
+                    } else {
+                        PropDesc { kind: PropKind::Data { value: val, writable }, enumerable, configurable }
+                    };
+                    heap.define_own_prop(tr, key, desc);
+                }
+            }
+            Ok(target)
+        }
+        B_OBJECT_GET_OWN_PROP_DESCS => {
+            let mut out = JsObject::new(Some(realm.object_proto));
+            if let Some(tr) = arg(0).as_obj() {
+                if let Some(ps) = heap.own_props(tr).cloned() {
+                    let k_e = PropKey::Str(strings.intern_str("enumerable"));
+                    let k_c = PropKey::Str(strings.intern_str("configurable"));
+                    let k_w = PropKey::Str(strings.intern_str("writable"));
+                    let k_g = PropKey::Str(strings.intern_str("get"));
+                    let k_s = PropKey::Str(strings.intern_str("set"));
+                    for (k, desc) in ps {
+                        let mut d_obj = JsObject::new(Some(realm.object_proto));
+                        match desc.kind {
+                            PropKind::Data { value, writable } => {
+                                prop_list_set_data(&mut d_obj.props, PropKey::Str(wk.value), value);
+                                prop_list_set_data(&mut d_obj.props, k_w, JsValue::from_bool(writable));
+                            }
+                            PropKind::Accessor { get, set } => {
+                                prop_list_set_data(&mut d_obj.props, k_g, get.map_or(JsValue::UNDEFINED, JsValue::from_obj));
+                                prop_list_set_data(&mut d_obj.props, k_s, set.map_or(JsValue::UNDEFINED, JsValue::from_obj));
+                            }
+                        }
+                        prop_list_set_data(&mut d_obj.props, k_e, JsValue::from_bool(desc.enumerable));
+                        prop_list_set_data(&mut d_obj.props, k_c, JsValue::from_bool(desc.configurable));
+                        let dr = heap.alloc(HeapObj::Object(d_obj));
+                        prop_list_define(&mut out.props, k, PropDesc::data(JsValue::from_obj(dr)));
+                    }
+                }
+            }
+            Ok(JsValue::from_obj(heap.alloc(HeapObj::Object(out))))
+        }
+        B_OBJECT_FROM_ENTRIES => {
+            let mut out = JsObject::new(Some(realm.object_proto));
+            if let Some(r) = arg(0).as_obj() {
+                let pairs: Vec<(JsValue, JsValue)> = match heap.get(r) {
+                    HeapObj::Array(a) => a.elements.iter().filter_map(|&el| {
+                        let er = el.as_obj()?;
+                        match heap.get(er) {
+                            HeapObj::Array(pa) => Some((pa.get(0), pa.get(1))),
+                            _ => None,
+                        }
+                    }).collect(),
+                    HeapObj::Map(m) => m.entries.clone(),
+                    _ => Vec::new(),
+                };
+                for (k, v) in pairs {
+                    let pk = if k.is_sym() {
+                        PropKey::Sym(k.as_sym_unchecked())
+                    } else {
+                        PropKey::Str(value_to_string(k, heap, strings, wk))
+                    };
+                    prop_list_define(&mut out.props, pk, PropDesc::data(v));
+                }
+            }
+            Ok(JsValue::from_obj(heap.alloc(HeapObj::Object(out))))
+        }
+        B_OBJECT_PROTO_IS_PROTO_OF => {
+            let Some(this_r) = this_val.as_obj() else { return Ok(JsValue::FALSE); };
+            let Some(mut cur) = arg(0).as_obj() else { return Ok(JsValue::FALSE); };
+            let mut depth = 0;
+            while let Some(p) = heap.proto_of(cur) {
+                if p == this_r { return Ok(JsValue::TRUE); }
+                cur = p;
+                depth += 1;
+                if depth > 256 { break; }
+            }
+            Ok(JsValue::FALSE)
+        }
+        B_OBJECT_PROTO_PROP_IS_ENUM => {
+            let Some(this_r) = this_val.as_obj() else { return Ok(JsValue::FALSE); };
+            let key_v = arg(0);
+            let key = if key_v.is_sym() {
+                PropKey::Sym(key_v.as_sym_unchecked())
+            } else {
+                PropKey::Str(value_to_string(key_v, heap, strings, wk))
+            };
+            let en = heap.own_props(this_r).and_then(|p| prop_list_get(p, key)).map_or(false, |d| d.enumerable);
+            Ok(JsValue::from_bool(en))
+        }
+        B_REFLECT_SET_PROTO => {
+            let Some(tr) = arg(0).as_obj() else {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Reflect.setPrototypeOf called on non-object"));
+            };
+            let pv = arg(1);
+            let new_proto = if pv.is_null() {
+                None
+            } else if let Some(pr) = pv.as_obj() {
+                Some(pr)
+            } else {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Object prototype may only be an Object or null"));
+            };
+            if let HeapObj::Object(o) = heap.get(tr) {
+                if !o.extensible && o.proto != new_proto {
+                    return Ok(JsValue::FALSE);
+                }
+            }
+            heap.set_proto(tr, new_proto);
+            Ok(JsValue::TRUE)
+        }
+        B_REFLECT_PREVENT_EXT => {
+            let Some(tr) = arg(0).as_obj() else {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Reflect.preventExtensions called on non-object"));
+            };
+            if let HeapObj::Object(o) = heap.get_mut(tr) {
+                o.extensible = false;
+            }
+            Ok(JsValue::TRUE)
+        }
+        B_REFLECT_DEFINE_PROP => {
+            let Some(tr) = arg(0).as_obj() else {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Reflect.defineProperty called on non-object"));
+            };
+            let key_v = arg(1);
+            let key = if key_v.is_sym() {
+                PropKey::Sym(key_v.as_sym_unchecked())
+            } else {
+                PropKey::Str(value_to_string(key_v, heap, strings, wk))
+            };
+            if let HeapObj::Object(o) = heap.get(tr) {
+                if !o.extensible && prop_list_get(&o.props, key).is_none() {
+                    return Ok(JsValue::FALSE);
+                }
+            }
+            let desc_v = arg(2);
+            let mut val = JsValue::UNDEFINED;
+            let mut writable = false;
+            let mut enumerable = false;
+            let mut configurable = false;
+            let mut get_fn = None;
+            let mut set_fn = None;
+            let mut is_accessor = false;
+            if let Some(dr) = desc_v.as_obj() {
+                let k_v = PropKey::Str(wk.value);
+                let k_w = PropKey::Str(strings.intern_str("writable"));
+                let k_e = PropKey::Str(strings.intern_str("enumerable"));
+                let k_c = PropKey::Str(strings.intern_str("configurable"));
+                let k_g = PropKey::Str(strings.intern_str("get"));
+                let k_s = PropKey::Str(strings.intern_str("set"));
+                if let Some(ps) = heap.own_props(dr) {
+                    for &(k, d) in ps {
+                        if let PropKind::Data { value: pv, .. } = d.kind {
+                            if k == k_v { val = pv; }
+                            else if k == k_w { writable = pv.is_bool() && pv.as_bool_unchecked(); }
+                            else if k == k_e { enumerable = pv.is_bool() && pv.as_bool_unchecked(); }
+                            else if k == k_c { configurable = pv.is_bool() && pv.as_bool_unchecked(); }
+                            else if k == k_g { is_accessor = true; get_fn = pv.as_obj(); }
+                            else if k == k_s { is_accessor = true; set_fn = pv.as_obj(); }
+                        }
+                    }
+                }
+            }
+            let desc = if is_accessor {
+                PropDesc { kind: PropKind::Accessor { get: get_fn, set: set_fn }, enumerable, configurable }
+            } else {
+                PropDesc { kind: PropKind::Data { value: val, writable }, enumerable, configurable }
+            };
+            heap.define_own_prop(tr, key, desc);
+            Ok(JsValue::TRUE)
         }
         B_SYMBOL_CTOR => {
             let desc = if args.is_empty() || arg(0).is_undefined() {

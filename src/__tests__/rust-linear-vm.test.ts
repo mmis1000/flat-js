@@ -508,6 +508,37 @@ describe('Rust linear-memory Wasm VM conformance', () => {
         }
     })
 
+    test('Proxy, Proxy.revocable, full Reflect, and Object descriptor builtins', () => {
+        expectSameAsNode(`
+            const target = { a: 10 };
+            const p = new Proxy(target, {
+                get(t, k) { return k in t ? t[k] * 2 : -1; },
+                set(t, k, v) { t[k] = v + 1; return true; },
+            });
+            p.b = 5;
+            const r1 = p.a + "|" + p.b + "|" + p.missing;
+
+            const fnP = new Proxy(function(x, y) { return x + y; }, {
+                apply(t, thisArg, args) { return t.apply(thisArg, args) * 10; },
+            });
+            const r2 = fnP(2, 3);
+
+            const rev = Proxy.revocable({ x: 1 }, {});
+            const beforeRev = rev.proxy.x;
+            rev.revoke();
+            let revThrew = false;
+            try { rev.proxy.x; } catch (e) { revThrew = e instanceof TypeError; }
+
+            const r3 = Reflect.get({ k: 7 }, "k") + "|" + Reflect.apply((a, b) => a - b, null, [9, 4]);
+            function Box(v) { this.v = v; }
+            const box = Reflect.construct(Box, [42]);
+            const sealed = Object.seal({ z: 1 });
+            const fe = Object.fromEntries([["x", 1], ["y", 2]]);
+            const arrLenDesc = Object.getOwnPropertyDescriptor([1, 2, 3], "length");
+            r1 + "|" + r2 + "|" + beforeRev + "|" + revThrew + "|" + r3 + "|" + box.v + "|" + Object.isSealed(sealed) + "|" + (fe.x + fe.y) + "|" + arrLenDesc.value + "|" + arrLenDesc.writable + "|" + arrLenDesc.configurable
+        `)
+    })
+
     test('GC reclaims short-lived allocations under loop pressure', () => {
         const sess = new RustVmSession()
         try {

@@ -816,6 +816,13 @@ pub struct JsPromiseResolver {
     pub proto: Option<GcRef>,
 }
 
+/// ECMAScript `Proxy` exotic object (`handler == None` means revoked).
+#[derive(Copy, Clone, Debug)]
+pub struct JsProxy {
+    pub target: GcRef,
+    pub handler: Option<GcRef>,
+}
+
 pub struct JsGenerator {
     pub state: u8,
     pub prog_id: usize,
@@ -939,6 +946,8 @@ pub enum HeapObj {
     Promise(JsPromise),
     PromiseResolver(JsPromiseResolver),
     PromiseCombinator(JsPromiseCombinator),
+    Proxy(JsProxy),
+    ProxyRevoker(GcRef),
     SuperRef(JsSuperRef),
     Native(NativeFinalizer),
 }
@@ -1418,6 +1427,13 @@ impl Heap {
                     for &v in &pc.results {
                         if let Some(r) = v.as_gc_ref() { child_refs.push(r); }
                     }
+                }
+                Some(HeapObj::Proxy(px)) => {
+                    child_refs.push(px.target);
+                    if let Some(h) = px.handler { child_refs.push(h); }
+                }
+                Some(HeapObj::ProxyRevoker(pr)) => {
+                    child_refs.push(*pr);
                 }
                 Some(HeapObj::SuperRef(sr)) => {
                     if let Some(cr) = sr.receiver.as_obj() {

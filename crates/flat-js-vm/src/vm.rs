@@ -13,12 +13,13 @@ use crate::builtins::{
     B_GEN_NEXT, B_GEN_RETURN, B_GEN_THROW, B_GLOBAL_EVAL, B_NUMBER_CTOR, B_OBJECT_PROTO_VALUE_OF,
     B_PROMISE_ALL, B_PROMISE_ALL_SETTLED, B_PROMISE_ANY, B_PROMISE_CATCH, B_PROMISE_CTOR,
     B_PROMISE_FINALLY, B_PROMISE_RACE, B_PROMISE_REJECT, B_PROMISE_RESOLVE, B_PROMISE_THEN,
-    B_PROMISE_WITH_RESOLVERS, B_STRING_CTOR,
+    B_PROMISE_WITH_RESOLVERS, B_PROXY_CTOR, B_PROXY_REVOCABLE, B_REFLECT_APPLY,
+    B_REFLECT_CONSTRUCT, B_REFLECT_GET, B_REFLECT_SET, B_STRING_CTOR,
 };
 use crate::heap::{
     prop_list_define, prop_list_delete, prop_list_get, prop_list_set_data, Heap, HeapObj, JsArray,
     JsEnv, JsFn, JsGenerator, JsIterKind, JsIterator, JsObject, JsPromise, JsPromiseCombinator,
-    JsPromiseResolver, JsRegExp, JsSuperRef, PromiseReaction, PropDesc, PropKey, PropKind,
+    JsPromiseResolver, JsProxy, JsRegExp, JsSuperRef, PromiseReaction, PropDesc, PropKey, PropKind,
     StringPool, SymbolTable, TypedArrayKind, COMB_ALL, COMB_ALL_SETTLED, COMB_ANY, COMB_RACE,
     GEN_COMPLETED, GEN_EXECUTING, GEN_RESUME_NEXT, GEN_RESUME_RETURN, GEN_RESUME_THROW,
     GEN_SUSPENDED_START, GEN_SUSPENDED_YIELD, PROMISE_FULFILLED, PROMISE_PENDING, PROMISE_REJECTED,
@@ -775,7 +776,12 @@ impl Vm {
             self.wk.typeof_function
         } else if let Some(r) = v.as_obj() {
             match self.heap.get(r) {
-                HeapObj::Fn(_) | HeapObj::NativeFn(_) | HeapObj::BoundFn(_) | HeapObj::PromiseResolver(_) => self.wk.typeof_function,
+                HeapObj::Fn(_)
+                | HeapObj::NativeFn(_)
+                | HeapObj::BoundFn(_)
+                | HeapObj::PromiseResolver(_)
+                | HeapObj::ProxyRevoker(_) => self.wk.typeof_function,
+                HeapObj::Proxy(px) => self.typeof_val(JsValue::from_obj(px.target)),
                 _ => self.wk.typeof_object,
             }
         } else {
@@ -1169,6 +1175,36 @@ impl Vm {
                 }
                 Ok(PropGet::Value(JsValue::UNDEFINED))
             }
+            HeapObj::Proxy(px) => {
+                let p_target = px.target;
+                let Some(handler) = px.handler else {
+                    return Err(make_error_obj(
+                        &mut self.heap,
+                        &mut self.strings,
+                        &self.wk,
+                        self.realm.type_error_proto,
+                        "TypeError",
+                        "Cannot perform 'get' on a proxy that has been revoked",
+                    ));
+                };
+                let k_get = self.strings.intern_str("get");
+                if let Some(PropDesc { kind: PropKind::Data { value: tv, .. }, .. }) =
+                    self.lookup_proto_prop(Some(handler), PropKey::Str(k_get))
+                {
+                    if let Some(trap) = tv.as_obj() {
+                        if !tv.is_nullish() {
+                            return Ok(PropGet::ProxyTrap {
+                                trap,
+                                handler,
+                                target: p_target,
+                                key,
+                                receiver: target,
+                            });
+                        }
+                    }
+                }
+                self.get_property_or_env(JsValue::from_obj(p_target), key)
+            }
             _ => {
                 let k = self.to_property_key(key);
                 if let Some(d) = self.lookup_proto_prop(Some(r), k) {
@@ -1276,9 +1312,22 @@ impl Vm {
                 }
                 let k = self.to_property_key(key);
                 if k == PropKey::Str(self.wk.length) {
-                    let new_len = value_to_f64(val, &self.strings).max(0.0) as usize;
-                    if let HeapObj::Array(arr) = self.heap.get_mut(r) {
-                        arr.elements.resize(new_len, JsValue::UNDEFINED);
+                    let f = value_to_f64(val, &self.strings);
+                    if !f.is_finite() || f < 0.0 || f > 4294967295.0 || f.trunc() != f {
+                        return Err(make_error_obj(
+                            &mut self.heap,
+                            &mut self.strings,
+                            &self.wk,
+                            self.realm.range_error_proto,
+                            "RangeError",
+                            "Invalid array length",
+                        ));
+                    }
+                    let new_len = f as usize;
+                    if new_len <= 1_000_000 {
+                        if let HeapObj::Array(arr) = self.heap.get_mut(r) {
+                            arr.elements.resize(new_len, JsValue::UNDEFINED);
+                        }
                     }
                     return Ok(PropSet::Done);
                 }
@@ -1305,6 +1354,35 @@ impl Vm {
                     }
                 }
                 Ok(PropSet::Done)
+            }
+            HeapObj::Proxy(px) => {
+                let p_target = px.target;
+                let Some(handler) = px.handler else {
+                    return Err(make_error_obj(
+                        &mut self.heap,
+                        &mut self.strings,
+                        &self.wk,
+                        self.realm.type_error_proto,
+                        "TypeError",
+                        "Cannot perform 'set' on a proxy that has been revoked",
+                    ));
+                };
+                let k_set = self.strings.intern_str("set");
+                if let Some(PropDesc { kind: PropKind::Data { value: tv, .. }, .. }) =
+                    self.lookup_proto_prop(Some(handler), PropKey::Str(k_set))
+                {
+                    if let Some(trap) = tv.as_obj() {
+                        return Ok(PropSet::ProxyTrap {
+                            trap,
+                            handler,
+                            target: p_target,
+                            key,
+                            val,
+                            receiver: target,
+                        });
+                    }
+                }
+                self.set_property_or_env(JsValue::from_obj(p_target), key, val, init_mode)
             }
             _ => {
                 let k = self.to_property_key(key);
@@ -1879,6 +1957,8 @@ impl Vm {
             Native(u16),
             Bound { target: GcRef, bound_this: JsValue, bound_args: Vec<JsValue> },
             PromiseResolver { promise: GcRef, is_reject: bool },
+            Proxy { target: GcRef, handler: Option<GcRef> },
+            ProxyRevoker(GcRef),
             NotCallable,
         }
         let disp = match self.heap.get(cr) {
@@ -1898,10 +1978,78 @@ impl Vm {
                 promise: pr.promise,
                 is_reject: pr.is_reject,
             },
+            HeapObj::Proxy(px) => Dispatch::Proxy {
+                target: px.target,
+                handler: px.handler,
+            },
+            HeapObj::ProxyRevoker(pr) => Dispatch::ProxyRevoker(*pr),
             _ => Dispatch::NotCallable,
         };
 
         match disp {
+            Dispatch::ProxyRevoker(proxy_ref) => {
+                if let HeapObj::Proxy(px) = self.heap.get_mut(proxy_ref) {
+                    px.handler = None;
+                }
+                self.sp = ret_dst;
+                self.ensure_stack(self.sp + 1);
+                self.stack[self.sp] = JsValue::UNDEFINED;
+                self.sp += 1;
+                CallOutcome::Returned
+            }
+            Dispatch::Proxy { target: p_target, handler } => {
+                let Some(h) = handler else {
+                    return CallOutcome::Throw(make_error_obj(
+                        &mut self.heap,
+                        &mut self.strings,
+                        &self.wk,
+                        self.realm.type_error_proto,
+                        "TypeError",
+                        "Cannot perform 'apply' on a proxy that has been revoked",
+                    ));
+                };
+                let trap_name = if invoke_type == INVOKE_CONSTRUCT { "construct" } else { "apply" };
+                let k_trap = self.strings.intern_str(trap_name);
+                if let Some(PropDesc { kind: PropKind::Data { value: tv, .. }, .. }) =
+                    self.lookup_proto_prop(Some(h), PropKey::Str(k_trap))
+                {
+                    if let Some(trap_ref) = tv.as_obj() {
+                        let args_vec = self.stack[arg_start..arg_start + arg_count].to_vec();
+                        let args_arr = self.heap.alloc(HeapObj::Array(JsArray::from_vec(
+                            args_vec,
+                            Some(self.realm.array_proto),
+                        )));
+                        self.ensure_stack(ret_dst + 4);
+                        self.stack[ret_dst] = JsValue::from_obj(p_target);
+                        if invoke_type == INVOKE_CONSTRUCT {
+                            self.stack[ret_dst + 1] = JsValue::from_obj(args_arr);
+                            self.stack[ret_dst + 2] = callee_val;
+                        } else {
+                            self.stack[ret_dst + 1] = this_val;
+                            self.stack[ret_dst + 2] = JsValue::from_obj(args_arr);
+                        }
+                        self.sp = ret_dst + 3;
+                        return self.invoke_callable(
+                            JsValue::from_obj(trap_ref),
+                            JsValue::from_obj(h),
+                            ret_dst,
+                            3,
+                            ret_dst,
+                            INVOKE_APPLY,
+                            false,
+                        );
+                    }
+                }
+                self.invoke_callable(
+                    JsValue::from_obj(p_target),
+                    this_val,
+                    arg_start,
+                    arg_count,
+                    ret_dst,
+                    invoke_type,
+                    false,
+                )
+            }
             Dispatch::PromiseResolver { promise, is_reject } => {
                 let arg_v = if arg_count >= 1 { self.stack[arg_start] } else { JsValue::UNDEFINED };
                 self.settle_promise(promise, is_reject, arg_v);
@@ -2099,6 +2247,166 @@ impl Vm {
                     self.stack[self.sp] = JsValue::from_obj(inst);
                     self.sp += 1;
                     return CallOutcome::Returned;
+                }
+
+                // Proxy constructor & Proxy.revocable
+                if id == B_PROXY_CTOR || id == B_PROXY_REVOCABLE {
+                    if id == B_PROXY_CTOR && invoke_type != INVOKE_CONSTRUCT {
+                        return CallOutcome::Throw(make_error_obj(
+                            &mut self.heap, &mut self.strings, &self.wk,
+                            self.realm.type_error_proto, "TypeError",
+                            "Constructor Proxy requires 'new'",
+                        ));
+                    }
+                    let t_val = if arg_count >= 1 { self.stack[arg_start] } else { JsValue::UNDEFINED };
+                    let h_val = if arg_count >= 2 { self.stack[arg_start + 1] } else { JsValue::UNDEFINED };
+                    let (Some(tr), Some(hr)) = (t_val.as_obj(), h_val.as_obj()) else {
+                        return CallOutcome::Throw(make_error_obj(
+                            &mut self.heap, &mut self.strings, &self.wk,
+                            self.realm.type_error_proto, "TypeError",
+                            "Cannot create proxy with a non-object as target or handler",
+                        ));
+                    };
+                    let px = self.heap.alloc(HeapObj::Proxy(JsProxy { target: tr, handler: Some(hr) }));
+                    let out = if id == B_PROXY_REVOCABLE {
+                        let rev = self.heap.alloc(HeapObj::ProxyRevoker(px));
+                        let mut obj = JsObject::new(Some(self.realm.object_proto));
+                        let k_p = self.strings.intern_str("proxy");
+                        let k_r = self.strings.intern_str("revoke");
+                        prop_list_define(&mut obj.props, PropKey::Str(k_p), PropDesc::data(JsValue::from_obj(px)));
+                        prop_list_define(&mut obj.props, PropKey::Str(k_r), PropDesc::data(JsValue::from_obj(rev)));
+                        JsValue::from_obj(self.heap.alloc(HeapObj::Object(obj)))
+                    } else {
+                        JsValue::from_obj(px)
+                    };
+                    self.sp = ret_dst;
+                    self.ensure_stack(self.sp + 1);
+                    self.stack[self.sp] = out;
+                    self.sp += 1;
+                    return CallOutcome::Returned;
+                }
+
+                // Reflect.get / Reflect.set / Reflect.apply / Reflect.construct
+                if id == B_REFLECT_GET {
+                    let t_val = if arg_count >= 1 { self.stack[arg_start] } else { JsValue::UNDEFINED };
+                    if !t_val.is_obj() {
+                        return CallOutcome::Throw(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Reflect.get called on non-object"));
+                    }
+                    let key_val = if arg_count >= 2 { self.stack[arg_start + 1] } else { JsValue::UNDEFINED };
+                    let recv = if arg_count >= 3 { self.stack[arg_start + 2] } else { t_val };
+                    match self.get_property_or_env(t_val, key_val) {
+                        Ok(PropGet::Value(v)) => {
+                            self.sp = ret_dst;
+                            self.stack[self.sp] = v;
+                            self.sp += 1;
+                            return CallOutcome::Returned;
+                        }
+                        Ok(PropGet::Getter(g, _)) => {
+                            return self.invoke_callable(JsValue::from_obj(g), recv, ret_dst, 0, ret_dst, INVOKE_APPLY, false);
+                        }
+                        Ok(PropGet::ProxyTrap { trap, handler, target: pt, key: pk, .. }) => {
+                            self.ensure_stack(ret_dst + 4);
+                            self.stack[ret_dst] = JsValue::from_obj(pt);
+                            self.stack[ret_dst + 1] = pk;
+                            self.stack[ret_dst + 2] = recv;
+                            self.sp = ret_dst + 3;
+                            return self.invoke_callable(JsValue::from_obj(trap), JsValue::from_obj(handler), ret_dst, 3, ret_dst, INVOKE_APPLY, false);
+                        }
+                        Err(e) => return CallOutcome::Throw(e),
+                    }
+                }
+                if id == B_REFLECT_SET {
+                    let t_val = if arg_count >= 1 { self.stack[arg_start] } else { JsValue::UNDEFINED };
+                    if !t_val.is_obj() {
+                        return CallOutcome::Throw(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Reflect.set called on non-object"));
+                    }
+                    let key_val = if arg_count >= 2 { self.stack[arg_start + 1] } else { JsValue::UNDEFINED };
+                    let val = if arg_count >= 3 { self.stack[arg_start + 2] } else { JsValue::UNDEFINED };
+                    let recv = if arg_count >= 4 { self.stack[arg_start + 3] } else { t_val };
+                    match self.set_property_or_env(t_val, key_val, val, false) {
+                        Ok(PropSet::Done) => {
+                            self.sp = ret_dst;
+                            self.stack[self.sp] = JsValue::TRUE;
+                            self.sp += 1;
+                            return CallOutcome::Returned;
+                        }
+                        Ok(PropSet::Setter(s, _, sval)) => {
+                            self.ensure_stack(ret_dst + 2);
+                            self.stack[ret_dst] = sval;
+                            self.sp = ret_dst + 1;
+                            return self.invoke_callable(JsValue::from_obj(s), recv, ret_dst, 1, ret_dst, INVOKE_APPLY, false);
+                        }
+                        Ok(PropSet::ProxyTrap { trap, handler, target: pt, key: pk, val: pv, .. }) => {
+                            self.ensure_stack(ret_dst + 5);
+                            self.stack[ret_dst] = JsValue::from_obj(pt);
+                            self.stack[ret_dst + 1] = pk;
+                            self.stack[ret_dst + 2] = pv;
+                            self.stack[ret_dst + 3] = recv;
+                            self.sp = ret_dst + 4;
+                            return self.invoke_callable(JsValue::from_obj(trap), JsValue::from_obj(handler), ret_dst, 4, ret_dst, INVOKE_APPLY, false);
+                        }
+                        Err(_) => {
+                            self.sp = ret_dst;
+                            self.stack[self.sp] = JsValue::FALSE;
+                            self.sp += 1;
+                            return CallOutcome::Returned;
+                        }
+                    }
+                }
+                if id == B_REFLECT_APPLY || id == B_REFLECT_CONSTRUCT {
+                    let target_fn = if arg_count >= 1 { self.stack[arg_start] } else { JsValue::UNDEFINED };
+                    let is_ctor = id == B_REFLECT_CONSTRUCT;
+                    let (call_this, list_val) = if is_ctor {
+                        (JsValue::UNDEFINED, if arg_count >= 2 { self.stack[arg_start + 1] } else { JsValue::UNDEFINED })
+                    } else {
+                        (
+                            if arg_count >= 2 { self.stack[arg_start + 1] } else { JsValue::UNDEFINED },
+                            if arg_count >= 3 { self.stack[arg_start + 2] } else { JsValue::UNDEFINED },
+                        )
+                    };
+                    if is_ctor {
+                        // Verify target and optional newTarget are constructors (not arrow/non-callable)
+                        let check_ctor = |v: JsValue, heap: &Heap| -> bool {
+                            let Some(r) = v.as_obj() else { return false; };
+                            match heap.get(r) {
+                                HeapObj::Fn(f) => f.fn_type != FN_TYPE_ARROW && f.fn_type != FN_TYPE_ASYNC_ARROW,
+                                HeapObj::NativeFn(_) | HeapObj::BoundFn(_) | HeapObj::Proxy(_) => true,
+                                _ => false,
+                            }
+                        };
+                        if !check_ctor(target_fn, &self.heap) {
+                            return CallOutcome::Throw(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Reflect.construct target is not a constructor"));
+                        }
+                        if arg_count >= 3 {
+                            let nt = self.stack[arg_start + 2];
+                            if !check_ctor(nt, &self.heap) {
+                                return CallOutcome::Throw(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Reflect.construct newTarget is not a constructor"));
+                            }
+                        }
+                    }
+                    let call_args: Vec<JsValue> = if let Some(lr) = list_val.as_obj() {
+                        match self.heap.get(lr) {
+                            HeapObj::Array(a) => a.elements.clone(),
+                            _ => self.collect_sync_iterable(list_val).unwrap_or_default(),
+                        }
+                    } else {
+                        return CallOutcome::Throw(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "CreateListFromArrayLike called on non-object"));
+                    };
+                    let new_start = ret_dst;
+                    self.ensure_stack(new_start + call_args.len() + 2);
+                    for (i, &v) in call_args.iter().enumerate() {
+                        self.stack[new_start + i] = v;
+                    }
+                    self.sp = new_start + call_args.len();
+                    return self.invoke_callable(
+                        target_fn,
+                        call_this,
+                        new_start,
+                        call_args.len(),
+                        ret_dst,
+                        if is_ctor { INVOKE_CONSTRUCT } else { INVOKE_APPLY },
+                        false,
+                    );
                 }
 
                 // Promise builtins (non-reentrant!)
@@ -3856,8 +4164,6 @@ impl Vm {
                             sp += 1;
                         }
                         Ok(PropSet::Setter(setter, recv, sval)) => {
-                            // Push setter call; after setter returns we want `val` (28) or `target` (31)
-                            // For simplicity, invoke setter with `sval` and keep result at `sp`.
                             let arg_start = sp;
                             self.ensure_stack(arg_start + 2);
                             self.stack[arg_start] = sval;
@@ -3868,6 +4174,32 @@ impl Vm {
                                 recv,
                                 arg_start,
                                 1,
+                                arg_start,
+                                INVOKE_APPLY,
+                                false,
+                            ) {
+                                CallOutcome::EnteredFrame | CallOutcome::Returned => {
+                                    sync_from_self!();
+                                }
+                                CallOutcome::HostCall(id) => return StepResult::HostCall(id),
+                                CallOutcome::CompileRequest => return StepResult::CompileRequest,
+                                CallOutcome::Throw(err) => handle_throw!(err),
+                            }
+                        }
+                        Ok(PropSet::ProxyTrap { trap, handler, target: pt, key: pk, val: pv, receiver }) => {
+                            let arg_start = sp;
+                            self.ensure_stack(arg_start + 5);
+                            self.stack[arg_start] = JsValue::from_obj(pt);
+                            self.stack[arg_start + 1] = pk;
+                            self.stack[arg_start + 2] = pv;
+                            self.stack[arg_start + 3] = receiver;
+                            sp = arg_start + 4;
+                            sync_to_self!();
+                            match self.invoke_callable(
+                                JsValue::from_obj(trap),
+                                JsValue::from_obj(handler),
+                                arg_start,
+                                4,
                                 arg_start,
                                 INVOKE_APPLY,
                                 false,
@@ -3985,6 +4317,31 @@ impl Vm {
                                 CallOutcome::Throw(err) => handle_throw!(err),
                             }
                         }
+                        Ok(PropGet::ProxyTrap { trap, handler, target: pt, key: pk, receiver }) => {
+                            let ret_dst = sp;
+                            self.ensure_stack(ret_dst + 4);
+                            self.stack[ret_dst] = JsValue::from_obj(pt);
+                            self.stack[ret_dst + 1] = pk;
+                            self.stack[ret_dst + 2] = receiver;
+                            sp = ret_dst + 3;
+                            sync_to_self!();
+                            match self.invoke_callable(
+                                JsValue::from_obj(trap),
+                                JsValue::from_obj(handler),
+                                ret_dst,
+                                3,
+                                ret_dst,
+                                INVOKE_APPLY,
+                                false,
+                            ) {
+                                CallOutcome::EnteredFrame | CallOutcome::Returned => {
+                                    sync_from_self!();
+                                }
+                                CallOutcome::HostCall(id) => return StepResult::HostCall(id),
+                                CallOutcome::CompileRequest => return StepResult::CompileRequest,
+                                CallOutcome::Throw(err) => handle_throw!(err),
+                            }
+                        }
                         Err(err) => handle_throw!(err),
                     }
                 }
@@ -4016,6 +4373,29 @@ impl Vm {
                                     recv,
                                     ret_dst,
                                     0,
+                                    ret_dst,
+                                    INVOKE_APPLY,
+                                    false,
+                                ) {
+                                    CallOutcome::EnteredFrame | CallOutcome::Returned => sync_from_self!(),
+                                    CallOutcome::HostCall(id) => return StepResult::HostCall(id),
+                                    CallOutcome::CompileRequest => return StepResult::CompileRequest,
+                                    CallOutcome::Throw(err) => handle_throw!(err),
+                                }
+                            }
+                            Ok(PropGet::ProxyTrap { trap, handler, target: pt, key: pk, receiver }) => {
+                                let ret_dst = sp;
+                                self.ensure_stack(ret_dst + 4);
+                                self.stack[ret_dst] = JsValue::from_obj(pt);
+                                self.stack[ret_dst + 1] = pk;
+                                self.stack[ret_dst + 2] = receiver;
+                                sp = ret_dst + 3;
+                                sync_to_self!();
+                                match self.invoke_callable(
+                                    JsValue::from_obj(trap),
+                                    JsValue::from_obj(handler),
+                                    ret_dst,
+                                    3,
                                     ret_dst,
                                     INVOKE_APPLY,
                                     false,
@@ -4243,7 +4623,7 @@ impl Vm {
                     let ret_dst = arg_start - 2;
                     let callee = match self.get_property_or_env(target, key) {
                         Ok(PropGet::Value(v)) => v,
-                        Ok(PropGet::Getter(_, _)) => JsValue::UNDEFINED,
+                        Ok(PropGet::Getter(_, _)) | Ok(PropGet::ProxyTrap { .. }) => JsValue::UNDEFINED,
                         Err(err) => handle_throw!(err),
                     };
                     let this_for_call = if target.as_obj().map_or(false, |r| matches!(self.heap.get(r), HeapObj::Env(_))) {
@@ -4479,7 +4859,7 @@ impl Vm {
                     let iterable = self.stack[sp - 1];
                     let iter_method = match self.get_property_or_env(iterable, JsValue::from_sym(SYM_ITERATOR)) {
                         Ok(PropGet::Value(v)) => v,
-                        Ok(PropGet::Getter(_, _)) => JsValue::UNDEFINED,
+                        Ok(PropGet::Getter(_, _)) | Ok(PropGet::ProxyTrap { .. }) => JsValue::UNDEFINED,
                         Err(err) => handle_throw!(err),
                     };
                     if iter_method.is_nullish() || !iter_method.is_obj() {
@@ -4516,7 +4896,7 @@ impl Vm {
                     // General path: invoke `iter.next()` non-reentrantly (covers Generators & custom iterators!)
                     let next_fn = match self.get_property_or_env(iter_val, JsValue::from_str(self.wk.next)) {
                         Ok(PropGet::Value(v)) => v,
-                        Ok(PropGet::Getter(_, _)) => JsValue::UNDEFINED,
+                        Ok(PropGet::Getter(_, _)) | Ok(PropGet::ProxyTrap { .. }) => JsValue::UNDEFINED,
                         Err(err) => handle_throw!(err),
                     };
                     let slot = sp - 1;
@@ -5638,11 +6018,26 @@ impl Vm {
 enum PropGet {
     Value(JsValue),
     Getter(GcRef, JsValue),
+    ProxyTrap {
+        trap: GcRef,
+        handler: GcRef,
+        target: GcRef,
+        key: JsValue,
+        receiver: JsValue,
+    },
 }
 
 enum PropSet {
     Done,
     Setter(GcRef, JsValue, JsValue),
+    ProxyTrap {
+        trap: GcRef,
+        handler: GcRef,
+        target: GcRef,
+        key: JsValue,
+        val: JsValue,
+        receiver: JsValue,
+    },
 }
 
 enum CoerceOutcome {
