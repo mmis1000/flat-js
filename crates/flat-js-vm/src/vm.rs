@@ -23,8 +23,9 @@ use crate::heap::{
     PromiseReaction, PropDesc, PropKey, PropKind, StringPool, SymbolTable, TypedArrayKind,
     COMB_ALL, COMB_ALL_SETTLED, COMB_ANY, COMB_RACE, GEN_COMPLETED, GEN_EXECUTING,
     GEN_RESUME_NEXT, GEN_RESUME_RETURN, GEN_RESUME_THROW, GEN_SUSPENDED_START,
-    GEN_SUSPENDED_YIELD, PROMISE_FULFILLED, PROMISE_PENDING, PROMISE_REJECTED, SLOT_FROZEN,
-    SLOT_TDZ, SYM_ASYNC_DISPOSE, SYM_ASYNC_ITERATOR, SYM_DISPOSE, SYM_ITERATOR, SYM_METADATA,
+    GEN_SUSPENDED_YIELD, PROMISE_FULFILLED, PROMISE_PENDING, PROMISE_REJECTED, SLOT_FN_NAME,
+    SLOT_FROZEN, SLOT_TDZ, SYM_ASYNC_DISPOSE, SYM_ASYNC_ITERATOR, SYM_DISPOSE, SYM_ITERATOR,
+    SYM_METADATA,
     SYM_TO_PRIMITIVE, SYM_TO_STRING_TAG,
 };
 pub(crate) use crate::heap::{ResolveKind, TryFrame, TryState};
@@ -1434,6 +1435,19 @@ impl Vm {
                             "TypeError",
                             "Assignment to constant variable.",
                         ));
+                    }
+                    if (flag & SLOT_FN_NAME) != 0 {
+                        if self.strict {
+                            return Err(make_error_obj(
+                                &mut self.heap,
+                                &mut self.strings,
+                                &self.wk,
+                                self.realm.type_error_proto,
+                                "TypeError",
+                                "Assignment to constant variable.",
+                            ));
+                        }
+                        return Ok(PropSet::Done);
                     }
                     env.set_slot(slot, val);
                     return Ok(PropSet::Done);
@@ -4633,6 +4647,24 @@ impl Vm {
                         self.heap.get_env_mut(scope).push_binding(key, val, 0);
                     }
 
+                    // Bind immutable self-name for named function expressions (`FunctionExpression`,
+                    // `GeneratorExpression`, `AsyncGeneratorExpression`, `AsyncFunctionExpression`).
+                    if matches!(
+                        fn_type,
+                        4 | FN_TYPE_GEN_EXPR | FN_TYPE_ASYNC_GEN_EXPR | FN_TYPE_ASYNC_EXPR
+                    ) {
+                        if let Some(cr) = self.callee.as_obj() {
+                            if let HeapObj::Fn(f) = self.heap.get(cr) {
+                                let self_name = f.name;
+                                if self_name != self.wk.empty
+                                    && self.heap.get_env(scope).resolve_index(self_name).is_none()
+                                {
+                                    self.heap.get_env_mut(scope).push_binding(self_name, self.callee, SLOT_FN_NAME);
+                                }
+                            }
+                        }
+                    }
+
                     // Bind `[this]`, `[newTarget]`, `[super]` (for derived ctors), and `arguments`
                     if fn_type != FN_TYPE_ARROW && fn_type != FN_TYPE_ASYNC_ARROW {
                         let effective_this = if strict || !self.this_val.is_nullish() {
@@ -4855,7 +4887,21 @@ impl Vm {
                             );
                             handle_throw!(err);
                         }
-                        env.set_slot(idx, val);
+                        if (f & SLOT_FN_NAME) != 0 {
+                            if self.strict {
+                                let err = make_error_obj(
+                                    &mut self.heap,
+                                    &mut self.strings,
+                                    &self.wk,
+                                    self.realm.type_error_proto,
+                                    "TypeError",
+                                    "Assignment to constant variable.",
+                                );
+                                handle_throw!(err);
+                            }
+                        } else {
+                            env.set_slot(idx, val);
+                        }
                     } else {
                         env.set_slot(idx, val);
                     }
@@ -5477,6 +5523,28 @@ impl Vm {
                     sp -= 2;
                     let target = self.stack[sp];
                     let key = self.stack[sp + 1];
+                    if let Some(tr) = target.as_obj() {
+                        if matches!(self.heap.get(tr), HeapObj::Env(_)) {
+                            let k = self.to_str_key(key);
+                            let is_tdz = match self.heap.get(tr) {
+                                HeapObj::Env(env) => env
+                                    .resolve_index(k)
+                                    .map_or(false, |slot| (env.get_flag(slot) & SLOT_TDZ) != 0),
+                                _ => false,
+                            };
+                            if is_tdz {
+                                let err = make_error_obj(
+                                    &mut self.heap,
+                                    &mut self.strings,
+                                    &self.wk,
+                                    self.realm.reference_error_proto,
+                                    "ReferenceError",
+                                    "Cannot access variable before initialization",
+                                );
+                                handle_throw!(err);
+                            }
+                        }
+                    }
                     let val = match self.get_property_or_env(target, key) {
                         Ok(PropGet::Value(v)) => v,
                         _ => JsValue::UNDEFINED,
@@ -6463,16 +6531,45 @@ impl Vm {
                     }
 
                     let class_ref = if let Some(cr) = ctor_val.as_obj() {
+                        if let Some(cname) = name_val.as_str() {
+                            if cname != self.wk.empty {
+                                let should_set = match self.heap.get(cr) {
+                                    HeapObj::Fn(f) => f.name == self.wk.empty,
+                                    _ => false,
+                                };
+                                if should_set {
+                                    if let HeapObj::Fn(f) = self.heap.get_mut(cr) {
+                                        f.name = cname;
+                                    }
+                                    self.heap.define_own_str_prop(
+                                        cr,
+                                        self.wk.name,
+                                        PropDesc::readonly(JsValue::from_str(cname), false, true),
+                                    );
+                                }
+                            }
+                        }
                         cr
                     } else {
-                        // Synthesize a minimal default constructor
+                        // Synthesize a minimal default constructor with materialized `length` and `name`
                         let cname = name_val.as_str().unwrap_or(self.wk.empty);
+                        let mut props = Vec::with_capacity(3);
+                        prop_list_define(
+                            &mut props,
+                            PropKey::Str(self.wk.length),
+                            PropDesc::readonly(JsValue::from_i32(0), false, true),
+                        );
+                        prop_list_define(
+                            &mut props,
+                            PropKey::Str(self.wk.name),
+                            PropDesc::readonly(JsValue::from_str(cname), false, true),
+                        );
                         self.heap.alloc(HeapObj::NativeFn(crate::heap::JsNativeFn {
                             id: B_DEFAULT_CLASS_CTOR,
                             name: cname,
                             length: 0,
                             proto: ctor_parent,
-                            props: None,
+                            props: Some(Box::new(props)),
                         }))
                     };
                     self.heap.set_proto(class_ref, ctor_parent);
