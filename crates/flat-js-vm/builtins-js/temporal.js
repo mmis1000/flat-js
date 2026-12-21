@@ -795,7 +795,7 @@
             let unit;
             if (typeof totalOf === "string") {
                 unit = validateUnitOpt(totalOf, "unit", false);
-            } else if (totalOf !== null && typeof totalOf === "object") {
+            } else if (totalOf !== null && (typeof totalOf === "object" || typeof totalOf === "function")) {
                 unit = validateUnitOpt(totalOf.unit, "unit", false);
                 if (unit === undefined) throw new RangeErrorCtor("unit is required");
             } else {
@@ -864,16 +864,40 @@
         from(item) {
             if (item instanceof Inst) return Inst.fromEpochMilliseconds(item.epochMilliseconds);
             if (typeof item === "string") {
-                if (item.startsWith("-000000")) {
-                    throw new RangeErrorCtor("Negative zero extended year is invalid");
+                if (item.startsWith("-000000") || item.indexOf("\u2212") !== -1) {
+                    throw new RangeErrorCtor("Invalid Instant string: " + item);
                 }
                 const core = item.replace(/\[[^\]]*\]/g, "");
-                if (!/(?:[Zz]|[+-]\d{2}:?\d{2}(?::?\d{2}(?:\.\d+)?)?)$/.test(core)) {
-                    throw new RangeErrorCtor("Instant string requires UTC offset or Z: " + item);
+                const m = /^([+-]\d{6}|\d{4})-?(\d{2})-?(\d{2})[Tt ](\d{2}):?(\d{2})(?::?(\d{2})(?:[.,](\d{1,9}))?)?([Zz]|[+-]\d{2}(?::?\d{2}(?::?\d{2}(?:[.,]\d{1,9})?)?)?)$/.exec(core);
+                if (!m) {
+                    throw new RangeErrorCtor("Invalid Instant string: " + item);
                 }
-                const ms = Date.parse(core);
-                if (isNaN(ms)) throw new RangeErrorCtor("Invalid Instant string: " + item);
-                return Inst.fromEpochMilliseconds(ms);
+                const y = Number(m[1]);
+                const mo = Number(m[2]);
+                const d = Number(m[3]);
+                const hh = Number(m[4]);
+                const mi = Number(m[5]);
+                const ss = m[6] ? Number(m[6]) : 0;
+                const frac = m[7] ? Number((m[7] + "000000000").slice(0, 9)) : 0;
+                if (mo < 1 || mo > 12 || d < 1 || d > daysInMonth(y, mo) || hh > 23 || mi > 59 || ss > 60) {
+                    throw new RangeErrorCtor("Invalid Instant date/time: " + item);
+                }
+                const secClamped = ss === 60 ? 59 : ss;
+                let offNs = 0n;
+                const tz = m[8];
+                if (tz !== "Z" && tz !== "z") {
+                    const om = /^([+-])(\d{2})(?::?(\d{2})(?::?(\d{2})(?:[.,](\d{1,9}))?)?)?$/.exec(tz);
+                    if (!om) throw new RangeErrorCtor("Invalid UTC offset: " + tz);
+                    const oh = Number(om[2]);
+                    const omin = om[3] ? Number(om[3]) : 0;
+                    const os = om[4] ? Number(om[4]) : 0;
+                    const ofrac = om[5] ? Number((om[5] + "000000000").slice(0, 9)) : 0;
+                    if (oh > 23 || omin > 59 || os > 59) throw new RangeErrorCtor("UTC offset out of range: " + tz);
+                    offNs = (BigInt(oh * 3600 + omin * 60 + os) * 1000000000n + BigInt(ofrac)) * (om[1] === "-" ? -1n : 1n);
+                }
+                const days = BigInt(daysFromCivil(y, mo, d));
+                const ns = (days * 86400n + BigInt(hh * 3600 + mi * 60 + secClamped)) * 1000000000n + BigInt(frac) - offNs;
+                return new Inst(ns);
             }
             throw new TypeErrorCtor("Invalid Instant input");
         },
@@ -1106,7 +1130,10 @@
         toPlainDate(item) {
             if (!(this instanceof PMD)) throw new TypeErrorCtor("Incompatible receiver");
             if (item === null || typeof item !== "object") throw new TypeErrorCtor("year object required");
-            return new PD(toIntFinite(item.year, "year"), this.month, this.day, this.calendarId);
+            const y = toIntFinite(item.year, "year");
+            const maxD = daysInMonth(y, this.month);
+            const d = this.day > maxD ? maxD : this.day;
+            return new PD(y, this.month, d, this.calendarId);
         },
         toJSON() {
             if (!(this instanceof PMD)) throw new TypeErrorCtor("Incompatible receiver");

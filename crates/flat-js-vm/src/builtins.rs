@@ -4847,31 +4847,40 @@ pub fn call_leaf_builtin(
         | B_EVAL_ERROR_CTOR
         | B_URI_ERROR_CTOR
         | B_AGGREGATE_ERROR_CTOR => {
-            let (proto, name) = match id {
-                B_ERROR_CTOR => (realm.error_proto, "Error"),
-                B_TYPE_ERROR_CTOR => (realm.type_error_proto, "TypeError"),
-                B_REF_ERROR_CTOR => (realm.reference_error_proto, "ReferenceError"),
-                B_RANGE_ERROR_CTOR => (realm.range_error_proto, "RangeError"),
-                B_SYNTAX_ERROR_CTOR => (realm.syntax_error_proto, "SyntaxError"),
-                B_EVAL_ERROR_CTOR => (realm.eval_error_proto, "EvalError"),
-                B_URI_ERROR_CTOR => (realm.uri_error_proto, "URIError"),
-                _ => (realm.aggregate_error_proto, "AggregateError"),
+            let proto = match id {
+                B_ERROR_CTOR => realm.error_proto,
+                B_TYPE_ERROR_CTOR => realm.type_error_proto,
+                B_REF_ERROR_CTOR => realm.reference_error_proto,
+                B_RANGE_ERROR_CTOR => realm.range_error_proto,
+                B_SYNTAX_ERROR_CTOR => realm.syntax_error_proto,
+                B_EVAL_ERROR_CTOR => realm.eval_error_proto,
+                B_URI_ERROR_CTOR => realm.uri_error_proto,
+                _ => realm.aggregate_error_proto,
             };
             let msg_idx = if id == B_AGGREGATE_ERROR_CTOR { 1 } else { 0 };
-            let msg = if args.len() <= msg_idx || arg(msg_idx).is_undefined() {
-                String::new()
-            } else {
+            let mut obj = JsObject::new(Some(proto));
+            if args.len() > msg_idx && !arg(msg_idx).is_undefined() {
+                if arg(msg_idx).is_sym() {
+                    return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot convert a Symbol value to a string"));
+                }
                 let sr = value_to_string(arg(msg_idx), heap, strings, wk);
-                strings.get(sr).to_rust_string()
-            };
-            let err_val = make_error_obj(heap, strings, wk, proto, name, &msg);
-            if id == B_AGGREGATE_ERROR_CTOR {
-                if let Some(er) = err_val.as_obj() {
-                    let k_errs = strings.intern_str("errors");
-                    heap.define_own_str_prop(er, k_errs, PropDesc::method(arg(0), false));
+                prop_list_define(&mut obj.props, PropKey::Str(wk.message), PropDesc::method(JsValue::from_str(sr), false));
+            }
+            let opts_idx = msg_idx + 1;
+            if args.len() > opts_idx {
+                if let Some(or) = arg(opts_idx).as_obj() {
+                    let k_cause = PropKey::Str(strings.intern_str("cause"));
+                    if let Some(cv) = lookup_data_prop_chain(heap, or, k_cause) {
+                        prop_list_define(&mut obj.props, k_cause, PropDesc::method(cv, false));
+                    }
                 }
             }
-            Ok(err_val)
+            let err_ref = heap.alloc(HeapObj::Object(obj));
+            if id == B_AGGREGATE_ERROR_CTOR {
+                let k_errs = strings.intern_str("errors");
+                heap.define_own_str_prop(err_ref, k_errs, PropDesc::method(arg(0), false));
+            }
+            Ok(JsValue::from_obj(err_ref))
         }
 
         // --- Map ---
@@ -6729,6 +6738,16 @@ pub fn advance_builtin_iterator(
         Action::Val(v) => (false, v),
         Action::Str(sr) => {
             if let Some(u) = strings.get(sr).code_unit_at(idx) {
+                if (0xD800..=0xDBFF).contains(&u) {
+                    if let Some(u2) = strings.get(sr).code_unit_at(idx + 1) {
+                        if (0xDC00..=0xDFFF).contains(&u2) {
+                            if let HeapObj::Iterator(it) = heap.get_mut(ir) {
+                                it.index = idx + 2;
+                            }
+                            return Some((false, JsValue::from_str(strings.intern_utf16(&[u, u2]))));
+                        }
+                    }
+                }
                 (false, JsValue::from_str(strings.intern_utf16(&[u])))
             } else {
                 (true, JsValue::UNDEFINED)
