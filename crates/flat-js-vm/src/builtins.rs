@@ -5979,7 +5979,7 @@ pub fn call_leaf_builtin(
             if let Some(r) = this_val.as_obj() {
                 if matches!(heap.get(r), HeapObj::Iterator(_)) {
                     loop {
-                        let (done, v) = advance_builtin_iterator(r, heap, strings, realm);
+                        let (done, v) = advance_builtin_iterator(r, heap, strings, realm).unwrap_or((true, JsValue::UNDEFINED));
                         if done { break; }
                         out.elements.push(v);
                     }
@@ -6581,7 +6581,7 @@ pub fn call_leaf_builtin(
         }
         B_ITER_NEXT => {
             let (done, val) = if let Some(ir) = this_val.as_obj() {
-                advance_builtin_iterator(ir, heap, strings, realm)
+                advance_builtin_iterator(ir, heap, strings, realm).unwrap_or((true, JsValue::UNDEFINED))
             } else {
                 (true, JsValue::UNDEFINED)
             };
@@ -6602,17 +6602,17 @@ pub fn advance_builtin_iterator(
     heap: &mut Heap,
     strings: &mut StringPool,
     realm: &Realm,
-) -> (bool, JsValue) {
+) -> Option<(bool, JsValue)> {
     let idx = match heap.get_mut(ir) {
         HeapObj::Iterator(it) => {
             if it.done {
-                return (true, JsValue::UNDEFINED);
+                return Some((true, JsValue::UNDEFINED));
             }
             let cur = it.index;
             it.index += 1;
             cur
         }
-        _ => return (true, JsValue::UNDEFINED),
+        _ => return Some((true, JsValue::UNDEFINED)),
     };
     enum Action {
         Done,
@@ -6649,54 +6649,71 @@ pub fn advance_builtin_iterator(
             }
         }
         Action::Array(ar) => match heap.get(ar) {
-            HeapObj::Array(a) if idx < a.elements.len() => {
-                let v = a.elements[idx];
-                (false, if v.is_empty() { JsValue::UNDEFINED } else { v })
-            }
-            HeapObj::Object(o) => {
-                let len = prop_list_get(&o.props, PropKey::Str(strings.intern_str("length")))
-                    .and_then(|d| match d.kind {
-                        PropKind::Data { value, .. } => Some(value.to_f64() as usize),
-                        _ => None,
-                    })
-                    .unwrap_or(0);
-                if idx < len {
-                    let k = PropKey::Str(strings.intern_str(&idx.to_string()));
-                    let v = match heap.get(ar) {
-                        HeapObj::Object(o2) => prop_list_get(&o2.props, k)
-                            .and_then(|d| match d.kind {
-                                PropKind::Data { value, .. } => Some(value),
-                                _ => None,
-                            })
-                            .unwrap_or(JsValue::UNDEFINED),
-                        _ => JsValue::UNDEFINED,
-                    };
-                    (false, v)
+            HeapObj::Array(a) => {
+                if idx < a.elements.len() {
+                    let v = a.elements[idx];
+                    if !v.is_empty() {
+                        (false, v)
+                    } else {
+                        // Sparse hole or accessor property in a.props / prototype: fall back to slow path
+                        if let HeapObj::Iterator(it) = heap.get_mut(ir) {
+                            it.index = idx;
+                        }
+                        return None;
+                    }
                 } else {
                     (true, JsValue::UNDEFINED)
                 }
             }
-            _ => (true, JsValue::UNDEFINED),
+            _ => {
+                // Array-like object or Proxy: fall back to slow path
+                if let HeapObj::Iterator(it) = heap.get_mut(ir) {
+                    it.index = idx;
+                }
+                return None;
+            }
         },
         Action::ArrayKeys(ar) => match heap.get(ar) {
             HeapObj::Array(a) if idx < a.elements.len() => (false, JsValue::from_i32(idx as i32)),
-            _ => (true, JsValue::UNDEFINED),
+            HeapObj::Array(_) => (true, JsValue::UNDEFINED),
+            _ => {
+                if let HeapObj::Iterator(it) = heap.get_mut(ir) {
+                    it.index = idx;
+                }
+                return None;
+            }
         },
         Action::ArrayEntries(ar) => {
+            enum EntryRes {
+                Val(JsValue),
+                Done,
+                Slow,
+            }
             let elem = match heap.get(ar) {
-                HeapObj::Array(a) if idx < a.elements.len() => {
-                    let v = a.elements[idx];
-                    Some(if v.is_empty() { JsValue::UNDEFINED } else { v })
+                HeapObj::Array(a) => {
+                    if idx < a.elements.len() {
+                        let v = a.elements[idx];
+                        if !v.is_empty() { EntryRes::Val(v) } else { EntryRes::Slow }
+                    } else {
+                        EntryRes::Done
+                    }
                 }
-                _ => None,
+                _ => EntryRes::Slow,
             };
-            if let Some(v) = elem {
-                let mut pair = JsArray::new(Some(realm.array_proto));
-                pair.elements.push(JsValue::from_i32(idx as i32));
-                pair.elements.push(v);
-                (false, JsValue::from_obj(heap.alloc(HeapObj::Array(pair))))
-            } else {
-                (true, JsValue::UNDEFINED)
+            match elem {
+                EntryRes::Val(v) => {
+                    let mut pair = JsArray::new(Some(realm.array_proto));
+                    pair.elements.push(JsValue::from_i32(idx as i32));
+                    pair.elements.push(v);
+                    (false, JsValue::from_obj(heap.alloc(HeapObj::Array(pair))))
+                }
+                EntryRes::Done => (true, JsValue::UNDEFINED),
+                EntryRes::Slow => {
+                    if let HeapObj::Iterator(it) = heap.get_mut(ir) {
+                        it.index = idx;
+                    }
+                    return None;
+                }
             }
         }
         Action::Set(sr) => match heap.get(sr) {
@@ -6723,7 +6740,7 @@ pub fn advance_builtin_iterator(
             it.done = true;
         }
     }
-    res
+    Some(res)
 }
 
 fn regexp_exec_impl(

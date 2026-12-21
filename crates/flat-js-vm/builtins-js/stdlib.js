@@ -1418,6 +1418,20 @@
     __vm__.defineRootHook("[import]", makeDynamicImport("eval"));
     __vm__.defineRootHook("[import.source]", makeDynamicImport("source"));
     __vm__.defineRootHook("[import.defer]", makeDynamicImport("defer"));
+    __vm__.defineRootHook("[copyDataProps]", function copyDataProperties(target, source) {
+        if (source === null || source === undefined) return target;
+        const from = Object(source);
+        const keys = Reflect.ownKeys(from);
+        for (let i = 0; i < keys.length; i++) {
+            const key = keys[i];
+            const desc = Object.getOwnPropertyDescriptor(from, key);
+            if (desc !== undefined && desc.enumerable) {
+                const val = from[key];
+                defineProperty(target, key, { value: val, writable: true, enumerable: true, configurable: true });
+            }
+        }
+        return target;
+    });
 
     // --- Promise.try, Promise.resolve/reject, Promise.prototype.catch/finally, Promise.all/race/allSettled/any ---
     function newPromiseCapability(C) {
@@ -3837,5 +3851,34 @@
         defineProperty(adsProto, "disposeAsync", { value: disposeAsyncFn, writable: true, enumerable: false, configurable: true });
         defineProperty(adsProto, Symbol.asyncDispose, { value: disposeAsyncFn, writable: true, enumerable: false, configurable: true });
         defineProperty(globalThis, "AsyncDisposableStack", { value: AsyncDisposableStackCtor, writable: true, enumerable: false, configurable: true });
+    }
+
+    // --- SuppressedError spec wrapper (ToString(message) before error/suppressed, non-enumerable, new.target) ---
+    if (typeof globalThis.SuppressedError === "function") {
+        const OrigSupErr = globalThis.SuppressedError;
+        const supErrProto = OrigSupErr.prototype;
+        function SuppressedErrorWrapper(error, suppressed, message) {
+            const nt = new.target;
+            let proto = supErrProto;
+            if (nt !== undefined && nt !== SuppressedErrorWrapper) {
+                const p = nt.prototype;
+                if (p !== null && (typeof p === "object" || typeof p === "function")) {
+                    proto = p;
+                }
+            }
+            const obj = Object.create(proto);
+            if (message !== undefined) {
+                const msgStr = `${message}`;
+                defineProperty(obj, "message", { value: msgStr, writable: true, enumerable: false, configurable: true });
+            }
+            defineProperty(obj, "error", { value: error, writable: true, enumerable: false, configurable: true });
+            defineProperty(obj, "suppressed", { value: suppressed, writable: true, enumerable: false, configurable: true });
+            return obj;
+        }
+        Object.setPrototypeOf(SuppressedErrorWrapper, Error);
+        defineProperty(SuppressedErrorWrapper, "prototype", { value: supErrProto, writable: false, enumerable: false, configurable: false });
+        defineProperty(supErrProto, "constructor", { value: SuppressedErrorWrapper, writable: true, enumerable: false, configurable: true });
+        __vm__.setMeta(SuppressedErrorWrapper, "SuppressedError", 3, true);
+        defineProperty(globalThis, "SuppressedError", { value: SuppressedErrorWrapper, writable: true, enumerable: false, configurable: true });
     }
 })();
