@@ -882,20 +882,26 @@
             for (let i = 0; i < len; i++) copy[i] = this[len - 1 - i];
             return copy;
         });
+        function validateTypedArray(O) {
+            if (O === null || typeof O !== "object" || !ArrayBuffer.isView(O) || O instanceof DataView) {
+                throw new TypeErrorCtor("Method requires a TypedArray receiver");
+            }
+            if (O.buffer && O.buffer.detached) {
+                throw new TypeErrorCtor("TypedArray buffer is detached");
+            }
+        }
         def(taProto, "at", function at(index) {
+            validateTypedArray(this);
             const len = this.length;
-            let k = Number(index);
-            if (k !== k) k = 0;
-            else k = k - (k % 1);
+            let k = toIntOrInf(index);
             if (k < 0) k += len;
             if (k < 0 || k >= len) return undefined;
             return this[k];
-        });
+        }, 1);
         def(taProto, "with", function withMethod(index, value) {
+            validateTypedArray(this);
             const len = this.length;
-            let k = Number(index);
-            if (k !== k) k = 0;
-            else k = k - (k % 1);
+            let k = toIntOrInf(index);
             if (k < 0) k += len;
             if (k < 0 || k >= len) throw new RangeErrorCtor("Invalid typed array index");
             const out = new this.constructor(len);
@@ -1008,15 +1014,29 @@
             def(taCtor, "from", function from(source, mapfn, thisArg) {
                 if (typeof this !== "function") throw new TypeErrorCtor("TypedArray.from requires a constructor");
                 if (mapfn !== undefined && typeof mapfn !== "function") throw new TypeErrorCtor("mapfn must be a function");
+                if (source === null || source === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
                 const items = [];
-                if (source != null && typeof source[symIterator] === "function") {
-                    for (const v of source) items.push(v);
+                const usingIterator = source[symIterator];
+                if (usingIterator !== undefined && usingIterator !== null) {
+                    if (typeof usingIterator !== "function") throw new TypeErrorCtor("Symbol.iterator is not a function");
+                    const it = fnCall.call(usingIterator, source);
+                    while (true) {
+                        const step = it.next();
+                        if (step.done) break;
+                        items.push(step.value);
+                    }
                 } else {
                     const obj = Object(source);
                     const len = toLength(obj.length);
                     for (let i = 0; i < len; i++) items.push(obj[i]);
                 }
                 const out = new this(items.length);
+                if (out === null || typeof out !== "object" || !ArrayBuffer.isView(out) || out instanceof DataView) {
+                    throw new TypeErrorCtor("TypedArray constructor did not return a TypedArray");
+                }
+                if (out.length < items.length) {
+                    throw new TypeErrorCtor("Derived TypedArray constructor created too small array");
+                }
                 for (let i = 0; i < items.length; i++) {
                     out[i] = mapfn !== undefined ? fnCall.call(mapfn, thisArg, items[i], i) : items[i];
                 }
@@ -1940,15 +1960,7 @@
         if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
         if (arguments.length <= 1 && arrIsArray(this)) {
             const idx = fnCall.call(nativeArrIndexOf, this, searchElement);
-            if (idx >= 0) return idx;
-            const l = this.length;
-            if (l <= 64) {
-                let hasHole = false;
-                for (let i = 0; i < l; i++) {
-                    if (!(i in this)) { hasHole = true; break; }
-                }
-                if (!hasHole) return -1;
-            }
+            if (idx !== -2) return idx;
         }
         const O = Object(this);
         const len = toLength(O.length);

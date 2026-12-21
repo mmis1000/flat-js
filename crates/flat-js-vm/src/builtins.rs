@@ -646,6 +646,7 @@ pub const B_ATOMICS_PAUSE: u16 = 426;
 pub const B_GENERATOR_FUNCTION_CTOR: u16 = 427;
 pub const B_ASYNC_FUNCTION_CTOR: u16 = 428;
 pub const B_ASYNC_GENERATOR_FUNCTION_CTOR: u16 = 429;
+pub const B_REFLECT_GET_PROTO: u16 = 430;
 
 pub fn is_native_constructor(id: u16) -> bool {
     matches!(
@@ -868,7 +869,7 @@ pub fn init_realm(
     def_method(heap, strings, function_proto, reflect_obj, "has", B_REFLECT_HAS, 2);
     def_method(heap, strings, function_proto, reflect_obj, "deleteProperty", B_REFLECT_DELETE, 2);
     def_method(heap, strings, function_proto, reflect_obj, "ownKeys", B_REFLECT_OWN_KEYS, 1);
-    def_method(heap, strings, function_proto, reflect_obj, "getPrototypeOf", B_OBJECT_GET_PROTO, 1);
+    def_method(heap, strings, function_proto, reflect_obj, "getPrototypeOf", B_REFLECT_GET_PROTO, 1);
     def_method(heap, strings, function_proto, reflect_obj, "setPrototypeOf", B_REFLECT_SET_PROTO, 2);
     def_method(heap, strings, function_proto, reflect_obj, "isExtensible", B_OBJECT_IS_EXTENSIBLE, 1);
     def_method(heap, strings, function_proto, reflect_obj, "preventExtensions", B_REFLECT_PREVENT_EXT, 1);
@@ -2363,11 +2364,31 @@ pub fn call_leaf_builtin(
             Ok(JsValue::from_obj(heap.alloc(HeapObj::Object(JsObject::new(proto)))))
         }
         B_OBJECT_GET_PROTO => {
-            if let Some(r) = arg(0).as_obj() {
+            let v = arg(0);
+            if v.is_nullish() {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot convert undefined or null to object"));
+            }
+            if let Some(r) = v.as_obj() {
                 Ok(heap.proto_of(r).map_or(JsValue::NULL, JsValue::from_obj))
+            } else if v.is_bool() {
+                Ok(JsValue::from_obj(realm.boolean_proto))
+            } else if v.is_number() {
+                Ok(JsValue::from_obj(realm.number_proto))
+            } else if v.is_str() {
+                Ok(JsValue::from_obj(realm.string_proto))
+            } else if v.is_sym() {
+                Ok(JsValue::from_obj(realm.symbol_proto))
+            } else if v.is_bigint() {
+                Ok(JsValue::from_obj(realm.bigint_proto))
             } else {
                 Ok(JsValue::NULL)
             }
+        }
+        B_REFLECT_GET_PROTO => {
+            let Some(r) = arg(0).as_obj() else {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Reflect.getPrototypeOf called on non-object"));
+            };
+            Ok(heap.proto_of(r).map_or(JsValue::NULL, JsValue::from_obj))
         }
         B_OBJECT_SET_PROTO => {
             let target = arg(0);
@@ -3344,20 +3365,30 @@ pub fn call_leaf_builtin(
             let search = arg(0);
             if let Some(r) = this_val.as_obj() {
                 if let HeapObj::Array(arr) = heap.get(r) {
+                    if arr.props.is_some() {
+                        return Ok(JsValue::from_i32(-2));
+                    }
                     let from = if args.len() >= 2 {
                         resolve_slice_index(value_to_f64(arg(1), strings) as i64, arr.elements.len())
                     } else {
                         0
                     };
+                    let mut saw_empty = false;
                     for i in from..arr.elements.len() {
                         let el = arr.elements[i];
-                        if !el.is_empty() && JsValue::strict_eq(el, search) {
+                        if el.is_empty() {
+                            saw_empty = true;
+                        } else if JsValue::strict_eq(el, search) {
                             return Ok(JsValue::from_i32(i as i32));
                         }
                     }
+                    if saw_empty {
+                        return Ok(JsValue::from_i32(-2));
+                    }
+                    return Ok(JsValue::from_i32(-1));
                 }
             }
-            Ok(JsValue::from_i32(-1))
+            Ok(JsValue::from_i32(-2))
         }
         B_ARRAY_INCLUDES => {
             let search = arg(0);
