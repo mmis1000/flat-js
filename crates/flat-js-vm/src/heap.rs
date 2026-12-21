@@ -727,7 +727,26 @@ pub struct JsTypedArray {
     pub kind: TypedArrayKind,
     pub byte_offset: usize,
     pub length: usize,
+    pub length_tracking: bool,
     pub proto: Option<GcRef>,
+}
+
+impl JsTypedArray {
+    /// Returns `Some(effective_len)` if in-bounds and buffer not detached, or `None` if detached/out-of-bounds.
+    pub fn effective_length(&self, heap: &Heap) -> Option<usize> {
+        let HeapObj::ArrayBuffer(ab) = heap.get(self.buffer) else { return None; };
+        if ab.detached { return None; }
+        let bl = ab.data.len();
+        let esize = self.kind.elem_size();
+        if self.length_tracking {
+            if self.byte_offset > bl { return None; }
+            Some((bl - self.byte_offset) / esize)
+        } else {
+            let end = self.byte_offset.checked_add(self.length.checked_mul(esize)?)?;
+            if end > bl { return None; }
+            Some(self.length)
+        }
+    }
 }
 
 pub struct JsDataView {

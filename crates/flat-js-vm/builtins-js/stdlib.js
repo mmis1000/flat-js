@@ -984,13 +984,9 @@
             for (let i = 0; i < len; i++) copy[i] = this[len - 1 - i];
             return copy;
         });
+        const vmValidateTA = __vm__.validateTA;
         function validateTypedArray(O) {
-            if (O === null || typeof O !== "object" || !ArrayBuffer.isView(O) || O instanceof DataView) {
-                throw new TypeErrorCtor("Method requires a TypedArray receiver");
-            }
-            if (O.buffer && O.buffer.detached) {
-                throw new TypeErrorCtor("TypedArray buffer is detached");
-            }
+            return vmValidateTA(O);
         }
         def(taProto, "at", function at(index) {
             validateTypedArray(this);
@@ -1091,17 +1087,42 @@
             }
             return this;
         }, 2);
-        def(taProto, "keys", function* keys() {
-            const len = this.length;
-            for (let i = 0; i < len; i++) yield i;
+        def(taProto, "keys", function keys() {
+            validateTypedArray(this);
+            const self = this;
+            return (function* () {
+                let i = 0;
+                while (true) {
+                    const len = validateTypedArray(self);
+                    if (i >= len) return;
+                    yield i++;
+                }
+            })();
         }, 0);
-        def(taProto, "values", function* values() {
-            const len = this.length;
-            for (let i = 0; i < len; i++) yield this[i];
+        def(taProto, "values", function values() {
+            validateTypedArray(this);
+            const self = this;
+            return (function* () {
+                let i = 0;
+                while (true) {
+                    const len = validateTypedArray(self);
+                    if (i >= len) return;
+                    yield self[i++];
+                }
+            })();
         }, 0);
-        def(taProto, "entries", function* entries() {
-            const len = this.length;
-            for (let i = 0; i < len; i++) yield [i, this[i]];
+        def(taProto, "entries", function entries() {
+            validateTypedArray(this);
+            const self = this;
+            return (function* () {
+                let i = 0;
+                while (true) {
+                    const len = validateTypedArray(self);
+                    if (i >= len) return;
+                    yield [i, self[i]];
+                    i++;
+                }
+            })();
         }, 0);
         defineProperty(taProto, symIterator, { value: taProto.values, writable: true, enumerable: false, configurable: true });
         defineProperty(taProto, "toString", { value: arrProto.toString, writable: true, enumerable: false, configurable: true });
@@ -3069,28 +3090,31 @@
     }
 
     // --- Object.values & Object.entries with ES262 EnumerableOwnPropertyNames (getters + dynamic enumerability) ---
-    def(Object, "values", function values(O) {
+    const objCtorSaved = Object;
+    const objGetOwnPropNames = Object.getOwnPropertyNames;
+    const objGetOwnPropDesc = Object.getOwnPropertyDescriptor;
+    def(objCtorSaved, "values", function values(O) {
         if (O === null || O === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
-        const obj = Object(O);
-        const names = Object.getOwnPropertyNames(obj);
+        const obj = objCtorSaved(O);
+        const names = objGetOwnPropNames(obj);
         const out = [];
         for (let i = 0; i < names.length; i++) {
             const k = names[i];
-            const desc = Object.getOwnPropertyDescriptor(obj, k);
+            const desc = objGetOwnPropDesc(obj, k);
             if (desc !== undefined && desc.enumerable) {
                 out.push(obj[k]);
             }
         }
         return out;
     }, 1);
-    def(Object, "entries", function entries(O) {
+    def(objCtorSaved, "entries", function entries(O) {
         if (O === null || O === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
-        const obj = Object(O);
-        const names = Object.getOwnPropertyNames(obj);
+        const obj = objCtorSaved(O);
+        const names = objGetOwnPropNames(obj);
         const out = [];
         for (let i = 0; i < names.length; i++) {
             const k = names[i];
-            const desc = Object.getOwnPropertyDescriptor(obj, k);
+            const desc = objGetOwnPropDesc(obj, k);
             if (desc !== undefined && desc.enumerable) {
                 out.push([k, obj[k]]);
             }

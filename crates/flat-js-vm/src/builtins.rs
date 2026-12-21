@@ -650,6 +650,7 @@ pub const B_REFLECT_GET_PROTO: u16 = 430;
 pub const B_SYMBOL_VALUE_OF: u16 = 431;
 pub const B_SYMBOL_DESC_GET: u16 = 432;
 pub const B_BIGINT_VALUE_OF: u16 = 433;
+pub const B_VM_VALIDATE_TA: u16 = 434;
 
 pub fn is_native_constructor(id: u16) -> bool {
     matches!(
@@ -5144,17 +5145,28 @@ pub fn call_leaf_builtin(
         B_TA_LENGTH_GET | B_TA_BYTE_LENGTH_GET | B_TA_BYTE_OFFSET_GET | B_TA_BUFFER_GET => {
             if let Some(r) = this_val.as_obj() {
                 if let HeapObj::TypedArray(t) = heap.get(r) {
-                    let (buf, kind, bo, len) = (t.buffer, t.kind, t.byte_offset, t.length);
-                    let detached = matches!(heap.get(buf), HeapObj::ArrayBuffer(ab) if ab.detached);
+                    let (buf, kind, bo) = (t.buffer, t.kind, t.byte_offset);
+                    let eff_len = t.effective_length(heap);
                     return Ok(match id {
-                        B_TA_LENGTH_GET => JsValue::from_i32(if detached { 0 } else { len as i32 }),
-                        B_TA_BYTE_LENGTH_GET => JsValue::from_i32(if detached { 0 } else { (len * kind.elem_size()) as i32 }),
-                        B_TA_BYTE_OFFSET_GET => JsValue::from_i32(if detached { 0 } else { bo as i32 }),
+                        B_TA_LENGTH_GET => JsValue::from_i32(eff_len.unwrap_or(0) as i32),
+                        B_TA_BYTE_LENGTH_GET => JsValue::from_i32((eff_len.unwrap_or(0) * kind.elem_size()) as i32),
+                        B_TA_BYTE_OFFSET_GET => JsValue::from_i32(if eff_len.is_none() { 0 } else { bo as i32 }),
                         _ => JsValue::from_obj(buf),
                     });
                 }
             }
             Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "TypedArray.prototype getter called on incompatible receiver"))
+        }
+        B_VM_VALIDATE_TA => {
+            if let Some(r) = arg(0).as_obj() {
+                if let HeapObj::TypedArray(t) = heap.get(r) {
+                    if let Some(len) = t.effective_length(heap) {
+                        return Ok(JsValue::from_i32(len as i32));
+                    }
+                    return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "TypedArray buffer is detached or out of bounds"));
+                }
+            }
+            Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Method requires a TypedArray receiver"))
         }
         B_TA_SUBARRAY | B_TA_SLICE => {
             let Some(r) = this_val.as_obj() else {
@@ -5177,6 +5189,7 @@ pub fn call_leaf_builtin(
                     kind,
                     byte_offset: bo + start * esize,
                     length: new_len,
+                    length_tracking: false,
                     proto: Some(realm.typed_array_proto_for(kind)),
                 }))))
             } else {
@@ -5194,6 +5207,7 @@ pub fn call_leaf_builtin(
                     kind,
                     byte_offset: 0,
                     length: new_len,
+                    length_tracking: false,
                     proto: Some(realm.typed_array_proto_for(kind)),
                 }))))
             }
@@ -5496,7 +5510,9 @@ pub fn call_leaf_builtin(
                 match heap.get(br) {
                     HeapObj::ArrayBuffer(ab) => {
                         let byte_offset = if args.len() >= 2 && !arg(1).is_undefined() { value_to_f64(arg(1), strings) as usize } else { 0 };
-                        let length = if args.len() >= 3 && !arg(2).is_undefined() {
+                        let explicit_len = args.len() >= 3 && !arg(2).is_undefined();
+                        let length_tracking = !explicit_len && ab.max_byte_length.is_some();
+                        let length = if explicit_len {
                             value_to_f64(arg(2), strings) as usize
                         } else {
                             (ab.data.len().saturating_sub(byte_offset)) / esize
@@ -5506,6 +5522,7 @@ pub fn call_leaf_builtin(
                             kind,
                             byte_offset,
                             length,
+                            length_tracking,
                             proto: Some(realm.typed_array_proto_for(kind)),
                         }))));
                     }
@@ -5547,6 +5564,7 @@ pub fn call_leaf_builtin(
                             kind,
                             byte_offset: 0,
                             length,
+                            length_tracking: false,
                             proto: Some(realm.typed_array_proto_for(kind)),
                         }))));
                     }
@@ -5601,6 +5619,7 @@ pub fn call_leaf_builtin(
                             kind,
                             byte_offset: 0,
                             length: slen,
+                            length_tracking: false,
                             proto: Some(realm.typed_array_proto_for(kind)),
                         }))));
                     }
@@ -5619,6 +5638,7 @@ pub fn call_leaf_builtin(
                 kind,
                 byte_offset: 0,
                 length,
+                length_tracking: false,
                 proto: Some(realm.typed_array_proto_for(kind)),
             }))))
         }
@@ -7064,5 +7084,6 @@ pub fn make_stdlib_internals(
     def_method(heap, strings, function_proto, obj, "defineBuiltin", B_VM_DEFINE_BUILTIN, 5);
     def_method(heap, strings, function_proto, obj, "defineAccessor", B_VM_DEFINE_ACCESSOR, 4);
     def_method(heap, strings, function_proto, obj, "defineRootHook", B_VM_DEFINE_ROOT_HOOK, 2);
+    def_method(heap, strings, function_proto, obj, "validateTA", B_VM_VALIDATE_TA, 1);
     obj
 }

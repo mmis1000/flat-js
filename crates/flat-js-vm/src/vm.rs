@@ -1351,7 +1351,12 @@ impl Vm {
 
     fn read_typed_array(&mut self, ta_ref: GcRef, idx: usize) -> JsValue {
         let (buf_ref, kind, byte_offset, len) = match self.heap.get(ta_ref) {
-            HeapObj::TypedArray(t) => (t.buffer, t.kind, t.byte_offset, t.length),
+            HeapObj::TypedArray(t) => {
+                let Some(eff) = t.effective_length(&self.heap) else {
+                    return JsValue::UNDEFINED;
+                };
+                (t.buffer, t.kind, t.byte_offset, eff)
+            }
             _ => return JsValue::UNDEFINED,
         };
         if idx >= len {
@@ -1408,7 +1413,12 @@ impl Vm {
 
     fn write_typed_array(&mut self, ta_ref: GcRef, idx: usize, val: JsValue) {
         let (buf_ref, kind, byte_offset, len) = match self.heap.get(ta_ref) {
-            HeapObj::TypedArray(t) => (t.buffer, t.kind, t.byte_offset, t.length),
+            HeapObj::TypedArray(t) => {
+                let Some(eff) = t.effective_length(&self.heap) else {
+                    return;
+                };
+                (t.buffer, t.kind, t.byte_offset, eff)
+            }
             _ => return,
         };
         if idx >= len {
