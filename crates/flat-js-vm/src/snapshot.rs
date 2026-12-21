@@ -363,6 +363,11 @@ impl Vm {
                 FrameType::TopLevel => { w.u8(1); w.u32(0); }
                 FrameType::NativeContinuation(idx) => { w.u8(2); w.u32(idx as u32); }
                 FrameType::CompileSetProto(p) => { w.u8(3); w.u32(p.0); }
+                FrameType::DerivedClassInit { proto, ctor } => {
+                    w.u8(4);
+                    w.opt_ref(proto);
+                    w.u32(ctor.0);
+                }
             }
             w.u32(f.prog_id as u32);
             w.u32(f.pc as u32);
@@ -700,12 +705,16 @@ impl Vm {
         vm.frames.clear();
         for _ in 0..flen {
             let fkind_tag = r.u8()?;
-            let fkind_arg = r.u32()? as usize;
             let kind = match fkind_tag {
-                0 => FrameType::Normal,
-                1 => FrameType::TopLevel,
-                2 => FrameType::NativeContinuation(fkind_arg),
-                3 => FrameType::CompileSetProto(GcRef(fkind_arg as u32)),
+                0 => { let _ = r.u32()?; FrameType::Normal }
+                1 => { let _ = r.u32()?; FrameType::TopLevel }
+                2 => FrameType::NativeContinuation(r.u32()? as usize),
+                3 => FrameType::CompileSetProto(GcRef(r.u32()?)),
+                4 => {
+                    let proto = r.opt_ref()?;
+                    let ctor = GcRef(r.u32()?);
+                    FrameType::DerivedClassInit { proto, ctor }
+                }
                 _ => return Err(VmError::SnapshotError),
             };
             vm.frames.push(CallFrame {

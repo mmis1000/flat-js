@@ -189,6 +189,7 @@ pub(crate) enum FrameType {
     TopLevel,
     NativeContinuation(usize),
     CompileSetProto(GcRef),
+    DerivedClassInit { proto: Option<GcRef>, ctor: GcRef },
 }
 
 #[derive(Clone, Debug)]
@@ -974,6 +975,11 @@ impl Vm {
             self.root_refs_scratch.push(f.scope);
             if let FrameType::CompileSetProto(p) = f.kind {
                 self.root_refs_scratch.push(p);
+            } else if let FrameType::DerivedClassInit { proto, ctor } = f.kind {
+                if let Some(p) = proto {
+                    self.root_refs_scratch.push(p);
+                }
+                self.root_refs_scratch.push(ctor);
             }
             if let Some(r) = f.this_val.as_obj() { self.root_refs_scratch.push(r); }
             if let Some(r) = f.callee.as_obj() { self.root_refs_scratch.push(r); }
@@ -2562,9 +2568,17 @@ impl Vm {
         }
 
         let caller = self.frames.pop().expect("call frame underflow");
+        let mut derived_init_after: Option<GcRef> = None;
         if let FrameType::CompileSetProto(proto_ref) = caller.kind {
             if let Some(obj) = effective.as_obj() {
                 self.heap.set_proto(obj, Some(proto_ref));
+            }
+        } else if let FrameType::DerivedClassInit { proto, ctor } = caller.kind {
+            if let Some(obj) = effective.as_obj() {
+                if let Some(p) = proto {
+                    self.heap.set_proto(obj, Some(p));
+                }
+                derived_init_after = Some(ctor);
             }
         }
         if caller.kind == FrameType::TopLevel || (caller.pc == usize::MAX && caller.is_top_level) {
@@ -2612,6 +2626,36 @@ impl Vm {
         self.invoke_type = caller.invoke_type;
         self.strict = caller.strict;
         self.try_base = caller.try_base;
+        if let Some(ctor) = derived_init_after {
+            if let Some(obj) = effective.as_obj() {
+                let inst_inits = self.clone_class_instance_inits(ctor);
+                if !inst_inits.is_empty() {
+                    let cif = ClassInitFrame {
+                        receiver: obj,
+                        items: inst_inits,
+                        index: 0,
+                        ret_dst: caller.ret_dst,
+                        restore_sp: if caller.restore_sp > 0 { caller.restore_sp } else { caller.ret_dst + 1 },
+                        push_receiver: true,
+                        caller_prog_id: self.prog_id,
+                        caller_pc: self.pc,
+                        caller_scope: self.scope,
+                        caller_arg_base: self.arg_base,
+                        caller_arg_count: self.arg_count,
+                        caller_is_top_level: self.is_top_level,
+                        caller_is_eval: self.is_eval,
+                        caller_this_val: self.this_val,
+                        caller_callee: self.callee,
+                        caller_invoke_type: self.invoke_type,
+                        caller_strict: self.strict,
+                        caller_try_base: self.try_base,
+                    };
+                    if let CallOutcome::Throw(err) = self.drive_class_init_frame(cif) {
+                        self.throw_value(err);
+                    }
+                }
+            }
+        }
         None
     }
 
@@ -4249,29 +4293,55 @@ impl Vm {
                                 INVOKE_CONSTRUCT,
                                 false,
                             );
-                            if let Some(p) = proto {
-                                match outcome {
-                                    CallOutcome::Returned => {
-                                        if let Some(inst) = self.stack[ret_dst].as_obj() {
+                            match outcome {
+                                CallOutcome::Returned => {
+                                    if let Some(inst) = self.stack[ret_dst].as_obj() {
+                                        if let Some(p) = proto {
                                             self.heap.set_proto(inst, Some(p));
                                         }
+                                        let inst_inits = self.clone_class_instance_inits(cr);
+                                        if !inst_inits.is_empty() {
+                                            let cif = ClassInitFrame {
+                                                receiver: inst,
+                                                items: inst_inits,
+                                                index: 0,
+                                                ret_dst,
+                                                restore_sp: ret_dst + 1,
+                                                push_receiver: true,
+                                                caller_prog_id: self.prog_id,
+                                                caller_pc: self.pc,
+                                                caller_scope: self.scope,
+                                                caller_arg_base: self.arg_base,
+                                                caller_arg_count: self.arg_count,
+                                                caller_is_top_level: self.is_top_level,
+                                                caller_is_eval: self.is_eval,
+                                                caller_this_val: self.this_val,
+                                                caller_callee: self.callee,
+                                                caller_invoke_type: self.invoke_type,
+                                                caller_strict: self.strict,
+                                                caller_try_base: self.try_base,
+                                            };
+                                            return self.drive_class_init_frame(cif);
+                                        }
                                     }
-                                    CallOutcome::CompileRequest => {
+                                }
+                                CallOutcome::CompileRequest => {
+                                    if let Some(p) = proto {
                                         if let Some(pc) = self.pending_compile.as_mut() {
                                             if pc.override_proto.is_none() {
                                                 pc.override_proto = Some(p);
                                             }
                                         }
                                     }
-                                    CallOutcome::EnteredFrame => {
-                                        if let Some(f) = self.frames.get_mut(before_frames) {
-                                            if f.kind == FrameType::Normal {
-                                                f.kind = FrameType::CompileSetProto(p);
-                                            }
+                                }
+                                CallOutcome::EnteredFrame => {
+                                    if let Some(f) = self.frames.get_mut(before_frames) {
+                                        if f.kind == FrameType::Normal {
+                                            f.kind = FrameType::DerivedClassInit { proto, ctor: cr };
                                         }
                                     }
-                                    _ => {}
                                 }
+                                _ => {}
                             }
                             return outcome;
                         }
@@ -9350,7 +9420,9 @@ impl Vm {
                     let super_fn = self.stack[arg_start - 1];
                     let ret_dst = arg_start - 2;
                     let cur_this = self.this_val;
+                    let cur_ctor = self.callee.as_obj();
                     sync_to_self!();
+                    let before_frames = self.frames.len();
                     // Call super constructor on the derived instance
                     let super_invoke_type = match super_fn.as_obj().map(|r| self.heap.get(r)) {
                         Some(HeapObj::NativeFn(_)) | Some(HeapObj::Proxy(_)) | Some(HeapObj::BoundFn(_)) => INVOKE_CONSTRUCT,
@@ -9364,10 +9436,50 @@ impl Vm {
                                 if !self.stack[ret_dst].is_obj() {
                                     self.stack[ret_dst] = cur_this;
                                 }
+                                if let (Some(inst), Some(ctor_ref)) = (self.stack[ret_dst].as_obj(), cur_ctor) {
+                                    let inst_inits = self.clone_class_instance_inits(ctor_ref);
+                                    if !inst_inits.is_empty() {
+                                        let cif = ClassInitFrame {
+                                            receiver: inst,
+                                            items: inst_inits,
+                                            index: 0,
+                                            ret_dst,
+                                            restore_sp: ret_dst + 1,
+                                            push_receiver: true,
+                                            caller_prog_id: self.prog_id,
+                                            caller_pc: self.pc,
+                                            caller_scope: self.scope,
+                                            caller_arg_base: self.arg_base,
+                                            caller_arg_count: self.arg_count,
+                                            caller_is_top_level: self.is_top_level,
+                                            caller_is_eval: self.is_eval,
+                                            caller_this_val: self.this_val,
+                                            caller_callee: self.callee,
+                                            caller_invoke_type: self.invoke_type,
+                                            caller_strict: self.strict,
+                                            caller_try_base: self.try_base,
+                                        };
+                                        match self.drive_class_init_frame(cif) {
+                                            CallOutcome::Throw(err) => handle_throw!(err),
+                                            CallOutcome::HostCall(id) => return StepResult::HostCall(id),
+                                            CallOutcome::CompileRequest => return StepResult::CompileRequest,
+                                            _ => {}
+                                        }
+                                    }
+                                }
                             } else {
                                 // Ensure derived constructor receives `cur_this` on return
                                 self.invoke_type = INVOKE_CONSTRUCT;
                                 self.this_val = cur_this;
+                                if let Some(ctor_ref) = cur_ctor {
+                                    if !self.clone_class_instance_inits(ctor_ref).is_empty() {
+                                        if let Some(f) = self.frames.get_mut(before_frames) {
+                                            if f.kind == FrameType::Normal {
+                                                f.kind = FrameType::DerivedClassInit { proto: None, ctor: ctor_ref };
+                                            }
+                                        }
+                                    }
+                                }
                             }
                             sync_from_self!();
                         }
