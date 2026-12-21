@@ -253,6 +253,7 @@ const javascriptEarlyErrorSemanticDiagnosticCodes = new Set([
     1535, // Invalid regular expression escape.
     2335, // 'super' can only be referenced in a derived class.
     2337, // Super calls are only permitted in derived constructors.
+    2357, // The operand of an increment or decrement operator must be a variable or a property access.
     2364, // Invalid assignment left-hand side.
     2392, // Class bodies cannot contain multiple constructor implementations.
     2451, // Block-scoped redeclaration.
@@ -621,7 +622,16 @@ function isWebCompatFunctionCallAssignmentDiagnostic(sourceNode: ts.SourceFile, 
     }
 
     const node = findSmallestNodeAtSpan(sourceNode, diagnostic.start, diagnostic.start + diagnostic.length)
-    if (node == null || !ts.isExpression(node) || !ts.isCallExpression(unwrapParenthesizedExpression(node))) {
+    if (node == null || !ts.isExpression(node)) {
+        return false
+    }
+    const unwrapped = unwrapParenthesizedExpression(node)
+    if (!ts.isCallExpression(unwrapped)) {
+        return false
+    }
+    // ImportCall (`import(...)`) and SuperCall (`super(...)`) have AssignmentTargetType = invalid
+    // per ES262 and must always be an early SyntaxError (never a web-compat runtime ReferenceError).
+    if (unwrapped.expression.kind === ts.SyntaxKind.ImportKeyword || unwrapped.expression.kind === ts.SyntaxKind.SuperKeyword) {
         return false
     }
 
@@ -837,6 +847,41 @@ function validateMetaPropertySyntax(sourceNode: ts.SourceFile, moduleBody: boole
             && node.name.getText(sourceNode) !== 'target'
         ) {
             throwPatternSyntaxError('new.target must not contain escaped characters')
+        }
+        if (ts.isPropertyAccessExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) {
+            const propName = node.name.getText(sourceNode)
+            const isValidPhaseCall = (propName === 'source' || propName === 'defer')
+                && ts.isCallExpression(node.parent)
+                && node.parent.expression === node
+            if (!isValidPhaseCall) {
+                throw new SyntaxError(`Invalid import.${propName} syntax`)
+            }
+        }
+        if (ts.isMetaProperty(node) && node.keywordToken === ts.SyntaxKind.ImportKeyword) {
+            const propName = node.name.getText(sourceNode)
+            if (propName !== 'meta') {
+                throw new SyntaxError(`Invalid import.${propName} meta property`)
+            }
+        }
+        if (ts.isCallExpression(node)) {
+            const isImportCall = node.expression.kind === ts.SyntaxKind.ImportKeyword
+                || (ts.isPropertyAccessExpression(node.expression)
+                    && node.expression.expression.kind === ts.SyntaxKind.ImportKeyword
+                    && (node.expression.name.text === 'source' || node.expression.name.text === 'defer'))
+            if (isImportCall) {
+                if (node.questionDotToken != null) {
+                    throw new SyntaxError('Optional chaining is not allowed with import()')
+                }
+                if (node.arguments.length === 0 || node.arguments.length > 2) {
+                    throw new SyntaxError('import() requires 1 or 2 arguments')
+                }
+                if (node.arguments.some(arg => ts.isSpreadElement(arg))) {
+                    throw new SyntaxError('Spread element is not allowed in import()')
+                }
+            }
+        }
+        if (ts.isNewExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) {
+            throw new SyntaxError('Cannot use new with import()')
         }
 
         node.forEachChild(visit)

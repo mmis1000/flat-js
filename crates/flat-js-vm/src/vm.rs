@@ -8281,7 +8281,47 @@ impl Vm {
                             r = pt;
                         }
                         match self.heap.get(r) {
-                            HeapObj::Env(_) => ok = false,
+                            HeapObj::Env(_) => {
+                                let name = self.to_str_key(key);
+                                let mut cur = Some(r);
+                                let mut resolved = false;
+                                while let Some(er) = cur {
+                                    let env_with = self.heap.get_env(er).with_obj;
+                                    if let Some(wo) = env_with {
+                                        if self.lookup_proto_prop(Some(wo), PropKey::Str(name)).is_some()
+                                            && !self.is_unscopable(wo, name)
+                                        {
+                                            if let Some(props) = self.heap.own_props_mut(wo) {
+                                                ok = prop_list_delete(props, PropKey::Str(name));
+                                            }
+                                            resolved = true;
+                                            break;
+                                        }
+                                    }
+                                    if let Some(slot) = self.heap.get_env(er).resolve_index(name) {
+                                        let flags = self.heap.get_env(er).get_flag(slot);
+                                        if er == self.realm.root_env
+                                            && (flags & (SLOT_VAR | SLOT_LEXICAL | SLOT_FUNC_DECL)) == 0
+                                        {
+                                            if let Some(props) = self.heap.own_props_mut(self.realm.global_obj) {
+                                                ok = prop_list_delete(props, PropKey::Str(name));
+                                            }
+                                        } else {
+                                            ok = false;
+                                        }
+                                        resolved = true;
+                                        break;
+                                    }
+                                    cur = self.heap.get_env(er).parent;
+                                }
+                                if !resolved {
+                                    if let Some(props) = self.heap.own_props_mut(self.realm.global_obj) {
+                                        ok = prop_list_delete(props, PropKey::Str(name));
+                                    } else {
+                                        ok = true;
+                                    }
+                                }
+                            }
                             HeapObj::Array(_) => {
                                 if let Some(idx) = self.parse_array_index(key) {
                                     if let HeapObj::Array(arr) = self.heap.get_mut(r) {
