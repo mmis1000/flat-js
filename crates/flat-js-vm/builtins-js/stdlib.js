@@ -1661,34 +1661,38 @@
     });
 
     def(JSON, "parse", function parse(text, reviver) {
-        const root = nativeJsonParse(text);
+        const jsonStr = String(text);
+        const root = nativeJsonParse(jsonStr);
         if (typeof reviver !== "function") return root;
         function walk(holder, name) {
             const val = holder[name];
+            const context = {};
             if (val !== null && typeof val === "object") {
                 if (ArrayCtor.isArray(val)) {
                     const len = val.length;
                     for (let i = 0; i < len; i++) {
                         const key = String(i);
                         const newEl = walk(val, key);
-                        if (newEl === undefined) delete val[key];
-                        else defineProperty(val, key, { value: newEl, writable: true, enumerable: true, configurable: true });
+                        if (newEl === undefined) Reflect.deleteProperty(val, key);
+                        else Reflect.defineProperty(val, key, { value: newEl, writable: true, enumerable: true, configurable: true });
                     }
                 } else {
                     const keys = Object.keys(val);
                     for (let i = 0; i < keys.length; i++) {
                         const key = keys[i];
                         const newEl = walk(val, key);
-                        if (newEl === undefined) delete val[key];
-                        else defineProperty(val, key, { value: newEl, writable: true, enumerable: true, configurable: true });
+                        if (newEl === undefined) Reflect.deleteProperty(val, key);
+                        else Reflect.defineProperty(val, key, { value: newEl, writable: true, enumerable: true, configurable: true });
                     }
                 }
+            } else {
+                context.source = nativeJsonStringify(val);
             }
-            return fnCall.call(reviver, holder, name, val);
+            return fnCall.call(reviver, holder, name, val, context);
         }
         const wrapper = { "": root };
         return walk(wrapper, "");
-    });
+    }, 2);
 
     def(JSON, "stringify", function stringify(value, replacer, space) {
         if (replacer === undefined && space === undefined && !(value !== null && typeof value === "object" && rawJsonSet.has(value))) {

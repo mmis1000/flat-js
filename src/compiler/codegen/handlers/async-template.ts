@@ -85,6 +85,7 @@ export function generateAsyncTemplate(node: ts.Node, flag: number, ctx: CodegenC
         ]
         for (const span of node.templateSpans) {
             ops.push(...ctx.generate(span.expression, flag))
+            ops.push(op(OpCode.ToString))
             ops.push(op(OpCode.BPlus))
             ops.push(op(OpCode.Literal, 2, [span.literal.text]))
             ops.push(op(OpCode.BPlus))

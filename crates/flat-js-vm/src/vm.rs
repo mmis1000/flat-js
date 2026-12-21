@@ -9275,9 +9275,13 @@ impl Vm {
                         HeapObj::Generator(g) => g.delegate,
                         _ => None,
                     };
+                    let mut sent_val = JsValue::UNDEFINED;
                     let del_ref = if let Some(dr) = existing_del {
                         // Pop sent value pushed on resume (if any)
-                        if sp > gc.gen_sp_base { sp -= 1; }
+                        if sp > gc.gen_sp_base {
+                            sp -= 1;
+                            sent_val = self.stack[sp];
+                        }
                         dr
                     } else {
                         sp -= 1;
@@ -9524,7 +9528,7 @@ impl Vm {
                         }
                     } else {
                         // General delegate (nested Generator or custom iterator): forward next/throw/return
-                        let (r_kind, r_val) = match self.heap.get_mut(gc.gen_ref) {
+                        let (r_kind, r_val_raw) = match self.heap.get_mut(gc.gen_ref) {
                             HeapObj::Generator(g) => {
                                 let k = g.pending_resume_kind;
                                 let v = g.pending_resume_val;
@@ -9534,6 +9538,7 @@ impl Vm {
                             }
                             _ => (GEN_RESUME_NEXT, JsValue::UNDEFINED),
                         };
+                        let r_val = if r_kind == GEN_RESUME_NEXT { sent_val } else { r_val_raw };
                         let method_key = if r_kind == GEN_RESUME_THROW {
                             JsValue::from_str(self.strings.intern_str("throw"))
                         } else if r_kind == GEN_RESUME_RETURN {
@@ -10496,6 +10501,43 @@ impl Vm {
                     self.ensure_stack(sp + 1);
                     self.stack[sp] = result_val;
                     sp += 1;
+                }
+                // 159: ToString (ES262 ToString for template literal substitutions: ToPrimitive(..., "string"))
+                159 => {
+                    let v = self.stack[sp - 1];
+                    if v.is_obj() {
+                        sync_to_self!();
+                        match self.coerce_object_at(sp - 1, "string", op_pc) {
+                            CoerceOutcome::Ready => {
+                                sync_from_self!();
+                                let p = self.stack[sp - 1];
+                                if p.is_sym() {
+                                    let err = make_error_obj(
+                                        &mut self.heap, &mut self.strings, &self.wk,
+                                        self.realm.type_error_proto, "TypeError",
+                                        "Cannot convert a Symbol value to a string",
+                                    );
+                                    handle_throw!(err);
+                                }
+                                let sr = value_to_string(p, &self.heap, &mut self.strings, &self.wk);
+                                self.stack[sp - 1] = JsValue::from_str(sr);
+                            }
+                            CoerceOutcome::Called => { sync_from_self!(); continue; }
+                            CoerceOutcome::HostCall(id) => return StepResult::HostCall(id),
+                            CoerceOutcome::CompileRequest => return StepResult::CompileRequest,
+                            CoerceOutcome::Throw(err) => { sync_from_self!(); handle_throw!(err); }
+                        }
+                    } else if v.is_sym() {
+                        let err = make_error_obj(
+                            &mut self.heap, &mut self.strings, &self.wk,
+                            self.realm.type_error_proto, "TypeError",
+                            "Cannot convert a Symbol value to a string",
+                        );
+                        handle_throw!(err);
+                    } else if !v.is_str() {
+                        let sr = value_to_string(v, &self.heap, &mut self.strings, &self.wk);
+                        self.stack[sp - 1] = JsValue::from_str(sr);
+                    }
                 }
                 other => {
                     sync_to_self!();

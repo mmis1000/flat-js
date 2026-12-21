@@ -1038,6 +1038,8 @@ export const enum OpCode {
     DefineDecoratedMethod,
     ApplyDecorators,
     FinishDecorators,
+    /** Converts the top of stack to a string using ES262 `ToString` (`ToPrimitive(..., "string")`). */
+    ToString,
 }
 
 export const enum ResolveType {
