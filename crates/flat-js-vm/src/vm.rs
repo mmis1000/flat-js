@@ -18,7 +18,8 @@ use crate::builtins::{
     B_REFLECT_CONSTRUCT, B_REFLECT_GET, B_REFLECT_SET, B_STRING_CTOR, B_SYMBOL_CTOR, B_SYMBOL_FOR,
 };
 use crate::heap::{
-    prop_list_define, prop_list_delete, prop_list_get, prop_list_set_data, Heap, HeapObj, JsArray,
+    prop_list_define, prop_list_delete, prop_list_get, prop_list_set_data, ENV_GLOBAL,
+    ENV_PARAM, ENV_VAR, Heap, HeapObj, JsArray,
     JsAutoAccessorFn, JsEnv, JsFn, JsGenerator, JsIterKind, JsIterator, JsObject, JsPrivateBrand,
     JsPromise, JsPromiseCombinator, JsPromiseResolver, JsProxy, JsRegExp, JsSuperRef,
     PromiseReaction, PropDesc, PropKey, PropKind, StringPool, SymbolTable, TypedArrayKind,
@@ -436,6 +437,7 @@ impl Vm {
         let wk = WellKnownStrings::new(&mut strings);
         let mut heap = Heap::new();
         let root_env = heap.alloc(HeapObj::Env(JsEnv::new(None, &[])));
+        heap.get_env_mut(root_env).env_kind = ENV_GLOBAL;
         let realm = init_realm(&mut heap, &mut strings, &wk, root_env);
         let global_this = JsValue::from_obj(realm.global_obj);
         let mut vm = Self {
@@ -6256,6 +6258,166 @@ impl Vm {
                         }
                         self.root_env
                     } else {
+                        // ES262 19.2.1.3 EvalDeclarationInstantiation for non-strict eval
+                        if self.is_eval && !strict {
+                            // Find enclosing varEnv (ENV_VAR, ENV_PARAM, or ENV_GLOBAL)
+                            let mut var_env = self.root_env;
+                            let mut cur = Some(scope);
+                            while let Some(er) = cur {
+                                let ek = self.heap.get_env(er).env_kind;
+                                if ek == ENV_VAR || ek == ENV_PARAM || ek == ENV_GLOBAL {
+                                    var_env = er;
+                                    break;
+                                }
+                                cur = self.heap.get_env(er).parent;
+                            }
+                            let var_env_kind = self.heap.get_env(var_env).env_kind;
+                            let global_extensible = match self.heap.get(self.realm.global_obj) {
+                                HeapObj::Object(o) => o.extensible,
+                                _ => true,
+                            };
+                            let mut edi_err: Option<JsValue> = None;
+                            for i in 0..self.name_scratch.len() {
+                                let name = self.name_scratch[i];
+                                let fl = self.flag_scratch[i];
+                                if (fl & SLOT_VAR) == 0 {
+                                    continue;
+                                }
+                                // Step 5.d: check intervening non-object lexical envs
+                                let mut walk = Some(scope);
+                                while let Some(er) = walk {
+                                    if er == var_env {
+                                        break;
+                                    }
+                                    let e = self.heap.get_env(er);
+                                    if e.with_obj.is_none() && e.resolve_index(name).is_some() {
+                                        edi_err = Some(make_error_obj(
+                                            &mut self.heap, &mut self.strings, &self.wk,
+                                            self.realm.syntax_error_proto, "SyntaxError",
+                                            "Identifier has already been declared",
+                                        ));
+                                        break;
+                                    }
+                                    walk = e.parent;
+                                }
+                                if edi_err.is_some() {
+                                    break;
+                                }
+                                // In a parameter initializer (ENV_PARAM), var cannot shadow any parameter binding
+                                if var_env_kind == ENV_PARAM && self.heap.get_env(var_env).resolve_index(name).is_some() {
+                                    edi_err = Some(make_error_obj(
+                                        &mut self.heap, &mut self.strings, &self.wk,
+                                        self.realm.syntax_error_proto, "SyntaxError",
+                                        "Identifier has already been declared",
+                                    ));
+                                    break;
+                                }
+                                // Global eval: check global lexical conflicts & CanDeclareGlobalVar/Function
+                                if var_env == self.root_env {
+                                    if self.global_lex_names.contains(&name) {
+                                        edi_err = Some(make_error_obj(
+                                            &mut self.heap, &mut self.strings, &self.wk,
+                                            self.realm.syntax_error_proto, "SyntaxError",
+                                            "Identifier has already been declared",
+                                        ));
+                                        break;
+                                    }
+                                    let existing = self.heap.own_props(self.realm.global_obj)
+                                        .and_then(|p| prop_list_get(p, PropKey::Str(name)))
+                                        .copied();
+                                    if (fl & SLOT_FUNC_DECL) != 0 {
+                                        match existing {
+                                            None => {
+                                                if !global_extensible {
+                                                    edi_err = Some(make_error_obj(
+                                                        &mut self.heap, &mut self.strings, &self.wk,
+                                                        self.realm.type_error_proto, "TypeError",
+                                                        "Cannot declare global function on non-extensible global object",
+                                                    ));
+                                                    break;
+                                                }
+                                            }
+                                            Some(d) if !d.configurable => {
+                                                let bad = match d.kind {
+                                                    PropKind::Accessor { .. } => true,
+                                                    PropKind::Data { writable, .. } => !writable || !d.enumerable,
+                                                };
+                                                if bad {
+                                                    edi_err = Some(make_error_obj(
+                                                        &mut self.heap, &mut self.strings, &self.wk,
+                                                        self.realm.type_error_proto, "TypeError",
+                                                        "Cannot redeclare non-configurable global function",
+                                                    ));
+                                                    break;
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                    } else if existing.is_none() && !global_extensible {
+                                        edi_err = Some(make_error_obj(
+                                            &mut self.heap, &mut self.strings, &self.wk,
+                                            self.realm.type_error_proto, "TypeError",
+                                            "Cannot declare global variable on non-extensible global object",
+                                        ));
+                                        break;
+                                    }
+                                }
+                            }
+                            if let Some(err) = edi_err {
+                                handle_throw!(err);
+                            }
+                            // Hoist validated var/function declarations into `var_env` (and `global_obj`)
+                            for i in 0..self.name_scratch.len() {
+                                let name = self.name_scratch[i];
+                                let fl = self.flag_scratch[i];
+                                if (fl & SLOT_VAR) == 0 {
+                                    continue;
+                                }
+                                if var_env == self.root_env {
+                                    let existing_val = self.heap.own_props(self.realm.global_obj)
+                                        .and_then(|p| prop_list_get(p, PropKey::Str(name)))
+                                        .and_then(|d| match d.kind {
+                                            PropKind::Data { value, .. } => Some(value),
+                                            _ => None,
+                                        });
+                                    if existing_val.is_none() {
+                                        self.heap.define_own_str_prop(
+                                            self.realm.global_obj,
+                                            name,
+                                            PropDesc {
+                                                kind: PropKind::Data { value: JsValue::UNDEFINED, writable: true },
+                                                enumerable: true,
+                                                configurable: true,
+                                            },
+                                        );
+                                    } else if (fl & SLOT_FUNC_DECL) != 0 {
+                                        let is_cfg = self.heap.own_props(self.realm.global_obj)
+                                            .and_then(|p| prop_list_get(p, PropKey::Str(name)))
+                                            .map_or(false, |d| d.configurable);
+                                        if is_cfg {
+                                            self.heap.define_own_str_prop(
+                                                self.realm.global_obj,
+                                                name,
+                                                PropDesc {
+                                                    kind: PropKind::Data { value: JsValue::UNDEFINED, writable: true },
+                                                    enumerable: true,
+                                                    configurable: true,
+                                                },
+                                            );
+                                        }
+                                    }
+                                    if self.heap.get_env(self.root_env).resolve_index(name).is_none() {
+                                        self.heap.get_env_mut(self.root_env).push_binding(
+                                            name,
+                                            existing_val.unwrap_or(JsValue::UNDEFINED),
+                                            0,
+                                        );
+                                    }
+                                } else if self.heap.get_env(var_env).resolve_index(name).is_none() {
+                                    self.heap.get_env_mut(var_env).push_binding(name, JsValue::UNDEFINED, 0);
+                                }
+                            }
+                        }
                         self.heap.alloc(HeapObj::Env(JsEnv::new_with_flags(
                             Some(scope),
                             &self.name_scratch,
@@ -6266,9 +6428,14 @@ impl Vm {
 
                     sp -= 1;
                     let rest_idx = self.stack[sp].to_i32_fast();
-                    sp -= 2; // hasParameterExpressions, simpleParameterList
+                    sp -= 1;
+                    let has_param_exprs = self.is_truthy(self.stack[sp]);
+                    sp -= 1; // simpleParameterList
                     sp -= 1;
                     let param_count = self.stack[sp].to_i32_fast();
+                    if !is_global_script && !self.is_eval && fn_type >= 3 {
+                        self.heap.get_env_mut(scope).env_kind = if has_param_exprs { ENV_PARAM } else { ENV_VAR };
+                    }
 
                     let arg_base = self.arg_base;
                     let arg_count = self.arg_count;
@@ -6410,11 +6577,15 @@ impl Vm {
                 12 | 13 => {
                     self.pop_names_and_flags(&mut sp);
                     maybe_gc!();
-                    scope = self.heap.alloc(HeapObj::Env(JsEnv::new_with_flags(
+                    let mut env = JsEnv::new_with_flags(
                         Some(scope),
                         &self.name_scratch,
                         &self.flag_scratch,
-                    )));
+                    );
+                    if op == 13 {
+                        env.env_kind = ENV_VAR;
+                    }
+                    scope = self.heap.alloc(HeapObj::Env(env));
                 }
                 // 14: EnterWith
                 14 => {
@@ -6517,11 +6688,16 @@ impl Vm {
                     };
                     let env = self.heap.get_env_mut(env_ref);
                     let mut sync_global_name: Option<StrRef> = None;
+                    let mut sync_eval_var_name: Option<StrRef> = None;
                     if op == 27 {
                         env.set_flag(idx, env.get_flag(idx) & !SLOT_TDZ);
                         env.set_slot(idx, val);
-                        if env_ref == self.root_env && (env.get_flag(idx) & SLOT_VAR) != 0 {
-                            sync_global_name = Some(env.names()[idx]);
+                        if (env.get_flag(idx) & SLOT_VAR) != 0 {
+                            if env_ref == self.root_env {
+                                sync_global_name = Some(env.names()[idx]);
+                            } else if self.is_eval && !self.strict {
+                                sync_eval_var_name = Some(env.names()[idx]);
+                            }
                         }
                     } else if op == 29 {
                         let f = env.get_flag(idx);
@@ -6561,14 +6737,38 @@ impl Vm {
                             }
                         } else {
                             env.set_slot(idx, val);
-                            if env_ref == self.root_env && (f & SLOT_VAR) != 0 {
-                                sync_global_name = Some(env.names()[idx]);
+                            if (f & SLOT_VAR) != 0 {
+                                if env_ref == self.root_env {
+                                    sync_global_name = Some(env.names()[idx]);
+                                } else if self.is_eval && !self.strict {
+                                    sync_eval_var_name = Some(env.names()[idx]);
+                                }
                             }
                         }
                     } else {
                         env.set_slot(idx, val);
-                        if env_ref == self.root_env && (env.get_flag(idx) & SLOT_VAR) != 0 {
-                            sync_global_name = Some(env.names()[idx]);
+                        if (env.get_flag(idx) & SLOT_VAR) != 0 {
+                            if env_ref == self.root_env {
+                                sync_global_name = Some(env.names()[idx]);
+                            } else if self.is_eval && !self.strict {
+                                sync_eval_var_name = Some(env.names()[idx]);
+                            }
+                        }
+                    }
+                    if let Some(ev_name) = sync_eval_var_name {
+                        let mut cur = self.heap.get_env(env_ref).parent;
+                        while let Some(er) = cur {
+                            let ek = self.heap.get_env(er).env_kind;
+                            if ek == ENV_VAR || ek == ENV_PARAM || ek == ENV_GLOBAL {
+                                if let Some(slot) = self.heap.get_env(er).resolve_index(ev_name) {
+                                    self.heap.get_env_mut(er).set_slot(slot, val);
+                                }
+                                if er == self.root_env {
+                                    sync_global_name = Some(ev_name);
+                                }
+                                break;
+                            }
+                            cur = self.heap.get_env(er).parent;
                         }
                     }
                     if let Some(gname) = sync_global_name {

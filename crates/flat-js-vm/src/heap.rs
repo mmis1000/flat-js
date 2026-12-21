@@ -264,11 +264,17 @@ pub const SLOT_LEXICAL: u8 = 1 << 3;
 pub const SLOT_VAR: u8 = 1 << 4;
 pub const SLOT_FUNC_DECL: u8 = 1 << 5;
 
+pub const ENV_BLOCK: u8 = 0;
+pub const ENV_VAR: u8 = 1;
+pub const ENV_PARAM: u8 = 2;
+pub const ENV_GLOBAL: u8 = 3;
+
 const INLINE_ENV_CAP: usize = 6;
 
 pub struct JsEnv {
     pub parent: Option<GcRef>,
     pub with_obj: Option<GcRef>,
+    pub env_kind: u8,
     len: usize,
     inline_names: [StrRef; INLINE_ENV_CAP],
     inline_slots: [JsValue; INLINE_ENV_CAP],
@@ -290,6 +296,7 @@ impl JsEnv {
             Self {
                 parent,
                 with_obj: None,
+                env_kind: ENV_BLOCK,
                 len,
                 inline_names,
                 inline_slots,
@@ -302,6 +309,7 @@ impl JsEnv {
             Self {
                 parent,
                 with_obj: None,
+                env_kind: ENV_BLOCK,
                 len,
                 inline_names,
                 inline_slots,

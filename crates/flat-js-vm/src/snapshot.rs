@@ -176,6 +176,7 @@ impl Vm {
                     w.u8(1);
                     w.opt_ref(e.parent);
                     w.opt_ref(e.with_obj);
+                    w.u8(e.env_kind);
                     let len = e.len();
                     w.u32(len as u32);
                     for j in 0..len {
@@ -485,6 +486,7 @@ impl Vm {
                 1 => {
                     let parent = r.opt_ref()?;
                     let with_obj = r.opt_ref()?;
+                    let env_kind = r.u8()?;
                     let len = r.u32()? as usize;
                     let mut names = Vec::with_capacity(len);
                     let mut vals = Vec::with_capacity(len);
@@ -496,6 +498,7 @@ impl Vm {
                     }
                     let mut env = JsEnv::new_with_flags(parent, &names, &flags);
                     env.with_obj = with_obj;
+                    env.env_kind = env_kind;
                     for (j, v) in vals.into_iter().enumerate() {
                         env.set_slot(j, v);
                     }
