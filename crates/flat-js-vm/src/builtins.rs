@@ -1053,6 +1053,9 @@ pub fn init_realm(
     let str_iter_fn = make_native_fn(heap, strings, function_proto, B_STRING_ITER, "[Symbol.iterator]", 0);
     heap.define_own_prop(string_proto, PropKey::Sym(SYM_ITERATOR), PropDesc::method(JsValue::from_obj(str_iter_fn), false));
 
+    let parse_int_fn = make_native_fn(heap, strings, function_proto, B_GLOBAL_PARSE_INT, "parseInt", 2);
+    let parse_float_fn = make_native_fn(heap, strings, function_proto, B_GLOBAL_PARSE_FLOAT, "parseFloat", 1);
+
     // Number & Boolean
     let number_ctor = make_native_fn(heap, strings, function_proto, B_NUMBER_CTOR, "Number", 1);
     wire_ctor(heap, wk, number_ctor, number_proto);
@@ -1060,8 +1063,10 @@ pub fn init_realm(
     def_method(heap, strings, function_proto, number_ctor, "isFinite", B_NUMBER_IS_FINITE, 1);
     def_method(heap, strings, function_proto, number_ctor, "isInteger", B_NUMBER_IS_INTEGER, 1);
     def_method(heap, strings, function_proto, number_ctor, "isSafeInteger", B_NUMBER_IS_SAFE_INTEGER, 1);
-    def_method(heap, strings, function_proto, number_ctor, "parseInt", B_GLOBAL_PARSE_INT, 2);
-    def_method(heap, strings, function_proto, number_ctor, "parseFloat", B_GLOBAL_PARSE_FLOAT, 1);
+    let k_pi = strings.intern_str("parseInt");
+    let k_pf = strings.intern_str("parseFloat");
+    heap.define_own_str_prop(number_ctor, k_pi, PropDesc::method(JsValue::from_obj(parse_int_fn), false));
+    heap.define_own_str_prop(number_ctor, k_pf, PropDesc::method(JsValue::from_obj(parse_float_fn), false));
     def_method(heap, strings, function_proto, number_proto, "toFixed", B_NUMBER_TO_FIXED, 1);
     def_method(heap, strings, function_proto, number_proto, "toExponential", B_NUMBER_TO_EXPONENTIAL, 1);
     def_method(heap, strings, function_proto, number_proto, "toPrecision", B_NUMBER_TO_PRECISION, 1);
@@ -1553,8 +1558,6 @@ pub fn init_realm(
     // Global functions
     let is_nan_fn = make_native_fn(heap, strings, function_proto, B_GLOBAL_IS_NAN, "isNaN", 1);
     let is_finite_fn = make_native_fn(heap, strings, function_proto, B_GLOBAL_IS_FINITE, "isFinite", 1);
-    let parse_int_fn = make_native_fn(heap, strings, function_proto, B_GLOBAL_PARSE_INT, "parseInt", 2);
-    let parse_float_fn = make_native_fn(heap, strings, function_proto, B_GLOBAL_PARSE_FLOAT, "parseFloat", 1);
     let eval_fn = make_native_fn(heap, strings, function_proto, B_GLOBAL_EVAL, "eval", 1);
 
     // Bind globals on both `root_env` and `global_obj` (`globalThis`)
@@ -3073,6 +3076,10 @@ pub fn call_leaf_builtin(
                 "[object Number]"
             } else if this_val.is_str() {
                 "[object String]"
+            } else if this_val.is_sym() {
+                "[object Symbol]"
+            } else if this_val.is_bigint() {
+                "[object BigInt]"
             } else if let Some(r) = this_val.as_obj() {
                 if let Some(tag_v) = lookup_data_prop_chain(heap, r, PropKey::Sym(SYM_TO_STRING_TAG)) {
                     if tag_v.is_str() {
@@ -3081,6 +3088,20 @@ pub fn call_leaf_builtin(
                     }
                 }
                 match heap.get(r) {
+                    HeapObj::Object(o) => {
+                        if o.proto == Some(realm.date_proto) {
+                            "[object Date]"
+                        } else if let Some(pv) = o.primitive {
+                            if pv.is_bool() { "[object Boolean]" }
+                            else if pv.is_number() { "[object Number]" }
+                            else if pv.is_str() { "[object String]" }
+                            else if pv.is_sym() { "[object Symbol]" }
+                            else if pv.is_bigint() { "[object BigInt]" }
+                            else { "[object Object]" }
+                        } else {
+                            "[object Object]"
+                        }
+                    }
                     HeapObj::Array(_) => "[object Array]",
                     HeapObj::Fn(_) | HeapObj::NativeFn(_) | HeapObj::BoundFn(_) | HeapObj::PromiseResolver(_) => "[object Function]",
                     HeapObj::Map(_) => "[object Map]",

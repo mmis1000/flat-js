@@ -1751,6 +1751,16 @@ impl Vm {
             ));
         }
         let Some(r) = target.as_obj() else {
+            if self.strict {
+                return Err(make_error_obj(
+                    &mut self.heap,
+                    &mut self.strings,
+                    &self.wk,
+                    self.realm.type_error_proto,
+                    "TypeError",
+                    "Cannot create property on primitive",
+                ));
+            }
             return Ok(PropSet::Done);
         };
         if let Some(br) = key.as_obj() {

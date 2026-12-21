@@ -2400,4 +2400,158 @@
         const rx = new RegExp(regexp, undefined);
         return rx[symSearch](S);
     }, 1);
+
+    // --- Date.prototype setters, [Symbol.toPrimitive], toJSON, toDateString, toTimeString ---
+    const dateProto = Date.prototype;
+    const origSetTime = dateProto.setTime;
+    const origGetTime = dateProto.getTime;
+
+    function dateToPrimitive(hint) {
+        if (this === null || (typeof this !== "object" && typeof this !== "function")) {
+            throw new TypeErrorCtor("Date.prototype[Symbol.toPrimitive] called on non-object");
+        }
+        let tryFirst;
+        if (hint === "string" || hint === "default") tryFirst = "string";
+        else if (hint === "number") tryFirst = "number";
+        else throw new TypeErrorCtor("Invalid hint: " + hint);
+        const order = tryFirst === "string" ? ["toString", "valueOf"] : ["valueOf", "toString"];
+        for (let i = 0; i < 2; i++) {
+            const m = this[order[i]];
+            if (typeof m === "function") {
+                const res = fnCall.call(m, this);
+                if (res === null || (typeof res !== "object" && typeof res !== "function")) return res;
+            }
+        }
+        throw new TypeErrorCtor("Cannot convert object to primitive value");
+    }
+    if (typeof Symbol.toPrimitive !== "undefined") {
+        __vm__.setMeta(dateToPrimitive, Symbol.toPrimitive, 1, false);
+        defineProperty(dateProto, Symbol.toPrimitive, {
+            value: dateToPrimitive,
+            writable: false,
+            enumerable: false,
+            configurable: true,
+        });
+    }
+
+    def(dateProto, "toJSON", function toJSON(key) {
+        const O = Object(this);
+        const tv = +O;
+        if (typeof tv === "number" && !isFinite(tv)) return null;
+        return O.toISOString();
+    }, 1);
+
+    def(dateProto, "toDateString", function toDateString() {
+        const ms = fnCall.call(origGetTime, this);
+        if (ms !== ms) return "Invalid Date";
+        const days = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+        const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+        const y = this.getUTCFullYear();
+        const m = this.getUTCMonth();
+        const d = this.getUTCDate();
+        const dow = this.getUTCDay();
+        const ds = d < 10 ? "0" + d : "" + d;
+        const ys = y < 0 ? "-" + String(-y).padStart(4, "0") : String(y).padStart(4, "0");
+        return days[dow] + " " + months[m] + " " + ds + " " + ys;
+    }, 0);
+
+    def(dateProto, "toTimeString", function toTimeString() {
+        const ms = fnCall.call(origGetTime, this);
+        if (ms !== ms) return "Invalid Date";
+        const hh = String(this.getUTCHours()).padStart(2, "0");
+        const mm = String(this.getUTCMinutes()).padStart(2, "0");
+        const ss = String(this.getUTCSeconds()).padStart(2, "0");
+        return hh + ":" + mm + ":" + ss + " GMT+0000 (Coordinated Universal Time)";
+    }, 0);
+
+    function setDateHelper(d, yr, mo, dt, hr, mn, sc, ms) {
+        const t = Date.UTC(yr, mo, dt, hr, mn, sc, ms);
+        return fnCall.call(origSetTime, d, t);
+    }
+
+    function setMsImpl(msArg) {
+        const t = fnCall.call(origGetTime, this);
+        const ms = +msArg;
+        if (t !== t) return NaN;
+        if (ms !== ms || !isFinite(ms)) return fnCall.call(origSetTime, this, NaN);
+        return setDateHelper(this, this.getUTCFullYear(), this.getUTCMonth(), this.getUTCDate(), this.getUTCHours(), this.getUTCMinutes(), this.getUTCSeconds(), ms);
+    }
+    def(dateProto, "setMilliseconds", setMsImpl, 1);
+    def(dateProto, "setUTCMilliseconds", function setUTCMilliseconds(ms) { return fnCall.call(setMsImpl, this, ms); }, 1);
+
+    function setSecImpl(s, ms) {
+        const t = fnCall.call(origGetTime, this);
+        const sv = +s;
+        const msv = arguments.length >= 2 ? +ms : (t === t ? this.getUTCMilliseconds() : NaN);
+        if (t !== t) return NaN;
+        return setDateHelper(this, this.getUTCFullYear(), this.getUTCMonth(), this.getUTCDate(), this.getUTCHours(), this.getUTCMinutes(), sv, msv);
+    }
+    def(dateProto, "setSeconds", setSecImpl, 2);
+    def(dateProto, "setUTCSeconds", function setUTCSeconds(s, ms) {
+        return arguments.length >= 2 ? fnCall.call(setSecImpl, this, s, ms) : fnCall.call(setSecImpl, this, s);
+    }, 2);
+
+    function setMinImpl(m, s, ms) {
+        const t = fnCall.call(origGetTime, this);
+        const mv = +m;
+        const sv = arguments.length >= 2 ? +s : (t === t ? this.getUTCSeconds() : NaN);
+        const msv = arguments.length >= 3 ? +ms : (t === t ? this.getUTCMilliseconds() : NaN);
+        if (t !== t) return NaN;
+        return setDateHelper(this, this.getUTCFullYear(), this.getUTCMonth(), this.getUTCDate(), this.getUTCHours(), mv, sv, msv);
+    }
+    def(dateProto, "setMinutes", setMinImpl, 3);
+    def(dateProto, "setUTCMinutes", function setUTCMinutes(m, s, ms) {
+        return setMinImpl.apply(this, arguments);
+    }, 3);
+
+    function setHrImpl(h, m, s, ms) {
+        const t = fnCall.call(origGetTime, this);
+        const hv = +h;
+        const mv = arguments.length >= 2 ? +m : (t === t ? this.getUTCMinutes() : NaN);
+        const sv = arguments.length >= 3 ? +s : (t === t ? this.getUTCSeconds() : NaN);
+        const msv = arguments.length >= 4 ? +ms : (t === t ? this.getUTCMilliseconds() : NaN);
+        if (t !== t) return NaN;
+        return setDateHelper(this, this.getUTCFullYear(), this.getUTCMonth(), this.getUTCDate(), hv, mv, sv, msv);
+    }
+    def(dateProto, "setHours", setHrImpl, 4);
+    def(dateProto, "setUTCHours", function setUTCHours(h, m, s, ms) {
+        return setHrImpl.apply(this, arguments);
+    }, 4);
+
+    function setDateImpl(dt) {
+        const t = fnCall.call(origGetTime, this);
+        const dv = +dt;
+        if (t !== t) return NaN;
+        return setDateHelper(this, this.getUTCFullYear(), this.getUTCMonth(), dv, this.getUTCHours(), this.getUTCMinutes(), this.getUTCSeconds(), this.getUTCMilliseconds());
+    }
+    def(dateProto, "setDate", setDateImpl, 1);
+    def(dateProto, "setUTCDate", function setUTCDate(dt) { return fnCall.call(setDateImpl, this, dt); }, 1);
+
+    function setMonthImpl(mo, dt) {
+        const t = fnCall.call(origGetTime, this);
+        const mv = +mo;
+        const dv = arguments.length >= 2 ? +dt : (t === t ? this.getUTCDate() : NaN);
+        if (t !== t) return NaN;
+        return setDateHelper(this, this.getUTCFullYear(), mv, dv, this.getUTCHours(), this.getUTCMinutes(), this.getUTCSeconds(), this.getUTCMilliseconds());
+    }
+    def(dateProto, "setMonth", setMonthImpl, 2);
+    def(dateProto, "setUTCMonth", function setUTCMonth(mo, dt) {
+        return setMonthImpl.apply(this, arguments);
+    }, 2);
+
+    function setFullYearImpl(yr, mo, dt) {
+        let t = fnCall.call(origGetTime, this);
+        const yv = +yr;
+        const mv = arguments.length >= 2 ? +mo : (t === t ? this.getUTCMonth() : 0);
+        const dv = arguments.length >= 3 ? +dt : (t === t ? this.getUTCDate() : 1);
+        const hr = t === t ? this.getUTCHours() : 0;
+        const mn = t === t ? this.getUTCMinutes() : 0;
+        const sc = t === t ? this.getUTCSeconds() : 0;
+        const ms = t === t ? this.getUTCMilliseconds() : 0;
+        return setDateHelper(this, yv, mv, dv, hr, mn, sc, ms);
+    }
+    def(dateProto, "setFullYear", setFullYearImpl, 3);
+    def(dateProto, "setUTCFullYear", function setUTCFullYear(yr, mo, dt) {
+        return setFullYearImpl.apply(this, arguments);
+    }, 3);
 })();
