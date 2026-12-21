@@ -859,7 +859,10 @@ function validateMetaPropertySyntax(sourceNode: ts.SourceFile, moduleBody: boole
         }
         if (ts.isMetaProperty(node) && node.keywordToken === ts.SyntaxKind.ImportKeyword) {
             const propName = node.name.getText(sourceNode)
-            if (propName !== 'meta') {
+            const isValidPhaseCall = (propName === 'source' || propName === 'defer')
+                && ts.isCallExpression(node.parent)
+                && node.parent.expression === node
+            if (propName !== 'meta' && !isValidPhaseCall) {
                 throw new SyntaxError(`Invalid import.${propName} meta property`)
             }
         }
@@ -867,6 +870,9 @@ function validateMetaPropertySyntax(sourceNode: ts.SourceFile, moduleBody: boole
             const isImportCall = node.expression.kind === ts.SyntaxKind.ImportKeyword
                 || (ts.isPropertyAccessExpression(node.expression)
                     && node.expression.expression.kind === ts.SyntaxKind.ImportKeyword
+                    && (node.expression.name.text === 'source' || node.expression.name.text === 'defer'))
+                || (ts.isMetaProperty(node.expression)
+                    && node.expression.keywordToken === ts.SyntaxKind.ImportKeyword
                     && (node.expression.name.text === 'source' || node.expression.name.text === 'defer'))
             if (isImportCall) {
                 if (node.questionDotToken != null) {
