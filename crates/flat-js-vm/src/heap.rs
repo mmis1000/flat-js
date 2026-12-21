@@ -1254,6 +1254,13 @@ impl Heap {
             if let Some(idx) = env.resolve_index(name) {
                 return Some((c, idx));
             }
+            if let Some(ind) = &env.indirect {
+                if let Some(&(_, tenv, tname)) = ind.iter().find(|(ln, _, _)| *ln == name) {
+                    if let Some(slot) = self.get_env(tenv).resolve_index(tname) {
+                        return Some((tenv, slot));
+                    }
+                }
+            }
             cur = env.parent;
         }
         None

@@ -699,11 +699,12 @@ impl Vm {
         env.set_slot(0, JsValue::UNDEFINED);
         env.set_slot(1, JsValue::from_obj(meta));
         let module_env = self.heap.alloc(HeapObj::Env(env));
+        let ns_ref = self.heap.alloc(HeapObj::Object(JsObject::new(None)));
         let id = self.modules.len() as u32;
         self.modules.push(VmModuleRecord {
             module_env,
             module_scope: None,
-            namespace: None,
+            namespace: Some(ns_ref),
             meta,
             prog_id: 0,
             body_offset: 0,
@@ -763,36 +764,58 @@ impl Vm {
         if idx >= self.modules.len() {
             return;
         }
-        let mut ns_obj = JsObject::new(None);
+        let Some(ns_ref) = self.modules[idx].namespace else {
+            return;
+        };
+        let mut props = Vec::with_capacity(entries.len() + 1);
         let mut mns = Vec::with_capacity(entries.len());
         for (ename, tmod, tlocal) in entries {
             let esr = self.strings.intern_str(ename);
-            prop_list_define(
-                &mut ns_obj.props,
-                PropKey::Str(esr),
-                PropDesc {
-                    kind: PropKind::Data { value: JsValue::UNDEFINED, writable: true },
-                    enumerable: true,
-                    configurable: false,
-                },
-            );
-            if let Some(trec) = self.modules.get(*tmod as usize) {
-                if let Some(tscope) = trec.module_scope {
-                    let tsr = self.strings.intern_str(tlocal);
-                    mns.push((esr, tscope, tsr));
+            if tlocal.is_empty() {
+                // Namespace re-export (`export * as ns from ...`)
+                let val = self
+                    .modules
+                    .get(*tmod as usize)
+                    .and_then(|r| r.namespace)
+                    .map_or(JsValue::UNDEFINED, JsValue::from_obj);
+                prop_list_define(
+                    &mut props,
+                    PropKey::Str(esr),
+                    PropDesc {
+                        kind: PropKind::Data { value: val, writable: true },
+                        enumerable: true,
+                        configurable: false,
+                    },
+                );
+            } else {
+                prop_list_define(
+                    &mut props,
+                    PropKey::Str(esr),
+                    PropDesc {
+                        kind: PropKind::Data { value: JsValue::UNDEFINED, writable: true },
+                        enumerable: true,
+                        configurable: false,
+                    },
+                );
+                if let Some(trec) = self.modules.get(*tmod as usize) {
+                    if let Some(tscope) = trec.module_scope {
+                        let tsr = self.strings.intern_str(tlocal);
+                        mns.push((esr, tscope, tsr));
+                    }
                 }
             }
         }
         let tag_s = self.strings.intern_str("Module");
         prop_list_define(
-            &mut ns_obj.props,
+            &mut props,
             PropKey::Sym(crate::heap::SYM_TO_STRING_TAG),
             PropDesc::readonly(JsValue::from_str(tag_s), false, false),
         );
-        ns_obj.extensible = false;
-        ns_obj.module_ns = Some(Box::new(mns));
-        let ns_ref = self.heap.alloc(HeapObj::Object(ns_obj));
-        self.modules[idx].namespace = Some(ns_ref);
+        if let HeapObj::Object(o) = self.heap.get_mut(ns_ref) {
+            o.props = props;
+            o.extensible = false;
+            o.module_ns = Some(Box::new(mns));
+        }
     }
 
     pub fn module_start_evaluate(&mut self, mod_id: u32) -> bool {
@@ -9066,12 +9089,10 @@ impl Vm {
                     if let Some(tr) = target.as_obj() {
                         if matches!(self.heap.get(tr), HeapObj::Env(_)) {
                             let k = self.to_str_key(key);
-                            let is_tdz = match self.heap.get(tr) {
-                                HeapObj::Env(env) => env
-                                    .resolve_index(k)
-                                    .map_or(false, |slot| (env.get_flag(slot) & SLOT_TDZ) != 0),
-                                _ => false,
-                            };
+                            let is_tdz = self
+                                .heap
+                                .env_resolve_opt(tr, k)
+                                .map_or(false, |(er, slot)| (self.heap.get_env(er).get_flag(slot) & SLOT_TDZ) != 0);
                             if is_tdz {
                                 let err = make_error_obj(
                                     &mut self.heap,

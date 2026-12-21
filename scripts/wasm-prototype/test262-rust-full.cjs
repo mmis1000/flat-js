@@ -469,7 +469,7 @@ function __t262_import(spec, kind) {
                             const res = linkedModules.resolveExport(rec, ename)
                             if (!res || res === AMBIGUOUS || !res.rec) continue
                             const eBytes = enc.encode(ename)
-                            const tBytes = enc.encode(res.name || ename)
+                            const tBytes = enc.encode(res.name === null ? '' : res.name)
                             nsEntries.push({ eBytes, tModId: res.rec.vmModId, tBytes })
                             totalBytes += 12 + eBytes.length + tBytes.length
                         }
