@@ -148,7 +148,12 @@ pub struct Realm {
     pub temp_zdt_proto: GcRef,
     pub iterator_proto: GcRef,
     pub array_iterator_proto: GcRef,
+    pub async_iterator_proto: GcRef,
     pub generator_proto: GcRef,
+    pub async_generator_proto: GcRef,
+    pub generator_function_proto: GcRef,
+    pub async_function_proto: GcRef,
+    pub async_generator_function_proto: GcRef,
     pub regexp_proto: GcRef,
     pub promise_proto: GcRef,
     pub date_proto: GcRef,
@@ -204,7 +209,12 @@ impl Realm {
             self.temp_zdt_proto,
             self.iterator_proto,
             self.array_iterator_proto,
+            self.async_iterator_proto,
             self.generator_proto,
+            self.async_generator_proto,
+            self.generator_function_proto,
+            self.async_function_proto,
+            self.async_generator_function_proto,
             self.regexp_proto,
             self.promise_proto,
             self.date_proto,
@@ -633,12 +643,18 @@ pub const B_DV_GET_BU64: u16 = 423;
 pub const B_DV_SET_BI64: u16 = 424;
 pub const B_DV_SET_BU64: u16 = 425;
 pub const B_ATOMICS_PAUSE: u16 = 426;
+pub const B_GENERATOR_FUNCTION_CTOR: u16 = 427;
+pub const B_ASYNC_FUNCTION_CTOR: u16 = 428;
+pub const B_ASYNC_GENERATOR_FUNCTION_CTOR: u16 = 429;
 
 pub fn is_native_constructor(id: u16) -> bool {
     matches!(
         id,
         B_OBJECT_CTOR
             | B_FUNCTION_CTOR
+            | B_GENERATOR_FUNCTION_CTOR
+            | B_ASYNC_FUNCTION_CTOR
+            | B_ASYNC_GENERATOR_FUNCTION_CTOR
             | B_ARRAY_CTOR
             | B_STRING_CTOR
             | B_NUMBER_CTOR
@@ -801,7 +817,12 @@ pub fn init_realm(
     let data_view_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
     let iterator_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
     let array_iterator_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(iterator_proto))));
+    let async_iterator_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
     let generator_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(iterator_proto))));
+    let async_generator_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(async_iterator_proto))));
+    let generator_function_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(function_proto))));
+    let async_function_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(function_proto))));
+    let async_generator_function_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(function_proto))));
     let regexp_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
     let promise_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
     let global_obj = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
@@ -928,6 +949,38 @@ pub fn init_realm(
     def_method(heap, strings, function_proto, function_proto, "apply", B_FN_APPLY, 2);
     def_method(heap, strings, function_proto, function_proto, "bind", B_FN_BIND, 1);
     def_method(heap, strings, function_proto, function_proto, "toString", B_FN_PROTO_TO_STRING, 0);
+
+    // %GeneratorFunction%, %AsyncFunction%, %AsyncGeneratorFunction% & prototypes
+    let gen_fn_ctor = make_native_fn(heap, strings, function_ctor, B_GENERATOR_FUNCTION_CTOR, "GeneratorFunction", 1);
+    heap.define_own_str_prop(gen_fn_ctor, wk.prototype, PropDesc::readonly(JsValue::from_obj(generator_function_proto), false, false));
+    heap.define_own_str_prop(generator_function_proto, wk.constructor, PropDesc::readonly(JsValue::from_obj(gen_fn_ctor), false, true));
+    heap.define_own_str_prop(generator_function_proto, wk.prototype, PropDesc::readonly(JsValue::from_obj(generator_proto), false, true));
+    let s_gen_fn = strings.intern_str("GeneratorFunction");
+    heap.define_own_prop(generator_function_proto, PropKey::Sym(SYM_TO_STRING_TAG), PropDesc::readonly(JsValue::from_str(s_gen_fn), false, true));
+    heap.define_own_str_prop(generator_proto, wk.constructor, PropDesc::readonly(JsValue::from_obj(generator_function_proto), false, true));
+    let s_gen = strings.intern_str("Generator");
+    heap.define_own_prop(generator_proto, PropKey::Sym(SYM_TO_STRING_TAG), PropDesc::readonly(JsValue::from_str(s_gen), false, true));
+
+    let async_fn_ctor = make_native_fn(heap, strings, function_ctor, B_ASYNC_FUNCTION_CTOR, "AsyncFunction", 1);
+    heap.define_own_str_prop(async_fn_ctor, wk.prototype, PropDesc::readonly(JsValue::from_obj(async_function_proto), false, false));
+    heap.define_own_str_prop(async_function_proto, wk.constructor, PropDesc::readonly(JsValue::from_obj(async_fn_ctor), false, true));
+    let s_async_fn = strings.intern_str("AsyncFunction");
+    heap.define_own_prop(async_function_proto, PropKey::Sym(SYM_TO_STRING_TAG), PropDesc::readonly(JsValue::from_str(s_async_fn), false, true));
+
+    let async_gen_fn_ctor = make_native_fn(heap, strings, function_ctor, B_ASYNC_GENERATOR_FUNCTION_CTOR, "AsyncGeneratorFunction", 1);
+    heap.define_own_str_prop(async_gen_fn_ctor, wk.prototype, PropDesc::readonly(JsValue::from_obj(async_generator_function_proto), false, false));
+    heap.define_own_str_prop(async_generator_function_proto, wk.constructor, PropDesc::readonly(JsValue::from_obj(async_gen_fn_ctor), false, true));
+    heap.define_own_str_prop(async_generator_function_proto, wk.prototype, PropDesc::readonly(JsValue::from_obj(async_generator_proto), false, true));
+    let s_async_gen_fn = strings.intern_str("AsyncGeneratorFunction");
+    heap.define_own_prop(async_generator_function_proto, PropKey::Sym(SYM_TO_STRING_TAG), PropDesc::readonly(JsValue::from_str(s_async_gen_fn), false, true));
+    heap.define_own_str_prop(async_generator_proto, wk.constructor, PropDesc::readonly(JsValue::from_obj(async_generator_function_proto), false, true));
+    let s_async_gen = strings.intern_str("AsyncGenerator");
+    heap.define_own_prop(async_generator_proto, PropKey::Sym(SYM_TO_STRING_TAG), PropDesc::readonly(JsValue::from_str(s_async_gen), false, true));
+    def_method(heap, strings, function_proto, async_generator_proto, "next", B_GEN_NEXT, 1);
+    def_method(heap, strings, function_proto, async_generator_proto, "return", B_GEN_RETURN, 1);
+    def_method(heap, strings, function_proto, async_generator_proto, "throw", B_GEN_THROW, 1);
+    let async_iter_self = make_native_fn(heap, strings, function_proto, B_ITER_SELF, "[Symbol.asyncIterator]", 0);
+    heap.define_own_prop(async_iterator_proto, PropKey::Sym(SYM_ASYNC_ITERATOR), PropDesc::method(JsValue::from_obj(async_iter_self), false));
 
     // Symbol & well-known symbols
     let symbol_ctor = make_native_fn(heap, strings, function_proto, B_SYMBOL_CTOR, "Symbol", 0);
@@ -1686,7 +1739,12 @@ pub fn init_realm(
         temp_zdt_proto,
         iterator_proto,
         array_iterator_proto,
+        async_iterator_proto,
         generator_proto,
+        async_generator_proto,
+        generator_function_proto,
+        async_function_proto,
+        async_generator_function_proto,
         regexp_proto,
         promise_proto,
         date_proto,
@@ -6852,7 +6910,7 @@ fn apply_builtin_fn_meta(
             });
         }
         if ctor_opt == Some(false) {
-            prop_list_delete(props, PropKey::Str(wk.prototype));
+            props.retain(|(k, _)| *k != PropKey::Str(wk.prototype));
         }
     }
 }

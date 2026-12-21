@@ -357,6 +357,7 @@ impl Vm {
                 FrameType::Normal => { w.u8(0); w.u32(0); }
                 FrameType::TopLevel => { w.u8(1); w.u32(0); }
                 FrameType::NativeContinuation(idx) => { w.u8(2); w.u32(idx as u32); }
+                FrameType::CompileSetProto(p) => { w.u8(3); w.u32(p.0); }
             }
             w.u32(f.prog_id as u32);
             w.u32(f.pc as u32);
@@ -692,6 +693,7 @@ impl Vm {
                 0 => FrameType::Normal,
                 1 => FrameType::TopLevel,
                 2 => FrameType::NativeContinuation(fkind_arg),
+                3 => FrameType::CompileSetProto(GcRef(fkind_arg as u32)),
                 _ => return Err(VmError::SnapshotError),
             };
             vm.frames.push(CallFrame {

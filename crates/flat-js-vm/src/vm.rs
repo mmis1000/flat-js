@@ -10,6 +10,7 @@ use crate::builtins::{
     value_to_f64, value_to_string, Realm, WellKnownStrings, B_ARRAY_EVERY, B_ARRAY_FILTER, B_ARRAY_FIND,
     B_ARRAY_FIND_INDEX, B_ARRAY_FOR_EACH, B_ARRAY_MAP, B_ARRAY_REDUCE, B_ARRAY_SOME,
     B_BOOLEAN_CTOR, B_DATE_CTOR, B_DEFAULT_CLASS_CTOR, B_FN_APPLY, B_FN_CALL, B_FUNCTION_CTOR,
+    B_ASYNC_FUNCTION_CTOR, B_ASYNC_GENERATOR_FUNCTION_CTOR, B_GENERATOR_FUNCTION_CTOR,
     B_GEN_NEXT, B_GEN_RETURN, B_GEN_THROW, B_GLOBAL_EVAL, B_NUMBER_CTOR, B_OBJECT_PROTO_VALUE_OF,
     B_PROMISE_ALL, B_PROMISE_ALL_SETTLED, B_PROMISE_ANY, B_PROMISE_CATCH, B_PROMISE_CTOR,
     B_PROMISE_FINALLY, B_PROMISE_RACE, B_PROMISE_REJECT, B_PROMISE_RESOLVE, B_PROMISE_THEN,
@@ -26,7 +27,7 @@ use crate::heap::{
     GEN_SUSPENDED_YIELD, PROMISE_FULFILLED, PROMISE_PENDING, PROMISE_REJECTED, SLOT_FN_NAME,
     SLOT_FROZEN, SLOT_FUNC_DECL, SLOT_LEXICAL, SLOT_TDZ, SLOT_VAR, SYM_ASYNC_DISPOSE, SYM_ASYNC_ITERATOR, SYM_DISPOSE, SYM_HAS_INSTANCE,
     SYM_ITERATOR, SYM_METADATA,
-    SYM_TO_PRIMITIVE, SYM_TO_STRING_TAG,
+    SYM_TO_PRIMITIVE, SYM_TO_STRING_TAG, SYM_UNSCOPABLES,
 };
 pub(crate) use crate::heap::{ResolveKind, TryFrame, TryState};
 use crate::value::{
@@ -165,6 +166,7 @@ pub struct PendingCompile {
     pub source: String,
     pub direct: bool,
     pub ret_dst: usize,
+    pub override_proto: Option<GcRef>,
     pub staging_code: Vec<i32>,
     pub staging_neg_zero: Vec<bool>,
 }
@@ -184,6 +186,7 @@ pub(crate) enum FrameType {
     Normal,
     TopLevel,
     NativeContinuation(usize),
+    CompileSetProto(GcRef),
 }
 
 #[derive(Clone, Debug)]
@@ -812,7 +815,10 @@ impl Vm {
 
         // Push caller frame and enter the newly compiled eval/Function program
         self.frames.push(CallFrame {
-            kind: FrameType::Normal,
+            kind: match pending.override_proto {
+                Some(p) => FrameType::CompileSetProto(p),
+                None => FrameType::Normal,
+            },
             prog_id: self.prog_id,
             pc: self.pc,
             scope: self.scope,
@@ -937,8 +943,16 @@ impl Vm {
         self.root_refs_scratch.push(self.scope);
         for f in &self.frames {
             self.root_refs_scratch.push(f.scope);
+            if let FrameType::CompileSetProto(p) = f.kind {
+                self.root_refs_scratch.push(p);
+            }
             if let Some(r) = f.this_val.as_obj() { self.root_refs_scratch.push(r); }
             if let Some(r) = f.callee.as_obj() { self.root_refs_scratch.push(r); }
+        }
+        if let Some(pc) = &self.pending_compile {
+            if let Some(p) = pc.override_proto {
+                self.root_refs_scratch.push(p);
+            }
         }
         for tf in &self.try_frames {
             self.root_refs_scratch.push(tf.saved_scope);
@@ -1507,7 +1521,9 @@ impl Vm {
                     let env = self.heap.get_env(er);
                     if let Some(wo) = env.with_obj {
                         if let Some(d) = self.lookup_proto_prop(Some(wo), PropKey::Str(name)) {
-                            return Ok(self.desc_to_prop_get(d, JsValue::from_obj(wo)));
+                            if !self.is_unscopable(wo, name) {
+                                return Ok(self.desc_to_prop_get(d, JsValue::from_obj(wo)));
+                            }
                         }
                         cur = env.parent;
                         continue;
@@ -1793,37 +1809,51 @@ impl Vm {
         match self.heap.get(r) {
             HeapObj::Env(_) => {
                 let name = self.to_str_key(key);
-                if let Some((env_ref, slot)) = self.heap.env_resolve_opt(r, name) {
-                    let env = self.heap.get_env_mut(env_ref);
-                    if init_mode {
-                        env.set_flag(slot, env.get_flag(slot) & !SLOT_TDZ);
-                        env.set_slot(slot, val);
-                        return Ok(PropSet::Done);
+                // Walk scope chain supporting `with` object environments (respecting Symbol.unscopables)
+                let mut cur = Some(r);
+                while let Some(er) = cur {
+                    let env_with = self.heap.get_env(er).with_obj;
+                    if let Some(wo) = env_with {
+                        if !init_mode
+                            && self.lookup_proto_prop(Some(wo), PropKey::Str(name)).is_some()
+                            && !self.is_unscopable(wo, name)
+                        {
+                            return self.set_property_or_env(
+                                JsValue::from_obj(wo),
+                                key,
+                                val,
+                                false,
+                            );
+                        }
+                        cur = self.heap.get_env(er).parent;
+                        continue;
                     }
-                    let flag = env.get_flag(slot);
-                    if (flag & SLOT_TDZ) != 0 {
-                        let nstr = self.strings.get(name).to_rust_string();
-                        return Err(make_error_obj(
-                            &mut self.heap,
-                            &mut self.strings,
-                            &self.wk,
-                            self.realm.reference_error_proto,
-                            "ReferenceError",
-                            &format!("Cannot access '{nstr}' before initialization"),
-                        ));
-                    }
-                    if (flag & SLOT_FROZEN) != 0 {
-                        return Err(make_error_obj(
-                            &mut self.heap,
-                            &mut self.strings,
-                            &self.wk,
-                            self.realm.type_error_proto,
-                            "TypeError",
-                            "Assignment to constant variable.",
-                        ));
-                    }
-                    if (flag & SLOT_FN_NAME) != 0 {
-                        if self.strict {
+                    if let Some(slot) = self.heap.get_env(er).resolve_index(name) {
+                        let env = self.heap.get_env_mut(er);
+                        if init_mode {
+                            env.set_flag(slot, env.get_flag(slot) & !SLOT_TDZ);
+                            env.set_slot(slot, val);
+                            let is_gvar = er == self.root_env && (env.get_flag(slot) & SLOT_VAR) != 0;
+                            if is_gvar {
+                                if let Some(props) = self.heap.own_props_mut(self.realm.global_obj) {
+                                    prop_list_set_data(props, PropKey::Str(name), val);
+                                }
+                            }
+                            return Ok(PropSet::Done);
+                        }
+                        let flag = env.get_flag(slot);
+                        if (flag & SLOT_TDZ) != 0 {
+                            let nstr = self.strings.get(name).to_rust_string();
+                            return Err(make_error_obj(
+                                &mut self.heap,
+                                &mut self.strings,
+                                &self.wk,
+                                self.realm.reference_error_proto,
+                                "ReferenceError",
+                                &format!("Cannot access '{nstr}' before initialization"),
+                            ));
+                        }
+                        if (flag & SLOT_FROZEN) != 0 {
                             return Err(make_error_obj(
                                 &mut self.heap,
                                 &mut self.strings,
@@ -1833,10 +1863,28 @@ impl Vm {
                                 "Assignment to constant variable.",
                             ));
                         }
+                        if (flag & SLOT_FN_NAME) != 0 {
+                            if self.strict {
+                                return Err(make_error_obj(
+                                    &mut self.heap,
+                                    &mut self.strings,
+                                    &self.wk,
+                                    self.realm.type_error_proto,
+                                    "TypeError",
+                                    "Assignment to constant variable.",
+                                ));
+                            }
+                            return Ok(PropSet::Done);
+                        }
+                        env.set_slot(slot, val);
+                        if er == self.root_env && (flag & SLOT_VAR) != 0 {
+                            if let Some(props) = self.heap.own_props_mut(self.realm.global_obj) {
+                                prop_list_set_data(props, PropKey::Str(name), val);
+                            }
+                        }
                         return Ok(PropSet::Done);
                     }
-                    env.set_slot(slot, val);
-                    return Ok(PropSet::Done);
+                    cur = self.heap.get_env(er).parent;
                 }
                 if self.lookup_proto_prop(Some(self.realm.global_obj), PropKey::Str(name)).is_some() {
                     return self.set_property_or_env(
@@ -1863,6 +1911,49 @@ impl Vm {
             }
             HeapObj::Array(_) => {
                 if let Some(idx) = self.parse_array_index(key) {
+                    let k = self.to_property_key(key);
+                    if let Some(desc) = self.lookup_proto_prop(Some(r), k) {
+                        match desc.kind {
+                            PropKind::Accessor { set, .. } => {
+                                if let Some(s) = set {
+                                    return Ok(PropSet::Setter(s, target, val));
+                                }
+                                if self.strict {
+                                    return Err(make_error_obj(
+                                        &mut self.heap,
+                                        &mut self.strings,
+                                        &self.wk,
+                                        self.realm.type_error_proto,
+                                        "TypeError",
+                                        "Cannot set property which has only a getter",
+                                    ));
+                                }
+                                return Ok(PropSet::Done);
+                            }
+                            PropKind::Data { writable: false, .. } => {
+                                if self.strict {
+                                    return Err(make_error_obj(
+                                        &mut self.heap,
+                                        &mut self.strings,
+                                        &self.wk,
+                                        self.realm.type_error_proto,
+                                        "TypeError",
+                                        "Cannot assign to read only property",
+                                    ));
+                                }
+                                return Ok(PropSet::Done);
+                            }
+                            PropKind::Data { writable: true, .. } => {
+                                // Own data descriptor in a.props (e.g. non-enumerable/non-configurable)
+                                if let Some(props) = self.heap.own_props_mut(r) {
+                                    if prop_list_get(props, k).is_some() {
+                                        prop_list_set_data(props, k, val);
+                                        return Ok(PropSet::Done);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if let HeapObj::Array(arr) = self.heap.get_mut(r) {
                         arr.set(idx, val);
                     }
@@ -1891,6 +1982,17 @@ impl Vm {
                 }
                 if let Some(props) = self.heap.own_props_mut(r) {
                     prop_list_set_data(props, k, val);
+                }
+                // Sync globalThis property writes back to root_env var bindings
+                if r == self.realm.global_obj {
+                    if let PropKey::Str(sr) = k {
+                        let env = self.heap.get_env_mut(self.root_env);
+                        if let Some(slot) = env.resolve_index(sr) {
+                            if (env.get_flag(slot) & SLOT_VAR) != 0 {
+                                env.set_slot(slot, val);
+                            }
+                        }
+                    }
                 }
                 Ok(PropSet::Done)
             }
@@ -1996,6 +2098,17 @@ impl Vm {
                 }
                 if let Some(props) = self.heap.own_props_mut(r) {
                     prop_list_set_data(props, k, val);
+                }
+                // Sync globalThis property writes back to root_env var bindings
+                if r == self.realm.global_obj {
+                    if let PropKey::Str(sr) = k {
+                        let env = self.heap.get_env_mut(self.root_env);
+                        if let Some(slot) = env.resolve_index(sr) {
+                            if (env.get_flag(slot) & SLOT_VAR) != 0 {
+                                env.set_slot(slot, val);
+                            }
+                        }
+                    }
                 }
                 Ok(PropSet::Done)
             }
@@ -2331,6 +2444,11 @@ impl Vm {
         }
 
         let caller = self.frames.pop().expect("call frame underflow");
+        if let FrameType::CompileSetProto(proto_ref) = caller.kind {
+            if let Some(obj) = effective.as_obj() {
+                self.heap.set_proto(obj, Some(proto_ref));
+            }
+        }
         if caller.kind == FrameType::TopLevel || (caller.pc == usize::MAX && caller.is_top_level) {
             // Returning from a microtask / nested sync call sentinel!
             self.sp = caller.ret_dst;
@@ -3614,6 +3732,18 @@ impl Vm {
                         fn_type,
                         FN_TYPE_ASYNC_GEN_DECL | FN_TYPE_ASYNC_GEN_EXPR | FN_TYPE_ASYNC_GEN_METHOD
                     );
+                    let default_gen_proto = if is_async_gen {
+                        self.realm.async_generator_proto
+                    } else {
+                        self.realm.generator_proto
+                    };
+                    let gen_proto = self
+                        .lookup_proto_prop(Some(cr), PropKey::Str(self.wk.prototype))
+                        .and_then(|d| match d.kind {
+                            PropKind::Data { value, .. } => value.as_obj(),
+                            _ => None,
+                        })
+                        .unwrap_or(default_gen_proto);
                     let saved_args = self.stack[arg_start..arg_start + arg_count].to_vec();
                     let gen_ref = self.heap.alloc(HeapObj::Generator(JsGenerator {
                         state: GEN_SUSPENDED_START,
@@ -3631,7 +3761,7 @@ impl Vm {
                         async_promise: None,
                         delegate: None,
                         is_async_gen,
-                        proto: Some(self.realm.generator_proto),
+                        proto: Some(gen_proto),
                     }));
                     if body_offset > entry {
                         // Run prologue synchronously until `pc == body_offset` at generator base frame depth.
@@ -3816,12 +3946,19 @@ impl Vm {
                         source: full_src,
                         direct: direct_eval,
                         ret_dst,
+                        override_proto: None,
                         staging_code: Vec::new(),
                         staging_neg_zero: Vec::new(),
                     });
                     return CallOutcome::CompileRequest;
                 }
-                if id == B_FUNCTION_CTOR {
+                if matches!(
+                    id,
+                    B_FUNCTION_CTOR
+                        | B_GENERATOR_FUNCTION_CTOR
+                        | B_ASYNC_FUNCTION_CTOR
+                        | B_ASYNC_GENERATOR_FUNCTION_CTOR
+                ) {
                     let mut params = Vec::new();
                     let mut body = String::new();
                     if arg_count > 0 {
@@ -3832,18 +3969,42 @@ impl Vm {
                         let bsr = value_to_string(self.stack[arg_start + arg_count - 1], &self.heap, &mut self.strings, &self.wk);
                         body = self.strings.get(bsr).to_rust_string();
                     }
-                    let src = format!("(function anonymous({}) {{\n{}\n}})", params.join(","), body);
+                    let prefix = match id {
+                        B_GENERATOR_FUNCTION_CTOR => "function*",
+                        B_ASYNC_FUNCTION_CTOR => "async function",
+                        B_ASYNC_GENERATOR_FUNCTION_CTOR => "async function*",
+                        _ => "function",
+                    };
+                    let src = format!("({prefix} anonymous({}) {{\n{}\n}})", params.join(","), body);
+                    // Support subclassing via super(): set [[Prototype]] to newTarget.prototype
+                    let override_proto = if invoke_type == INVOKE_CONSTRUCT {
+                        self.heap
+                            .env_resolve_opt(self.scope, self.wk.special_new_target)
+                            .and_then(|(er, slot)| self.heap.get_env(er).get_slot(slot).as_obj())
+                            .filter(|&nt| nt != cr)
+                            .and_then(|nt| {
+                                self.lookup_proto_prop(Some(nt), PropKey::Str(self.wk.prototype))
+                                    .and_then(|d| match d.kind {
+                                        PropKind::Data { value, .. } => value.as_obj(),
+                                        _ => None,
+                                    })
+                            })
+                    } else {
+                        None
+                    };
                     self.pending_compile = Some(PendingCompile {
                         source: src,
                         direct: false,
                         ret_dst,
+                        override_proto,
                         staging_code: Vec::new(),
                         staging_neg_zero: Vec::new(),
                     });
                     return CallOutcome::CompileRequest;
                 }
 
-                // Default synthesized class constructor: allocate instance with class's `.prototype`
+                // Default synthesized class constructor: forward to superclass if derived,
+                // otherwise allocate instance with class's `.prototype`.
                 if id == B_DEFAULT_CLASS_CTOR {
                     if invoke_type != INVOKE_CONSTRUCT {
                         return CallOutcome::Throw(make_error_obj(
@@ -3862,6 +4023,45 @@ impl Vm {
                             _ => None,
                         })
                         .or(Some(self.realm.object_proto));
+                    if let Some(super_ctor) = self.heap.proto_of(cr) {
+                        if super_ctor != self.realm.function_proto {
+                            let before_frames = self.frames.len();
+                            let outcome = self.invoke_callable(
+                                JsValue::from_obj(super_ctor),
+                                JsValue::UNDEFINED,
+                                arg_start,
+                                arg_count,
+                                ret_dst,
+                                INVOKE_CONSTRUCT,
+                                false,
+                            );
+                            if let Some(p) = proto {
+                                match outcome {
+                                    CallOutcome::Returned => {
+                                        if let Some(inst) = self.stack[ret_dst].as_obj() {
+                                            self.heap.set_proto(inst, Some(p));
+                                        }
+                                    }
+                                    CallOutcome::CompileRequest => {
+                                        if let Some(pc) = self.pending_compile.as_mut() {
+                                            if pc.override_proto.is_none() {
+                                                pc.override_proto = Some(p);
+                                            }
+                                        }
+                                    }
+                                    CallOutcome::EnteredFrame => {
+                                        if let Some(f) = self.frames.get_mut(before_frames) {
+                                            if f.kind == FrameType::Normal {
+                                                f.kind = FrameType::CompileSetProto(p);
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            return outcome;
+                        }
+                    }
                     let inst = self.heap.alloc(HeapObj::Object(JsObject::new(proto)));
                     let inst_inits = self.clone_class_instance_inits(cr);
                     if !inst_inits.is_empty() {
@@ -5156,6 +5356,33 @@ impl Vm {
         }
     }
 
+    fn is_callable_ref(&self, r: GcRef) -> bool {
+        match self.heap.get(r) {
+            HeapObj::Fn(_)
+            | HeapObj::NativeFn(_)
+            | HeapObj::BoundFn(_)
+            | HeapObj::PromiseResolver(_)
+            | HeapObj::AutoAccessorFn(_) => true,
+            HeapObj::Proxy(p) => self.is_callable_ref(p.target),
+            _ => false,
+        }
+    }
+
+    fn is_unscopable(&self, wo: GcRef, name: StrRef) -> bool {
+        if let Some(ud) = self.lookup_proto_prop(Some(wo), PropKey::Sym(SYM_UNSCOPABLES)) {
+            if let PropKind::Data { value, .. } = ud.kind {
+                if let Some(ur) = value.as_obj() {
+                    if let Some(bd) = self.lookup_proto_prop(Some(ur), PropKey::Str(name)) {
+                        if let PropKind::Data { value: bv, .. } = bd.kind {
+                            return self.is_truthy(bv);
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
     /// Non-reentrant ES262 `ToPrimitive` for an object at `self.stack[slot]`.
     /// Either resolves synchronously (writing primitive into `self.stack[slot]` and returning `CoerceOutcome::Ready`),
     /// or pushes a JS call frame that writes its return value to `self.stack[slot]`, restores `sp`, and re-executes `op_pc`.
@@ -5178,7 +5405,7 @@ impl Vm {
             let f = self.stack[slot];
             self.stack[slot] = val;
             if !f.is_nullish() {
-                if !f.is_obj() {
+                if !f.as_obj().map_or(false, |r| self.is_callable_ref(r)) {
                     self.coerce_stage = (usize::MAX, usize::MAX, usize::MAX, 0);
                     let err = make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Symbol.toPrimitive is not a function");
                     return CoerceOutcome::Throw(err);
@@ -5200,7 +5427,7 @@ impl Vm {
                 };
                 if let Some(f) = exotic {
                     if !f.is_nullish() {
-                        if !f.is_obj() {
+                        if !f.as_obj().map_or(false, |r| self.is_callable_ref(r)) {
                             let err = make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Symbol.toPrimitive is not a function");
                             return CoerceOutcome::Throw(err);
                         }
@@ -5234,6 +5461,9 @@ impl Vm {
                     PropKind::Accessor { .. } => JsValue::UNDEFINED,
                 };
                 if let Some(mr) = method.as_obj() {
+                    if !self.is_callable_ref(mr) {
+                        continue;
+                    }
                     // Skip default `Object.prototype.valueOf` when object has no boxed primitive (it just returns `this`)
                     if let HeapObj::NativeFn(nf) = self.heap.get(mr) {
                         if nf.id == B_OBJECT_PROTO_VALUE_OF {
@@ -6061,9 +6291,13 @@ impl Vm {
                         self.heap.env_outer(scope, depth)
                     };
                     let env = self.heap.get_env_mut(env_ref);
+                    let mut sync_global_name: Option<StrRef> = None;
                     if op == 27 {
                         env.set_flag(idx, env.get_flag(idx) & !SLOT_TDZ);
                         env.set_slot(idx, val);
+                        if env_ref == self.root_env && (env.get_flag(idx) & SLOT_VAR) != 0 {
+                            sync_global_name = Some(env.names()[idx]);
+                        }
                     } else if op == 29 {
                         let f = env.get_flag(idx);
                         if (f & SLOT_TDZ) != 0 {
@@ -6102,9 +6336,20 @@ impl Vm {
                             }
                         } else {
                             env.set_slot(idx, val);
+                            if env_ref == self.root_env && (f & SLOT_VAR) != 0 {
+                                sync_global_name = Some(env.names()[idx]);
+                            }
                         }
                     } else {
                         env.set_slot(idx, val);
+                        if env_ref == self.root_env && (env.get_flag(idx) & SLOT_VAR) != 0 {
+                            sync_global_name = Some(env.names()[idx]);
+                        }
+                    }
+                    if let Some(gname) = sync_global_name {
+                        if let Some(props) = self.heap.own_props_mut(self.realm.global_obj) {
+                            prop_list_set_data(props, PropKey::Str(gname), val);
+                        }
                     }
                 }
                 // 28: Set | 31: SetKeepCtx
@@ -6222,7 +6467,14 @@ impl Vm {
                             HeapObj::Env(_) => {
                                 let k = self.to_str_key(key);
                                 if let Some((er, slot)) = self.heap.env_resolve_opt(r, k) {
-                                    self.heap.get_env_mut(er).set_slot(slot, val);
+                                    let env = self.heap.get_env_mut(er);
+                                    env.set_slot(slot, val);
+                                    let is_gvar = er == self.root_env && (env.get_flag(slot) & SLOT_VAR) != 0;
+                                    if is_gvar {
+                                        if let Some(props) = self.heap.own_props_mut(self.realm.global_obj) {
+                                            prop_list_set_data(props, PropKey::Str(k), val);
+                                        }
+                                    }
                                 }
                             }
                             _ => {
@@ -6447,6 +6699,27 @@ impl Vm {
                         PropDesc::readonly(JsValue::from_str(name), false, true),
                     );
                     let is_builtin = self.prog_id > 0 && self.prog_id <= self.stdlib_prog_count;
+                    let is_gen = matches!(
+                        fn_type,
+                        FN_TYPE_GEN_DECL | FN_TYPE_GEN_EXPR | FN_TYPE_GEN_METHOD
+                    );
+                    let is_async_gen = matches!(
+                        fn_type,
+                        FN_TYPE_ASYNC_GEN_DECL | FN_TYPE_ASYNC_GEN_EXPR | FN_TYPE_ASYNC_GEN_METHOD
+                    );
+                    let is_async = matches!(
+                        fn_type,
+                        FN_TYPE_ASYNC_DECL | FN_TYPE_ASYNC_EXPR | FN_TYPE_ASYNC_ARROW | FN_TYPE_ASYNC_METHOD
+                    );
+                    let fn_obj_proto = if is_gen {
+                        self.realm.generator_function_proto
+                    } else if is_async_gen {
+                        self.realm.async_generator_function_proto
+                    } else if is_async {
+                        self.realm.async_function_proto
+                    } else {
+                        self.realm.function_proto
+                    };
                     let fn_ref = self.heap.alloc(HeapObj::Fn(JsFn {
                         prog_id: self.prog_id,
                         entry,
@@ -6456,22 +6729,33 @@ impl Vm {
                         is_builtin,
                         name,
                         length,
-                        proto: Some(self.realm.function_proto),
+                        proto: Some(fn_obj_proto),
                         home_object: None,
                         props: Some(Box::new(fn_props)),
                     }));
                     // Create `.prototype` for constructible functions & generators
-                    if matches!(
-                        fn_type,
-                        3 | 4 | 9
-                            | FN_TYPE_GEN_DECL
-                            | FN_TYPE_GEN_EXPR
-                            | FN_TYPE_GEN_METHOD
-                            | FN_TYPE_ASYNC_GEN_DECL
-                            | FN_TYPE_ASYNC_GEN_EXPR
-                            | FN_TYPE_ASYNC_GEN_METHOD
-                            | FN_TYPE_DERIVED_CTOR
-                    ) {
+                    if is_gen || is_async_gen {
+                        let parent_proto = if is_async_gen {
+                            self.realm.async_generator_proto
+                        } else {
+                            self.realm.generator_proto
+                        };
+                        let fn_proto = self
+                            .heap
+                            .alloc(HeapObj::Object(JsObject::new(Some(parent_proto))));
+                        self.heap.define_own_str_prop(
+                            fn_ref,
+                            self.wk.prototype,
+                            PropDesc {
+                                kind: PropKind::Data {
+                                    value: JsValue::from_obj(fn_proto),
+                                    writable: true,
+                                },
+                                enumerable: false,
+                                configurable: false,
+                            },
+                        );
+                    } else if matches!(fn_type, 3 | 4 | 9 | FN_TYPE_DERIVED_CTOR) {
                         let fn_proto = self
                             .heap
                             .alloc(HeapObj::Object(JsObject::new(Some(self.realm.object_proto))));
@@ -6483,7 +6767,14 @@ impl Vm {
                         self.heap.define_own_str_prop(
                             fn_ref,
                             self.wk.prototype,
-                            PropDesc::method(JsValue::from_obj(fn_proto), false),
+                            PropDesc {
+                                kind: PropKind::Data {
+                                    value: JsValue::from_obj(fn_proto),
+                                    writable: true,
+                                },
+                                enumerable: false,
+                                configurable: false,
+                            },
                         );
                     }
                     self.stack[sp] = JsValue::from_obj(fn_ref);
