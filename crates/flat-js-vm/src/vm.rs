@@ -6173,11 +6173,19 @@ impl Vm {
                             let args_ref = self.heap.alloc(HeapObj::Object(args_obj));
                             self.heap.get_env_mut(scope).push_binding(args_key, JsValue::from_obj(args_ref), 0);
                         }
+                        let super_home_val = self.callee.as_obj().and_then(|r| match self.heap.get(r) {
+                            HeapObj::Fn(f) => f.home_object,
+                            _ => None,
+                        });
+                        let super_home_key = self.wk.special_super_home;
                         let env = self.heap.get_env_mut(scope);
                         env.push_binding(this_key, effective_this, 0);
                         env.push_binding(nt_key, nt_val, 0);
                         if fn_type == FN_TYPE_DERIVED_CTOR {
                             env.push_binding(super_key, super_val, 0);
+                        }
+                        if let Some(sh) = super_home_val {
+                            env.push_binding(super_home_key, JsValue::from_obj(sh), 0);
                         }
                     }
                 }
@@ -7387,20 +7395,56 @@ impl Vm {
                 // 71: EntryIsDone
                 71 => {
                     let entry = self.stack[sp - 1];
-                    let done = match self.get_property_or_env(entry, JsValue::from_str(self.wk.done)) {
-                        Ok(PropGet::Value(v)) => self.is_truthy(v),
-                        _ => true,
-                    };
-                    self.stack[sp - 1] = JsValue::from_bool(done);
+                    if !entry.is_obj() {
+                        let err = make_error_obj(
+                            &mut self.heap, &mut self.strings, &self.wk,
+                            self.realm.type_error_proto, "TypeError",
+                            "Iterator result is not an object",
+                        );
+                        handle_throw!(err);
+                    }
+                    match self.get_property_or_env(entry, JsValue::from_str(self.wk.done)) {
+                        Ok(PropGet::Value(v)) => {
+                            self.stack[sp - 1] = JsValue::from_bool(self.is_truthy(v));
+                        }
+                        Ok(PropGet::Getter(getter, recv)) => {
+                            let slot = sp - 1;
+                            sync_to_self!();
+                            match self.invoke_callable(JsValue::from_obj(getter), recv, sp, 0, slot, INVOKE_APPLY, false) {
+                                CallOutcome::EnteredFrame | CallOutcome::Returned => sync_from_self!(),
+                                CallOutcome::HostCall(id) => return StepResult::HostCall(id),
+                                CallOutcome::CompileRequest => return StepResult::CompileRequest,
+                                CallOutcome::Throw(err) => handle_throw!(err),
+                            }
+                        }
+                        Ok(PropGet::ProxyTrap { .. }) => {
+                            self.stack[sp - 1] = JsValue::FALSE;
+                        }
+                        Err(err) => handle_throw!(err),
+                    }
                 }
                 // 72: EntryGetValue
                 72 => {
                     let entry = self.stack[sp - 1];
-                    let val = match self.get_property_or_env(entry, JsValue::from_str(self.wk.value)) {
-                        Ok(PropGet::Value(v)) => v,
-                        _ => JsValue::UNDEFINED,
-                    };
-                    self.stack[sp - 1] = val;
+                    match self.get_property_or_env(entry, JsValue::from_str(self.wk.value)) {
+                        Ok(PropGet::Value(v)) => {
+                            self.stack[sp - 1] = v;
+                        }
+                        Ok(PropGet::Getter(getter, recv)) => {
+                            let slot = sp - 1;
+                            sync_to_self!();
+                            match self.invoke_callable(JsValue::from_obj(getter), recv, sp, 0, slot, INVOKE_APPLY, false) {
+                                CallOutcome::EnteredFrame | CallOutcome::Returned => sync_from_self!(),
+                                CallOutcome::HostCall(id) => return StepResult::HostCall(id),
+                                CallOutcome::CompileRequest => return StepResult::CompileRequest,
+                                CallOutcome::Throw(err) => handle_throw!(err),
+                            }
+                        }
+                        Ok(PropGet::ProxyTrap { .. }) => {
+                            self.stack[sp - 1] = JsValue::UNDEFINED;
+                        }
+                        Err(err) => handle_throw!(err),
+                    }
                 }
                 // 73: ArrayLiteral
                 73 => {
@@ -8842,14 +8886,19 @@ impl Vm {
                 144 => {
                     let prop_key = self.stack[sp - 1];
                     let actual_this = self.stack[sp - 2];
-                    let home_proto = self
+                    let home_obj = self
                         .callee
                         .as_obj()
                         .and_then(|r| match self.heap.get(r) {
                             HeapObj::Fn(f) => f.home_object,
                             _ => None,
                         })
-                        .and_then(|h| self.heap.proto_of(h));
+                        .or_else(|| {
+                            self.heap
+                                .env_resolve_opt(scope, self.wk.special_super_home)
+                                .and_then(|(er, slot)| self.heap.get_env(er).get_slot(slot).as_obj())
+                        });
+                    let home_proto = home_obj.and_then(|h| self.heap.proto_of(h));
                     let sr = self.heap.alloc(HeapObj::SuperRef(JsSuperRef {
                         receiver: actual_this,
                         proto: home_proto,
