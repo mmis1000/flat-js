@@ -64,20 +64,25 @@ function __t262_import(spec, kind) {
         const records = new Map()
         const order = []
         function loadRec(absPath, srcOverride, reqAttr) {
-            const isJson = !!(reqAttr && reqAttr.type === 'json')
-            const recKey = isJson ? absPath + '\0json' : absPath
+            const attrType = (reqAttr && reqAttr.type) || 'js'
+            const recKey = attrType !== 'js' ? absPath + '\0' + attrType : absPath
             if (records.has(recKey)) return records.get(recKey)
             let src = srcOverride
             if (src === undefined) {
                 if (!fs.existsSync(absPath)) {
                     throw new SyntaxError('Cannot find module: ' + absPath)
                 }
-                src = fs.readFileSync(absPath, 'utf8')
+                src = attrType === 'bytes' ? fs.readFileSync(absPath) : fs.readFileSync(absPath, 'utf8')
             }
             let compiled
-            if (isJson) {
+            if (attrType === 'json') {
                 JSON.parse(src) // validate JSON syntax per ES2025 JSON modules
                 compiled = compileModule(`export default JSON.parse(${JSON.stringify(src)});`)
+            } else if (attrType === 'text') {
+                compiled = compileModule(`export default ${JSON.stringify(String(src))};`)
+            } else if (attrType === 'bytes') {
+                const bytes = Buffer.isBuffer(src) ? Array.from(src) : Array.from(Buffer.from(String(src), 'utf8'))
+                compiled = compileModule(`export default new Uint8Array([${bytes.join(',')}]);`)
             } else {
                 compiled = compileModule(src)
             }

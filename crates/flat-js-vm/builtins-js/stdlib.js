@@ -3950,4 +3950,259 @@
         origDefineProperty(Object, "defineProperty", { value: definePropertyWrapper, writable: true, enumerable: false, configurable: true });
         origDefineProperty(Object, "defineProperties", { value: definePropertiesWrapper, writable: true, enumerable: false, configurable: true });
     }
+
+    // --- ES2026 Uint8Array Base64 & Hex methods ---
+    if (typeof Uint8Array === "function") {
+        const SyntaxErrorCtor = SyntaxError;
+        const B64_STD = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        const B64_URL = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        const HEX_CHARS = "0123456789abcdef";
+        const validateTA = __vm__.validateTA;
+        const U8Proto = Uint8Array.prototype;
+        function checkU8(self) {
+            if (!(self instanceof Uint8Array) || Object.getPrototypeOf(self) !== U8Proto) {
+                // Allow subclasses of Uint8Array, reject other TypedArrays
+                if (!(self instanceof Uint8Array)) {
+                    throw new TypeErrorCtor("Receiver must be a Uint8Array");
+                }
+            }
+            validateTA(self);
+            return self;
+        }
+        function isAsciiWs(cc) {
+            return cc === 0x09 || cc === 0x0A || cc === 0x0C || cc === 0x0D || cc === 0x20;
+        }
+        function b64Val(cc, isUrl) {
+            if (cc >= 65 && cc <= 90) return cc - 65;
+            if (cc >= 97 && cc <= 122) return cc - 71;
+            if (cc >= 48 && cc <= 57) return cc + 4;
+            if (isUrl) {
+                if (cc === 45) return 62;
+                if (cc === 95) return 63;
+            } else {
+                if (cc === 43) return 62;
+                if (cc === 47) return 63;
+            }
+            return -1;
+        }
+        function hexVal(cc) {
+            if (cc >= 48 && cc <= 57) return cc - 48;
+            if (cc >= 65 && cc <= 70) return cc - 55;
+            if (cc >= 97 && cc <= 102) return cc - 87;
+            return -1;
+        }
+        function decodeB64Into(str, alphabet, lastChunkHandling, outArr, maxBytes) {
+            const isUrl = alphabet === "base64url";
+            const len = str.length;
+            let i = 0;
+            let written = 0;
+            let read = 0;
+            const chunk = [0, 0, 0, 0];
+            let chunkLen = 0;
+            let chunkStart = 0;
+            while (i < len) {
+                const cc = str.charCodeAt(i);
+                if (isAsciiWs(cc)) { i++; continue; }
+                if (cc === 61) { // '='
+                    if (chunkLen < 2) {
+                        throw new SyntaxErrorCtor("Invalid base64 padding");
+                    }
+                    // Check remaining space before consuming padding
+                    const needed = chunkLen === 2 ? 1 : 2;
+                    if (maxBytes >= 0 && written + needed > maxBytes) {
+                        return { read: chunkStart, written };
+                    }
+                    i++;
+                    if (chunkLen === 2) {
+                        while (i < len && isAsciiWs(str.charCodeAt(i))) i++;
+                        if (i >= len || str.charCodeAt(i) !== 61) {
+                            throw new SyntaxErrorCtor("Missing second '=' padding in base64");
+                        }
+                        i++;
+                    }
+                    while (i < len && isAsciiWs(str.charCodeAt(i))) i++;
+                    if (i < len) {
+                        throw new SyntaxErrorCtor("Trailing characters after base64 padding");
+                    }
+                    if (chunkLen === 2) {
+                        if (lastChunkHandling === "strict" && (chunk[1] & 0x0F) !== 0) {
+                            throw new SyntaxErrorCtor("Non-zero padding bits in strict base64");
+                        }
+                        outArr[written++] = (chunk[0] << 2) | (chunk[1] >> 4);
+                    } else {
+                        if (lastChunkHandling === "strict" && (chunk[2] & 0x03) !== 0) {
+                            throw new SyntaxErrorCtor("Non-zero padding bits in strict base64");
+                        }
+                        outArr[written++] = (chunk[0] << 2) | (chunk[1] >> 4);
+                        outArr[written++] = ((chunk[1] & 0x0F) << 4) | (chunk[2] >> 2);
+                    }
+                    return { read: len, written };
+                }
+                const v = b64Val(cc, isUrl);
+                if (v === -1) {
+                    throw new SyntaxErrorCtor("Invalid character in base64 string");
+                }
+                if (chunkLen === 0) {
+                    if (maxBytes >= 0 && written >= maxBytes) {
+                        return { read, written };
+                    }
+                    chunkStart = i;
+                }
+                chunk[chunkLen++] = v;
+                i++;
+                if (chunkLen === 4) {
+                    if (maxBytes >= 0 && written + 3 > maxBytes) {
+                        return { read, written };
+                    }
+                    outArr[written++] = (chunk[0] << 2) | (chunk[1] >> 4);
+                    outArr[written++] = ((chunk[1] & 0x0F) << 4) | (chunk[2] >> 2);
+                    outArr[written++] = ((chunk[2] & 0x03) << 6) | chunk[3];
+                    chunkLen = 0;
+                    read = i;
+                }
+            }
+            if (chunkLen === 0) {
+                return { read: len, written };
+            }
+            if (lastChunkHandling === "stop-before-partial") {
+                return { read, written };
+            }
+            if (chunkLen === 1) {
+                throw new SyntaxErrorCtor("Invalid single trailing base64 character");
+            }
+            if (lastChunkHandling === "strict") {
+                throw new SyntaxErrorCtor("Missing base64 padding in strict mode");
+            }
+            const needed = chunkLen === 2 ? 1 : 2;
+            if (maxBytes >= 0 && written + needed > maxBytes) {
+                return { read, written };
+            }
+            if (chunkLen === 2) {
+                outArr[written++] = (chunk[0] << 2) | (chunk[1] >> 4);
+            } else {
+                outArr[written++] = (chunk[0] << 2) | (chunk[1] >> 4);
+                outArr[written++] = ((chunk[1] & 0x0F) << 4) | (chunk[2] >> 2);
+            }
+            return { read: len, written };
+        }
+        function parseFromB64Opts(options) {
+            if (options === undefined) return { alphabet: "base64", lastChunkHandling: "loose" };
+            if (options === null || typeof options !== "object") {
+                throw new TypeErrorCtor("options must be an object");
+            }
+            const rawAlpha = options.alphabet;
+            const alphabet = rawAlpha === undefined ? "base64" : rawAlpha;
+            if (alphabet !== "base64" && alphabet !== "base64url") {
+                throw new TypeErrorCtor("Invalid base64 alphabet");
+            }
+            const rawLch = options.lastChunkHandling;
+            const lch = rawLch === undefined ? "loose" : rawLch;
+            if (lch !== "loose" && lch !== "strict" && lch !== "stop-before-partial") {
+                throw new TypeErrorCtor("Invalid lastChunkHandling option");
+            }
+            return { alphabet, lastChunkHandling: lch };
+        }
+        function fromBase64(string) {
+            if (typeof string !== "string") throw new TypeErrorCtor("Uint8Array.fromBase64 requires a string");
+            const opts = parseFromB64Opts(arguments.length >= 2 ? arguments[1] : undefined);
+            const tmp = [];
+            decodeB64Into(string, opts.alphabet, opts.lastChunkHandling, tmp, -1);
+            const res = new Uint8Array(tmp.length);
+            for (let i = 0; i < tmp.length; i++) res[i] = tmp[i];
+            return res;
+        }
+        function fromHex(string) {
+            if (typeof string !== "string") throw new TypeErrorCtor("Uint8Array.fromHex requires a string");
+            if ((string.length & 1) !== 0) throw new SyntaxErrorCtor("Hex string must have even length");
+            const outLen = string.length >> 1;
+            const res = new Uint8Array(outLen);
+            for (let i = 0; i < outLen; i++) {
+                const hi = hexVal(string.charCodeAt(i * 2));
+                const lo = hexVal(string.charCodeAt(i * 2 + 1));
+                if (hi === -1 || lo === -1) throw new SyntaxErrorCtor("Invalid hex character");
+                res[i] = (hi << 4) | lo;
+            }
+            return res;
+        }
+        function setFromBase64(string) {
+            const ta = checkU8(this);
+            if (typeof string !== "string") throw new TypeErrorCtor("setFromBase64 requires a string");
+            const opts = parseFromB64Opts(arguments.length >= 2 ? arguments[1] : undefined);
+            validateTA(ta);
+            return decodeB64Into(string, opts.alphabet, opts.lastChunkHandling, ta, ta.length);
+        }
+        function setFromHex(string) {
+            const ta = checkU8(this);
+            if (typeof string !== "string") throw new TypeErrorCtor("setFromHex requires a string");
+            if ((string.length & 1) !== 0) throw new SyntaxErrorCtor("Hex string must have even length");
+            const maxPairs = Math.min(ta.length, string.length >> 1);
+            let written = 0;
+            for (let i = 0; i < maxPairs; i++) {
+                const hi = hexVal(string.charCodeAt(i * 2));
+                const lo = hexVal(string.charCodeAt(i * 2 + 1));
+                if (hi === -1 || lo === -1) throw new SyntaxErrorCtor("Invalid hex character");
+                ta[written++] = (hi << 4) | lo;
+            }
+            return { read: written * 2, written };
+        }
+        function toBase64() {
+            const ta = checkU8(this);
+            const options = arguments.length >= 1 ? arguments[0] : undefined;
+            let alphabet = "base64";
+            let omitPadding = false;
+            if (options !== undefined) {
+                if (options === null || typeof options !== "object") {
+                    throw new TypeErrorCtor("options must be an object");
+                }
+                const rawAlpha = options.alphabet;
+                if (rawAlpha !== undefined) {
+                    if (rawAlpha !== "base64" && rawAlpha !== "base64url") {
+                        throw new TypeErrorCtor("Invalid base64 alphabet");
+                    }
+                    alphabet = rawAlpha;
+                }
+                omitPadding = Boolean(options.omitPadding);
+            }
+            validateTA(ta);
+            const chars = alphabet === "base64url" ? B64_URL : B64_STD;
+            const len = ta.length;
+            let out = "";
+            let i = 0;
+            for (; i + 2 < len; i += 3) {
+                const n = (ta[i] << 16) | (ta[i + 1] << 8) | ta[i + 2];
+                out += chars[(n >> 18) & 63] + chars[(n >> 12) & 63] + chars[(n >> 6) & 63] + chars[n & 63];
+            }
+            const rem = len - i;
+            if (rem === 1) {
+                const n = ta[i];
+                out += chars[(n >> 2) & 63] + chars[(n & 3) << 4] + (omitPadding ? "" : "==");
+            } else if (rem === 2) {
+                const n = (ta[i] << 8) | ta[i + 1];
+                out += chars[(n >> 10) & 63] + chars[(n >> 4) & 63] + chars[(n & 15) << 2] + (omitPadding ? "" : "=");
+            }
+            return out;
+        }
+        function toHex() {
+            const ta = checkU8(this);
+            const len = ta.length;
+            let out = "";
+            for (let i = 0; i < len; i++) {
+                const b = ta[i];
+                out += HEX_CHARS[b >> 4] + HEX_CHARS[b & 15];
+            }
+            return out;
+        }
+        __vm__.setMeta(fromBase64, "fromBase64", 1, false);
+        __vm__.setMeta(fromHex, "fromHex", 1, false);
+        __vm__.setMeta(setFromBase64, "setFromBase64", 1, false);
+        __vm__.setMeta(setFromHex, "setFromHex", 1, false);
+        __vm__.setMeta(toBase64, "toBase64", 0, false);
+        __vm__.setMeta(toHex, "toHex", 0, false);
+        defineProperty(Uint8Array, "fromBase64", { value: fromBase64, writable: true, enumerable: false, configurable: true });
+        defineProperty(Uint8Array, "fromHex", { value: fromHex, writable: true, enumerable: false, configurable: true });
+        defineProperty(U8Proto, "setFromBase64", { value: setFromBase64, writable: true, enumerable: false, configurable: true });
+        defineProperty(U8Proto, "setFromHex", { value: setFromHex, writable: true, enumerable: false, configurable: true });
+        defineProperty(U8Proto, "toBase64", { value: toBase64, writable: true, enumerable: false, configurable: true });
+        defineProperty(U8Proto, "toHex", { value: toHex, writable: true, enumerable: false, configurable: true });
+    }
 })();
