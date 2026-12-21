@@ -2757,4 +2757,212 @@
             configurable: true,
         });
     }
+
+    // --- ArrayBuffer / SharedArrayBuffer ES262 ToIndex + options.maxByteLength ---
+    function toIndex(v) {
+        if (v === undefined) return 0;
+        const n = +v;
+        const integer = (n !== n || n === 0) ? 0 : (n === Infinity || n === -Infinity ? n : n - (n % 1));
+        if (integer < 0 || integer > 9007199254740991) {
+            throw new RangeErrorCtor("Invalid index: " + integer);
+        }
+        return integer;
+    }
+
+    if (typeof ArrayBuffer === "function") {
+        const nativeAB = ArrayBuffer;
+        const abProto = nativeAB.prototype;
+        const abIsView = nativeAB.isView;
+        const abSpeciesDesc = Object.getOwnPropertyDescriptor(nativeAB, Symbol.species);
+        const nativeABResize = abProto.resize;
+
+        const WrappedAB = function ArrayBuffer(length, options) {
+            if (!new.target) {
+                throw new TypeErrorCtor("Constructor ArrayBuffer requires 'new'");
+            }
+            const byteLength = toIndex(length);
+            let hasMax = false;
+            let maxByteLength = 0;
+            if (options !== null && typeof options === "object") {
+                const rawMax = options.maxByteLength;
+                if (rawMax !== undefined) {
+                    maxByteLength = toIndex(rawMax);
+                    if (maxByteLength < byteLength) {
+                        throw new RangeErrorCtor("maxByteLength must be >= byteLength");
+                    }
+                    hasMax = true;
+                }
+            }
+            const inst = hasMax
+                ? new nativeAB(byteLength, { maxByteLength: maxByteLength })
+                : new nativeAB(byteLength);
+            if (new.target !== WrappedAB && new.target.prototype && typeof new.target.prototype === "object") {
+                Object.setPrototypeOf(inst, new.target.prototype);
+            }
+            return inst;
+        };
+        __vm__.setMeta(WrappedAB, "ArrayBuffer", 1, true);
+        defineProperty(WrappedAB, "prototype", { value: abProto, writable: false, enumerable: false, configurable: false });
+        defineProperty(abProto, "constructor", { value: WrappedAB, writable: true, enumerable: false, configurable: true });
+        defineProperty(WrappedAB, "isView", { value: abIsView, writable: true, enumerable: false, configurable: true });
+        if (abSpeciesDesc) defineProperty(WrappedAB, Symbol.species, abSpeciesDesc);
+        defineProperty(globalThis, "ArrayBuffer", { value: WrappedAB, writable: true, enumerable: false, configurable: true });
+
+        if (typeof nativeABResize === "function") {
+            def(abProto, "resize", function resize(newLength) {
+                const n = toIndex(newLength);
+                return fnCall.call(nativeABResize, this, n);
+            }, 1);
+        }
+    }
+
+    if (typeof SharedArrayBuffer === "function") {
+        const nativeSAB = SharedArrayBuffer;
+        const sabProto = nativeSAB.prototype;
+        const sabSpeciesDesc = Object.getOwnPropertyDescriptor(nativeSAB, Symbol.species);
+        const nativeSABGrow = sabProto.grow;
+
+        const WrappedSAB = function SharedArrayBuffer(length, options) {
+            if (!new.target) {
+                throw new TypeErrorCtor("Constructor SharedArrayBuffer requires 'new'");
+            }
+            const byteLength = toIndex(length);
+            let hasMax = false;
+            let maxByteLength = 0;
+            if (options !== null && typeof options === "object") {
+                const rawMax = options.maxByteLength;
+                if (rawMax !== undefined) {
+                    maxByteLength = toIndex(rawMax);
+                    if (maxByteLength < byteLength) {
+                        throw new RangeErrorCtor("maxByteLength must be >= byteLength");
+                    }
+                    hasMax = true;
+                }
+            }
+            const inst = hasMax
+                ? new nativeSAB(byteLength, { maxByteLength: maxByteLength })
+                : new nativeSAB(byteLength);
+            if (new.target !== WrappedSAB && new.target.prototype && typeof new.target.prototype === "object") {
+                Object.setPrototypeOf(inst, new.target.prototype);
+            }
+            return inst;
+        };
+        __vm__.setMeta(WrappedSAB, "SharedArrayBuffer", 1, true);
+        defineProperty(WrappedSAB, "prototype", { value: sabProto, writable: false, enumerable: false, configurable: false });
+        defineProperty(sabProto, "constructor", { value: WrappedSAB, writable: true, enumerable: false, configurable: true });
+        if (sabSpeciesDesc) defineProperty(WrappedSAB, Symbol.species, sabSpeciesDesc);
+        defineProperty(globalThis, "SharedArrayBuffer", { value: WrappedSAB, writable: true, enumerable: false, configurable: true });
+
+        if (typeof nativeSABGrow === "function") {
+            def(sabProto, "grow", function grow(newLength) {
+                const n = toIndex(newLength);
+                return fnCall.call(nativeSABGrow, this, n);
+            }, 1);
+        }
+    }
+
+    // --- Atomics ES262 ValidateIntegerTypedArray + ValidateAtomicAccess + waitAsync ---
+    if (typeof Atomics === "object" && Atomics !== null) {
+        const isValidAtomicTA = function (ta, waitableOnly) {
+            if (ta === null || typeof ta !== "object") return false;
+            if (waitableOnly) {
+                return (ta instanceof Int32Array) || (typeof BigInt64Array === "function" && ta instanceof BigInt64Array);
+            }
+            return (ta instanceof Int8Array)
+                || (ta instanceof Uint8Array)
+                || (ta instanceof Int16Array)
+                || (ta instanceof Uint16Array)
+                || (ta instanceof Int32Array)
+                || (ta instanceof Uint32Array)
+                || (typeof BigInt64Array === "function" && ta instanceof BigInt64Array)
+                || (typeof BigUint64Array === "function" && ta instanceof BigUint64Array);
+        };
+        const isBigIntTA = function (ta) {
+            return (typeof BigInt64Array === "function" && ta instanceof BigInt64Array)
+                || (typeof BigUint64Array === "function" && ta instanceof BigUint64Array);
+        };
+        const validateAtomic = function (ta, index, waitableOnly) {
+            if (!isValidAtomicTA(ta, waitableOnly)) {
+                throw new TypeErrorCtor("Atomics operation requires an integer TypedArray");
+            }
+            if (ta.buffer && ta.buffer.detached) {
+                throw new TypeErrorCtor("TypedArray buffer is detached");
+            }
+            const len = ta.length;
+            const i = toIndex(index);
+            if (i >= len) {
+                throw new RangeErrorCtor("Atomics index out of range");
+            }
+            return i;
+        };
+
+        const natLoad = Atomics.load;
+        const natStore = Atomics.store;
+        const natAdd = Atomics.add;
+        const natSub = Atomics.sub;
+        const natAnd = Atomics.and;
+        const natOr = Atomics.or;
+        const natXor = Atomics.xor;
+        const natExch = Atomics.exchange;
+        const natCmpExch = Atomics.compareExchange;
+
+        def(Atomics, "load", function load(typedArray, index) {
+            const i = validateAtomic(typedArray, index, false);
+            return fnCall.call(natLoad, Atomics, typedArray, i);
+        }, 2);
+        def(Atomics, "store", function store(typedArray, index, value) {
+            const i = validateAtomic(typedArray, index, false);
+            const v = isBigIntTA(typedArray) ? BigInt(value) : toIntOrInf(value);
+            return fnCall.call(natStore, Atomics, typedArray, i, v);
+        }, 3);
+        const wrapAtomicOp = function (name, natFn) {
+            def(Atomics, name, function (typedArray, index, value) {
+                const i = validateAtomic(typedArray, index, false);
+                const v = isBigIntTA(typedArray) ? BigInt(value) : toIntOrInf(value);
+                return fnCall.call(natFn, Atomics, typedArray, i, v);
+            }, 3);
+            __vm__.setMeta(Atomics[name], name, 3, false);
+        };
+        wrapAtomicOp("add", natAdd);
+        wrapAtomicOp("sub", natSub);
+        wrapAtomicOp("and", natAnd);
+        wrapAtomicOp("or", natOr);
+        wrapAtomicOp("xor", natXor);
+        wrapAtomicOp("exchange", natExch);
+        def(Atomics, "compareExchange", function compareExchange(typedArray, index, expectedValue, replacementValue) {
+            const i = validateAtomic(typedArray, index, false);
+            const bi = isBigIntTA(typedArray);
+            const expV = bi ? BigInt(expectedValue) : toIntOrInf(expectedValue);
+            const repV = bi ? BigInt(replacementValue) : toIntOrInf(replacementValue);
+            return fnCall.call(natCmpExch, Atomics, typedArray, i, expV, repV);
+        }, 4);
+        def(Atomics, "wait", function wait(typedArray, index, value, timeout) {
+            const i = validateAtomic(typedArray, index, true);
+            const bi = isBigIntTA(typedArray);
+            const v = bi ? BigInt(value) : (toIntOrInf(value) | 0);
+            const t = timeout === undefined ? Infinity : +timeout;
+            const cur = typedArray[i];
+            if (cur !== v) return "not-equal";
+            if (t !== t || t <= 0) return "timed-out";
+            return "timed-out";
+        }, 4);
+        def(Atomics, "waitAsync", function waitAsync(typedArray, index, value, timeout) {
+            const i = validateAtomic(typedArray, index, true);
+            const bi = isBigIntTA(typedArray);
+            const v = bi ? BigInt(value) : (toIntOrInf(value) | 0);
+            const t = timeout === undefined ? Infinity : +timeout;
+            const cur = typedArray[i];
+            if (cur !== v) return { async: false, value: "not-equal" };
+            if (t !== t || t <= 0) return { async: false, value: "timed-out" };
+            return { async: true, value: new PromiseCtor(function () {}) };
+        }, 4);
+        def(Atomics, "notify", function notify(typedArray, index, count) {
+            validateAtomic(typedArray, index, true);
+            if (count !== undefined) {
+                const c = toIntOrInf(count);
+                if (c <= 0) return 0;
+            }
+            return 0;
+        }, 3);
+    }
 })();
