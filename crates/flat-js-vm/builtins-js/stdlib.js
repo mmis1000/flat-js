@@ -3549,4 +3549,82 @@
         defineProperty(weakSetProto, "constructor", { value: WeakSetWrapper, writable: true, enumerable: false, configurable: true });
         defineProperty(globalThis, "WeakSet", { value: WeakSetWrapper, writable: true, enumerable: false, configurable: true });
     }
+
+    // --- DataView constructor & prototype wrappers (exact ES262 ToIndex, ToBigInt, ToBoolean, new.target order) ---
+    if (typeof DataView === "function") {
+        const NativeDataView = DataView;
+        const dvProto = NativeDataView.prototype;
+        const dvToIndex = function (v) {
+            if (v === undefined) return 0;
+            const n = Number(v);
+            const i = n !== n || n === 0 ? 0 : (n > 0 ? Math.floor(n) : Math.ceil(n));
+            if (i < 0 || i > 9007199254740991) throw new RangeErrorCtor("Invalid DataView offset or length");
+            return i;
+        };
+        const DataViewWrapper = function DataView(buffer, byteOffset, byteLength) {
+            if (!new.target) throw new TypeErrorCtor("Constructor DataView requires 'new'");
+            if (buffer === null || typeof buffer !== "object") {
+                throw new TypeErrorCtor("First argument to DataView constructor must be an ArrayBuffer");
+            }
+            const offset = dvToIndex(byteOffset);
+            const hasLen = byteLength !== undefined;
+            const viewByteLength = hasLen ? dvToIndex(byteLength) : undefined;
+            let customProto = null;
+            if (new.target !== DataViewWrapper) {
+                const ntProto = new.target.prototype;
+                if (ntProto !== null && (typeof ntProto === "object" || typeof ntProto === "function")) {
+                    customProto = ntProto;
+                }
+            }
+            const dv = hasLen ? new NativeDataView(buffer, offset, viewByteLength) : new NativeDataView(buffer, offset);
+            if (customProto !== null) Object.setPrototypeOf(dv, customProto);
+            return dv;
+        };
+        __vm__.setMeta(DataViewWrapper, "DataView", 1, true);
+        defineProperty(DataViewWrapper, "prototype", { value: dvProto, writable: false, enumerable: false, configurable: false });
+        defineProperty(dvProto, "constructor", { value: DataViewWrapper, writable: true, enumerable: false, configurable: true });
+        defineProperty(globalThis, "DataView", { value: DataViewWrapper, writable: true, enumerable: false, configurable: true });
+
+        const dvGetters = [
+            "getInt8", "getUint8", "getInt16", "getUint16",
+            "getInt32", "getUint32", "getFloat16", "getFloat32", "getFloat64",
+            "getBigInt64", "getBigUint64",
+        ];
+        for (let i = 0; i < dvGetters.length; i++) {
+            const name = dvGetters[i];
+            const nativeFn = dvProto[name];
+            if (typeof nativeFn !== "function") continue;
+            def(dvProto, name, function (byteOffset, littleEndian) {
+                if (!(this instanceof DataViewWrapper)) {
+                    throw new TypeErrorCtor("DataView.prototype." + name + " called on incompatible receiver");
+                }
+                const off = dvToIndex(byteOffset);
+                const le = Boolean(littleEndian);
+                return fnCall.call(nativeFn, this, off, le);
+            }, 1);
+            __vm__.setMeta(dvProto[name], name, 1, false);
+        }
+
+        const dvSetters = [
+            ["setInt8", false], ["setUint8", false], ["setInt16", false], ["setUint16", false],
+            ["setInt32", false], ["setUint32", false], ["setFloat16", false], ["setFloat32", false], ["setFloat64", false],
+            ["setBigInt64", true], ["setBigUint64", true],
+        ];
+        for (let i = 0; i < dvSetters.length; i++) {
+            const name = dvSetters[i][0];
+            const isBigInt = dvSetters[i][1];
+            const nativeFn = dvProto[name];
+            if (typeof nativeFn !== "function") continue;
+            def(dvProto, name, function (byteOffset, value, littleEndian) {
+                if (!(this instanceof DataViewWrapper)) {
+                    throw new TypeErrorCtor("DataView.prototype." + name + " called on incompatible receiver");
+                }
+                const off = dvToIndex(byteOffset);
+                const v = isBigInt ? BigInt(value) : Number(value);
+                const le = Boolean(littleEndian);
+                return fnCall.call(nativeFn, this, off, v, le);
+            }, 2);
+            __vm__.setMeta(dvProto[name], name, 2, false);
+        }
+    }
 })();

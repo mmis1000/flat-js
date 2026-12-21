@@ -796,7 +796,26 @@ pub struct JsDataView {
     pub buffer: GcRef,
     pub byte_offset: usize,
     pub byte_length: usize,
+    pub length_tracking: bool,
     pub proto: Option<GcRef>,
+    pub props: Option<Box<PropList>>,
+}
+
+impl JsDataView {
+    /// Returns `Some(effective_byte_len)` if in-bounds and buffer not detached, or `None` if detached/out-of-bounds.
+    pub fn effective_byte_length(&self, heap: &Heap) -> Option<usize> {
+        let HeapObj::ArrayBuffer(ab) = heap.get(self.buffer) else { return None; };
+        if ab.detached { return None; }
+        let bl = ab.data.len();
+        if self.length_tracking {
+            if self.byte_offset > bl { return None; }
+            Some(bl - self.byte_offset)
+        } else {
+            let end = self.byte_offset.checked_add(self.byte_length)?;
+            if end > bl { return None; }
+            Some(self.byte_length)
+        }
+    }
 }
 
 /// Built-in iterator state for `for..in`, `for..of`, arrays, strings, maps, sets.
@@ -1278,6 +1297,7 @@ impl Heap {
             HeapObj::Object(o) => Some(&o.props),
             HeapObj::Array(a) => a.props.as_deref(),
             HeapObj::TypedArray(t) => t.props.as_deref(),
+            HeapObj::DataView(dv) => dv.props.as_deref(),
             HeapObj::Fn(f) => f.props.as_deref(),
             HeapObj::NativeFn(f) => f.props.as_deref(),
             _ => None,
@@ -1289,6 +1309,7 @@ impl Heap {
             HeapObj::Object(o) => Some(&mut o.props),
             HeapObj::Array(a) => Some(a.props.get_or_insert_with(|| Box::new(Vec::new()))),
             HeapObj::TypedArray(t) => Some(t.props.get_or_insert_with(|| Box::new(Vec::new()))),
+            HeapObj::DataView(dv) => Some(dv.props.get_or_insert_with(|| Box::new(Vec::new()))),
             HeapObj::Fn(f) => Some(f.props.get_or_insert_with(|| Box::new(Vec::new()))),
             HeapObj::NativeFn(f) => Some(f.props.get_or_insert_with(|| Box::new(Vec::new()))),
             _ => None,
@@ -1519,6 +1540,21 @@ impl Heap {
                     child_refs.push(dv.buffer);
                     if let Some(p) = dv.proto {
                         child_refs.push(p);
+                    }
+                    if let Some(props) = &dv.props {
+                        for (_, d) in props.iter() {
+                            match d.kind {
+                                PropKind::Data { value, .. } => {
+                                    if let Some(cr) = value.as_gc_ref() {
+                                        child_refs.push(cr);
+                                    }
+                                }
+                                PropKind::Accessor { get, set } => {
+                                    if let Some(g) = get { child_refs.push(g); }
+                                    if let Some(s) = set { child_refs.push(s); }
+                                }
+                            }
+                        }
                     }
                 }
                 Some(HeapObj::Iterator(it)) => {
