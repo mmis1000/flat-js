@@ -3298,4 +3298,149 @@
         }
         return out;
     }, 1);
+
+    // --- Promise.allKeyed & Promise.allSettledKeyed (TC39 await-dictionary) ---
+    def(PromiseCtor, "allKeyed", function allKeyed(promises) {
+        const C = this;
+        const cap = newPromiseCapability(C);
+        try {
+            if (promises === null || (typeof promises !== "object" && typeof promises !== "function")) {
+                throw new TypeErrorCtor("Promise.allKeyed requires an object");
+            }
+            const resolveMethod = C.resolve;
+            if (typeof resolveMethod !== "function") throw new TypeErrorCtor("Promise.resolve is not a function");
+            const ownKeys = Reflect.ownKeys(promises);
+            const entries = [];
+            for (let i = 0; i < ownKeys.length; i++) {
+                const k = ownKeys[i];
+                const d = objGetOwnPropDesc(promises, k);
+                if (d !== undefined && d.enumerable) {
+                    entries.push([k, promises[k]]);
+                }
+            }
+            const result = Object.create(null);
+            let remaining = entries.length;
+            if (remaining === 0) {
+                cap.resolve(result);
+                return cap.promise;
+            }
+            for (let i = 0; i < entries.length; i++) {
+                const key = entries[i][0];
+                defineProperty(result, key, { value: undefined, writable: true, enumerable: true, configurable: true });
+            }
+            for (let i = 0; i < entries.length; i++) {
+                const key = entries[i][0];
+                const val = entries[i][1];
+                const nextP = fnCall.call(resolveMethod, C, val);
+                let alreadyCalled = false;
+                const onFulfilled = function (v) {
+                    if (alreadyCalled) return;
+                    alreadyCalled = true;
+                    result[key] = v;
+                    remaining--;
+                    if (remaining === 0) cap.resolve(result);
+                };
+                __vm__.setMeta(onFulfilled, "", 1, false);
+                nextP.then(onFulfilled, cap.reject);
+            }
+        } catch (e) {
+            cap.reject(e);
+        }
+        return cap.promise;
+    }, 1);
+
+    def(PromiseCtor, "allSettledKeyed", function allSettledKeyed(promises) {
+        const C = this;
+        const cap = newPromiseCapability(C);
+        try {
+            if (promises === null || (typeof promises !== "object" && typeof promises !== "function")) {
+                throw new TypeErrorCtor("Promise.allSettledKeyed requires an object");
+            }
+            const resolveMethod = C.resolve;
+            if (typeof resolveMethod !== "function") throw new TypeErrorCtor("Promise.resolve is not a function");
+            const ownKeys = Reflect.ownKeys(promises);
+            const entries = [];
+            for (let i = 0; i < ownKeys.length; i++) {
+                const k = ownKeys[i];
+                const d = objGetOwnPropDesc(promises, k);
+                if (d !== undefined && d.enumerable) {
+                    entries.push([k, promises[k]]);
+                }
+            }
+            const result = Object.create(null);
+            let remaining = entries.length;
+            if (remaining === 0) {
+                cap.resolve(result);
+                return cap.promise;
+            }
+            for (let i = 0; i < entries.length; i++) {
+                const key = entries[i][0];
+                defineProperty(result, key, { value: undefined, writable: true, enumerable: true, configurable: true });
+            }
+            for (let i = 0; i < entries.length; i++) {
+                const key = entries[i][0];
+                const val = entries[i][1];
+                const nextP = fnCall.call(resolveMethod, C, val);
+                let alreadyCalled = false;
+                const onFulfilled = function (v) {
+                    if (alreadyCalled) return;
+                    alreadyCalled = true;
+                    result[key] = { status: "fulfilled", value: v };
+                    remaining--;
+                    if (remaining === 0) cap.resolve(result);
+                };
+                const onRejected = function (r) {
+                    if (alreadyCalled) return;
+                    alreadyCalled = true;
+                    result[key] = { status: "rejected", reason: r };
+                    remaining--;
+                    if (remaining === 0) cap.resolve(result);
+                };
+                __vm__.setMeta(onFulfilled, "", 1, false);
+                __vm__.setMeta(onRejected, "", 1, false);
+                nextP.then(onFulfilled, onRejected);
+            }
+        } catch (e) {
+            cap.reject(e);
+        }
+        return cap.promise;
+    }, 1);
+
+    // --- Map & WeakMap.prototype.{getOrInsert, getOrInsertComputed} (TC39 upsert) ---
+    def(mapProto, "getOrInsert", function getOrInsert(key, value) {
+        if (!(this instanceof Map)) throw new TypeErrorCtor("Map.prototype.getOrInsert requires a Map");
+        if (this.has(key)) return this.get(key);
+        this.set(key, value);
+        return value;
+    }, 2);
+    def(mapProto, "getOrInsertComputed", function getOrInsertComputed(key, callbackfn) {
+        if (!(this instanceof Map)) throw new TypeErrorCtor("Map.prototype.getOrInsertComputed requires a Map");
+        if (typeof callbackfn !== "function") throw new TypeErrorCtor("callbackfn is not a function");
+        if (this.has(key)) return this.get(key);
+        const value = callbackfn(key);
+        this.set(key, value);
+        return value;
+    }, 2);
+    if (typeof WeakMap === "function") {
+        def(WeakMap.prototype, "getOrInsert", function getOrInsert(key, value) {
+            if (!(this instanceof WeakMap)) throw new TypeErrorCtor("WeakMap.prototype.getOrInsert requires a WeakMap");
+            if (key === null || (typeof key !== "object" && typeof key !== "function")) {
+                throw new TypeErrorCtor("Invalid value used as weak map key");
+            }
+            if (this.has(key)) return this.get(key);
+            this.set(key, value);
+            return value;
+        }, 2);
+        def(WeakMap.prototype, "getOrInsertComputed", function getOrInsertComputed(key, callbackfn) {
+            if (!(this instanceof WeakMap)) throw new TypeErrorCtor("WeakMap.prototype.getOrInsertComputed requires a WeakMap");
+            if (typeof callbackfn !== "function") throw new TypeErrorCtor("callbackfn is not a function");
+            if (key === null || (typeof key !== "object" && typeof key !== "function")) {
+                throw new TypeErrorCtor("Invalid value used as weak map key");
+            }
+            if (this.has(key)) return this.get(key);
+            const value = callbackfn(key);
+            this.set(key, value);
+            return value;
+        }, 2);
+    }
 })();

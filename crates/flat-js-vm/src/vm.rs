@@ -4444,6 +4444,13 @@ impl Vm {
                 }
 
                 // Promise builtins (non-reentrant!)
+                if id == B_PROMISE_CTOR && invoke_type != INVOKE_CONSTRUCT {
+                    return CallOutcome::Throw(make_error_obj(
+                        &mut self.heap, &mut self.strings, &self.wk,
+                        self.realm.type_error_proto, "TypeError",
+                        "Promise constructor cannot be invoked without 'new'",
+                    ));
+                }
                 if matches!(
                     id,
                     B_PROMISE_CTOR
@@ -4752,7 +4759,7 @@ impl Vm {
             }
             B_PROMISE_CTOR => {
                 let executor = arg(self, 0);
-                if !executor.is_obj() {
+                if !executor.as_obj().map_or(false, |r| self.is_callable_ref(r)) {
                     return CallOutcome::Throw(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Promise resolver is not a function"));
                 }
                 let p = self.alloc_promise(PROMISE_PENDING, JsValue::UNDEFINED);
