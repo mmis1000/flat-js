@@ -9,7 +9,7 @@ use crate::builtins::{
     advance_builtin_iterator, call_leaf_builtin, init_realm, is_native_constructor, make_error_obj,
     value_to_f64, value_to_string, Realm, WellKnownStrings, B_ARRAY_EVERY, B_ARRAY_FILTER, B_ARRAY_FIND,
     B_ARRAY_FIND_INDEX, B_ARRAY_FOR_EACH, B_ARRAY_MAP, B_ARRAY_REDUCE, B_ARRAY_SOME,
-    B_BIGINT_CTOR, B_BOOLEAN_CTOR, B_DATE_CTOR, B_DEFAULT_CLASS_CTOR, B_FN_APPLY, B_FN_CALL, B_FUNCTION_CTOR,
+    B_BIGINT_CTOR, B_BOOLEAN_CTOR, B_DATE_CTOR, B_DEFAULT_CLASS_CTOR, B_FN_APPLY, B_FN_CALL, B_FN_PROTO_TO_STRING, B_FUNCTION_CTOR,
     B_ASYNC_FUNCTION_CTOR, B_ASYNC_GENERATOR_FUNCTION_CTOR, B_GENERATOR_FUNCTION_CTOR,
     B_GEN_NEXT, B_GEN_RETURN, B_GEN_THROW, B_GLOBAL_EVAL, B_ITER_NEXT, B_NUMBER_CTOR, B_OBJECT_PROTO_VALUE_OF,
     B_PROMISE_ALL, B_PROMISE_ALL_SETTLED, B_PROMISE_ANY, B_PROMISE_CATCH, B_PROMISE_CTOR,
@@ -160,6 +160,8 @@ pub struct CompiledProgram {
     pub code: Vec<i32>,
     pub negative_zero: Vec<bool>,
     pub pool: Vec<JsValue>,
+    pub source_utf16: Vec<u16>,
+    pub fn_spans: Vec<(usize, u32, u32)>,
 }
 
 #[derive(Clone, Debug)]
@@ -432,6 +434,9 @@ pub struct Vm {
     pub(crate) negative_zero: Vec<bool>,
     pub(crate) code_len: usize,
     pub(crate) pool: Vec<JsValue>,
+    pub(crate) main_source_utf16: Vec<u16>,
+    pub(crate) main_fn_spans: Vec<(usize, u32, u32)>,
+    pub(crate) default_ctor_sites: Vec<(GcRef, usize, usize)>,
     pub(crate) extra_programs: Vec<CompiledProgram>,
     staging_extra_code: Vec<i32>,
     staging_extra_neg_zero: Vec<bool>,
@@ -505,6 +510,9 @@ impl Vm {
             negative_zero: vec![false; INITIAL_CODE_CAP],
             code_len: 0,
             pool: Vec::new(),
+            main_source_utf16: Vec::new(),
+            main_fn_spans: Vec::new(),
+            default_ctor_sites: Vec::new(),
             extra_programs: Vec::new(),
             staging_extra_code: Vec::new(),
             staging_extra_neg_zero: Vec::new(),
@@ -617,7 +625,7 @@ impl Vm {
         let mut boot_env_obj = JsEnv::new(Some(self.root_env), &[vm_key]);
         boot_env_obj.set_slot(0, JsValue::from_obj(internals));
         let boot_env = self.heap.alloc(HeapObj::Env(boot_env_obj));
-        self.extra_programs.push(CompiledProgram { code, negative_zero, pool });
+        self.extra_programs.push(CompiledProgram { code, negative_zero, pool, source_utf16: Vec::new(), fn_spans: Vec::new() });
         let prog_id = self.extra_programs.len();
         self.stdlib_prog_count = prog_id;
         self.prog_id = prog_id;
@@ -633,6 +641,48 @@ impl Vm {
         let k = self.strings.intern_str(name);
         self.heap
             .define_own_str_prop(self.realm.global_obj, k, PropDesc::data(value));
+    }
+
+    pub fn set_current_program_source(&mut self, source_utf16: Vec<u16>, fn_spans: Vec<(usize, u32, u32)>) {
+        if self.prog_id == 0 {
+            self.main_source_utf16 = source_utf16;
+            self.main_fn_spans = fn_spans;
+        } else if let Some(ep) = self.extra_programs.get_mut(self.prog_id - 1) {
+            ep.source_utf16 = source_utf16;
+            ep.fn_spans = fn_spans;
+        }
+    }
+
+    fn lookup_fn_source(&mut self, prog_id: usize, offset: usize) -> Option<StrRef> {
+        let (src, spans) = if prog_id == 0 {
+            (&self.main_source_utf16, &self.main_fn_spans)
+        } else {
+            let ep = self.extra_programs.get(prog_id - 1)?;
+            (&ep.source_utf16, &ep.fn_spans)
+        };
+        let &(_, s, e) = spans.iter().find(|(pc, _, _)| *pc == offset)?;
+        let start = s as usize;
+        let end = e as usize;
+        if end <= start || end > src.len() {
+            return None;
+        }
+        // Normalize CR / CRLF line terminators to LF per ES262 Function.prototype.toString
+        let slice = &src[start..end];
+        let mut norm = Vec::with_capacity(slice.len());
+        let mut i = 0;
+        while i < slice.len() {
+            let cu = slice[i];
+            if cu == 0x0D {
+                norm.push(0x0A);
+                if i + 1 < slice.len() && slice[i + 1] == 0x0A {
+                    i += 1;
+                }
+            } else {
+                norm.push(cu);
+            }
+            i += 1;
+        }
+        Some(self.strings.intern_utf16(&norm))
     }
 
     pub fn last_result(&self) -> JsValue {
@@ -800,7 +850,7 @@ impl Vm {
         if p != end {
             return Err(VmError::InvalidProgram);
         }
-        self.extra_programs.push(CompiledProgram { code, negative_zero, pool });
+        self.extra_programs.push(CompiledProgram { code, negative_zero, pool, source_utf16: Vec::new(), fn_spans: Vec::new() });
         let new_prog_id = self.extra_programs.len();
         self.sp = 0;
         self.frames.clear();
@@ -898,7 +948,7 @@ impl Vm {
         if p != end {
             return Err(VmError::InvalidProgram);
         }
-        self.extra_programs.push(CompiledProgram { code, negative_zero, pool });
+        self.extra_programs.push(CompiledProgram { code, negative_zero, pool, source_utf16: Vec::new(), fn_spans: Vec::new() });
         let new_prog_id = self.extra_programs.len();
 
         // Push caller frame and enter the newly compiled eval/Function program
@@ -5478,6 +5528,28 @@ impl Vm {
                     return self.invoke_callable(this_val, target_this, new_arg_start, expanded.len(), ret_dst, INVOKE_APPLY, false);
                 }
 
+                // Handle B_FN_PROTO_TO_STRING lazily via static per-program source span table
+                if id == B_FN_PROTO_TO_STRING {
+                    if let Some(r) = this_val.as_obj() {
+                        let lookup = match self.heap.get(r) {
+                            HeapObj::Fn(f) if !f.is_builtin => Some((f.prog_id, f.entry)),
+                            HeapObj::NativeFn(nf) if nf.id == B_DEFAULT_CLASS_CTOR => {
+                                self.default_ctor_sites.iter().find(|(cr, _, _)| *cr == r).map(|&(_, pid, pc)| (pid, pc))
+                            }
+                            _ => None,
+                        };
+                        if let Some((pid, offset)) = lookup {
+                            if let Some(sr) = self.lookup_fn_source(pid, offset) {
+                                self.sp = ret_dst;
+                                self.ensure_stack(self.sp + 1);
+                                self.stack[self.sp] = JsValue::from_str(sr);
+                                self.sp += 1;
+                                return CallOutcome::Returned;
+                            }
+                        }
+                    }
+                }
+
                 // Handle B_ITER_NEXT with slow-path getter/Proxy support for Array iterators
                 if id == B_ITER_NEXT {
                     return self.invoke_builtin_iter_next(this_val, ret_dst);
@@ -6584,9 +6656,15 @@ impl Vm {
             self.coerce_orig = self.stack[slot];
             (0, self.stack[slot])
         };
-        let Some(obj_ref) = val.as_obj() else {
+        let Some(mut obj_ref) = val.as_obj() else {
             return CoerceOutcome::Ready;
         };
+        for _ in 0..64 {
+            match self.heap.get(obj_ref) {
+                HeapObj::Proxy(px) => obj_ref = px.target,
+                _ => break,
+            }
+        }
 
         // Stage 4 means a `[Symbol.toPrimitive]` getter just returned the method into `self.stack[slot]`
         if stage == 4 {
@@ -8254,7 +8332,6 @@ impl Vm {
                         proto: Some(fn_obj_proto),
                         home_object: None,
                         props: Some(Box::new(fn_props)),
-                        source: None,
                     }));
                     // Create `.prototype` for constructible functions & generators
                     if is_gen || is_async_gen {
@@ -9914,14 +9991,15 @@ impl Vm {
                             PropKey::Str(self.wk.name),
                             PropDesc::readonly(JsValue::from_str(cname), false, true),
                         );
-                        self.heap.alloc(HeapObj::NativeFn(crate::heap::JsNativeFn {
+                        let cr = self.heap.alloc(HeapObj::NativeFn(crate::heap::JsNativeFn {
                             id: B_DEFAULT_CLASS_CTOR,
                             name: cname,
                             length: 0,
                             proto: ctor_parent,
                             props: Some(Box::new(props)),
-                            source: None,
-                        }))
+                        }));
+                        self.default_ctor_sites.push((cr, self.prog_id, op_pc));
+                        cr
                     };
                     self.heap.set_proto(class_ref, ctor_parent);
 
@@ -11407,20 +11485,6 @@ impl Vm {
                     } else if !v.is_str() {
                         let sr = value_to_string(v, &self.heap, &mut self.strings, &self.wk);
                         self.stack[sp - 1] = JsValue::from_str(sr);
-                    }
-                }
-                // 160: SetFunctionSource (attaches original source text to function/class on stack)
-                160 => {
-                    sp -= 1;
-                    let src_val = self.stack[sp];
-                    if let (Some(sr), Some(fr)) = (src_val.as_str(), self.stack[sp - 1].as_obj()) {
-                        if sr != self.wk.empty {
-                            match self.heap.get_mut(fr) {
-                                HeapObj::Fn(f) => f.source = Some(sr),
-                                HeapObj::NativeFn(nf) => nf.source = Some(sr),
-                                _ => {}
-                            }
-                        }
                     }
                 }
                 other => {

@@ -11,12 +11,28 @@ const WASM_PATH = path.resolve(__dirname, '../../lib/wasm-lab/core-rust-linear.w
 
 if (parentPort) {
     const { compile } = require('../../lib/compiler')
+    const { getProgramFunctionSpans, getProgramSource } = require('../../lib/compiler/shared')
     const { compileModule } = require('../../lib/modules')
     const wasmBytes = fs.readFileSync(WASM_PATH)
     const mod = new WebAssembly.Module(wasmBytes)
     const exp = new WebAssembly.Instance(mod).exports
     const dec = new TextDecoder()
     const enc = new TextEncoder()
+
+    function attachProgramSource(h, words) {
+        if (typeof exp.vm_set_current_program_source !== 'function') return
+        const src = getProgramSource(words)
+        const spans = getProgramFunctionSpans(words)
+        if (!src || !spans || spans.length === 0) return
+        const srcBytes = enc.encode(src)
+        const spanBytes = new Uint8Array(spans.buffer, spans.byteOffset, spans.byteLength)
+        const total = srcBytes.length + spanBytes.length
+        const ptr = exp.vm_io_buf_alloc(h, total)
+        const mem = new Uint8Array(exp.memory.buffer, ptr, total)
+        mem.set(srcBytes, 0)
+        mem.set(spanBytes, srcBytes.length)
+        exp.vm_set_current_program_source(h, srcBytes.length, (spans.length / 3) | 0)
+    }
 
     const harnessCache = new Map()
     function loadHarness(name) {
@@ -429,11 +445,13 @@ function __t262_import(spec, kind) {
                 if (exp.vm_prepare_extra(h, words.length) !== 0) {
                     return { ok: false, phase: 'runtime', error: 'vm_prepare_extra failed' }
                 }
+                attachProgramSource(h, words)
             } else {
                 for (let i = 0; i < words.length; i++) exp.vm_put_word(h, i, words[i])
                 if (exp.vm_prepare(h, words.length) !== 0) {
                     return { ok: false, phase: 'runtime', error: 'vm_prepare failed' }
                 }
+                attachProgramSource(h, words)
             }
             let compileCount = 0
             let totalFuel = 0
@@ -522,6 +540,7 @@ function __t262_import(spec, kind) {
                         if (exp.vm_compile_finish(h, evalWords.length) !== 0) {
                             return { ok: false, phase: 'runtime', error: 'vm_compile_finish failed' }
                         }
+                        attachProgramSource(h, evalWords)
                     } catch (e) {
                         const msgBytes = enc.encode(String(e?.message || e))
                         const msgPtr = exp.vm_io_buf_alloc(h, msgBytes.length)

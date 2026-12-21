@@ -152,6 +152,49 @@ pub extern "C" fn vm_prepare_extra(handle: u32, end: u32) -> i32 {
     }
 }
 
+/// Attaches UTF-8 source text and static `(bytecode_offset, utf16_start, utf16_end)` triples
+/// from `io_buf` to the currently active program (`prog_id`) for lazy `Function.prototype.toString()`.
+#[no_mangle]
+pub extern "C" fn vm_set_current_program_source(handle: u32, src_len: u32, span_count: u32) {
+    unsafe {
+        if let Some(slot) = get_slot_mut(handle) {
+            let slen = src_len as usize;
+            let scount = span_count as usize;
+            let total = slen + scount * 12;
+            if total <= slot.io_buf.len() {
+                let src_utf16: Vec<u16> = String::from_utf8_lossy(&slot.io_buf[..slen])
+                    .encode_utf16()
+                    .collect();
+                let mut spans = Vec::with_capacity(scount);
+                let mut off = slen;
+                for _ in 0..scount {
+                    let pc = u32::from_le_bytes([
+                        slot.io_buf[off],
+                        slot.io_buf[off + 1],
+                        slot.io_buf[off + 2],
+                        slot.io_buf[off + 3],
+                    ]) as usize;
+                    let s = u32::from_le_bytes([
+                        slot.io_buf[off + 4],
+                        slot.io_buf[off + 5],
+                        slot.io_buf[off + 6],
+                        slot.io_buf[off + 7],
+                    ]);
+                    let e = u32::from_le_bytes([
+                        slot.io_buf[off + 8],
+                        slot.io_buf[off + 9],
+                        slot.io_buf[off + 10],
+                        slot.io_buf[off + 11],
+                    ]);
+                    spans.push((pc, s, e));
+                    off += 12;
+                }
+                slot.vm.set_current_program_source(src_utf16, spans);
+            }
+        }
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn vm_step(handle: u32, fuel: u32) -> i32 {
     unsafe {

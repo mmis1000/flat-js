@@ -3,7 +3,7 @@ import * as ts from 'typescript'
 
 import { FunctionTypes, OpCode, SpecialVariable } from '../../shared'
 import { generateFunctionDefinitionWithStackName, getExpectedArgumentCount } from './functions'
-import { generateEnterScope, getNodeSourceText, markInternals, op } from '../helpers'
+import { generateEnterScope, markInternals, op } from '../helpers'
 import type { CodegenContext } from '../context'
 import type { Segment } from '../types'
 
@@ -165,8 +165,10 @@ export function generateClassValue(
     }
 
     res.push(usesStackName ? op(OpCode.UndefinedLiteral) : op(OpCode.Literal, 2, [className]))
-    res.push(op(OpCode.CreateClass))
-    res.push(op(OpCode.Literal, 2, [getNodeSourceText(node)]), op(OpCode.SetFunctionSource))
+    const createClassOp = op(OpCode.CreateClass)
+    createClassOp.classNode = node
+    if (ctorMember) createClassOp.classCtor = ctorMember
+    res.push(createClassOp)
     if (decorated) res.push(op(OpCode.Literal, 2, [usesStackName ? 1 : 0]), op(OpCode.BeginDecorators))
 
     const privateNames = new Set<string>()

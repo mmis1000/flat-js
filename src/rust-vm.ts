@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { compile } from './compiler'
+import { getProgramFunctionSpans, getProgramSource } from './compiler/shared'
 
 export const RUST_VM_STATUS_DONE = 0
 export const RUST_VM_STATUS_YIELD_FUEL = 1
@@ -22,6 +23,7 @@ export interface RustVmWasmExports {
     vm_free(handle: number): void
     vm_put_word(handle: number, idx: number, word: number): void
     vm_prepare(handle: number, end: number): number
+    vm_set_current_program_source?(handle: number, srcLen: number, spanCount: number): void
     vm_step(handle: number, fuel: number): number
     vm_result_bits(handle: number): bigint
     vm_result_f64(handle: number): number
@@ -141,6 +143,21 @@ export class RustVmSession {
         return id
     }
 
+    private attachProgramSource(words: number[]): void {
+        if (typeof this.exp.vm_set_current_program_source !== 'function') return
+        const src = getProgramSource(words)
+        const spans = getProgramFunctionSpans(words)
+        if (!src || !spans || spans.length === 0) return
+        const srcBytes = textEncoder.encode(src)
+        const spanBytes = new Uint8Array(spans.buffer, spans.byteOffset, spans.byteLength)
+        const total = srcBytes.length + spanBytes.length
+        const ptr = this.exp.vm_io_buf_alloc(this.handle, total)
+        const mem = new Uint8Array(this.exp.memory.buffer, ptr, total)
+        mem.set(srcBytes, 0)
+        mem.set(spanBytes, srcBytes.length)
+        this.exp.vm_set_current_program_source(this.handle, srcBytes.length, (spans.length / 3) | 0)
+    }
+
     loadSource(source: string): void {
         const [words] = compile(source, { evalMode: true })
         for (let i = 0; i < words.length; i++) {
@@ -150,6 +167,7 @@ export class RustVmSession {
         if (rc !== 0) {
             throw new Error(`vm_prepare failed with code ${rc}`)
         }
+        this.attachProgramSource(words)
     }
 
     step(fuel: number = 0x7fffffff): number {
@@ -200,6 +218,7 @@ export class RustVmSession {
                     if (this.exp.vm_compile_finish(this.handle, words.length) !== 0) {
                         throw new Error('vm_compile_finish failed')
                     }
+                    this.attachProgramSource(words)
                 } catch (err: any) {
                     const msgBytes = textEncoder.encode(String(err?.message || err))
                     const msgPtr = this.exp.vm_io_buf_alloc(this.handle, msgBytes.length)

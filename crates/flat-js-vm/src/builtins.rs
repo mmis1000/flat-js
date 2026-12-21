@@ -752,7 +752,6 @@ fn make_native_fn(
         length,
         proto: Some(function_proto),
         props: Some(Box::new(props)),
-        source: None,
     }))
 }
 
@@ -2192,18 +2191,9 @@ pub fn call_leaf_builtin(
             let s = if let Some(r) = this_val.as_obj() {
                 match heap.get(r) {
                     HeapObj::Fn(f) => {
-                        if f.is_builtin {
-                            format!("function {}() {{ [native code] }}", strings.get(f.name).to_rust_string())
-                        } else if let Some(src) = f.source {
-                            return Ok(JsValue::from_str(src));
-                        } else {
-                            format!("function {}() {{ [native code] }}", strings.get(f.name).to_rust_string())
-                        }
+                        format!("function {}() {{ [native code] }}", strings.get(f.name).to_rust_string())
                     }
                     HeapObj::NativeFn(nf) => {
-                        if let Some(src) = nf.source {
-                            return Ok(JsValue::from_str(src));
-                        }
                         format!("function {}() {{ [native code] }}", strings.get(nf.name).to_rust_string())
                     }
                     HeapObj::BoundFn(_) | HeapObj::PromiseResolver(_) | HeapObj::AutoAccessorFn(_) => {

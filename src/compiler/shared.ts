@@ -21,6 +21,7 @@ export const literalPoolWordMask = (i: number): number => {
 }
 
 const programSources = new WeakMap<number[], string>()
+const programFunctionSpans = new WeakMap<number[], Int32Array>()
 
 export const setProgramSource = (program: number[], source: string): number[] => {
     programSources.set(program, source)
@@ -29,6 +30,14 @@ export const setProgramSource = (program: number[], source: string): number[] =>
 
 export const getProgramSource = (program: number[]): string | undefined =>
     programSources.get(program)
+
+export const setProgramFunctionSpans = (program: number[], spans: Int32Array): number[] => {
+    programFunctionSpans.set(program, spans)
+    return program
+}
+
+export const getProgramFunctionSpans = (program: number[]): Int32Array | undefined =>
+    programFunctionSpans.get(program)
 
 export const enum SpecialVariable {
     This = '[this]',
@@ -1040,8 +1049,6 @@ export const enum OpCode {
     FinishDecorators,
     /** Converts the top of stack to a string using ES262 `ToString` (`ToPrimitive(..., "string")`). */
     ToString,
-    /** Attaches original source text to the function/class on top of the stack (pops source string, keeps function). */
-    SetFunctionSource,
 }
 
 export const enum ResolveType {

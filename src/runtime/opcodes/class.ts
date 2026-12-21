@@ -98,10 +98,6 @@ export const handleClassOpcode = (command: OpCode, ctx: RuntimeOpcodeContext): v
             ctx[OpcodeContextField.pushCurrentFrameStack](`${val as any}`)
             break
         }
-        case OpCode.SetFunctionSource: {
-            ctx[OpcodeContextField.popCurrentFrameStack]()
-            break
-        }
         case OpCode.CreatePrivateName: {
             const name = ctx[OpcodeContextField.popCurrentFrameStack]<string>()
             const scope = ctx[OpcodeContextField.findScope](ctx[OpcodeContextField.currentFrame], name)!

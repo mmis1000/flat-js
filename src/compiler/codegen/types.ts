@@ -12,6 +12,8 @@ export type Op<Code extends OpCode = OpCode> = {
     internal: boolean
     scopeDebugNames?: string[]
     source?: { start: number, end: number }
+    classNode?: ts.ClassLikeDeclaration
+    classCtor?: ts.ConstructorDeclaration
 }
 
 export type Segment = Op[]

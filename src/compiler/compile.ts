@@ -4,7 +4,8 @@ import * as ts from 'typescript'
 import { collectEvalTaintedFunctions, extractVariable, isNonAnnexBFunctionDeclaration, linkScopes, markParent, resolveScopes, searchFunctionAndScope, type Functions, type ParentMap, type ScopeChild, type Scopes } from './analysis'
 import { generateSegment, type Op, type Segment } from './codegen'
 import { finalizeLiteralPool, genOffset, generateData } from './encoding'
-import { OpCode, setProgramSource, type ProgramScopeDebugMap } from './shared'
+import { getNodeSourceSpan } from './codegen/helpers'
+import { OpCode, setProgramFunctionSpans, setProgramSource, type ProgramScopeDebugMap } from './shared'
 
 export type CompileOptions = {
     /** prints debug info to stdout */
@@ -2005,6 +2006,31 @@ export function compile(src: string, {
 
     finalizeLiteralPool(programData, literalValues)
     setProgramSource(programData, src)
+
+    const spanEntries: number[] = []
+    const classCtorMap = new Map<ts.Node, ts.ClassLikeDeclaration>()
+    for (const item of flattened) {
+        if (item.op === OpCode.CreateClass && item.classNode) {
+            const [s, e] = getNodeSourceSpan(item.classNode, sourceNode)
+            if (e > s) {
+                spanEntries.push(item.offset, s, e)
+            }
+            if (item.classCtor) {
+                classCtorMap.set(item.classCtor, item.classNode)
+            }
+        }
+    }
+    for (const [fnNode, seg] of functionToSegment) {
+        if (fnNode === sourceNode || seg.length === 0) continue
+        const targetNode = classCtorMap.get(fnNode) ?? fnNode
+        const [s, e] = getNodeSourceSpan(targetNode, sourceNode)
+        if (e > s) {
+            spanEntries.push(seg[0]!.offset, s, e)
+        }
+    }
+    if (spanEntries.length > 0) {
+        setProgramFunctionSpans(programData, new Int32Array(spanEntries))
+    }
 
     const info: DebugInfo = { sourceMap, internals, scopeDebugMap, codeLength }
     if (moduleBody) info.moduleBodyOffset = functionToBodyStart.get(sourceNode)!.offset

@@ -58,10 +58,8 @@ export function markInternal(op: Op<OpCode>): Op<OpCode> {
     return op
 }
 
-export function getNodeSourceText(node: ts.Node): string {
+export function getNodeSourceSpan(node: ts.Node, sf: ts.SourceFile): [number, number] {
     try {
-        const sf = node.getSourceFile()
-        if (!sf) return ''
         let start = node.getStart(sf)
         if (ts.canHaveModifiers(node)) {
             const mods = ts.getModifiers(node)
@@ -83,7 +81,6 @@ export function getNodeSourceText(node: ts.Node): string {
                 if (firstKept) {
                     start = firstKept.getStart(sf)
                 } else if (lastSkipped) {
-                    // Advance past skipped modifier + trivia/whitespace to the next token
                     const endOfSkipped = lastSkipped.getEnd()
                     const text = sf.text
                     let i = endOfSkipped
@@ -106,9 +103,9 @@ export function getNodeSourceText(node: ts.Node): string {
                 }
             }
         }
-        return sf.text.slice(start, node.getEnd()).replace(/\r\n?/g, '\n')
+        return [start, node.getEnd()]
     } catch {
-        return ''
+        return [0, 0]
     }
 }
 

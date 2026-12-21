@@ -230,10 +230,6 @@ impl Vm {
                     w.opt_ref(f.proto);
                     w.opt_ref(f.home_object);
                     w.opt_props(&f.props);
-                    match f.source {
-                        Some(sr) => { w.u8(1); w.u32(sr.0); }
-                        None => w.u8(0),
-                    }
                 }
                 Some(HeapObj::NativeFn(nf)) => {
                     w.u8(5);
@@ -242,10 +238,6 @@ impl Vm {
                     w.u32(nf.length);
                     w.opt_ref(nf.proto);
                     w.opt_props(&nf.props);
-                    match nf.source {
-                        Some(sr) => { w.u8(1); w.u32(sr.0); }
-                        None => w.u8(0),
-                    }
                 }
                 Some(HeapObj::Map(m)) => {
                     w.u8(6);
@@ -576,7 +568,6 @@ impl Vm {
                     proto: r.opt_ref()?,
                     home_object: r.opt_ref()?,
                     props: r.opt_props()?,
-                    source: if r.u8()? != 0 { Some(StrRef(r.u32()?)) } else { None },
                 })),
                 5 => Some(HeapObj::NativeFn(JsNativeFn {
                     id: r.u16()?,
@@ -584,7 +575,6 @@ impl Vm {
                     length: r.u32()?,
                     proto: r.opt_ref()?,
                     props: r.opt_props()?,
-                    source: if r.u8()? != 0 { Some(StrRef(r.u32()?)) } else { None },
                 })),
                 6 => {
                     let proto = r.opt_ref()?;
