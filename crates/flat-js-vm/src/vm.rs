@@ -2026,8 +2026,30 @@ impl Vm {
                 }
                 Ok(PropSet::Done)
             }
-            HeapObj::TypedArray(_) => {
+            HeapObj::TypedArray(ta) => {
                 if let Some(idx) = self.parse_array_index(key) {
+                    let is_bi_ta = matches!(ta.kind, TypedArrayKind::BigInt64 | TypedArrayKind::BigUint64);
+                    if val.is_sym() {
+                        return Err(make_error_obj(
+                            &mut self.heap, &mut self.strings, &self.wk,
+                            self.realm.type_error_proto, "TypeError",
+                            "Cannot convert a Symbol value to a number",
+                        ));
+                    }
+                    if is_bi_ta && !val.is_bigint() {
+                        return Err(make_error_obj(
+                            &mut self.heap, &mut self.strings, &self.wk,
+                            self.realm.type_error_proto, "TypeError",
+                            "Cannot convert value to a BigInt",
+                        ));
+                    }
+                    if !is_bi_ta && val.is_bigint() {
+                        return Err(make_error_obj(
+                            &mut self.heap, &mut self.strings, &self.wk,
+                            self.realm.type_error_proto, "TypeError",
+                            "Cannot convert a BigInt value to a number",
+                        ));
+                    }
                     self.write_typed_array(r, idx, val);
                 }
                 Ok(PropSet::Done)
@@ -2148,6 +2170,7 @@ impl Vm {
     /// Unwind the VM frames to handle a thrown JS exception.
     /// Returns `true` if caught/intercepted by a `TryFrame`, `false` if uncaught.
     pub(crate) fn throw_value(&mut self, value: JsValue) -> bool {
+        self.coerce_stage = (usize::MAX, usize::MAX, usize::MAX, 0);
         loop {
             // Check if the current function frame has an active TryFrame
             while self.try_frames.len() > self.try_base {
@@ -2618,6 +2641,17 @@ impl Vm {
                 g.delegate = Some(ir);
             }
             self.pc = ys.op_pc;
+            return;
+        }
+
+        if !iter_res.is_obj() {
+            let err = make_error_obj(
+                &mut self.heap, &mut self.strings, &self.wk,
+                self.realm.type_error_proto, "TypeError",
+                "Iterator result is not an object",
+            );
+            self.pc = ys.next_pc;
+            if !self.throw_value(err) { self.last_error = err; }
             return;
         }
 

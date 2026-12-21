@@ -354,6 +354,108 @@
             return wrapper;
         });
 
+        // Iterator.zip (iterables, options) & Iterator.zipKeyed (iterables, options)
+        const getZipMode = function (options) {
+            if (options === undefined) return "shortest";
+            if (options === null || (typeof options !== "object" && typeof options !== "function")) {
+                throw new TypeErrorCtor("options must be an object");
+            }
+            const mode = options.mode;
+            if (mode === undefined) return "shortest";
+            if (mode !== "shortest" && mode !== "longest" && mode !== "strict") {
+                throw new TypeErrorCtor("Invalid zip mode: " + mode);
+            }
+            return mode;
+        };
+        def(Iterator, "zip", function zip(iterables, options) {
+            if (iterables === null || (typeof iterables !== "object" && typeof iterables !== "function")) {
+                throw new TypeErrorCtor("Iterator.zip requires an iterable object");
+            }
+            const mode = getZipMode(options);
+            const iters = [];
+            for (const it of iterables) {
+                iters.push(Iterator.from(it));
+            }
+            const padding = [];
+            if (mode === "longest" && options && options.padding !== undefined) {
+                for (const p of options.padding) padding.push(p);
+            }
+            return (function* () {
+                if (iters.length === 0) return;
+                const doneFlags = [];
+                for (let i = 0; i < iters.length; i++) doneFlags.push(false);
+                while (true) {
+                    const row = [];
+                    let anyDone = false;
+                    let allDone = true;
+                    for (let i = 0; i < iters.length; i++) {
+                        if (doneFlags[i]) {
+                            anyDone = true;
+                            row.push(i < padding.length ? padding[i] : undefined);
+                        } else {
+                            const step = iters[i].next();
+                            if (step.done) {
+                                doneFlags[i] = true;
+                                anyDone = true;
+                                row.push(i < padding.length ? padding[i] : undefined);
+                            } else {
+                                allDone = false;
+                                row.push(step.value);
+                            }
+                        }
+                    }
+                    if (allDone) return;
+                    if (mode === "shortest" && anyDone) return;
+                    if (mode === "strict" && anyDone) throw new TypeErrorCtor("Iterators have different lengths");
+                    yield row;
+                }
+            })();
+        }, 1);
+        def(Iterator, "zipKeyed", function zipKeyed(iterables, options) {
+            if (iterables === null || (typeof iterables !== "object" && typeof iterables !== "function")) {
+                throw new TypeErrorCtor("Iterator.zipKeyed requires an object");
+            }
+            const mode = getZipMode(options);
+            const keys = Object.keys(iterables);
+            const iters = [];
+            for (let i = 0; i < keys.length; i++) {
+                const v = iterables[keys[i]];
+                if (v !== undefined) iters.push([keys[i], Iterator.from(v)]);
+            }
+            const padObj = (mode === "longest" && options && options.padding !== undefined) ? options.padding : null;
+            return (function* () {
+                if (iters.length === 0) return;
+                const doneFlags = [];
+                for (let i = 0; i < iters.length; i++) doneFlags.push(false);
+                while (true) {
+                    const row = Object.create(null);
+                    let anyDone = false;
+                    let allDone = true;
+                    for (let i = 0; i < iters.length; i++) {
+                        const k = iters[i][0];
+                        if (doneFlags[i]) {
+                            anyDone = true;
+                            row[k] = padObj ? padObj[k] : undefined;
+                        } else {
+                            const step = iters[i][1].next();
+                            if (step.done) {
+                                doneFlags[i] = true;
+                                anyDone = true;
+                                row[k] = padObj ? padObj[k] : undefined;
+                            } else {
+                                allDone = false;
+                                row[k] = step.value;
+                            }
+                        }
+                    }
+                    if (allDone) return;
+                    if (mode === "shortest" && anyDone) return;
+                    if (mode === "strict" && anyDone) throw new TypeErrorCtor("Iterators have different lengths");
+                    yield row;
+                }
+            })();
+        }, 1);
+
         // Iterator.concat (...items)
         def(Iterator, "concat", function concat() {
             const openables = [];

@@ -63,12 +63,12 @@
 
     function checkOverflowOption(options) {
         if (options === undefined) return "constrain";
-        if (options === null || typeof options !== "object") {
+        if (options === null || (typeof options !== "object" && typeof options !== "function")) {
             throw new TypeErrorCtor("options must be an object");
         }
         const ov = options.overflow;
         if (ov === undefined) return "constrain";
-        const s = String(ov);
+        const s = "" + ov;
         if (s !== "constrain" && s !== "reject") {
             throw new RangeErrorCtor("Invalid overflow option: " + s);
         }
@@ -301,10 +301,12 @@
             }
             let cal = "iso8601";
             if (item.calendar !== undefined) {
-                cal = String(item.calendar);
+                cal = (item.calendar !== null && typeof item.calendar === "object" && typeof item.calendar.calendarId === "string")
+                    ? item.calendar.calendarId
+                    : "" + item.calendar;
                 if (cal.length === 0) throw new RangeErrorCtor("Invalid calendar");
             } else if (item.calendarId !== undefined) {
-                cal = String(item.calendarId);
+                cal = "" + item.calendarId;
             }
             return new PD(y, mo, d, cal);
         },
@@ -604,7 +606,7 @@
     }
     function validateDisambiguationOpt(options) {
         if (options === undefined) return "compatible";
-        if (options === null || typeof options !== "object") {
+        if (options === null || (typeof options !== "object" && typeof options !== "function")) {
             throw new TypeErrorCtor("options must be an object");
         }
         const d = options.disambiguation;
@@ -629,7 +631,7 @@
         },
         compare(one, two) {
             const options = arguments.length >= 3 ? arguments[2] : undefined;
-            if (options !== undefined && (options === null || typeof options !== "object")) {
+            if (options !== undefined && (options === null || (typeof options !== "object" && typeof options !== "function"))) {
                 throw new TypeErrorCtor("options must be an object");
             }
             const a = coerceDuration(one);
@@ -805,15 +807,42 @@
     defMethods(PYM, {
         from(item) {
             const options = arguments.length >= 2 ? arguments[1] : undefined;
-            checkOverflowOption(options);
+            const overflow = checkOverflowOption(options);
             if (item instanceof PYM) return new PYM(item.year, item.month);
             if (typeof item === "string") {
+                if (item.startsWith("-000000")) throw new RangeErrorCtor("Negative zero extended year is invalid");
                 const m = /^([+-]\d{6}|\d{4})-?(\d{2})/.exec(item);
                 if (!m) throw new RangeErrorCtor("Invalid PlainYearMonth string");
                 return new PYM(Number(m[1]), Number(m[2]));
             }
             if (item === null || typeof item !== "object") throw new TypeErrorCtor("Invalid PlainYearMonth input");
-            return new PYM(toIntFinite(item.year, "year"), toIntFinite(item.month, "month"));
+            if (item.calendar !== undefined) {
+                const cal = (item.calendar !== null && typeof item.calendar === "object" && typeof item.calendar.calendarId === "string")
+                    ? item.calendar.calendarId.toLowerCase()
+                    : ("" + item.calendar).toLowerCase();
+                if (cal.length === 0) throw new RangeErrorCtor("Invalid calendar");
+            }
+            if (item.year === undefined) throw new TypeErrorCtor("Missing year property");
+            const y = toIntFinite(item.year, "year");
+            let mo;
+            if (item.monthCode !== undefined) {
+                const mc = "" + item.monthCode;
+                const mm = /^M(\d{2})$/.exec(mc);
+                if (!mm) throw new RangeErrorCtor("Invalid monthCode: " + mc);
+                mo = Number(mm[1]);
+                if (item.month !== undefined && toIntFinite(item.month, "month") !== mo) {
+                    throw new RangeErrorCtor("month and monthCode disagree");
+                }
+            } else if (item.month !== undefined) {
+                mo = toIntFinite(item.month, "month");
+            } else {
+                throw new TypeErrorCtor("Missing month or monthCode property");
+            }
+            if (overflow === "constrain") {
+                if (mo < 1) mo = 1;
+                if (mo > 12) mo = 12;
+            }
+            return new PYM(y, mo);
         },
         compare(one, two) {
             const a = PYM.from(one);
