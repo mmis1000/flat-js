@@ -1443,7 +1443,7 @@ impl Vm {
                 TypedArrayKind::Int8 => ab.data[off] = to_int32_f64(f) as i8 as u8,
                 TypedArrayKind::Uint8 => ab.data[off] = to_int32_f64(f) as u8,
                 TypedArrayKind::Uint8Clamped => {
-                    ab.data[off] = if f.is_nan() || f <= 0.0 { 0 } else if f >= 255.0 { 255 } else { f.round() as u8 };
+                    ab.data[off] = if f.is_nan() || f <= 0.0 { 0 } else if f >= 255.0 { 255 } else { f.round_ties_even() as u8 };
                 }
                 TypedArrayKind::Int16 => ab.data[off..off + 2].copy_from_slice(&(to_int32_f64(f) as i16).to_le_bytes()),
                 TypedArrayKind::Uint16 => ab.data[off..off + 2].copy_from_slice(&(to_int32_f64(f) as u16).to_le_bytes()),

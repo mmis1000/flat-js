@@ -848,19 +848,37 @@
         function validateTypedArray(O) {
             return vmValidateTA(O);
         }
-        function taSpeciesCreate(exemplar, len) {
+        const taCtorByTag = Object.create(null);
+        function taSpeciesCreateArgs(exemplar, argsList) {
+            const tag = exemplar[Symbol.toStringTag];
+            const defaultCtor = (tag && taCtorByTag[tag]) ? taCtorByTag[tag] : Uint8Array;
             const C = exemplar.constructor;
-            if (C === undefined) return new Uint8Array(len);
-            if (C === null || (typeof C !== "object" && typeof C !== "function")) {
-                throw new TypeErrorCtor("TypedArray constructor is not an object");
+            let ctor;
+            if (C === undefined) {
+                ctor = defaultCtor;
+            } else {
+                if (C === null || (typeof C !== "object" && typeof C !== "function")) {
+                    throw new TypeErrorCtor("TypedArray constructor is not an object");
+                }
+                const S = C[Symbol.species];
+                if (S === undefined || S === null) {
+                    ctor = defaultCtor;
+                } else {
+                    if (typeof S !== "function") throw new TypeErrorCtor("Species is not a constructor");
+                    ctor = S;
+                }
             }
-            const S = C[Symbol.species];
-            if (S === undefined || S === null) return new C(len);
-            if (typeof S !== "function") throw new TypeErrorCtor("Species is not a constructor");
-            const out = new S(len);
+            const out = argsList.length === 1
+                ? new ctor(argsList[0])
+                : (argsList.length === 2 ? new ctor(argsList[0], argsList[1]) : new ctor(argsList[0], argsList[1], argsList[2]));
             const outLen = validateTypedArray(out);
-            if (outLen < len) throw new TypeErrorCtor("Derived TypedArray constructor created too small array");
+            if (argsList.length === 1 && outLen < argsList[0]) {
+                throw new TypeErrorCtor("Derived TypedArray constructor created too small array");
+            }
             return out;
+        }
+        function taSpeciesCreate(exemplar, len) {
+            return taSpeciesCreateArgs(exemplar, [len]);
         }
         def(taProto, "forEach", function forEach(cb) {
             const len = validateTypedArray(this);
@@ -1116,6 +1134,22 @@
             }
             return this;
         }, 2);
+        def(taProto, "subarray", function subarray(begin, end) {
+            const srcLen = validateTypedArray(this);
+            const buffer = this.buffer;
+            const srcByteOffset = this.byteOffset;
+            const bpe = this.BYTES_PER_ELEMENT;
+            let k = begin === undefined ? 0 : toIntOrInf(begin);
+            k = k < 0 ? Math.max(srcLen + k, 0) : Math.min(k, srcLen);
+            const beginByteOffset = srcByteOffset + k * bpe;
+            if (end === undefined) {
+                return taSpeciesCreateArgs(this, [buffer, beginByteOffset]);
+            }
+            let fin = toIntOrInf(end);
+            fin = fin < 0 ? Math.max(srcLen + fin, 0) : Math.min(fin, srcLen);
+            const newLen = Math.max(fin - k, 0);
+            return taSpeciesCreateArgs(this, [buffer, beginByteOffset, newLen]);
+        }, 2);
         def(taProto, "slice", function slice(start, end) {
             const len = validateTypedArray(this);
             let k = start === undefined ? 0 : toIntOrInf(start);
@@ -1306,6 +1340,7 @@
                 defineProperty(WrappedTA, "BYTES_PER_ELEMENT", { value: bpe, writable: false, enumerable: false, configurable: false });
                 defineProperty(concreteProto, "constructor", { value: WrappedTA, writable: true, enumerable: false, configurable: true });
                 defineProperty(globalThis, taName, { value: WrappedTA, writable: true, enumerable: false, configurable: true });
+                taCtorByTag[taName] = WrappedTA;
             }
         }
     }
