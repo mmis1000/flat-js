@@ -3867,6 +3867,13 @@ impl Vm {
                 )
             }
             Dispatch::PromiseResolver { promise, is_reject } => {
+                if invoke_type == INVOKE_CONSTRUCT {
+                    return CallOutcome::Throw(make_error_obj(
+                        &mut self.heap, &mut self.strings, &self.wk,
+                        self.realm.type_error_proto, "TypeError",
+                        "Promise resolver is not a constructor",
+                    ));
+                }
                 let arg_v = if arg_count >= 1 { self.stack[arg_start] } else { JsValue::UNDEFINED };
                 self.settle_promise(promise, is_reject, arg_v);
                 self.sp = ret_dst;
