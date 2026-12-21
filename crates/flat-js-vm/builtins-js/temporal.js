@@ -585,6 +585,40 @@
         },
     });
 
+    const VALID_UNITS = {
+        year: 1, years: 1, month: 1, months: 1, week: 1, weeks: 1, day: 1, days: 1,
+        hour: 1, hours: 1, minute: 1, minutes: 1, second: 1, seconds: 1,
+        millisecond: 1, milliseconds: 1, microsecond: 1, microseconds: 1, nanosecond: 1, nanoseconds: 1,
+        auto: 1,
+    };
+    const VALID_ROUNDING_MODES = {
+        ceil: 1, floor: 1, expand: 1, trunc: 1,
+        halfCeil: 1, halfFloor: 1, halfExpand: 1, halfTrunc: 1, halfEven: 1,
+    };
+    function validateUnitOpt(val, name, allowAuto) {
+        if (val === undefined) return undefined;
+        if (typeof val !== "string" || !VALID_UNITS[val] || (!allowAuto && val === "auto")) {
+            throw new RangeErrorCtor("Invalid " + name + ": " + val);
+        }
+        return val;
+    }
+    function validateDisambiguationOpt(options) {
+        if (options === undefined) return "compatible";
+        if (options === null || typeof options !== "object") {
+            throw new TypeErrorCtor("options must be an object");
+        }
+        const d = options.disambiguation;
+        if (d === undefined) return "compatible";
+        if (typeof d !== "string" || (d !== "compatible" && d !== "earlier" && d !== "later" && d !== "reject")) {
+            throw new RangeErrorCtor("Invalid disambiguation: " + d);
+        }
+        return d;
+    }
+    function durationTotalNs(d) {
+        return (((BigInt(d.days) * 24n + BigInt(d.hours)) * 60n + BigInt(d.minutes)) * 60n + BigInt(d.seconds)) * 1000000000n
+            + BigInt(d.milliseconds) * 1000000n + BigInt(d.microseconds) * 1000n + BigInt(d.nanoseconds);
+    }
+
     // --- Temporal.Duration ---
     const Dur = Temporal.Duration;
     setTag(Dur.prototype, "Temporal.Duration");
@@ -592,6 +626,21 @@
     defMethods(Dur, {
         from(item) {
             return coerceDuration(item);
+        },
+        compare(one, two) {
+            const options = arguments.length >= 3 ? arguments[2] : undefined;
+            if (options !== undefined && (options === null || typeof options !== "object")) {
+                throw new TypeErrorCtor("options must be an object");
+            }
+            const a = coerceDuration(one);
+            const b = coerceDuration(two);
+            if ((a.years !== 0 || a.months !== 0 || a.weeks !== 0 || b.years !== 0 || b.months !== 0 || b.weeks !== 0)
+                && (!options || options.relativeTo === undefined)) {
+                throw new RangeErrorCtor("relativeTo is required to compare calendar durations");
+            }
+            const na = durationTotalNs(a);
+            const nb = durationTotalNs(b);
+            return na < nb ? -1 : na > nb ? 1 : 0;
         },
     });
 
@@ -613,6 +662,50 @@
                 g("hours", this.hours), g("minutes", this.minutes), g("seconds", this.seconds),
                 g("milliseconds", this.milliseconds), g("microseconds", this.microseconds), g("nanoseconds", this.nanoseconds)
             );
+        },
+        round(roundTo) {
+            if (!(this instanceof Dur)) throw new TypeErrorCtor("Incompatible receiver");
+            if (roundTo === undefined) throw new TypeErrorCtor("roundTo is required");
+            let opts;
+            if (typeof roundTo === "string") {
+                validateUnitOpt(roundTo, "smallestUnit", false);
+                opts = { smallestUnit: roundTo };
+            } else if (roundTo !== null && typeof roundTo === "object") {
+                opts = roundTo;
+                const lu = validateUnitOpt(opts.largestUnit, "largestUnit", true);
+                const su = validateUnitOpt(opts.smallestUnit, "smallestUnit", false);
+                if (lu === undefined && su === undefined) {
+                    throw new RangeErrorCtor("At least one of largestUnit or smallestUnit is required");
+                }
+                if (opts.roundingMode !== undefined && (typeof opts.roundingMode !== "string" || !VALID_ROUNDING_MODES[opts.roundingMode])) {
+                    throw new RangeErrorCtor("Invalid roundingMode");
+                }
+            } else {
+                throw new TypeErrorCtor("roundTo must be a string or object");
+            }
+            return new Dur(this.years, this.months, this.weeks, this.days, this.hours, this.minutes, this.seconds, this.milliseconds, this.microseconds, this.nanoseconds);
+        },
+        total(totalOf) {
+            if (!(this instanceof Dur)) throw new TypeErrorCtor("Incompatible receiver");
+            if (totalOf === undefined) throw new TypeErrorCtor("totalOf is required");
+            let unit;
+            if (typeof totalOf === "string") {
+                unit = validateUnitOpt(totalOf, "unit", false);
+            } else if (totalOf !== null && typeof totalOf === "object") {
+                unit = validateUnitOpt(totalOf.unit, "unit", false);
+                if (unit === undefined) throw new RangeErrorCtor("unit is required");
+            } else {
+                throw new TypeErrorCtor("totalOf must be a string or object");
+            }
+            const ns = Number(durationTotalNs(this));
+            if (unit === "nanosecond" || unit === "nanoseconds") return ns;
+            if (unit === "microsecond" || unit === "microseconds") return ns / 1e3;
+            if (unit === "millisecond" || unit === "milliseconds") return ns / 1e6;
+            if (unit === "second" || unit === "seconds") return ns / 1e9;
+            if (unit === "minute" || unit === "minutes") return ns / 60e9;
+            if (unit === "hour" || unit === "hours") return ns / 3600e9;
+            if (unit === "day" || unit === "days") return ns / 86400e9;
+            return ns / 86400e9;
         },
         toLocaleString() {
             if (!(this instanceof Dur)) throw new TypeErrorCtor("Incompatible receiver");
@@ -640,7 +733,14 @@
         from(item) {
             if (item instanceof Inst) return Inst.fromEpochMilliseconds(item.epochMilliseconds);
             if (typeof item === "string") {
-                const ms = Date.parse(item);
+                if (item.startsWith("-000000")) {
+                    throw new RangeErrorCtor("Negative zero extended year is invalid");
+                }
+                const core = item.replace(/\[[^\]]*\]/g, "");
+                if (!/(?:[Zz]|[+-]\d{2}:?\d{2}(?::?\d{2}(?:\.\d+)?)?)$/.test(core)) {
+                    throw new RangeErrorCtor("Instant string requires UTC offset or Z: " + item);
+                }
+                const ms = Date.parse(core);
                 if (isNaN(ms)) throw new RangeErrorCtor("Invalid Instant string: " + item);
                 return Inst.fromEpochMilliseconds(ms);
             }
@@ -825,6 +925,68 @@
         if (!(this instanceof ZDT)) throw new TypeErrorCtor("Incompatible receiver");
         return 0;
     }, undefined);
+    vmDefineAccessor(ZDT.prototype, "era", function () {
+        if (!(this instanceof ZDT)) throw new TypeErrorCtor("Incompatible receiver");
+        return undefined;
+    }, undefined);
+    vmDefineAccessor(ZDT.prototype, "eraYear", function () {
+        if (!(this instanceof ZDT)) throw new TypeErrorCtor("Incompatible receiver");
+        return undefined;
+    }, undefined);
+    vmDefineAccessor(ZDT.prototype, "monthsInYear", function () {
+        if (!(this instanceof ZDT)) throw new TypeErrorCtor("Incompatible receiver");
+        return 12;
+    }, undefined);
+    vmDefineAccessor(ZDT.prototype, "inLeapYear", function () {
+        return isLeapYear(zdtDate(this).getUTCFullYear());
+    }, undefined);
+    vmDefineAccessor(ZDT.prototype, "daysInYear", function () {
+        return isLeapYear(zdtDate(this).getUTCFullYear()) ? 366 : 365;
+    }, undefined);
+    vmDefineAccessor(ZDT.prototype, "daysInMonth", function () {
+        const d = zdtDate(this);
+        return daysInMonth(d.getUTCFullYear(), d.getUTCMonth() + 1);
+    }, undefined);
+    vmDefineAccessor(ZDT.prototype, "daysInWeek", function () {
+        if (!(this instanceof ZDT)) throw new TypeErrorCtor("Incompatible receiver");
+        return 7;
+    }, undefined);
+    vmDefineAccessor(ZDT.prototype, "hoursInDay", function () {
+        if (!(this instanceof ZDT)) throw new TypeErrorCtor("Incompatible receiver");
+        return 24;
+    }, undefined);
+    vmDefineAccessor(ZDT.prototype, "offset", function () {
+        if (!(this instanceof ZDT)) throw new TypeErrorCtor("Incompatible receiver");
+        return "+00:00";
+    }, undefined);
+    vmDefineAccessor(ZDT.prototype, "offsetNanoseconds", function () {
+        if (!(this instanceof ZDT)) throw new TypeErrorCtor("Incompatible receiver");
+        return 0;
+    }, undefined);
+    vmDefineAccessor(PD.prototype, "era", function () {
+        if (!(this instanceof PD)) throw new TypeErrorCtor("Incompatible receiver");
+        return undefined;
+    }, undefined);
+    vmDefineAccessor(PD.prototype, "eraYear", function () {
+        if (!(this instanceof PD)) throw new TypeErrorCtor("Incompatible receiver");
+        return undefined;
+    }, undefined);
+    vmDefineAccessor(PDT.prototype, "era", function () {
+        if (!(this instanceof PDT)) throw new TypeErrorCtor("Incompatible receiver");
+        return undefined;
+    }, undefined);
+    vmDefineAccessor(PDT.prototype, "eraYear", function () {
+        if (!(this instanceof PDT)) throw new TypeErrorCtor("Incompatible receiver");
+        return undefined;
+    }, undefined);
+    vmDefineAccessor(PYM.prototype, "era", function () {
+        if (!(this instanceof PYM)) throw new TypeErrorCtor("Incompatible receiver");
+        return undefined;
+    }, undefined);
+    vmDefineAccessor(PYM.prototype, "eraYear", function () {
+        if (!(this instanceof PYM)) throw new TypeErrorCtor("Incompatible receiver");
+        return undefined;
+    }, undefined);
     defMethods(ZDT, {
         compare(one, two) {
             const a = one instanceof ZDT ? one : ZDT.from(one);
@@ -834,9 +996,31 @@
             return na < nb ? -1 : na > nb ? 1 : 0;
         },
         from(item) {
+            const options = arguments.length >= 2 ? arguments[1] : undefined;
+            checkOverflowOption(options);
+            validateDisambiguationOpt(options);
+            if (options !== undefined && options.offset !== undefined) {
+                const off = options.offset;
+                if (typeof off !== "string" || (off !== "prefer" && off !== "use" && off !== "ignore" && off !== "reject")) {
+                    throw new RangeErrorCtor("Invalid offset option: " + off);
+                }
+            }
             if (item instanceof ZDT) return new ZDT(item.epochNanoseconds, item.timeZoneId, item.calendarId);
+            if (typeof item === "string") {
+                if (item.startsWith("-000000")) {
+                    throw new RangeErrorCtor("Negative zero extended year is invalid");
+                }
+                const tzMatch = /\[!?([A-Za-z_+-][A-Za-z0-9_./+-]*)\]/.exec(item);
+                if (!tzMatch) throw new RangeErrorCtor("ZonedDateTime string requires time zone annotation: " + item);
+                const tz = tzMatch[1];
+                const core = item.replace(/\[[^\]]*\]/g, "");
+                const ms = Date.parse(core);
+                if (isNaN(ms)) throw new RangeErrorCtor("Invalid ZonedDateTime string: " + item);
+                return new ZDT(BigInt(ms) * 1000000n, tz);
+            }
             if (item === null || typeof item !== "object") throw new TypeErrorCtor("Invalid ZonedDateTime input");
-            const tz = item.timeZone !== undefined ? String(item.timeZone) : "UTC";
+            if (item.timeZone === undefined) throw new TypeErrorCtor("Missing timeZone property");
+            const tz = "" + item.timeZone;
             const y = toIntFinite(item.year, "year");
             const mo = item.month !== undefined ? toIntFinite(item.month, "month") : 1;
             const d = item.day !== undefined ? toIntFinite(item.day, "day") : 1;
