@@ -632,6 +632,7 @@ pub const B_DV_GET_BI64: u16 = 422;
 pub const B_DV_GET_BU64: u16 = 423;
 pub const B_DV_SET_BI64: u16 = 424;
 pub const B_DV_SET_BU64: u16 = 425;
+pub const B_ATOMICS_PAUSE: u16 = 426;
 
 pub fn is_native_constructor(id: u16) -> bool {
     matches!(
@@ -1301,6 +1302,7 @@ pub fn init_realm(
         ("isLockFree", B_ATOMICS_IS_LOCK_FREE, 1),
         ("wait", B_ATOMICS_WAIT, 4),
         ("notify", B_ATOMICS_NOTIFY, 3),
+        ("pause", B_ATOMICS_PAUSE, 0),
     ] {
         def_method(heap, strings, function_proto, atomics_obj, name, id, len);
     }
@@ -2334,7 +2336,8 @@ pub fn call_leaf_builtin(
                             true
                         } else if let PropKey::Str(sr) = key {
                             if let Ok(idx) = strings.get(sr).to_rust_string().parse::<usize>() {
-                                idx < a.elements.len() && !a.elements[idx].is_empty()
+                                (idx < a.elements.len() && !a.elements[idx].is_empty())
+                                    || a.props.as_deref().map_or(false, |p| prop_list_get(p, key).is_some())
                             } else {
                                 a.props.as_deref().map_or(false, |p| prop_list_get(p, key).is_some())
                             }
@@ -5558,8 +5561,65 @@ pub fn call_leaf_builtin(
             let n = to_int32_f64(value_to_f64(arg(0), strings));
             Ok(JsValue::from_bool(matches!(n, 1 | 2 | 4 | 8)))
         }
-        B_ATOMICS_WAIT => Ok(JsValue::from_str(strings.intern_str("not-equal"))),
-        B_ATOMICS_NOTIFY => Ok(JsValue::ZERO),
+        B_ATOMICS_PAUSE => {
+            if !args.is_empty() && !arg(0).is_undefined() {
+                let v = arg(0);
+                let ok = if v.is_int32() {
+                    true
+                } else if v.is_f64() {
+                    let f = v.as_f64_unchecked();
+                    f.is_finite() && f.trunc() == f
+                } else {
+                    false
+                };
+                if !ok {
+                    return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Atomics.pause argument must be an integral number or undefined"));
+                }
+            }
+            Ok(JsValue::UNDEFINED)
+        }
+        B_ATOMICS_WAIT | B_ATOMICS_NOTIFY => {
+            let Some(tr) = arg(0).as_obj() else {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Atomics requires an Int32Array or BigInt64Array"));
+            };
+            let HeapObj::TypedArray(t) = heap.get(tr) else {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Atomics requires an Int32Array or BigInt64Array"));
+            };
+            let (buf, kind, len) = (t.buffer, t.kind, t.length);
+            if !matches!(kind, TypedArrayKind::Int32 | TypedArrayKind::BigInt64) {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Atomics.wait/notify requires an Int32Array or BigInt64Array"));
+            }
+            if matches!(heap.get(buf), HeapObj::ArrayBuffer(ab) if ab.detached) {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "TypedArray buffer is detached"));
+            }
+            let idx_raw = if args.len() < 2 || arg(1).is_undefined() {
+                0.0
+            } else {
+                let n = to_number_checked(arg(1), heap, strings, wk, realm)?;
+                if n.is_nan() { 0.0 } else { n.trunc() }
+            };
+            if !idx_raw.is_finite() || idx_raw < 0.0 || (idx_raw as usize) >= len {
+                return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Index out of bounds"));
+            }
+            if id == B_ATOMICS_NOTIFY {
+                if args.len() >= 3 && !arg(2).is_undefined() {
+                    let _ = to_number_checked(arg(2), heap, strings, wk, realm)?;
+                }
+                Ok(JsValue::ZERO)
+            } else {
+                if kind == TypedArrayKind::BigInt64 {
+                    if !arg(2).is_bigint() {
+                        return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot convert value to BigInt"));
+                    }
+                } else {
+                    let _ = to_number_checked(arg(2), heap, strings, wk, realm)?;
+                }
+                if args.len() >= 4 && !arg(3).is_undefined() {
+                    let _ = to_number_checked(arg(3), heap, strings, wk, realm)?;
+                }
+                Ok(JsValue::from_str(strings.intern_str("not-equal")))
+            }
+        }
         B_ATOMICS_LOAD | B_ATOMICS_STORE | B_ATOMICS_ADD | B_ATOMICS_SUB
         | B_ATOMICS_AND | B_ATOMICS_OR | B_ATOMICS_XOR | B_ATOMICS_EXCHANGE
         | B_ATOMICS_CMP_EXCHANGE => {
