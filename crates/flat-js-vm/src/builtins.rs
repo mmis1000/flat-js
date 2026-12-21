@@ -658,6 +658,7 @@ pub const B_DV_GET_F16: u16 = 436;
 pub const B_DV_SET_F16: u16 = 437;
 pub const B_RE_HAS_INDICES_GET: u16 = 438;
 pub const B_RE_UNICODE_SETS_GET: u16 = 439;
+pub const B_VM_EVAL_DEFERRED_MOD: u16 = 440;
 
 pub fn is_native_constructor(id: u16) -> bool {
     matches!(

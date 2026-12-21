@@ -614,6 +614,55 @@ pub extern "C" fn vm_module_start_evaluate(handle: u32, mod_id: u32) -> i32 {
     }
 }
 
+/// Mark a module's top-level evaluation as completed (`failed == 0`) or failed (`failed != 0`).
+#[no_mangle]
+pub extern "C" fn vm_module_mark_finished(handle: u32, mod_id: u32, failed: u32) {
+    unsafe {
+        if let Some(slot) = get_slot_mut(handle) {
+            slot.vm.module_mark_finished(mod_id, failed != 0);
+        }
+    }
+}
+
+/// Set `has_tla` and eager (non-deferred) dependency mod IDs (u32s in `io_buf`) for `mod_id`.
+#[no_mangle]
+pub extern "C" fn vm_module_set_deps(handle: u32, mod_id: u32, has_tla: u32, dep_count: u32) {
+    unsafe {
+        if let Some(slot) = get_slot_mut(handle) {
+            let n = dep_count as usize;
+            let mut deps = Vec::with_capacity(n);
+            for i in 0..n {
+                let off = i * 4;
+                if off + 4 > slot.io_buf.len() { break; }
+                deps.push(u32::from_le_bytes([
+                    slot.io_buf[off],
+                    slot.io_buf[off + 1],
+                    slot.io_buf[off + 2],
+                    slot.io_buf[off + 3],
+                ]));
+            }
+            slot.vm.module_set_deps(mod_id, has_tla != 0, deps);
+        }
+    }
+}
+
+/// Bind a deferred namespace import (`import defer * as local from ...`) on `mod_id`'s `module_env`.
+#[no_mangle]
+pub extern "C" fn vm_module_bind_deferred_import(
+    handle: u32,
+    mod_id: u32,
+    target_mod_id: u32,
+    local_len: u32,
+) {
+    unsafe {
+        if let Some(slot) = get_slot_mut(handle) {
+            let ll = (local_len as usize).min(slot.io_buf.len());
+            let local_name = String::from_utf8_lossy(&slot.io_buf[..ll]).into_owned();
+            slot.vm.module_bind_deferred_import(mod_id, target_mod_id, &local_name);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;

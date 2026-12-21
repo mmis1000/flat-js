@@ -1418,6 +1418,57 @@
     __vm__.defineRootHook("[import]", makeDynamicImport("eval"));
     __vm__.defineRootHook("[import.source]", makeDynamicImport("source"));
     __vm__.defineRootHook("[import.defer]", makeDynamicImport("defer"));
+    __vm__.defineRootHook("[makeDeferredNs]", function makeDeferredNs(ns, trigger) {
+        const target = Object.create(null);
+        const keys = Object.getOwnPropertyNames(ns);
+        for (let i = 0; i < keys.length; i++) {
+            defineProperty(target, keys[i], { value: undefined, writable: true, enumerable: true, configurable: false });
+        }
+        defineProperty(target, Symbol.toStringTag, { value: "Deferred Module", writable: false, enumerable: false, configurable: false });
+        Object.preventExtensions(target);
+        function isSymLike(k) {
+            return typeof k === "symbol" || k === "then";
+        }
+        return new Proxy(target, {
+            ownKeys() {
+                trigger();
+                return Reflect.ownKeys(target);
+            },
+            has(t, k) {
+                if (!isSymLike(k)) trigger();
+                return Reflect.has(t, k);
+            },
+            deleteProperty(t, k) {
+                if (!isSymLike(k)) trigger();
+                return Reflect.deleteProperty(t, k);
+            },
+            get(t, k, r) {
+                if (isSymLike(k)) return Reflect.get(t, k, r);
+                trigger();
+                return Reflect.get(ns, k, ns);
+            },
+            getOwnPropertyDescriptor(t, k) {
+                if (isSymLike(k)) return Reflect.getOwnPropertyDescriptor(t, k);
+                trigger();
+                return Reflect.getOwnPropertyDescriptor(ns, k);
+            },
+            defineProperty(t, k, desc) {
+                if (isSymLike(k)) return Reflect.defineProperty(t, k, desc);
+                trigger();
+                const cur = Reflect.getOwnPropertyDescriptor(ns, k);
+                if (!cur) return false;
+                if (desc.configurable) return false;
+                if (desc.enumerable === false) return false;
+                if (desc.writable === false) return false;
+                if ("get" in desc || "set" in desc) return false;
+                if ("value" in desc && !Object.is(cur.value, desc.value)) return false;
+                return true;
+            },
+            set() {
+                return false;
+            },
+        });
+    });
     __vm__.defineRootHook("[copyDataProps]", function copyDataProperties(target, source) {
         if (source === null || source === undefined) return target;
         const from = Object(source);

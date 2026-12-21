@@ -16,6 +16,7 @@ use crate::builtins::{
     B_PROMISE_FINALLY, B_PROMISE_RACE, B_PROMISE_REJECT, B_PROMISE_RESOLVE, B_PROMISE_THEN,
     B_PROMISE_WITH_RESOLVERS, B_PROXY_CTOR, B_PROXY_REVOCABLE, B_REFLECT_APPLY,
     B_REFLECT_CONSTRUCT, B_REFLECT_GET, B_REFLECT_SET, B_STRING_CTOR, B_SYMBOL_CTOR, B_SYMBOL_FOR,
+    B_VM_EVAL_DEFERRED_MOD,
 };
 use crate::heap::{
     prop_list_define, prop_list_delete, prop_list_get, prop_list_set_data, ENV_GLOBAL,
@@ -156,14 +157,23 @@ pub enum StepResult {
     Error(VmError),
 }
 
+const MOD_LINKED: u8 = 0;
+const MOD_EVALUATING: u8 = 1;
+const MOD_EVALUATED: u8 = 2;
+const MOD_FAILED: u8 = 3;
+
 pub struct VmModuleRecord {
     pub module_env: GcRef,
     pub module_scope: Option<GcRef>,
     pub namespace: Option<GcRef>,
+    pub deferred_namespace: Option<GcRef>,
     pub meta: GcRef,
     pub prog_id: usize,
     pub body_offset: usize,
-    pub evaluated: bool,
+    pub status: u8,
+    pub eval_error: JsValue,
+    pub has_tla: bool,
+    pub eager_deps: Vec<u32>,
 }
 
 pub struct CompiledProgram {
@@ -202,6 +212,7 @@ pub(crate) enum FrameType {
     NativeContinuation(usize),
     CompileSetProto(GcRef),
     DerivedClassInit { proto: Option<GcRef>, ctor: GcRef },
+    ModuleEval(u32),
 }
 
 const YS_STAGE_STEP: u8 = 0;
@@ -705,10 +716,14 @@ impl Vm {
             module_env,
             module_scope: None,
             namespace: Some(ns_ref),
+            deferred_namespace: None,
             meta,
             prog_id: 0,
             body_offset: 0,
-            evaluated: false,
+            status: MOD_LINKED,
+            eval_error: JsValue::UNDEFINED,
+            has_tla: false,
+            eager_deps: Vec::new(),
         });
         id
     }
@@ -826,7 +841,7 @@ impl Vm {
         let Some(mscope) = self.modules[idx].module_scope else {
             return false;
         };
-        self.modules[idx].evaluated = true;
+        self.modules[idx].status = MOD_EVALUATING;
         self.sp = 0;
         self.frames.clear();
         self.try_frames.clear();
@@ -847,6 +862,120 @@ impl Vm {
         self.last_result = JsValue::UNDEFINED;
         self.last_error = JsValue::UNDEFINED;
         true
+    }
+
+    pub fn module_mark_finished(&mut self, mod_id: u32, failed: bool) {
+        if let Some(m) = self.modules.get_mut(mod_id as usize) {
+            if failed {
+                m.status = MOD_FAILED;
+                m.eval_error = self.last_error;
+            } else {
+                m.status = MOD_EVALUATED;
+            }
+        }
+    }
+
+    pub fn module_set_deps(&mut self, mod_id: u32, has_tla: bool, eager_deps: Vec<u32>) {
+        if let Some(m) = self.modules.get_mut(mod_id as usize) {
+            m.has_tla = has_tla;
+            m.eager_deps = eager_deps;
+        }
+    }
+
+    fn ready_for_sync_execution(&self, mod_id: u32, seen: &mut Vec<u32>) -> bool {
+        if seen.contains(&mod_id) {
+            return true;
+        }
+        seen.push(mod_id);
+        let Some(m) = self.modules.get(mod_id as usize) else {
+            return true;
+        };
+        if m.status == MOD_EVALUATED || m.status == MOD_FAILED {
+            return true;
+        }
+        if m.status == MOD_EVALUATING || m.has_tla {
+            return false;
+        }
+        let deps = m.eager_deps.clone();
+        for d in deps {
+            if !self.ready_for_sync_execution(d, seen) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn collect_deferred_eval_order(&self, mod_id: u32, visited: &mut Vec<u32>, out: &mut Vec<u32>) {
+        if visited.contains(&mod_id) {
+            return;
+        }
+        visited.push(mod_id);
+        let Some(m) = self.modules.get(mod_id as usize) else {
+            return;
+        };
+        if m.status != MOD_LINKED {
+            return;
+        }
+        let deps = m.eager_deps.clone();
+        for d in deps {
+            self.collect_deferred_eval_order(d, visited, out);
+        }
+        out.push(mod_id);
+    }
+
+    pub fn module_bind_deferred_import(&mut self, mod_id: u32, target_mod_id: u32, local_name: &str) {
+        let idx = mod_id as usize;
+        let tidx = target_mod_id as usize;
+        if idx >= self.modules.len() || tidx >= self.modules.len() {
+            return;
+        }
+        let def_ns = if let Some(existing) = self.modules[tidx].deferred_namespace {
+            existing
+        } else {
+            let Some(ns_ref) = self.modules[tidx].namespace else {
+                return;
+            };
+            let trigger_ref = self.heap.alloc(HeapObj::NativeFn(crate::heap::JsNativeFn {
+                id: B_VM_EVAL_DEFERRED_MOD,
+                name: self.wk.empty,
+                length: target_mod_id,
+                proto: Some(self.realm.function_proto),
+                props: None,
+            }));
+            let hook_name = self.strings.intern_str("[makeDeferredNs]");
+            let hook_fn = self
+                .heap
+                .env_resolve_opt(self.root_env, hook_name)
+                .map(|(er, slot)| self.heap.get_env(er).get_slot(slot))
+                .unwrap_or(JsValue::UNDEFINED);
+            if !hook_fn.is_obj() {
+                return;
+            }
+            self.sp = 0;
+            self.frames.clear();
+            self.try_frames.clear();
+            self.continuations.clear();
+            self.gen_callers.clear();
+            self.ensure_stack(4);
+            self.stack[0] = JsValue::from_obj(ns_ref);
+            self.stack[1] = JsValue::from_obj(trigger_ref);
+            self.sp = 2;
+            self.pc = usize::MAX;
+            match self.invoke_callable(hook_fn, JsValue::UNDEFINED, 0, 2, 0, INVOKE_APPLY, false) {
+                CallOutcome::EnteredFrame => {
+                    let _ = self.step(200_000);
+                }
+                _ => {}
+            }
+            let Some(created) = self.stack[0].as_obj() else {
+                return;
+            };
+            self.modules[tidx].deferred_namespace = Some(created);
+            created
+        };
+        let local_sr = self.strings.intern_str(local_name);
+        let mod_env = self.modules[idx].module_env;
+        self.heap.get_env_mut(mod_env).push_binding(local_sr, JsValue::from_obj(def_ns), SLOT_FROZEN);
     }
 
     fn lookup_fn_source(&mut self, prog_id: usize, offset: usize) -> Option<StrRef> {
@@ -1302,6 +1431,8 @@ impl Vm {
             self.root_refs_scratch.push(m.module_env);
             if let Some(ms) = m.module_scope { self.root_refs_scratch.push(ms); }
             if let Some(ns) = m.namespace { self.root_refs_scratch.push(ns); }
+            if let Some(dns) = m.deferred_namespace { self.root_refs_scratch.push(dns); }
+            if let Some(er) = m.eval_error.as_gc_ref() { self.root_refs_scratch.push(er); }
             self.root_refs_scratch.push(m.meta);
         }
         for cont in &self.continuations {
@@ -2813,6 +2944,12 @@ impl Vm {
 
             // No TryFrame in current function — unwind to caller frame (or callback frame).
             if let Some(caller) = self.frames.pop() {
+                if let FrameType::ModuleEval(mid) = caller.kind {
+                    if let Some(m) = self.modules.get_mut(mid as usize) {
+                        m.status = MOD_FAILED;
+                        m.eval_error = value;
+                    }
+                }
                 if let FrameType::NativeContinuation(cont_idx) = caller.kind {
                     if cont_idx < self.continuations.len() {
                         let cont = self.continuations.remove(cont_idx);
@@ -3094,6 +3231,11 @@ impl Vm {
         }
 
         let caller = self.frames.pop().expect("call frame underflow");
+        if let FrameType::ModuleEval(mid) = caller.kind {
+            if let Some(m) = self.modules.get_mut(mid as usize) {
+                m.status = MOD_EVALUATED;
+            }
+        }
         let mut derived_init_after: Option<GcRef> = None;
         if let FrameType::CompileSetProto(proto_ref) = caller.kind {
             if let Some(obj) = effective.as_obj() {
@@ -5919,6 +6061,130 @@ impl Vm {
                     }
                     self.sp = new_arg_start + expanded.len();
                     return self.invoke_callable(this_val, target_this, new_arg_start, expanded.len(), ret_dst, INVOKE_APPLY, false);
+                }
+
+                // Handle B_VM_EVAL_DEFERRED_MOD (ES2026 import defer synchronous evaluation)
+                if id == B_VM_EVAL_DEFERRED_MOD {
+                    let target_mid = match self.heap.get(cr) {
+                        HeapObj::NativeFn(nf) => nf.length,
+                        _ => u32::MAX,
+                    };
+                    let Some(status) = self.modules.get(target_mid as usize).map(|m| m.status) else {
+                        self.sp = ret_dst;
+                        self.ensure_stack(self.sp + 1);
+                        self.stack[self.sp] = JsValue::UNDEFINED;
+                        self.sp += 1;
+                        return CallOutcome::Returned;
+                    };
+                    if status == MOD_EVALUATED {
+                        self.sp = ret_dst;
+                        self.ensure_stack(self.sp + 1);
+                        self.stack[self.sp] = JsValue::UNDEFINED;
+                        self.sp += 1;
+                        return CallOutcome::Returned;
+                    }
+                    if status == MOD_FAILED {
+                        let err = self.modules[target_mid as usize].eval_error;
+                        return CallOutcome::Throw(err);
+                    }
+                    let mut seen = Vec::new();
+                    if !self.ready_for_sync_execution(target_mid, &mut seen) {
+                        let err = make_error_obj(
+                            &mut self.heap, &mut self.strings, &self.wk,
+                            self.realm.type_error_proto, "TypeError",
+                            "Cannot synchronously evaluate a deferred module that is currently evaluating or has top-level await",
+                        );
+                        return CallOutcome::Throw(err);
+                    }
+                    let mut visited = Vec::new();
+                    let mut order = Vec::new();
+                    self.collect_deferred_eval_order(target_mid, &mut visited, &mut order);
+                    if order.is_empty() {
+                        self.sp = ret_dst;
+                        self.ensure_stack(self.sp + 1);
+                        self.stack[self.sp] = JsValue::UNDEFINED;
+                        self.sp += 1;
+                        return CallOutcome::Returned;
+                    }
+                    // Push frames in reverse order so order[0] runs first, returning into order[1], ..., returning to caller!
+                    let orig_prog_id = self.prog_id;
+                    let orig_pc = self.pc;
+                    let orig_scope = self.scope;
+                    let orig_arg_base = self.arg_base;
+                    let orig_arg_count = self.arg_count;
+                    let orig_is_top = self.is_top_level;
+                    let orig_is_eval = self.is_eval;
+                    let orig_eval_res = self.eval_result;
+                    let orig_this = self.this_val;
+                    let orig_callee = self.callee;
+                    let orig_invoke = self.invoke_type;
+                    let orig_strict = self.strict;
+                    let orig_try_base = self.try_base;
+
+                    // Bottom-most pushed frame restores the original JS caller when order.last() finishes
+                    let last_mid = *order.last().unwrap();
+                    self.frames.push(CallFrame {
+                        kind: FrameType::ModuleEval(last_mid),
+                        prog_id: orig_prog_id,
+                        pc: orig_pc,
+                        scope: orig_scope,
+                        arg_base: orig_arg_base,
+                        arg_count: orig_arg_count,
+                        ret_dst,
+                        restore_sp: ret_dst + 1,
+                        is_top_level: orig_is_top,
+                        is_eval: orig_is_eval,
+                        saved_eval_result: orig_eval_res,
+                        this_val: orig_this,
+                        callee: orig_callee,
+                        invoke_type: orig_invoke,
+                        strict: orig_strict,
+                        try_base: orig_try_base,
+                    });
+                    for i in (0..order.len() - 1).rev() {
+                        let cur_mid = order[i];
+                        let next_mid = order[i + 1];
+                        let nm = &self.modules[next_mid as usize];
+                        let nscope = nm.module_scope.unwrap_or(nm.module_env);
+                        self.frames.push(CallFrame {
+                            kind: FrameType::ModuleEval(cur_mid),
+                            prog_id: nm.prog_id,
+                            pc: nm.body_offset,
+                            scope: nscope,
+                            arg_base: 0,
+                            arg_count: 0,
+                            ret_dst,
+                            restore_sp: ret_dst,
+                            is_top_level: false,
+                            is_eval: false,
+                            saved_eval_result: JsValue::UNDEFINED,
+                            this_val: JsValue::UNDEFINED,
+                            callee: JsValue::UNDEFINED,
+                            invoke_type: INVOKE_APPLY,
+                            strict: true,
+                            try_base: self.try_frames.len(),
+                        });
+                    }
+                    for &mid in &order {
+                        self.modules[mid as usize].status = MOD_EVALUATING;
+                    }
+                    let first_mid = order[0];
+                    let fm = &self.modules[first_mid as usize];
+                    let fscope = fm.module_scope.unwrap_or(fm.module_env);
+                    self.prog_id = fm.prog_id;
+                    self.pc = fm.body_offset;
+                    self.scope = fscope;
+                    self.arg_base = 0;
+                    self.arg_count = 0;
+                    self.is_top_level = false;
+                    self.is_eval = false;
+                    self.this_val = JsValue::UNDEFINED;
+                    self.callee = JsValue::UNDEFINED;
+                    self.invoke_type = INVOKE_APPLY;
+                    self.strict = true;
+                    self.try_base = self.try_frames.len();
+                    self.sp = ret_dst;
+                    return CallOutcome::EnteredFrame;
                 }
 
                 // Handle B_FN_PROTO_TO_STRING lazily via static per-program source span table

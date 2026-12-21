@@ -503,6 +503,18 @@ function __t262_import(spec, kind) {
                         exp.vm_module_finish_namespace(h, rec.vmModId, nsEntries.length)
                     }
                     for (const rec of linkedModules.order) {
+                        const eagerDeps = []
+                        for (const req of rec.compiled.requests) {
+                            if (req.phase === 'defer') continue
+                            const dep = rec.deps.get(req)
+                            if (dep && dep.vmModId !== undefined) eagerDeps.push(dep.vmModId)
+                        }
+                        if (typeof exp.vm_module_set_deps === 'function') {
+                            const dPtr = exp.vm_io_buf_alloc(h, eagerDeps.length * 4)
+                            const dv = new DataView(exp.memory.buffer, dPtr, eagerDeps.length * 4)
+                            for (let di = 0; di < eagerDeps.length; di++) dv.setUint32(di * 4, eagerDeps[di], true)
+                            exp.vm_module_set_deps(h, rec.vmModId, rec.compiled.hasAwait ? 1 : 0, eagerDeps.length)
+                        }
                         for (const [localName, ref] of rec.compiled.imports.entries()) {
                             const dep = rec.deps.get(ref.request)
                             if (!dep) continue
@@ -510,7 +522,11 @@ function __t262_import(spec, kind) {
                             if (ref.name === null) {
                                 const ptr = exp.vm_io_buf_alloc(h, lBytes.length)
                                 new Uint8Array(exp.memory.buffer, ptr, lBytes.length).set(lBytes)
-                                exp.vm_module_bind_import(h, rec.vmModId, dep.vmModId, lBytes.length, 0)
+                                if (ref.request.phase === 'defer' && typeof exp.vm_module_bind_deferred_import === 'function') {
+                                    exp.vm_module_bind_deferred_import(h, rec.vmModId, dep.vmModId, lBytes.length)
+                                } else {
+                                    exp.vm_module_bind_import(h, rec.vmModId, dep.vmModId, lBytes.length, 0)
+                                }
                             } else {
                                 const res = linkedModules.resolveExport(dep, ref.name)
                                 if (!res || res === AMBIGUOUS || !res.rec) continue
@@ -523,9 +539,21 @@ function __t262_import(spec, kind) {
                             }
                         }
                     }
-                    // Evaluate dependency modules in post-order before root module
+                    // Compute modules reachable from root via non-deferred edges (eager evaluation set)
+                    const eagerSet = new Set()
+                    const markEager = (rec) => {
+                        if (!rec || eagerSet.has(rec)) return
+                        eagerSet.add(rec)
+                        for (const req of rec.compiled.requests) {
+                            if (req.phase === 'defer') continue
+                            markEager(rec.deps.get(req))
+                        }
+                    }
+                    markEager(linkedModules.root)
+                    // Evaluate eager dependency modules in post-order before root module
                     for (let mi = 0; mi < linkedModules.order.length - 1; mi++) {
                         const depRec = linkedModules.order[mi]
+                        if (!eagerSet.has(depRec)) continue
                         if (exp.vm_module_start_evaluate(h, depRec.vmModId) !== 0) {
                             return { ok: false, phase: 'runtime', error: 'vm_module_start_evaluate dep failed' }
                         }
@@ -534,7 +562,10 @@ function __t262_import(spec, kind) {
                         while (true) {
                             const dst = exp.vm_step(h, 500_000)
                             dfuel += 500_000
-                            if (dst === 0) break
+                            if (dst === 0) {
+                                if (typeof exp.vm_module_mark_finished === 'function') exp.vm_module_mark_finished(h, depRec.vmModId, 0)
+                                break
+                            }
                             if (dst === 1 && dfuel < 4_000_000) continue
                             if (dst === 4 && ++dCompiles <= 50) {
                                 const len = exp.vm_compile_source(h)
@@ -563,6 +594,7 @@ function __t262_import(spec, kind) {
                                 continue
                             }
                             if (dst === 3) {
+                                if (typeof exp.vm_module_mark_finished === 'function') exp.vm_module_mark_finished(h, depRec.vmModId, 1)
                                 const len = exp.vm_format_error(h)
                                 const ptr = exp.vm_io_buf_ptr(h)
                                 return { ok: false, phase: 'runtime', error: dec.decode(new Uint8Array(exp.memory.buffer, ptr, len)) }
