@@ -8765,20 +8765,26 @@ impl Vm {
                                 tf.saved_sp = tf.saved_sp.saturating_sub(gc.gen_sp_base);
                                 tf
                             }).collect();
-                            if let HeapObj::Generator(g) = self.heap.get_mut(gc.gen_ref) {
-                                g.state = GEN_SUSPENDED_YIELD;
-                                g.prog_id = self.prog_id;
-                                g.pc = op_pc;
-                                g.scope = scope;
-                                g.strict = self.strict;
-                                g.saved_stack = saved_stack;
-                                g.saved_try_frames = saved_try_frames;
-                            }
+                            let async_gen_p = match self.heap.get_mut(gc.gen_ref) {
+                                HeapObj::Generator(g) => {
+                                    g.state = GEN_SUSPENDED_YIELD;
+                                    g.prog_id = self.prog_id;
+                                    g.pc = op_pc;
+                                    g.scope = scope;
+                                    g.strict = self.strict;
+                                    g.saved_stack = saved_stack;
+                                    g.saved_try_frames = saved_try_frames;
+                                    if g.is_async_gen { g.async_promise.take() } else { None }
+                                }
+                                _ => None,
+                            };
                             let res_obj = self.make_iter_result(val, false);
-                            sp = gc.ret_dst;
-                            self.ensure_stack(sp + 1);
-                            self.stack[sp] = res_obj;
-                            sp += 1;
+                            let ret_val = if let Some(ap) = async_gen_p {
+                                self.settle_promise(ap, false, res_obj);
+                                JsValue::from_obj(ap)
+                            } else {
+                                res_obj
+                            };
                             self.prog_id = gc.caller_prog_id;
                             pc = gc.caller_pc;
                             scope = gc.caller_scope;
@@ -8791,16 +8797,75 @@ impl Vm {
                             self.invoke_type = gc.caller_invoke_type;
                             self.strict = gc.caller_strict;
                             self.try_base = gc.caller_try_base;
+                            if let Some(cidx) = gc.cont_idx {
+                                sync_to_self!();
+                                self.resume_native_continuation(cidx, ret_val);
+                                sync_from_self!();
+                                continue;
+                            }
+                            sp = gc.ret_dst;
+                            self.ensure_stack(sp + 1);
+                            self.stack[sp] = ret_val;
+                            sp += 1;
+                            if pc == usize::MAX {
+                                sync_to_self!();
+                                return StepResult::Done(ret_val);
+                            }
                         }
                     } else {
-                        // General delegate (nested Generator or custom iterator): step via inner `.next()`
-                        let next_fn = match self.get_property_or_env(JsValue::from_obj(del_ref), JsValue::from_str(self.wk.next)) {
+                        // General delegate (nested Generator or custom iterator): forward next/throw/return
+                        let (r_kind, r_val) = match self.heap.get_mut(gc.gen_ref) {
+                            HeapObj::Generator(g) => {
+                                let k = g.pending_resume_kind;
+                                let v = g.pending_resume_val;
+                                g.pending_resume_kind = GEN_RESUME_NEXT;
+                                g.pending_resume_val = JsValue::UNDEFINED;
+                                (k, v)
+                            }
+                            _ => (GEN_RESUME_NEXT, JsValue::UNDEFINED),
+                        };
+                        let method_key = if r_kind == GEN_RESUME_THROW {
+                            JsValue::from_str(self.strings.intern_str("throw"))
+                        } else if r_kind == GEN_RESUME_RETURN {
+                            JsValue::from_str(self.strings.intern_str("return"))
+                        } else {
+                            JsValue::from_str(self.wk.next)
+                        };
+                        let step_fn = match self.get_property_or_env(JsValue::from_obj(del_ref), method_key) {
                             Ok(PropGet::Value(v)) => v,
                             Err(err) => handle_throw!(err),
                             _ => JsValue::UNDEFINED,
                         };
+                        if r_kind == GEN_RESUME_THROW && step_fn.is_nullish() {
+                            if let HeapObj::Generator(g) = self.heap.get_mut(gc.gen_ref) {
+                                g.delegate = None;
+                            }
+                            let err = make_error_obj(
+                                &mut self.heap, &mut self.strings, &self.wk,
+                                self.realm.type_error_proto, "TypeError",
+                                "The iterator does not provide a 'throw' method.",
+                            );
+                            handle_throw!(err);
+                        }
+                        if r_kind == GEN_RESUME_RETURN && step_fn.is_nullish() {
+                            if let HeapObj::Generator(g) = self.heap.get_mut(gc.gen_ref) {
+                                g.delegate = None;
+                            }
+                            sync_to_self!();
+                            if let Some(final_val) = self.execute_return(r_val) {
+                                return StepResult::Done(final_val);
+                            }
+                            sync_from_self!();
+                            continue;
+                        }
                         let slot = sp;
-                        self.ensure_stack(slot + 2);
+                        self.ensure_stack(slot + 3);
+                        let call_argc = if existing_del.is_some() || r_kind != GEN_RESUME_NEXT {
+                            self.stack[slot] = r_val;
+                            1
+                        } else {
+                            0
+                        };
                         let ys = YieldStarCont {
                             gen_ref: gc.gen_ref,
                             getting_iter: false,
@@ -8822,7 +8887,7 @@ impl Vm {
                         sync_to_self!();
                         let saved_flen = self.frames.len();
                         let saved_glen = self.gen_callers.len();
-                        match self.invoke_callable(next_fn, JsValue::from_obj(del_ref), slot, 0, slot, INVOKE_APPLY, false) {
+                        match self.invoke_callable(step_fn, JsValue::from_obj(del_ref), slot, call_argc, slot, INVOKE_APPLY, false) {
                             CallOutcome::EnteredFrame => {
                                 let cidx = self.continuations.len();
                                 self.continuations.push(NativeContinuation::YieldStarNext(ys));
