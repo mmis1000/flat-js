@@ -63,8 +63,10 @@ function __t262_import(spec, kind) {
     function linkAndValidateModuleGraph(entryAbsPath, entrySource) {
         const records = new Map()
         const order = []
-        function loadRec(absPath, srcOverride) {
-            if (records.has(absPath)) return records.get(absPath)
+        function loadRec(absPath, srcOverride, reqAttr) {
+            const isJson = !!(reqAttr && reqAttr.type === 'json')
+            const recKey = isJson ? absPath + '\0json' : absPath
+            if (records.has(recKey)) return records.get(recKey)
             let src = srcOverride
             if (src === undefined) {
                 if (!fs.existsSync(absPath)) {
@@ -72,15 +74,21 @@ function __t262_import(spec, kind) {
                 }
                 src = fs.readFileSync(absPath, 'utf8')
             }
-            const compiled = compileModule(src)
+            let compiled
+            if (isJson) {
+                JSON.parse(src) // validate JSON syntax per ES2025 JSON modules
+                compiled = compileModule(`export default JSON.parse(${JSON.stringify(src)});`)
+            } else {
+                compiled = compileModule(src)
+            }
             const rec = { id: absPath, src, compiled, deps: new Map() }
-            records.set(absPath, rec)
+            records.set(recKey, rec)
             for (const req of compiled.requests) {
                 if (req.phase === 'source') {
                     throw new SyntaxError('JavaScript modules have no source phase representation')
                 }
                 const depAbs = path.resolve(path.dirname(absPath), req.specifier)
-                const depRec = loadRec(depAbs)
+                const depRec = loadRec(depAbs, undefined, req.attributes)
                 rec.deps.set(req, depRec)
             }
             order.push(rec)

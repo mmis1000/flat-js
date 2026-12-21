@@ -2598,23 +2598,63 @@ pub fn call_leaf_builtin(
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute"));
             }
             if key == PropKey::Str(wk.length) && matches!(heap.get(tr), HeapObj::Array(_)) {
-                if is_accessor {
+                if is_accessor || (has_e && enumerable) || (has_c && configurable) {
                     return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot redefine property: length"));
                 }
+                let (cur_len, cur_writable) = match heap.get(tr) {
+                    HeapObj::Array(a) => {
+                        let cw = a.props.as_deref()
+                            .and_then(|p| prop_list_get(p, PropKey::Str(wk.length)))
+                            .and_then(|d| match d.kind { PropKind::Data { writable, .. } => Some(writable), _ => None })
+                            .unwrap_or(true);
+                        (a.elements.len(), cw)
+                    }
+                    _ => (0, true),
+                };
+                if !cur_writable && has_w && writable {
+                    return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot redefine property: length"));
+                }
+                let mut final_len = cur_len;
                 if has_val {
                     let f = to_number_checked(val, heap, strings, wk, realm)?;
                     if !f.is_finite() || f < 0.0 || f > 4294967295.0 || f.trunc() != f {
                         return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Invalid array length"));
                     }
                     let new_len = f as usize;
+                    if !cur_writable && new_len != cur_len {
+                        return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot redefine property: length"));
+                    }
+                    final_len = new_len;
                     if new_len <= 1_000_000 {
                         if let HeapObj::Array(a) = heap.get_mut(tr) {
                             a.elements.resize(new_len, JsValue::EMPTY);
                         }
                     }
                 }
+                let new_w = if has_w { writable } else { cur_writable };
+                if !new_w || final_len > 1_000_000 {
+                    heap.define_own_prop(
+                        tr,
+                        PropKey::Str(wk.length),
+                        PropDesc {
+                            kind: PropKind::Data { value: JsValue::from_number(final_len as f64), writable: new_w },
+                            enumerable: false,
+                            configurable: false,
+                        },
+                    );
+                }
                 return Ok(target);
             }
+            let array_idx_opt = if matches!(heap.get(tr), HeapObj::Array(_)) {
+                if let PropKey::Str(sr) = key {
+                    let s = strings.get(sr).to_rust_string();
+                    parse_array_index_str(&s).map(|i| i as usize)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let mapped_target = match heap.get(tr) {
                 HeapObj::Object(o) => o.mapped_args.as_ref().and_then(|ma| {
                     ma.1.iter().find(|(k, _)| *k == key).map(|&(_, slot)| (ma.0, slot))
@@ -2628,6 +2668,14 @@ pub fn call_leaf_builtin(
                     }
                 }
                 d
+            }).or_else(|| {
+                let idx = array_idx_opt?;
+                match heap.get(tr) {
+                    HeapObj::Array(a) if idx < a.elements.len() && !a.elements[idx].is_empty() => {
+                        Some(PropDesc::data(a.elements[idx]))
+                    }
+                    _ => None,
+                }
             });
             let desc = if let Some(cur) = existing {
                 let cur_is_acc = matches!(cur.kind, PropKind::Accessor { .. });
@@ -2690,16 +2738,6 @@ pub fn call_leaf_builtin(
                 } else {
                     PropDesc { kind: PropKind::Data { value: val, writable }, enumerable, configurable }
                 }
-            };
-            let array_idx_opt = if matches!(heap.get(tr), HeapObj::Array(_)) {
-                if let PropKey::Str(sr) = key {
-                    let s = strings.get(sr).to_rust_string();
-                    parse_array_index_str(&s).map(|i| i as usize)
-                } else {
-                    None
-                }
-            } else {
-                None
             };
             if let Some(idx) = array_idx_opt {
                 if let HeapObj::Array(a) = heap.get_mut(tr) {

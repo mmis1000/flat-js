@@ -3881,4 +3881,73 @@
         __vm__.setMeta(SuppressedErrorWrapper, "SuppressedError", 3, true);
         defineProperty(globalThis, "SuppressedError", { value: SuppressedErrorWrapper, writable: true, enumerable: false, configurable: true });
     }
+
+    // --- Object.defineProperty & Object.defineProperties ES262 ToPropertyDescriptor wrapper ---
+    {
+        const origDefineProperty = defineProperty;
+        const getOwnPropDesc = Object.getOwnPropertyDescriptor;
+        function toPlainDescriptor(descObj) {
+            if (descObj === null || (typeof descObj !== "object" && typeof descObj !== "function")) {
+                throw new TypeErrorCtor("Property description must be an object");
+            }
+            const out = Object.create(null);
+            if ("enumerable" in descObj) out.enumerable = Boolean(descObj.enumerable);
+            if ("configurable" in descObj) out.configurable = Boolean(descObj.configurable);
+            if ("value" in descObj) out.value = descObj.value;
+            if ("writable" in descObj) out.writable = Boolean(descObj.writable);
+            if ("get" in descObj) {
+                const g = descObj.get;
+                if (g !== undefined && typeof g !== "function") {
+                    throw new TypeErrorCtor("Getter must be a function");
+                }
+                out.get = g;
+            }
+            if ("set" in descObj) {
+                const s = descObj.set;
+                if (s !== undefined && typeof s !== "function") {
+                    throw new TypeErrorCtor("Setter must be a function");
+                }
+                out.set = s;
+            }
+            if (("get" in out || "set" in out) && ("value" in out || "writable" in out)) {
+                throw new TypeErrorCtor("Invalid property descriptor. Cannot both specify accessors and a value or writable attribute");
+            }
+            return out;
+        }
+        function definePropertyWrapper(O, P, Attributes) {
+            if (O === null || (typeof O !== "object" && typeof O !== "function")) {
+                throw new TypeErrorCtor("Object.defineProperty called on non-object");
+            }
+            const key = typeof P === "symbol" ? P : `${P}`;
+            const plain = toPlainDescriptor(Attributes);
+            return origDefineProperty(O, key, plain);
+        }
+        function definePropertiesWrapper(O, Properties) {
+            if (O === null || (typeof O !== "object" && typeof O !== "function")) {
+                throw new TypeErrorCtor("Object.defineProperties called on non-object");
+            }
+            if (Properties === null || Properties === undefined) {
+                throw new TypeErrorCtor("Cannot convert undefined or null to object");
+            }
+            const props = Object(Properties);
+            const keys = Reflect.ownKeys(props);
+            const descriptors = [];
+            for (let i = 0; i < keys.length; i++) {
+                const k = keys[i];
+                const d = getOwnPropDesc(props, k);
+                if (d !== undefined && d.enumerable) {
+                    const descObj = props[k];
+                    descriptors.push([k, toPlainDescriptor(descObj)]);
+                }
+            }
+            for (let i = 0; i < descriptors.length; i++) {
+                origDefineProperty(O, descriptors[i][0], descriptors[i][1]);
+            }
+            return O;
+        }
+        __vm__.setMeta(definePropertyWrapper, "defineProperty", 3, false);
+        __vm__.setMeta(definePropertiesWrapper, "defineProperties", 2, false);
+        origDefineProperty(Object, "defineProperty", { value: definePropertyWrapper, writable: true, enumerable: false, configurable: true });
+        origDefineProperty(Object, "defineProperties", { value: definePropertiesWrapper, writable: true, enumerable: false, configurable: true });
+    }
 })();
