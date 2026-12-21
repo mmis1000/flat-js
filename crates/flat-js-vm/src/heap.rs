@@ -729,6 +729,7 @@ pub struct JsTypedArray {
     pub length: usize,
     pub length_tracking: bool,
     pub proto: Option<GcRef>,
+    pub props: Option<Box<PropList>>,
 }
 
 impl JsTypedArray {
@@ -1234,6 +1235,7 @@ impl Heap {
         match self.get(r) {
             HeapObj::Object(o) => Some(&o.props),
             HeapObj::Array(a) => a.props.as_deref(),
+            HeapObj::TypedArray(t) => t.props.as_deref(),
             HeapObj::Fn(f) => f.props.as_deref(),
             HeapObj::NativeFn(f) => f.props.as_deref(),
             _ => None,
@@ -1244,6 +1246,7 @@ impl Heap {
         match self.get_mut(r) {
             HeapObj::Object(o) => Some(&mut o.props),
             HeapObj::Array(a) => Some(a.props.get_or_insert_with(|| Box::new(Vec::new()))),
+            HeapObj::TypedArray(t) => Some(t.props.get_or_insert_with(|| Box::new(Vec::new()))),
             HeapObj::Fn(f) => Some(f.props.get_or_insert_with(|| Box::new(Vec::new()))),
             HeapObj::NativeFn(f) => Some(f.props.get_or_insert_with(|| Box::new(Vec::new()))),
             _ => None,
@@ -1448,6 +1451,21 @@ impl Heap {
                     child_refs.push(t.buffer);
                     if let Some(p) = t.proto {
                         child_refs.push(p);
+                    }
+                    if let Some(props) = &t.props {
+                        for (_, d) in props.iter() {
+                            match d.kind {
+                                PropKind::Data { value, .. } => {
+                                    if let Some(cr) = value.as_gc_ref() {
+                                        child_refs.push(cr);
+                                    }
+                                }
+                                PropKind::Accessor { get, set } => {
+                                    if let Some(g) = get { child_refs.push(g); }
+                                    if let Some(s) = set { child_refs.push(s); }
+                                }
+                            }
+                        }
                     }
                 }
                 Some(HeapObj::DataView(dv)) => {

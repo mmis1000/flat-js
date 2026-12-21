@@ -1116,6 +1116,59 @@
             }
             return this;
         }, 2);
+        def(taProto, "slice", function slice(start, end) {
+            const len = validateTypedArray(this);
+            let k = start === undefined ? 0 : toIntOrInf(start);
+            k = k < 0 ? Math.max(len + k, 0) : Math.min(k, len);
+            let fin = end === undefined ? len : toIntOrInf(end);
+            fin = fin < 0 ? Math.max(len + fin, 0) : Math.min(fin, len);
+            const count = Math.max(fin - k, 0);
+            const out = taSpeciesCreate(this, count);
+            if (count > 0) {
+                const curLen = validateTypedArray(this);
+                for (let i = 0; i < count && k + i < curLen; i++) {
+                    out[i] = this[k + i];
+                }
+            }
+            return out;
+        }, 2);
+        def(taProto, "set", function set(source, offset) {
+            validateTypedArray(this);
+            const targetOffset = offset === undefined ? 0 : toIntOrInf(offset);
+            if (targetOffset < 0) throw new RangeErrorCtor("offset is out of bounds");
+            const targetLen = validateTypedArray(this);
+            const isBI = (typeof BigInt64Array === "function" && this instanceof BigInt64Array)
+                || (typeof BigUint64Array === "function" && this instanceof BigUint64Array);
+            if (source !== null && typeof source === "object" && ArrayBuffer.isView(source) && !(source instanceof DataView)) {
+                const srcLen = validateTypedArray(source);
+                if (srcLen + targetOffset > targetLen) throw new RangeErrorCtor("Source is too large");
+                const tmp = new ArrayCtor(srcLen);
+                for (let i = 0; i < srcLen; i++) tmp[i] = source[i];
+                for (let i = 0; i < srcLen; i++) this[targetOffset + i] = isBI ? BigInt(tmp[i]) : +tmp[i];
+            } else {
+                if (source === null || source === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
+                const src = Object(source);
+                const srcLen = toLength(src.length);
+                if (srcLen + targetOffset > targetLen) throw new RangeErrorCtor("Source is too large");
+                for (let i = 0; i < srcLen; i++) {
+                    const v = isBI ? BigInt(src[i]) : +src[i];
+                    const curLen = validateTypedArray(this);
+                    if (targetOffset + i < curLen) this[targetOffset + i] = v;
+                }
+            }
+        }, 1);
+        def(taProto, "toLocaleString", function toLocaleString(locales, options) {
+            const len = validateTypedArray(this);
+            let out = "";
+            for (let i = 0; i < len; i++) {
+                if (i > 0) out += ",";
+                const el = this[i];
+                if (el !== undefined && el !== null) {
+                    out += "" + el.toLocaleString(locales, options);
+                }
+            }
+            return out;
+        }, 0);
         def(taProto, "keys", function keys() {
             validateTypedArray(this);
             const self = this;

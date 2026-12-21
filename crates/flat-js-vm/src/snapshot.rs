@@ -260,6 +260,7 @@ impl Vm {
                     w.u32(ta.length as u32);
                     w.u8(ta.length_tracking as u8);
                     w.opt_ref(ta.proto);
+                    w.opt_props(&ta.props);
                 }
                 Some(HeapObj::Iterator(it)) => {
                     w.u8(11);
@@ -583,7 +584,8 @@ impl Vm {
                     let length = r.u32()? as usize;
                     let length_tracking = r.u8()? != 0;
                     let proto = r.opt_ref()?;
-                    Some(HeapObj::TypedArray(JsTypedArray { buffer, kind, byte_offset, length, length_tracking, proto }))
+                    let props = r.opt_props()?;
+                    Some(HeapObj::TypedArray(JsTypedArray { buffer, kind, byte_offset, length, length_tracking, proto, props }))
                 }
                 11 => {
                     let index = r.u32()? as usize;

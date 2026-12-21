@@ -124,6 +124,7 @@ pub struct Realm {
     pub weakmap_proto: GcRef,
     pub weakset_proto: GcRef,
     pub array_buffer_proto: GcRef,
+    pub sab_proto: GcRef,
     pub typed_array_proto: GcRef,
     pub typed_array_protos: [GcRef; 11],
     pub data_view_proto: GcRef,
@@ -186,6 +187,7 @@ impl Realm {
             self.weakmap_proto,
             self.weakset_proto,
             self.array_buffer_proto,
+            self.sab_proto,
             self.typed_array_proto,
             self.data_view_proto,
             self.weakref_proto,
@@ -1733,6 +1735,7 @@ pub fn init_realm(
         weakmap_proto,
         weakset_proto,
         array_buffer_proto,
+        sab_proto,
         typed_array_proto,
         typed_array_protos,
         data_view_proto,
@@ -4984,11 +4987,12 @@ pub fn call_leaf_builtin(
                     }
                 }
             }
+            let proto = if id == B_SAB_CTOR { realm.sab_proto } else { realm.array_buffer_proto };
             Ok(JsValue::from_obj(heap.alloc(HeapObj::ArrayBuffer(JsArrayBuffer {
                 data: vec![0u8; len],
                 max_byte_length,
                 detached: false,
-                proto: Some(realm.array_buffer_proto),
+                proto: Some(proto),
             }))))
         }
         B_AB_RESIZABLE_GET => {
@@ -5191,6 +5195,7 @@ pub fn call_leaf_builtin(
                     length: new_len,
                     length_tracking: false,
                     proto: Some(realm.typed_array_proto_for(kind)),
+                    props: None,
                 }))))
             } else {
                 let bytes = match heap.get(buf) {
@@ -5209,6 +5214,7 @@ pub fn call_leaf_builtin(
                     length: new_len,
                     length_tracking: false,
                     proto: Some(realm.typed_array_proto_for(kind)),
+                    props: None,
                 }))))
             }
         }
@@ -5524,6 +5530,7 @@ pub fn call_leaf_builtin(
                             length,
                             length_tracking,
                             proto: Some(realm.typed_array_proto_for(kind)),
+                            props: None,
                         }))));
                     }
                     HeapObj::Array(a) => {
@@ -5566,6 +5573,7 @@ pub fn call_leaf_builtin(
                             length,
                             length_tracking: false,
                             proto: Some(realm.typed_array_proto_for(kind)),
+                            props: None,
                         }))));
                     }
                     HeapObj::TypedArray(src) => {
@@ -5621,6 +5629,7 @@ pub fn call_leaf_builtin(
                             length: slen,
                             length_tracking: false,
                             proto: Some(realm.typed_array_proto_for(kind)),
+                            props: None,
                         }))));
                     }
                     _ => {}
@@ -5640,6 +5649,7 @@ pub fn call_leaf_builtin(
                 length,
                 length_tracking: false,
                 proto: Some(realm.typed_array_proto_for(kind)),
+                props: None,
             }))))
         }
         B_TYPED_ARRAY_BASE_CTOR => Err(make_error_obj(

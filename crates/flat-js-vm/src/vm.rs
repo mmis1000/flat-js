@@ -2061,6 +2061,39 @@ impl Vm {
                         ));
                     }
                     self.write_typed_array(r, idx, val);
+                    return Ok(PropSet::Done);
+                }
+                let k = self.to_property_key(key);
+                if let Some(desc) = self.lookup_proto_prop(Some(r), k) {
+                    match desc.kind {
+                        PropKind::Accessor { set, .. } => {
+                            if let Some(s) = set {
+                                return Ok(PropSet::Setter(s, target, val));
+                            }
+                            if self.strict {
+                                return Err(make_error_obj(
+                                    &mut self.heap, &mut self.strings, &self.wk,
+                                    self.realm.type_error_proto, "TypeError",
+                                    "Cannot set property which has only a getter",
+                                ));
+                            }
+                            return Ok(PropSet::Done);
+                        }
+                        PropKind::Data { writable: false, .. } => {
+                            if self.strict {
+                                return Err(make_error_obj(
+                                    &mut self.heap, &mut self.strings, &self.wk,
+                                    self.realm.type_error_proto, "TypeError",
+                                    "Cannot assign to read only property",
+                                ));
+                            }
+                            return Ok(PropSet::Done);
+                        }
+                        PropKind::Data { writable: true, .. } => {}
+                    }
+                }
+                if let Some(props) = self.heap.own_props_mut(r) {
+                    prop_list_set_data(props, k, val);
                 }
                 Ok(PropSet::Done)
             }
