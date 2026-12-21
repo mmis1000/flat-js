@@ -1040,6 +1040,8 @@ export const enum OpCode {
     FinishDecorators,
     /** Converts the top of stack to a string using ES262 `ToString` (`ToPrimitive(..., "string")`). */
     ToString,
+    /** Attaches original source text to the function/class on top of the stack (pops source string, keeps function). */
+    SetFunctionSource,
 }
 
 export const enum ResolveType {

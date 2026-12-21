@@ -627,6 +627,7 @@ pub struct JsFn {
     pub proto: Option<GcRef>,
     pub home_object: Option<GcRef>,
     pub props: Option<Box<PropList>>,
+    pub source: Option<StrRef>,
 }
 
 /// Leaf native Rust builtin function.
@@ -637,6 +638,7 @@ pub struct JsNativeFn {
     pub length: u32,
     pub proto: Option<GcRef>,
     pub props: Option<Box<PropList>>,
+    pub source: Option<StrRef>,
 }
 
 /// ES262 `Map` (insertion-ordered SameValueZero key-value store).

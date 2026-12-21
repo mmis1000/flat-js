@@ -752,6 +752,7 @@ fn make_native_fn(
         length,
         proto: Some(function_proto),
         props: Some(Box::new(props)),
+        source: None,
     }))
 }
 
@@ -2193,13 +2194,39 @@ pub fn call_leaf_builtin(
                     HeapObj::Fn(f) => {
                         if f.is_builtin {
                             format!("function {}() {{ [native code] }}", strings.get(f.name).to_rust_string())
+                        } else if let Some(src) = f.source {
+                            return Ok(JsValue::from_str(src));
                         } else {
-                            format!("function {}() {{ [bytecode] }}", strings.get(f.name).to_rust_string())
+                            format!("function {}() {{ [native code] }}", strings.get(f.name).to_rust_string())
                         }
                     }
-                    HeapObj::NativeFn(nf) => format!("function {}() {{ [native code] }}", strings.get(nf.name).to_rust_string()),
+                    HeapObj::NativeFn(nf) => {
+                        if let Some(src) = nf.source {
+                            return Ok(JsValue::from_str(src));
+                        }
+                        format!("function {}() {{ [native code] }}", strings.get(nf.name).to_rust_string())
+                    }
                     HeapObj::BoundFn(_) | HeapObj::PromiseResolver(_) | HeapObj::AutoAccessorFn(_) => {
                         "function () { [native code] }".to_string()
+                    }
+                    HeapObj::Proxy(_) => {
+                        let mut cur = r;
+                        let mut callable = false;
+                        for _ in 0..64 {
+                            match heap.get(cur) {
+                                HeapObj::Proxy(px) => cur = px.target,
+                                HeapObj::Fn(_) | HeapObj::NativeFn(_) | HeapObj::BoundFn(_) | HeapObj::PromiseResolver(_) | HeapObj::AutoAccessorFn(_) => {
+                                    callable = true;
+                                    break;
+                                }
+                                _ => break,
+                            }
+                        }
+                        if callable {
+                            "function () { [native code] }".to_string()
+                        } else {
+                            return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Function.prototype.toString requires a function"));
+                        }
                     }
                     _ => return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Function.prototype.toString requires a function")),
                 }

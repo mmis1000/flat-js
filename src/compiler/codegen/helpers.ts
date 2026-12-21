@@ -58,6 +58,60 @@ export function markInternal(op: Op<OpCode>): Op<OpCode> {
     return op
 }
 
+export function getNodeSourceText(node: ts.Node): string {
+    try {
+        const sf = node.getSourceFile()
+        if (!sf) return ''
+        let start = node.getStart(sf)
+        if (ts.canHaveModifiers(node)) {
+            const mods = ts.getModifiers(node)
+            if (mods && mods.length > 0) {
+                let firstKept: ts.Modifier | undefined
+                let lastSkipped: ts.Modifier | undefined
+                for (const m of mods) {
+                    if (
+                        m.kind === ts.SyntaxKind.StaticKeyword
+                        || m.kind === ts.SyntaxKind.ExportKeyword
+                        || m.kind === ts.SyntaxKind.DefaultKeyword
+                        || m.kind === ts.SyntaxKind.DeclareKeyword
+                    ) {
+                        lastSkipped = m
+                    } else if (!firstKept) {
+                        firstKept = m
+                    }
+                }
+                if (firstKept) {
+                    start = firstKept.getStart(sf)
+                } else if (lastSkipped) {
+                    // Advance past skipped modifier + trivia/whitespace to the next token
+                    const endOfSkipped = lastSkipped.getEnd()
+                    const text = sf.text
+                    let i = endOfSkipped
+                    while (i < node.getEnd()) {
+                        const ch = text.charCodeAt(i)
+                        if (ch === 32 || ch === 9 || ch === 10 || ch === 13 || ch === 11 || ch === 12 || ch === 0xFEFF) {
+                            i++
+                        } else if (ch === 47 && text.charCodeAt(i + 1) === 47) {
+                            i += 2
+                            while (i < node.getEnd() && text.charCodeAt(i) !== 10 && text.charCodeAt(i) !== 13) i++
+                        } else if (ch === 47 && text.charCodeAt(i + 1) === 42) {
+                            i += 2
+                            while (i + 1 < node.getEnd() && !(text.charCodeAt(i) === 42 && text.charCodeAt(i + 1) === 47)) i++
+                            i += 2
+                        } else {
+                            break
+                        }
+                    }
+                    start = i
+                }
+            }
+        }
+        return sf.text.slice(start, node.getEnd()).replace(/\r\n?/g, '\n')
+    } catch {
+        return ''
+    }
+}
+
 function pushUniqueName(list: string[], name: string) {
     if (name !== '' && !list.includes(name)) {
         list.push(name)

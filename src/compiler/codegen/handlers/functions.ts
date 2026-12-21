@@ -2,7 +2,7 @@ import * as ts from 'typescript'
 
 import { getStrictLexicalFunctionDeclarationScope, isLexicalSwitchFunctionDeclaration } from '../../analysis'
 import { OpCode } from '../../shared'
-import { op } from '../helpers'
+import { getNodeSourceText, op } from '../helpers'
 import type { CodegenContext } from '../context'
 import type { Segment } from '../types'
 
@@ -25,7 +25,9 @@ export function generateFunctionDefinitionWithStackName(node: ts.FunctionLikeDec
         op(OpCode.NodeOffset, 2, [node]),
         op(OpCode.NodeOffset, 2, [node, 'bodyStart']),
         op(OpCode.NodeFunctionType, 2, [node]),
-        op(OpCode.DefineFunction)
+        op(OpCode.DefineFunction),
+        op(OpCode.Literal, 2, [getNodeSourceText(node)]),
+        op(OpCode.SetFunctionSource),
     ]
 }
 

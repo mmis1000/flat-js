@@ -7,7 +7,7 @@ import { generateBindingInitialization } from './binding-patterns'
 import { createCodegenContext } from './context'
 import { generateClassValue } from './handlers/classes'
 import { generateFunctionDefinitionWithStackName, getExpectedArgumentCount } from './handlers/functions'
-import { generateVariableList, getScopeDebugNames, markInternal, markInternals, op } from './helpers'
+import { generateVariableList, getNodeSourceText, getScopeDebugNames, markInternal, markInternals, op } from './helpers'
 import type { Op, Segment, SegmentOptions } from './types'
 
 export type { Op, Segment, SegmentOptions, StaticAccess } from './types'
@@ -207,6 +207,8 @@ export function generateSegment(
         op(OpCode.NodeOffset, 2, [declaration, 'bodyStart']),
         op(OpCode.NodeFunctionType, 2, [declaration]),
         op(OpCode.DefineFunction),
+        op(OpCode.Literal, 2, [getNodeSourceText(declaration)]),
+        op(OpCode.SetFunctionSource),
         op(OpCode.Set),
         op(OpCode.Pop)
     ]).flat()

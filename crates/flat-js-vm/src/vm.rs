@@ -8254,6 +8254,7 @@ impl Vm {
                         proto: Some(fn_obj_proto),
                         home_object: None,
                         props: Some(Box::new(fn_props)),
+                        source: None,
                     }));
                     // Create `.prototype` for constructible functions & generators
                     if is_gen || is_async_gen {
@@ -9919,6 +9920,7 @@ impl Vm {
                             length: 0,
                             proto: ctor_parent,
                             props: Some(Box::new(props)),
+                            source: None,
                         }))
                     };
                     self.heap.set_proto(class_ref, ctor_parent);
@@ -11405,6 +11407,20 @@ impl Vm {
                     } else if !v.is_str() {
                         let sr = value_to_string(v, &self.heap, &mut self.strings, &self.wk);
                         self.stack[sp - 1] = JsValue::from_str(sr);
+                    }
+                }
+                // 160: SetFunctionSource (attaches original source text to function/class on stack)
+                160 => {
+                    sp -= 1;
+                    let src_val = self.stack[sp];
+                    if let (Some(sr), Some(fr)) = (src_val.as_str(), self.stack[sp - 1].as_obj()) {
+                        if sr != self.wk.empty {
+                            match self.heap.get_mut(fr) {
+                                HeapObj::Fn(f) => f.source = Some(sr),
+                                HeapObj::NativeFn(nf) => nf.source = Some(sr),
+                                _ => {}
+                            }
+                        }
                     }
                 }
                 other => {

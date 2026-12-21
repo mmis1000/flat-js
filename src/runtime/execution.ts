@@ -2224,6 +2224,7 @@ export const getExecution = (
                 case OpCode.DefineGetter:
                 case OpCode.DefineSetter:
                 case OpCode.ToString:
+                case OpCode.SetFunctionSource:
                     handleClassOpcode(command, opcodeContext)
                     break
                 case OpCode.Yield:
