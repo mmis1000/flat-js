@@ -3421,20 +3421,80 @@
         this.set(key, value);
         return value;
     }, 2);
+    function canBeHeldWeakly(key) {
+        if (key !== null && (typeof key === "object" || typeof key === "function")) return true;
+        if (typeof key === "symbol" && Symbol.keyFor(key) === undefined) return true;
+        return false;
+    }
+
     if (typeof WeakMap === "function") {
-        def(WeakMap.prototype, "getOrInsert", function getOrInsert(key, value) {
-            if (!(this instanceof WeakMap)) throw new TypeErrorCtor("WeakMap.prototype.getOrInsert requires a WeakMap");
-            if (key === null || (typeof key !== "object" && typeof key !== "function")) {
+        const NativeWeakMap = WeakMap;
+        const weakMapProto = NativeWeakMap.prototype;
+        const WeakMapWrapper = function WeakMap(iterable) {
+            if (!new.target) throw new TypeErrorCtor("Constructor WeakMap requires 'new'");
+            const obj = new NativeWeakMap();
+            if (new.target !== WeakMapWrapper) {
+                const ntProto = new.target.prototype;
+                if (ntProto !== null && (typeof ntProto === "object" || typeof ntProto === "function")) {
+                    Object.setPrototypeOf(obj, ntProto);
+                }
+            }
+            if (iterable === undefined || iterable === null) return obj;
+            const adder = obj.set;
+            if (typeof adder !== "function") throw new TypeErrorCtor("WeakMap.prototype.set is not a function");
+            const iterFn = iterable[symIterator];
+            if (typeof iterFn !== "function") throw new TypeErrorCtor("object is not iterable");
+            const iter = fnCall.call(iterFn, iterable);
+            if (iter === null || (typeof iter !== "object" && typeof iter !== "function")) {
+                throw new TypeErrorCtor("Iterator must be an object");
+            }
+            const nextMethod = iter.next;
+            while (true) {
+                const step = fnCall.call(nextMethod, iter);
+                if (step === null || (typeof step !== "object" && typeof step !== "function")) {
+                    throw new TypeErrorCtor("Iterator result is not an object");
+                }
+                if (step.done) break;
+                const nextItem = step.value;
+                if (nextItem === null || (typeof nextItem !== "object" && typeof nextItem !== "function")) {
+                    try {
+                        const ret = iter.return;
+                        if (ret !== undefined && ret !== null) fnCall.call(ret, iter);
+                    } catch (_) {}
+                    throw new TypeErrorCtor("Iterator value is not an entry object");
+                }
+                try {
+                    const k = nextItem[0];
+                    const v = nextItem[1];
+                    fnCall.call(adder, obj, k, v);
+                } catch (e) {
+                    try {
+                        const ret = iter.return;
+                        if (ret !== undefined && ret !== null) fnCall.call(ret, iter);
+                    } catch (_) {}
+                    throw e;
+                }
+            }
+            return obj;
+        };
+        __vm__.setMeta(WeakMapWrapper, "WeakMap", 0, true);
+        defineProperty(WeakMapWrapper, "prototype", { value: weakMapProto, writable: false, enumerable: false, configurable: false });
+        defineProperty(weakMapProto, "constructor", { value: WeakMapWrapper, writable: true, enumerable: false, configurable: true });
+        defineProperty(globalThis, "WeakMap", { value: WeakMapWrapper, writable: true, enumerable: false, configurable: true });
+
+        def(weakMapProto, "getOrInsert", function getOrInsert(key, value) {
+            if (!(this instanceof WeakMapWrapper)) throw new TypeErrorCtor("WeakMap.prototype.getOrInsert requires a WeakMap");
+            if (!canBeHeldWeakly(key)) {
                 throw new TypeErrorCtor("Invalid value used as weak map key");
             }
             if (this.has(key)) return this.get(key);
             this.set(key, value);
             return value;
         }, 2);
-        def(WeakMap.prototype, "getOrInsertComputed", function getOrInsertComputed(key, callbackfn) {
-            if (!(this instanceof WeakMap)) throw new TypeErrorCtor("WeakMap.prototype.getOrInsertComputed requires a WeakMap");
+        def(weakMapProto, "getOrInsertComputed", function getOrInsertComputed(key, callbackfn) {
+            if (!(this instanceof WeakMapWrapper)) throw new TypeErrorCtor("WeakMap.prototype.getOrInsertComputed requires a WeakMap");
             if (typeof callbackfn !== "function") throw new TypeErrorCtor("callbackfn is not a function");
-            if (key === null || (typeof key !== "object" && typeof key !== "function")) {
+            if (!canBeHeldWeakly(key)) {
                 throw new TypeErrorCtor("Invalid value used as weak map key");
             }
             if (this.has(key)) return this.get(key);
@@ -3442,5 +3502,51 @@
             this.set(key, value);
             return value;
         }, 2);
+    }
+
+    if (typeof WeakSet === "function") {
+        const NativeWeakSet = WeakSet;
+        const weakSetProto = NativeWeakSet.prototype;
+        const WeakSetWrapper = function WeakSet(iterable) {
+            if (!new.target) throw new TypeErrorCtor("Constructor WeakSet requires 'new'");
+            const obj = new NativeWeakSet();
+            if (new.target !== WeakSetWrapper) {
+                const ntProto = new.target.prototype;
+                if (ntProto !== null && (typeof ntProto === "object" || typeof ntProto === "function")) {
+                    Object.setPrototypeOf(obj, ntProto);
+                }
+            }
+            if (iterable === undefined || iterable === null) return obj;
+            const adder = obj.add;
+            if (typeof adder !== "function") throw new TypeErrorCtor("WeakSet.prototype.add is not a function");
+            const iterFn = iterable[symIterator];
+            if (typeof iterFn !== "function") throw new TypeErrorCtor("object is not iterable");
+            const iter = fnCall.call(iterFn, iterable);
+            if (iter === null || (typeof iter !== "object" && typeof iter !== "function")) {
+                throw new TypeErrorCtor("Iterator must be an object");
+            }
+            const nextMethod = iter.next;
+            while (true) {
+                const step = fnCall.call(nextMethod, iter);
+                if (step === null || (typeof step !== "object" && typeof step !== "function")) {
+                    throw new TypeErrorCtor("Iterator result is not an object");
+                }
+                if (step.done) break;
+                try {
+                    fnCall.call(adder, obj, step.value);
+                } catch (e) {
+                    try {
+                        const ret = iter.return;
+                        if (ret !== undefined && ret !== null) fnCall.call(ret, iter);
+                    } catch (_) {}
+                    throw e;
+                }
+            }
+            return obj;
+        };
+        __vm__.setMeta(WeakSetWrapper, "WeakSet", 0, true);
+        defineProperty(WeakSetWrapper, "prototype", { value: weakSetProto, writable: false, enumerable: false, configurable: false });
+        defineProperty(weakSetProto, "constructor", { value: WeakSetWrapper, writable: true, enumerable: false, configurable: true });
+        defineProperty(globalThis, "WeakSet", { value: WeakSetWrapper, writable: true, enumerable: false, configurable: true });
     }
 })();

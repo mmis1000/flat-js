@@ -3275,7 +3275,17 @@ pub fn call_leaf_builtin(
                     HeapObj::Object(o) => {
                         if o.proto == Some(realm.date_proto) {
                             "[object Date]"
-                        } else if matches!(
+                        } else if !matches!(
+                            r,
+                            x if x == realm.type_error_proto
+                                || x == realm.reference_error_proto
+                                || x == realm.range_error_proto
+                                || x == realm.syntax_error_proto
+                                || x == realm.eval_error_proto
+                                || x == realm.uri_error_proto
+                                || x == realm.aggregate_error_proto
+                                || x == realm.suppressed_error_proto
+                        ) && matches!(
                             o.proto,
                             Some(p) if p == realm.error_proto
                                 || p == realm.type_error_proto

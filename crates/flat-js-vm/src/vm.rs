@@ -4769,7 +4769,22 @@ impl Vm {
                 if !executor.as_obj().map_or(false, |r| self.is_callable_ref(r)) {
                     return CallOutcome::Throw(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Promise resolver is not a function"));
                 }
+                let override_proto = self.heap
+                    .env_resolve_opt(self.scope, self.wk.special_new_target)
+                    .and_then(|(er, slot)| self.heap.get_env(er).get_slot(slot).as_obj())
+                    .and_then(|nt| {
+                        self.lookup_proto_prop(Some(nt), PropKey::Str(self.wk.prototype))
+                            .and_then(|d| match d.kind {
+                                PropKind::Data { value, .. } => value.as_obj(),
+                                _ => None,
+                            })
+                    });
                 let p = self.alloc_promise(PROMISE_PENDING, JsValue::UNDEFINED);
+                if let Some(op) = override_proto {
+                    if let HeapObj::Promise(pr) = self.heap.get_mut(p) {
+                        pr.proto = Some(op);
+                    }
+                }
                 let res_fn = self.heap.alloc(HeapObj::PromiseResolver(JsPromiseResolver {
                     promise: p,
                     is_reject: false,
@@ -9089,7 +9104,12 @@ impl Vm {
                     let cur_this = self.this_val;
                     sync_to_self!();
                     // Call super constructor on the derived instance
-                    match self.invoke_callable(super_fn, cur_this, arg_start, count, ret_dst, INVOKE_APPLY, false) {
+                    let super_invoke_type = match super_fn.as_obj().map(|r| self.heap.get(r)) {
+                        Some(HeapObj::NativeFn(_)) | Some(HeapObj::Proxy(_)) | Some(HeapObj::BoundFn(_)) => INVOKE_CONSTRUCT,
+                        Some(HeapObj::Fn(f)) if f.is_builtin => INVOKE_CONSTRUCT,
+                        _ => INVOKE_APPLY,
+                    };
+                    match self.invoke_callable(super_fn, cur_this, arg_start, count, ret_dst, super_invoke_type, false) {
                         CallOutcome::EnteredFrame | CallOutcome::Returned => {
                             if self.pc == pc {
                                 // Native returned immediately; return cur_this if not object
