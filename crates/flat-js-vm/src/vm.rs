@@ -1812,6 +1812,59 @@ impl Vm {
         None
     }
 
+    /// Walks `start`'s prototype chain; returns `Some(proxy_ref)` if a `Proxy` is encountered
+    /// before any own property matching `key`.
+    fn find_proto_proxy(&self, start: GcRef, key: PropKey) -> Option<GcRef> {
+        let mut cur = self.heap.proto_of(start);
+        for _ in 0..64 {
+            let Some(r) = cur else { break; };
+            if matches!(self.heap.get(r), HeapObj::Proxy(_)) {
+                return Some(r);
+            }
+            if let Some(props) = self.heap.own_props(r) {
+                if prop_list_get(props, key).is_some() {
+                    return None;
+                }
+            }
+            cur = self.heap.proto_of(r);
+        }
+        None
+    }
+
+    fn get_proxy_prop_with_receiver(&mut self, proxy_ref: GcRef, key: JsValue, receiver: JsValue) -> Result<PropGet, JsValue> {
+        let HeapObj::Proxy(px) = self.heap.get(proxy_ref) else {
+            return Ok(PropGet::Value(JsValue::UNDEFINED));
+        };
+        let p_target = px.target;
+        let Some(handler) = px.handler else {
+            return Err(make_error_obj(
+                &mut self.heap, &mut self.strings, &self.wk,
+                self.realm.type_error_proto, "TypeError",
+                "Cannot perform 'get' on a proxy that has been revoked",
+            ));
+        };
+        let k_get = self.strings.intern_str("get");
+        if let Some(PropDesc { kind: PropKind::Data { value: tv, .. }, .. }) =
+            self.lookup_proto_prop(Some(handler), PropKey::Str(k_get))
+        {
+            if let Some(trap) = tv.as_obj() {
+                if !tv.is_nullish() {
+                    return Ok(PropGet::ProxyTrap {
+                        trap,
+                        handler,
+                        target: p_target,
+                        key,
+                        receiver,
+                    });
+                }
+            }
+        }
+        if matches!(self.heap.get(p_target), HeapObj::Proxy(_)) {
+            return self.get_proxy_prop_with_receiver(p_target, key, receiver);
+        }
+        self.get_property_or_env(JsValue::from_obj(p_target), key)
+    }
+
     fn parse_array_index(&self, key: JsValue) -> Option<usize> {
         if key.is_int32() {
             let i = key.as_i32_unchecked();
@@ -2168,6 +2221,9 @@ impl Vm {
                 if let Some(d) = self.lookup_proto_prop(Some(r), k) {
                     return Ok(self.desc_to_prop_get(d, target));
                 }
+                if let Some(pr) = self.find_proto_proxy(r, k) {
+                    return self.get_proxy_prop_with_receiver(pr, key, target);
+                }
                 Ok(PropGet::Value(JsValue::UNDEFINED))
             }
             HeapObj::Array(arr) => {
@@ -2188,6 +2244,9 @@ impl Vm {
                 }
                 if let Some(d) = self.lookup_proto_prop(Some(r), k) {
                     return Ok(self.desc_to_prop_get(d, target));
+                }
+                if let Some(pr) = self.find_proto_proxy(r, k) {
+                    return self.get_proxy_prop_with_receiver(pr, key, target);
                 }
                 Ok(PropGet::Value(JsValue::UNDEFINED))
             }
@@ -2215,6 +2274,9 @@ impl Vm {
                 if let Some(d) = self.lookup_proto_prop(Some(r), k) {
                     return Ok(self.desc_to_prop_get(d, target));
                 }
+                if let Some(pr) = self.find_proto_proxy(r, k) {
+                    return self.get_proxy_prop_with_receiver(pr, key, target);
+                }
                 Ok(PropGet::Value(JsValue::UNDEFINED))
             }
             HeapObj::ArrayBuffer(ab) => {
@@ -2225,6 +2287,9 @@ impl Vm {
                 }
                 if let Some(d) = self.lookup_proto_prop(Some(r), k) {
                     return Ok(self.desc_to_prop_get(d, target));
+                }
+                if let Some(pr) = self.find_proto_proxy(r, k) {
+                    return self.get_proxy_prop_with_receiver(pr, key, target);
                 }
                 Ok(PropGet::Value(JsValue::UNDEFINED))
             }
@@ -2237,6 +2302,9 @@ impl Vm {
                 if let Some(d) = self.lookup_proto_prop(Some(r), k) {
                     return Ok(self.desc_to_prop_get(d, target));
                 }
+                if let Some(pr) = self.find_proto_proxy(r, k) {
+                    return self.get_proxy_prop_with_receiver(pr, key, target);
+                }
                 Ok(PropGet::Value(JsValue::UNDEFINED))
             }
             HeapObj::Set(s) => {
@@ -2248,6 +2316,9 @@ impl Vm {
                 if let Some(d) = self.lookup_proto_prop(Some(r), k) {
                     return Ok(self.desc_to_prop_get(d, target));
                 }
+                if let Some(pr) = self.find_proto_proxy(r, k) {
+                    return self.get_proxy_prop_with_receiver(pr, key, target);
+                }
                 Ok(PropGet::Value(JsValue::UNDEFINED))
             }
             HeapObj::Fn(_) => {
@@ -2255,12 +2326,18 @@ impl Vm {
                 if let Some(d) = self.lookup_proto_prop(Some(r), k) {
                     return Ok(self.desc_to_prop_get(d, target));
                 }
+                if let Some(pr) = self.find_proto_proxy(r, k) {
+                    return self.get_proxy_prop_with_receiver(pr, key, target);
+                }
                 Ok(PropGet::Value(JsValue::UNDEFINED))
             }
             HeapObj::NativeFn(_) => {
                 let k = self.to_property_key(key);
                 if let Some(d) = self.lookup_proto_prop(Some(r), k) {
                     return Ok(self.desc_to_prop_get(d, target));
+                }
+                if let Some(pr) = self.find_proto_proxy(r, k) {
+                    return self.get_proxy_prop_with_receiver(pr, key, target);
                 }
                 Ok(PropGet::Value(JsValue::UNDEFINED))
             }
@@ -2274,6 +2351,9 @@ impl Vm {
                 }
                 if let Some(d) = self.lookup_proto_prop(Some(r), k) {
                     return Ok(self.desc_to_prop_get(d, target));
+                }
+                if let Some(pr) = self.find_proto_proxy(r, k) {
+                    return self.get_proxy_prop_with_receiver(pr, key, target);
                 }
                 Ok(PropGet::Value(JsValue::UNDEFINED))
             }
@@ -2343,6 +2423,9 @@ impl Vm {
                 }
                 if let Some(d) = self.lookup_proto_prop(Some(r), k) {
                     return Ok(self.desc_to_prop_get(d, target));
+                }
+                if let Some(pr) = self.find_proto_proxy(r, k) {
+                    return self.get_proxy_prop_with_receiver(pr, key, target);
                 }
                 Ok(PropGet::Value(JsValue::UNDEFINED))
             }
@@ -2774,6 +2857,34 @@ impl Vm {
                             return Ok(PropSet::Done);
                         }
                         PropKind::Data { writable: true, .. } => {}
+                    }
+                } else if let Some(pr) = self.find_proto_proxy(r, k) {
+                    if let HeapObj::Proxy(px) = self.heap.get(pr) {
+                        let (p_target, p_handler) = (px.target, px.handler);
+                        let Some(handler) = p_handler else {
+                            return Err(make_error_obj(
+                                &mut self.heap, &mut self.strings, &self.wk,
+                                self.realm.type_error_proto, "TypeError",
+                                "Cannot perform 'set' on a proxy that has been revoked",
+                            ));
+                        };
+                        let k_set = self.strings.intern_str("set");
+                        if let Some(PropDesc { kind: PropKind::Data { value: tv, .. }, .. }) =
+                            self.lookup_proto_prop(Some(handler), PropKey::Str(k_set))
+                        {
+                            if let Some(trap) = tv.as_obj() {
+                                if !tv.is_nullish() {
+                                    return Ok(PropSet::ProxyTrap {
+                                        trap,
+                                        handler,
+                                        target: p_target,
+                                        key,
+                                        val,
+                                        receiver: target,
+                                    });
+                                }
+                            }
+                        }
                     }
                 }
                 if let HeapObj::Object(o) = self.heap.get(r) {
@@ -10069,7 +10180,14 @@ impl Vm {
                             continue;
                         }
                     }
-                    if matches!(self.heap.get(rr), HeapObj::Proxy(_)) {
+                    let proxy_in_target = if matches!(self.heap.get(rr), HeapObj::Proxy(_)) {
+                        Some(rr)
+                    } else {
+                        let k_probe = self.to_property_key(left);
+                        let has_own = self.heap.own_props(rr).map_or(false, |p| prop_list_get(p, k_probe).is_some());
+                        if !has_own { self.find_proto_proxy(rr, k_probe) } else { None }
+                    };
+                    if let Some(pr) = proxy_in_target {
                         let hook_name = self.strings.intern_str("[proxyHas]");
                         let hook_fn = self
                             .heap
@@ -10080,7 +10198,7 @@ impl Vm {
                             let ret_dst = sp - 1;
                             let arg_start = sp;
                             self.ensure_stack(arg_start + 3);
-                            self.stack[arg_start] = right;
+                            self.stack[arg_start] = JsValue::from_obj(pr);
                             self.stack[arg_start + 1] = left;
                             sp = arg_start + 2;
                             sync_to_self!();
