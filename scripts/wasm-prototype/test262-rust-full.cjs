@@ -119,14 +119,47 @@ function __t262_import(spec, kind) {
         return { root, records, order, resolveExport }
     }
 
-    function transformSimpleModuleToIIFE(rec) {
-        // Transform a fixture module's exports into an executable strict IIFE returning a live Module namespace object
+    function transformSimpleModuleToIIFE(rec, linked) {
+        // Transform a fixture module into an executable strict IIFE returning a live Module namespace object
         const exportMap = []
+        const reexportSpecs = [] // [expName, depIdx, depExportName]
+        const importDecls = []
+        if (linked && rec.compiled) {
+            for (const [localName, ref] of rec.compiled.imports.entries()) {
+                const dep = rec.deps.get(ref.request)
+                if (!dep || dep._idx === undefined) continue
+                if (dep === rec) {
+                    if (ref.name === null) {
+                        importDecls.push(`const ${localName} = __ns;`)
+                    }
+                    continue
+                }
+                if (ref.name === null) {
+                    importDecls.push(`const ${localName} = __t262_mods[${dep._idx}];`)
+                } else {
+                    const res = linked.resolveExport(dep, ref.name)
+                    const targetRec = res && res.rec ? res.rec : dep
+                    const targetName = res && res.name ? res.name : ref.name
+                    if (targetRec._idx !== undefined && targetRec !== rec) {
+                        importDecls.push(`var ${localName} = __t262_mods[${targetRec._idx}][${JSON.stringify(targetName)}];`)
+                    }
+                }
+            }
+        }
         let body = rec.src
+            // Strip import statements (bindings are wired below)
+            .replace(/^\s*import\s+(?:type\s+)?(?:[\s\S]*?\s+from\s+)?['"][^'"]+['"]\s*;?/gm, '')
+            // Strip export ... from '...' (re-exports are wired via linked.resolveExport)
+            .replace(/^\s*export\s+\*\s+as\s+(?:[A-Za-z_$][\w$]*|"[^"]*"|'[^']*')\s+from\s+['"][^'"]+['"]\s*;?/gm, '')
+            .replace(/^\s*export\s+\*\s+from\s+['"][^'"]+['"]\s*;?/gm, '')
+            .replace(/^\s*export\s*\{[^}]*\}\s*from\s*['"][^'"]+['"]\s*;?/gm, '')
+            .replace(/^\s*export\s+default\s+async\s+function\s*\*\s*([A-Za-z_$][\w$]*)/gm, (_, n) => { exportMap.push(['default', n]); return `async function* ${n}` })
+            .replace(/^\s*export\s+default\s+async\s+function\s+([A-Za-z_$][\w$]*)/gm, (_, n) => { exportMap.push(['default', n]); return `async function ${n}` })
+            .replace(/^\s*export\s+default\s+function\s*\*\s*([A-Za-z_$][\w$]*)/gm, (_, n) => { exportMap.push(['default', n]); return `function* ${n}` })
             .replace(/^\s*export\s+default\s+function\s+([A-Za-z_$][\w$]*)/gm, (_, n) => { exportMap.push(['default', n]); return `function ${n}` })
             .replace(/^\s*export\s+default\s+class\s+([A-Za-z_$][\w$]*)/gm, (_, n) => { exportMap.push(['default', n]); return `class ${n}` })
             .replace(/^\s*export\s+default\s+/gm, () => { exportMap.push(['default', '__t262_default__']); return `var __t262_default__ = ` })
-            .replace(/^\s*export\s+(var|let|const|function\*?|async\s+function\*?|class)\s+([A-Za-z_$][\w$]*)/gm, (_, kw, n) => { exportMap.push([n, n]); return `${kw} ${n}` })
+            .replace(/^\s*export\s+(var|let|const|async\s+function\s*\*?|function\s*\*?|class)\s+([A-Za-z_$][\w$]*)/gm, (_, kw, n) => { exportMap.push([n, n]); return `${kw} ${n}` })
             .replace(/^\s*export\s*\{([^}]*)\}\s*;?/gm, (_, list) => {
                 for (const part of list.split(',')) {
                     const m = part.trim().match(/^([A-Za-z_$][\w$]*)(?:\s+as\s+([A-Za-z_$][\w$]*|"[^"]*"|'[^']*'))?$/)
@@ -138,12 +171,134 @@ function __t262_import(spec, kind) {
                 }
                 return ''
             })
-        // Deduplicate & sort export names per ES262 Module Namespace
+        // Collect all exported names (direct + re-exported + star re-exported)
         const uniq = new Map()
-        for (const [k, v] of exportMap) uniq.set(k, v)
+        for (const [k, v] of exportMap) uniq.set(k, { kind: 'local', expr: v })
+        if (linked && rec.compiled) {
+            for (const [expName, val] of rec.compiled.exports.entries()) {
+                if (uniq.has(expName)) continue
+                if (typeof val === 'string') {
+                    const imp = rec.compiled.imports.get(val)
+                    if (imp) {
+                        const dep = rec.deps.get(imp.request)
+                        if (imp.name === null && dep && dep._idx !== undefined) {
+                            uniq.set(expName, { kind: 'ns', depIdx: dep._idx })
+                        } else if (dep) {
+                            const res = linked.resolveExport(dep, imp.name)
+                            if (res && res.rec && res.rec._idx !== undefined) {
+                                uniq.set(expName, { kind: 'reexport', depIdx: res.rec._idx, depName: res.name })
+                            }
+                        }
+                    } else {
+                        uniq.set(expName, { kind: 'local', expr: val })
+                    }
+                } else {
+                    const dep = rec.deps.get(val.request)
+                    if (val.name === null && dep && dep._idx !== undefined) {
+                        uniq.set(expName, { kind: 'ns', depIdx: dep._idx })
+                    } else if (dep) {
+                        const res = linked.resolveExport(dep, val.name)
+                        if (res && res.rec && res.rec._idx !== undefined) {
+                            uniq.set(expName, { kind: 'reexport', depIdx: res.rec._idx, depName: res.name })
+                        }
+                    }
+                }
+            }
+            // Star re-exports (`export * from ...`)
+            const collectStars = (r, visited = new Set()) => {
+                if (visited.has(r)) return
+                visited.add(r)
+                for (const req of r.compiled.stars) {
+                    const dep = r.deps.get(req)
+                    if (!dep) continue
+                    for (const k of dep.compiled.exports.keys()) {
+                        if (k === 'default' || uniq.has(k)) continue
+                        const res = linked.resolveExport(rec, k)
+                        if (res && res !== AMBIGUOUS && res.rec && res.rec._idx !== undefined) {
+                            uniq.set(k, { kind: 'reexport', depIdx: res.rec._idx, depName: res.name })
+                        }
+                    }
+                    collectStars(dep, visited)
+                }
+            }
+            collectStars(rec)
+        }
         const keys = [...uniq.keys()].sort()
-        const getters = keys.map(k => `Object.defineProperty(__ns, ${JSON.stringify(k)}, { enumerable: true, configurable: false, get: function() { return ${uniq.get(k)}; } });`).join('\n')
-        return `(function() { "use strict";\n${body}\nvar __ns = Object.create(null);\n${getters}\nObject.defineProperty(__ns, Symbol.toStringTag, { value: "Module", writable: false, enumerable: false, configurable: false });\nObject.preventExtensions(__ns);\nreturn __ns;\n})()`
+        const getters = keys.map(k => {
+            const info = uniq.get(k)
+            if (info.kind === 'ns') {
+                return `Object.defineProperty(__ns, ${JSON.stringify(k)}, { enumerable: true, configurable: false, get: function() { return __t262_mods[${info.depIdx}]; } });`
+            }
+            if (info.kind === 'reexport') {
+                return `Object.defineProperty(__ns, ${JSON.stringify(k)}, { enumerable: true, configurable: false, get: function() { return __t262_mods[${info.depIdx}][${JSON.stringify(info.depName)}]; } });`
+            }
+            if (info.expr === '__t262_default__') {
+                return `Object.defineProperty(__ns, "default", { enumerable: true, configurable: false, get: function() { if (typeof __t262_default__ === "function" && __t262_default__.name === "__t262_default__") { try { Object.defineProperty(__t262_default__, "name", { value: "default", configurable: true }); } catch (_) {} } return __t262_default__; } });`
+            }
+            return `Object.defineProperty(__ns, ${JSON.stringify(k)}, { enumerable: true, configurable: false, get: function() { return ${info.expr}; } });`
+        }).join('\n')
+        return `(function() { "use strict";\nvar __ns = Object.create(null);\n${getters}\nObject.defineProperty(__ns, Symbol.toStringTag, { value: "Module", writable: false, enumerable: false, configurable: false });\nObject.preventExtensions(__ns);\n${importDecls.join('\n')}\n${body}\nreturn __ns;\n})()`
+    }
+
+    function hasSelfImport(linked) {
+        if (!linked || !linked.root || !linked.root.compiled) return false
+        const root = linked.root
+        for (const ref of root.compiled.imports.values()) {
+            const dep = root.deps.get(ref.request)
+            if (dep === root) return true
+            if (dep && ref.name !== null) {
+                const res = linked.resolveExport(dep, ref.name)
+                if (res && res.rec === root) return true
+            }
+        }
+        return false
+    }
+
+    function transformRootSelfImportModule(linked) {
+        const root = linked.root
+        for (let i = 0; i < linked.order.length; i++) linked.order[i]._idx = i
+        // Rewrite self-imports of named bindings into live globalThis getters pointing at __ns
+        const selfBindings = []
+        for (const [localName, ref] of root.compiled.imports.entries()) {
+            const dep = root.deps.get(ref.request)
+            if (dep === root && ref.name !== null) {
+                selfBindings.push(`Object.defineProperty(globalThis, ${JSON.stringify(localName)}, { get: function() { return __ns[${JSON.stringify(ref.name)}]; }, set: function() { throw new TypeError("Assignment to constant variable."); }, enumerable: false, configurable: true });`)
+            }
+        }
+        let iife = transformSimpleModuleToIIFE(root, linked)
+        if (selfBindings.length > 0) {
+            iife = iife.replace('Object.preventExtensions(__ns);\n', 'Object.preventExtensions(__ns);\n' + selfBindings.join('\n') + '\n')
+        }
+        return `var __t262_mods = globalThis.__t262_mods || (globalThis.__t262_mods = []);\n` + iife + ';'
+    }
+
+    function buildStaticModulePrelude(linked) {
+        if (!linked || linked.order.length <= 1) return ''
+        for (let i = 0; i < linked.order.length; i++) linked.order[i]._idx = i
+        const lines = ['var __t262_mods = globalThis.__t262_mods = [];']
+        for (let i = 0; i < linked.order.length; i++) {
+            const rec = linked.order[i]
+            if (rec === linked.root) continue
+            const iife = transformSimpleModuleToIIFE(rec, linked)
+            lines.push(`__t262_mods[${i}] = ${iife};`)
+        }
+        // Bind root module's static imports onto globalThis as live read-only getters
+        const root = linked.root
+        for (const [localName, ref] of root.compiled.imports.entries()) {
+            const dep = root.deps.get(ref.request)
+            if (!dep || dep === root || dep._idx === undefined) continue
+            if (ref.name === null) {
+                lines.push(`Object.defineProperty(globalThis, ${JSON.stringify(localName)}, { get: function() { return __t262_mods[${dep._idx}]; }, set: function() { throw new TypeError("Assignment to constant variable."); }, enumerable: false, configurable: true });`)
+            } else {
+                const res = linked.resolveExport(dep, ref.name)
+                const targetRec = res && res.rec && res.rec !== root ? res.rec : dep
+                const targetName = res && res.name ? res.name : ref.name
+                if (targetRec._idx !== undefined) {
+                    lines.push(`Object.defineProperty(globalThis, ${JSON.stringify(localName)}, { get: function() { return __t262_mods[${targetRec._idx}][${JSON.stringify(targetName)}]; }, set: function() { throw new TypeError("Assignment to constant variable."); }, enumerable: false, configurable: true });`)
+                }
+            }
+        }
+        return lines.join('\n') + '\n'
     }
 
     function runOne(test) {
@@ -178,9 +333,26 @@ function __t262_import(spec, kind) {
                 const mod = linked.root.compiled
                 words = mod.program
                 hasAwait = !!mod.hasAwait
+                if (!hasAwait && hasSelfImport(linked)) {
+                    try {
+                        const selfScript = transformRootSelfImportModule(linked)
+                        const [selfWords] = compile(selfScript, { evalMode: true })
+                        words = selfWords
+                    } catch {}
+                }
                 if (preludeSrc) {
                     preludeSrc += `\nglobalThis.assert = assert; globalThis.Test262Error = Test262Error; if (typeof $DONOTEVALUATE !== 'undefined') globalThis.$DONOTEVALUATE = $DONOTEVALUATE; globalThis.$262 = $262; globalThis.__t262_import = __t262_import;\n`
-                    ;[preludeWords] = compile(preludeSrc, { evalMode: true })
+                    try {
+                        const modPrelude = buildStaticModulePrelude(linked)
+                        if (modPrelude) {
+                            const [testCompile] = compile(preludeSrc + modPrelude, { evalMode: true })
+                            preludeWords = testCompile
+                        } else {
+                            ;[preludeWords] = compile(preludeSrc, { evalMode: true })
+                        }
+                    } catch {
+                        ;[preludeWords] = compile(preludeSrc, { evalMode: true })
+                    }
                 }
             } else {
                 ;[words] = compile(preludeSrc + contents, { evalMode: true })
@@ -215,11 +387,35 @@ function __t262_import(spec, kind) {
                     return { ok: false, phase: 'runtime', error: 'vm_prepare prelude failed' }
                 }
                 let pfuel = 0
+                let pCompiles = 0
                 while (true) {
                     const pst = exp.vm_step(h, 500_000)
                     pfuel += 500_000
                     if (pst === 0) break
-                    if (pst === 1 && pfuel < 2_000_000) continue
+                    if (pst === 1 && pfuel < 4_000_000) continue
+                    if (pst === 4 && ++pCompiles <= 50) {
+                        const len = exp.vm_compile_source(h)
+                        const ptr = exp.vm_io_buf_ptr(h)
+                        const evalSrc = dec.decode(new Uint8Array(exp.memory.buffer, ptr, len))
+                        try {
+                            const [evalWords] = compile(evalSrc, { evalMode: true })
+                            for (let i = 0; i < evalWords.length; i++) exp.vm_compile_put_word(h, i, evalWords[i])
+                            if (exp.vm_compile_finish(h, evalWords.length) !== 0) {
+                                return { ok: false, phase: 'runtime', error: 'prelude vm_compile_finish failed' }
+                            }
+                        } catch (e) {
+                            const msgBytes = enc.encode(String(e?.message || e))
+                            const msgPtr = exp.vm_io_buf_alloc(h, msgBytes.length)
+                            new Uint8Array(exp.memory.buffer, msgPtr, msgBytes.length).set(msgBytes)
+                            exp.vm_compile_fail(h, msgBytes.length)
+                        }
+                        continue
+                    }
+                    if (pst === 3) {
+                        const len = exp.vm_format_error(h)
+                        const ptr = exp.vm_io_buf_ptr(h)
+                        return { ok: false, phase: 'runtime', error: dec.decode(new Uint8Array(exp.memory.buffer, ptr, len)) }
+                    }
                     return { ok: false, phase: 'runtime', error: 'prelude failed' }
                 }
                 for (let i = 0; i < words.length; i++) exp.vm_put_extra_word(h, i, words[i])
