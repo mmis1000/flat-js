@@ -3611,9 +3611,10 @@ pub fn call_leaf_builtin(
             let repl = strings.get(repl_sr).to_rust_string();
             if let Some(rr) = arg(0).as_obj() {
                 if let HeapObj::RegExp(re) = heap.get(rr) {
+                    let is_global = re.global;
                     let mut out = String::new();
                     let mut last_end = 0;
-                    if re.global {
+                    if is_global {
                         for m in re.regex.find_iter(&hay) {
                             out.push_str(&hay[last_end..m.range().start]);
                             out.push_str(&repl);
@@ -3626,6 +3627,11 @@ pub fn call_leaf_builtin(
                         out.push_str(&hay[m.range().end..]);
                     } else {
                         out = hay;
+                    }
+                    if is_global {
+                        if let HeapObj::RegExp(re_mut) = heap.get_mut(rr) {
+                            re_mut.last_index = 0;
+                        }
                     }
                     return Ok(JsValue::from_str(strings.intern_str(&out)));
                 }
@@ -6199,7 +6205,10 @@ pub fn advance_builtin_iterator(
             }
         }
         Action::Array(ar) => match heap.get(ar) {
-            HeapObj::Array(a) if idx < a.elements.len() => (false, a.elements[idx]),
+            HeapObj::Array(a) if idx < a.elements.len() => {
+                let v = a.elements[idx];
+                (false, if v.is_empty() { JsValue::UNDEFINED } else { v })
+            }
             HeapObj::Object(o) => {
                 let len = prop_list_get(&o.props, PropKey::Str(strings.intern_str("length")))
                     .and_then(|d| match d.kind {
@@ -6231,7 +6240,10 @@ pub fn advance_builtin_iterator(
         },
         Action::ArrayEntries(ar) => {
             let elem = match heap.get(ar) {
-                HeapObj::Array(a) if idx < a.elements.len() => Some(a.elements[idx]),
+                HeapObj::Array(a) if idx < a.elements.len() => {
+                    let v = a.elements[idx];
+                    Some(if v.is_empty() { JsValue::UNDEFINED } else { v })
+                }
                 _ => None,
             };
             if let Some(v) = elem {

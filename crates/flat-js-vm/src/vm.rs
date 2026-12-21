@@ -282,11 +282,33 @@ pub(crate) struct ApplyDecoratorsCont {
 }
 
 #[derive(Clone, Debug)]
+pub(crate) struct ObjectRestCont {
+    pub src: JsValue,
+    pub out: GcRef,
+    pub pending: Vec<(PropKey, GcRef)>,
+    pub index: usize,
+    pub slot: usize,
+    pub next_pc: usize,
+    pub caller_prog_id: usize,
+    pub caller_scope: GcRef,
+    pub caller_arg_base: usize,
+    pub caller_arg_count: usize,
+    pub caller_is_top_level: bool,
+    pub caller_is_eval: bool,
+    pub caller_this_val: JsValue,
+    pub caller_callee: JsValue,
+    pub caller_invoke_type: u8,
+    pub caller_strict: bool,
+    pub caller_try_base: usize,
+}
+
+#[derive(Clone, Debug)]
 pub(crate) enum NativeContinuation {
     ArrayCallback(ArrayCallbackFrame),
     ClassInit(ClassInitFrame),
     YieldStarNext(YieldStarCont),
     ArraySpread(ArraySpreadCont),
+    ObjectRest(ObjectRestCont),
     ApplyDecorators(ApplyDecoratorsCont),
     InstanceOfCheck(InstanceOfCont),
 }
@@ -1001,6 +1023,14 @@ impl Vm {
                     if let Some(r) = sc.step_res.as_gc_ref() { self.root_refs_scratch.push(r); }
                     if let Some(r) = sc.caller_this_val.as_gc_ref() { self.root_refs_scratch.push(r); }
                     if let Some(r) = sc.caller_callee.as_gc_ref() { self.root_refs_scratch.push(r); }
+                }
+                NativeContinuation::ObjectRest(orc) => {
+                    self.root_refs_scratch.push(orc.out);
+                    self.root_refs_scratch.push(orc.caller_scope);
+                    if let Some(r) = orc.src.as_gc_ref() { self.root_refs_scratch.push(r); }
+                    for (_, g) in &orc.pending { self.root_refs_scratch.push(*g); }
+                    if let Some(r) = orc.caller_this_val.as_gc_ref() { self.root_refs_scratch.push(r); }
+                    if let Some(r) = orc.caller_callee.as_gc_ref() { self.root_refs_scratch.push(r); }
                 }
                 NativeContinuation::InstanceOfCheck(ic) => {
                     self.root_refs_scratch.push(ic.caller_scope);
@@ -2289,6 +2319,21 @@ impl Vm {
                                 self.try_base = sc.caller_try_base;
                                 self.sp = sc.saved_sp;
                             }
+                            NativeContinuation::ObjectRest(orc) => {
+                                self.prog_id = orc.caller_prog_id;
+                                self.pc = orc.next_pc;
+                                self.scope = orc.caller_scope;
+                                self.arg_base = orc.caller_arg_base;
+                                self.arg_count = orc.caller_arg_count;
+                                self.is_top_level = orc.caller_is_top_level;
+                                self.is_eval = orc.caller_is_eval;
+                                self.this_val = orc.caller_this_val;
+                                self.callee = orc.caller_callee;
+                                self.invoke_type = orc.caller_invoke_type;
+                                self.strict = orc.caller_strict;
+                                self.try_base = orc.caller_try_base;
+                                self.sp = orc.slot;
+                            }
                             NativeContinuation::ApplyDecorators(dc) => {
                                 self.prog_id = dc.caller_prog_id;
                                 self.pc = dc.next_pc;
@@ -2536,6 +2581,12 @@ impl Vm {
                         self.drive_array_spread(sc);
                     }
                 }
+            }
+            NativeContinuation::ObjectRest(mut orc) => {
+                let (k, _) = orc.pending[orc.index];
+                self.heap.define_own_prop(orc.out, k, PropDesc::data(ret_val));
+                orc.index += 1;
+                self.drive_object_rest(orc);
             }
             NativeContinuation::ApplyDecorators(dc) => self.advance_apply_decorators(dc, ret_val),
             NativeContinuation::InstanceOfCheck(ic) => self.advance_instanceof(ic, ret_val),
@@ -2873,6 +2924,66 @@ impl Vm {
             }
             _ => {}
         }
+    }
+
+    fn drive_object_rest(&mut self, mut orc: ObjectRestCont) {
+        while orc.index < orc.pending.len() {
+            let (k, getter) = orc.pending[orc.index];
+            let slot = orc.slot;
+            self.ensure_stack(slot + 2);
+            self.sp = slot;
+            let saved_flen = self.frames.len();
+            let saved_glen = self.gen_callers.len();
+            match self.invoke_callable(JsValue::from_obj(getter), orc.src, slot, 0, slot, INVOKE_APPLY, false) {
+                CallOutcome::EnteredFrame => {
+                    let cidx = self.continuations.len();
+                    self.continuations.push(NativeContinuation::ObjectRest(orc));
+                    self.attach_continuation(saved_flen, saved_glen, cidx);
+                    return;
+                }
+                CallOutcome::Returned => {
+                    let val = self.stack[slot];
+                    self.heap.define_own_prop(orc.out, k, PropDesc::data(val));
+                    orc.index += 1;
+                }
+                CallOutcome::Throw(err) => {
+                    self.prog_id = orc.caller_prog_id;
+                    self.pc = orc.next_pc;
+                    self.scope = orc.caller_scope;
+                    self.arg_base = orc.caller_arg_base;
+                    self.arg_count = orc.caller_arg_count;
+                    self.is_top_level = orc.caller_is_top_level;
+                    self.is_eval = orc.caller_is_eval;
+                    self.this_val = orc.caller_this_val;
+                    self.callee = orc.caller_callee;
+                    self.invoke_type = orc.caller_invoke_type;
+                    self.strict = orc.caller_strict;
+                    self.try_base = orc.caller_try_base;
+                    self.sp = orc.slot;
+                    if !self.throw_value(err) { self.last_error = err; }
+                    return;
+                }
+                _ => {
+                    orc.index += 1;
+                }
+            }
+        }
+        self.prog_id = orc.caller_prog_id;
+        self.pc = orc.next_pc;
+        self.scope = orc.caller_scope;
+        self.arg_base = orc.caller_arg_base;
+        self.arg_count = orc.caller_arg_count;
+        self.is_top_level = orc.caller_is_top_level;
+        self.is_eval = orc.caller_is_eval;
+        self.this_val = orc.caller_this_val;
+        self.callee = orc.caller_callee;
+        self.invoke_type = orc.caller_invoke_type;
+        self.strict = orc.caller_strict;
+        self.try_base = orc.caller_try_base;
+        self.sp = orc.slot;
+        self.ensure_stack(self.sp + 1);
+        self.stack[self.sp] = JsValue::from_obj(orc.out);
+        self.sp += 1;
     }
 
     fn drive_array_spread(&mut self, sc: ArraySpreadCont) {
@@ -7471,18 +7582,65 @@ impl Vm {
                     }
                     let src = self.stack[sp - 1];
                     let mut out = JsObject::new(Some(self.realm.object_proto));
-                    if let Some(sr) = src.as_obj() {
+                    let mut pending_getters: Vec<(PropKey, GcRef)> = Vec::new();
+                    if src.is_str() {
+                        let sr = src.as_str_unchecked();
+                        let units: Vec<u16> = self.strings.get(sr).to_utf16();
+                        for (i, u) in units.into_iter().enumerate() {
+                            let k = PropKey::Str(self.strings.intern_str(&i.to_string()));
+                            if !excluded.contains(&k) {
+                                let ch = JsValue::from_str(self.strings.intern_utf16(&[u]));
+                                prop_list_set_data(&mut out.props, k, ch);
+                            }
+                        }
+                    } else if let Some(sr) = src.as_obj() {
                         if let Some(props) = self.heap.own_props(sr).cloned() {
                             for (k, d) in props {
                                 if d.enumerable && !excluded.contains(&k) {
-                                    if let PropKind::Data { value, .. } = d.kind {
-                                        prop_list_set_data(&mut out.props, k, value);
+                                    match d.kind {
+                                        PropKind::Data { value, .. } => {
+                                            prop_list_set_data(&mut out.props, k, value);
+                                        }
+                                        PropKind::Accessor { get, .. } => {
+                                            if let Some(g) = get {
+                                                pending_getters.push((k, g));
+                                            } else {
+                                                prop_list_set_data(&mut out.props, k, JsValue::UNDEFINED);
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
                     }
-                    self.stack[sp - 1] = JsValue::from_obj(self.heap.alloc(HeapObj::Object(out)));
+                    let out_ref = self.heap.alloc(HeapObj::Object(out));
+                    if !pending_getters.is_empty() {
+                        let slot = sp - 1;
+                        let orc = ObjectRestCont {
+                            src,
+                            out: out_ref,
+                            pending: pending_getters,
+                            index: 0,
+                            slot,
+                            next_pc: pc,
+                            caller_prog_id: self.prog_id,
+                            caller_scope: scope,
+                            caller_arg_base: self.arg_base,
+                            caller_arg_count: self.arg_count,
+                            caller_is_top_level: self.is_top_level,
+                            caller_is_eval: self.is_eval,
+                            caller_this_val: self.this_val,
+                            caller_callee: self.callee,
+                            caller_invoke_type: self.invoke_type,
+                            caller_strict: self.strict,
+                            caller_try_base: self.try_base,
+                        };
+                        sync_to_self!();
+                        self.drive_object_rest(orc);
+                        sync_from_self!();
+                        continue;
+                    }
+                    self.stack[sp - 1] = JsValue::from_obj(out_ref);
                 }
                 // 76: ObjectSpread
                 76 => {

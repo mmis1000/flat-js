@@ -2292,12 +2292,17 @@
         }, 2);
     }
 
+    const defaultRegExpExec = RegExp.prototype.exec;
+    let defaultRegExpReplace = null;
     if (typeof symReplace !== "undefined") {
-        def(RegExp.prototype, symReplace, function replaceSym(string, replaceValue) {
+        defaultRegExpReplace = function replaceSym(string, replaceValue) {
             if (this === null || typeof this !== "object") throw new TypeErrorCtor("RegExp.prototype[@@replace] requires an object");
             const S = "" + string;
             const functional = typeof replaceValue === "function";
             const replStr = functional ? "" : "" + replaceValue;
+            if (!functional && this instanceof RegExp && this.exec === defaultRegExpExec && replStr.indexOf("$") === -1) {
+                return nativeStrReplace.call(S, this, replStr);
+            }
             const global = !!this.global;
             if (global) this.lastIndex = 0;
             const results = [];
@@ -2334,7 +2339,8 @@
             }
             if (nextSrcPos < S.length) out += S.slice(nextSrcPos);
             return out;
-        }, 2);
+        };
+        def(RegExp.prototype, symReplace, defaultRegExpReplace, 2);
     }
 
     def(strProto, "split", function split(separator, limit) {
