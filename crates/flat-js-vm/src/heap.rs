@@ -275,6 +275,8 @@ pub struct JsEnv {
     pub parent: Option<GcRef>,
     pub with_obj: Option<GcRef>,
     pub env_kind: u8,
+    /// Live ES module indirect bindings: `(local_name, target_env, target_name)`.
+    pub indirect: Option<Box<Vec<(StrRef, GcRef, StrRef)>>>,
     len: usize,
     inline_names: [StrRef; INLINE_ENV_CAP],
     inline_slots: [JsValue; INLINE_ENV_CAP],
@@ -297,6 +299,7 @@ impl JsEnv {
                 parent,
                 with_obj: None,
                 env_kind: ENV_BLOCK,
+                indirect: None,
                 len,
                 inline_names,
                 inline_slots,
@@ -310,6 +313,7 @@ impl JsEnv {
                 parent,
                 with_obj: None,
                 env_kind: ENV_BLOCK,
+                indirect: None,
                 len,
                 inline_names,
                 inline_slots,
@@ -537,6 +541,8 @@ pub struct JsObject {
     pub primitive: Option<JsValue>,
     /// ES262 10.4.4 Mapped Arguments exotic object: `(param_env, [(PropKey, env_slot)])`.
     pub mapped_args: Option<Box<(GcRef, Vec<(PropKey, usize)>)>>,
+    /// ES262 10.4.6 Module Namespace exotic object: `(export_name, target_env, target_name)`.
+    pub module_ns: Option<Box<Vec<(StrRef, GcRef, StrRef)>>>,
 }
 
 impl JsObject {
@@ -547,6 +553,7 @@ impl JsObject {
             extensible: true,
             primitive: None,
             mapped_args: None,
+            module_ns: None,
         }
     }
 
@@ -557,6 +564,7 @@ impl JsObject {
             extensible: true,
             primitive: Some(primitive),
             mapped_args: None,
+            module_ns: None,
         }
     }
 }
@@ -1358,6 +1366,11 @@ impl Heap {
                     if let Some(wo) = env.with_obj {
                         child_refs.push(wo);
                     }
+                    if let Some(ind) = &env.indirect {
+                        for &(_, target_env, _) in ind.iter() {
+                            child_refs.push(target_env);
+                        }
+                    }
                     for &v in env.slots() {
                         if let Some(cr) = v.as_gc_ref() {
                             child_refs.push(cr);
@@ -1375,6 +1388,11 @@ impl Heap {
                     }
                     if let Some(ma) = &o.mapped_args {
                         child_refs.push(ma.0);
+                    }
+                    if let Some(mns) = &o.module_ns {
+                        for &(_, target_env, _) in mns.iter() {
+                            child_refs.push(target_env);
+                        }
                     }
                     for (_, d) in &o.props {
                         match d.kind {

@@ -156,6 +156,16 @@ pub enum StepResult {
     Error(VmError),
 }
 
+pub struct VmModuleRecord {
+    pub module_env: GcRef,
+    pub module_scope: Option<GcRef>,
+    pub namespace: Option<GcRef>,
+    pub meta: GcRef,
+    pub prog_id: usize,
+    pub body_offset: usize,
+    pub evaluated: bool,
+}
+
 pub struct CompiledProgram {
     pub code: Vec<i32>,
     pub negative_zero: Vec<bool>,
@@ -458,6 +468,8 @@ pub struct Vm {
     pub(crate) main_source_utf16: Vec<u16>,
     pub(crate) main_fn_spans: Vec<(usize, u32, u32)>,
     pub(crate) default_ctor_sites: Vec<(GcRef, usize, usize)>,
+    pub(crate) modules: Vec<VmModuleRecord>,
+    pub(crate) stop_at_pc: usize,
     pub(crate) extra_programs: Vec<CompiledProgram>,
     staging_extra_code: Vec<i32>,
     staging_extra_neg_zero: Vec<bool>,
@@ -534,6 +546,8 @@ impl Vm {
             main_source_utf16: Vec::new(),
             main_fn_spans: Vec::new(),
             default_ctor_sites: Vec::new(),
+            modules: Vec::new(),
+            stop_at_pc: usize::MAX,
             extra_programs: Vec::new(),
             staging_extra_code: Vec::new(),
             staging_extra_neg_zero: Vec::new(),
@@ -672,6 +686,144 @@ impl Vm {
             ep.source_utf16 = source_utf16;
             ep.fn_spans = fn_spans;
         }
+    }
+
+    pub fn module_alloc(&mut self, url: &str) -> u32 {
+        let mut meta_obj = JsObject::new(None);
+        let k_url = self.strings.intern_str("url");
+        let v_url = self.strings.intern_str(url);
+        prop_list_define(&mut meta_obj.props, PropKey::Str(k_url), PropDesc::data(JsValue::from_str(v_url)));
+        let meta = self.heap.alloc(HeapObj::Object(meta_obj));
+        let k_meta = self.strings.intern_str("[import.meta]");
+        let mut env = JsEnv::new(Some(self.root_env), &[self.wk.special_this, k_meta]);
+        env.set_slot(0, JsValue::UNDEFINED);
+        env.set_slot(1, JsValue::from_obj(meta));
+        let module_env = self.heap.alloc(HeapObj::Env(env));
+        let id = self.modules.len() as u32;
+        self.modules.push(VmModuleRecord {
+            module_env,
+            module_scope: None,
+            namespace: None,
+            meta,
+            prog_id: 0,
+            body_offset: 0,
+            evaluated: false,
+        });
+        id
+    }
+
+    pub fn module_load_bytecode(&mut self, mod_id: u32, body_offset: usize, end: usize) -> Result<i32, VmError> {
+        let idx = mod_id as usize;
+        if idx >= self.modules.len() {
+            return Err(VmError::InvalidProgram);
+        }
+        self.prepare_extra(end)?;
+        let prog_id = self.prog_id;
+        let mod_env = self.modules[idx].module_env;
+        self.scope = mod_env;
+        self.is_top_level = false;
+        self.strict = true;
+        self.this_val = JsValue::UNDEFINED;
+        self.stop_at_pc = body_offset;
+        let res = self.step(1_000_000);
+        self.stop_at_pc = usize::MAX;
+        match res {
+            StepResult::Done(_) => {
+                self.modules[idx].module_scope = Some(self.scope);
+                self.modules[idx].prog_id = prog_id;
+                self.modules[idx].body_offset = body_offset;
+                Ok(0)
+            }
+            StepResult::Thrown(_) => Ok(3),
+            _ => Err(VmError::InvalidProgram),
+        }
+    }
+
+    pub fn module_bind_import(&mut self, mod_id: u32, target_mod_id: u32, local_name: &str, export_name: Option<&str>) {
+        let idx = mod_id as usize;
+        let tidx = target_mod_id as usize;
+        if idx >= self.modules.len() || tidx >= self.modules.len() {
+            return;
+        }
+        let local_sr = self.strings.intern_str(local_name);
+        let mod_env = self.modules[idx].module_env;
+        if let Some(exp) = export_name {
+            if let Some(target_scope) = self.modules[tidx].module_scope {
+                let exp_sr = self.strings.intern_str(exp);
+                let env = self.heap.get_env_mut(mod_env);
+                env.indirect.get_or_insert_with(|| Box::new(Vec::new())).push((local_sr, target_scope, exp_sr));
+            }
+        } else if let Some(ns) = self.modules[tidx].namespace {
+            self.heap.get_env_mut(mod_env).push_binding(local_sr, JsValue::from_obj(ns), SLOT_FROZEN);
+        }
+    }
+
+    pub fn module_finish_namespace(&mut self, mod_id: u32, entries: &[(String, u32, String)]) {
+        let idx = mod_id as usize;
+        if idx >= self.modules.len() {
+            return;
+        }
+        let mut ns_obj = JsObject::new(None);
+        let mut mns = Vec::with_capacity(entries.len());
+        for (ename, tmod, tlocal) in entries {
+            let esr = self.strings.intern_str(ename);
+            prop_list_define(
+                &mut ns_obj.props,
+                PropKey::Str(esr),
+                PropDesc {
+                    kind: PropKind::Data { value: JsValue::UNDEFINED, writable: true },
+                    enumerable: true,
+                    configurable: false,
+                },
+            );
+            if let Some(trec) = self.modules.get(*tmod as usize) {
+                if let Some(tscope) = trec.module_scope {
+                    let tsr = self.strings.intern_str(tlocal);
+                    mns.push((esr, tscope, tsr));
+                }
+            }
+        }
+        let tag_s = self.strings.intern_str("Module");
+        prop_list_define(
+            &mut ns_obj.props,
+            PropKey::Sym(crate::heap::SYM_TO_STRING_TAG),
+            PropDesc::readonly(JsValue::from_str(tag_s), false, false),
+        );
+        ns_obj.extensible = false;
+        ns_obj.module_ns = Some(Box::new(mns));
+        let ns_ref = self.heap.alloc(HeapObj::Object(ns_obj));
+        self.modules[idx].namespace = Some(ns_ref);
+    }
+
+    pub fn module_start_evaluate(&mut self, mod_id: u32) -> bool {
+        let idx = mod_id as usize;
+        if idx >= self.modules.len() {
+            return false;
+        }
+        let Some(mscope) = self.modules[idx].module_scope else {
+            return false;
+        };
+        self.modules[idx].evaluated = true;
+        self.sp = 0;
+        self.frames.clear();
+        self.try_frames.clear();
+        self.continuations.clear();
+        self.gen_callers.clear();
+        self.prog_id = self.modules[idx].prog_id;
+        self.pc = self.modules[idx].body_offset;
+        self.scope = mscope;
+        self.arg_base = 0;
+        self.arg_count = 0;
+        self.is_top_level = true;
+        self.is_eval = false;
+        self.this_val = JsValue::UNDEFINED;
+        self.callee = JsValue::UNDEFINED;
+        self.invoke_type = INVOKE_APPLY;
+        self.strict = true;
+        self.try_base = 0;
+        self.last_result = JsValue::UNDEFINED;
+        self.last_error = JsValue::UNDEFINED;
+        true
     }
 
     fn lookup_fn_source(&mut self, prog_id: usize, offset: usize) -> Option<StrRef> {
@@ -1122,6 +1274,12 @@ impl Vm {
             self.root_refs_scratch.push(tf.saved_scope);
             if let Some(r) = tf.value.as_obj() { self.root_refs_scratch.push(r); }
             if let Some(r) = tf.saved_eval_result.as_obj() { self.root_refs_scratch.push(r); }
+        }
+        for m in &self.modules {
+            self.root_refs_scratch.push(m.module_env);
+            if let Some(ms) = m.module_scope { self.root_refs_scratch.push(ms); }
+            if let Some(ns) = m.namespace { self.root_refs_scratch.push(ns); }
+            self.root_refs_scratch.push(m.meta);
         }
         for cont in &self.continuations {
             match cont {
@@ -1797,6 +1955,25 @@ impl Vm {
                         }
                         return Ok(PropGet::Value(env.get_slot(slot)));
                     }
+                    if let Some(ind) = &env.indirect {
+                        if let Some(&(_, tenv, tname)) = ind.iter().find(|(ln, _, _)| *ln == name) {
+                            let te = self.heap.get_env(tenv);
+                            if let Some(slot) = te.resolve_index(tname) {
+                                if (te.get_flag(slot) & SLOT_TDZ) != 0 {
+                                    let nstr = self.strings.get(tname).to_rust_string();
+                                    return Err(make_error_obj(
+                                        &mut self.heap,
+                                        &mut self.strings,
+                                        &self.wk,
+                                        self.realm.reference_error_proto,
+                                        "ReferenceError",
+                                        &format!("Cannot access '{nstr}' before initialization"),
+                                    ));
+                                }
+                                return Ok(PropGet::Value(te.get_slot(slot)));
+                            }
+                        }
+                    }
                     cur = env.parent;
                 }
                 // Check globalThis object properties as fallback
@@ -1986,6 +2163,29 @@ impl Vm {
             }
             _ => {
                 let k = self.to_property_key(key);
+                if let HeapObj::Object(o) = self.heap.get(r) {
+                    if let Some(mns) = &o.module_ns {
+                        if let PropKey::Str(ksr) = k {
+                            if let Some(&(_, tenv, tname)) = mns.iter().find(|(en, _, _)| *en == ksr) {
+                                let te = self.heap.get_env(tenv);
+                                if let Some(slot) = te.resolve_index(tname) {
+                                    if (te.get_flag(slot) & SLOT_TDZ) != 0 {
+                                        let nstr = self.strings.get(tname).to_rust_string();
+                                        return Err(make_error_obj(
+                                            &mut self.heap,
+                                            &mut self.strings,
+                                            &self.wk,
+                                            self.realm.reference_error_proto,
+                                            "ReferenceError",
+                                            &format!("Cannot access '{nstr}' before initialization"),
+                                        ));
+                                    }
+                                    return Ok(PropGet::Value(te.get_slot(slot)));
+                                }
+                            }
+                        }
+                    }
+                }
                 if let Some(d) = self.lookup_proto_prop(Some(r), k) {
                     return Ok(self.desc_to_prop_get(d, target));
                 }
@@ -2082,6 +2282,18 @@ impl Vm {
                         }
                         cur = self.heap.get_env(er).parent;
                         continue;
+                    }
+                    if let Some(ind) = &self.heap.get_env(er).indirect {
+                        if ind.iter().any(|(ln, _, _)| *ln == name) {
+                            return Err(make_error_obj(
+                                &mut self.heap,
+                                &mut self.strings,
+                                &self.wk,
+                                self.realm.type_error_proto,
+                                "TypeError",
+                                "Assignment to constant variable.",
+                            ));
+                        }
                     }
                     if let Some(slot) = self.heap.get_env(er).resolve_index(name) {
                         let env = self.heap.get_env_mut(er);
@@ -2410,6 +2622,19 @@ impl Vm {
                     }
                 }
                 if let HeapObj::Object(o) = self.heap.get(r) {
+                    if o.module_ns.is_some() {
+                        if self.strict {
+                            return Err(make_error_obj(
+                                &mut self.heap,
+                                &mut self.strings,
+                                &self.wk,
+                                self.realm.type_error_proto,
+                                "TypeError",
+                                "Cannot assign to read only property of Module Namespace",
+                            ));
+                        }
+                        return Ok(PropSet::Done);
+                    }
                     if !o.extensible && prop_list_get(&o.props, k).is_none() {
                         if self.strict {
                             return Err(make_error_obj(
@@ -7203,6 +7428,10 @@ impl Vm {
                 sync_to_self!();
                 return StepResult::Done(if sp > 0 { self.stack[0] } else { JsValue::UNDEFINED });
             }
+            if pc == self.stop_at_pc && self.frames.is_empty() {
+                sync_to_self!();
+                return StepResult::Done(JsValue::UNDEFINED);
+            }
             if let Some(gc) = self.gen_callers.last().copied() {
                 if gc.stop_at_pc != usize::MAX && gc.stop_at_pc == pc && self.frames.len() == gc.gen_frame_base {
                     self.gen_callers.pop();
@@ -9974,6 +10203,13 @@ impl Vm {
                                             if let Some(props) = self.heap.own_props_mut(wo) {
                                                 ok = prop_list_delete(props, PropKey::Str(name));
                                             }
+                                            resolved = true;
+                                            break;
+                                        }
+                                    }
+                                    if let Some(ind) = &self.heap.get_env(er).indirect {
+                                        if ind.iter().any(|(ln, _, _)| *ln == name) {
+                                            ok = false;
                                             resolved = true;
                                             break;
                                         }

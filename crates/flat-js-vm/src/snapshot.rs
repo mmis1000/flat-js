@@ -546,7 +546,7 @@ impl Vm {
                         None
                     };
                     let props = r.props()?;
-                    Some(HeapObj::Object(JsObject { proto, props, extensible, primitive, mapped_args }))
+                    Some(HeapObj::Object(JsObject { proto, props, extensible, primitive, mapped_args, module_ns: None }))
                 }
                 3 => {
                     let proto = r.opt_ref()?;

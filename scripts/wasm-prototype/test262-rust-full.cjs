@@ -343,32 +343,16 @@ function __t262_import(spec, kind) {
         let preludeWords = null
         let words
         let hasAwait = false
+        let linkedModules = null
         try {
             if (isModule) {
-                const linked = linkAndValidateModuleGraph(testAbsPath, contents)
-                const mod = linked.root.compiled
+                linkedModules = linkAndValidateModuleGraph(testAbsPath, contents)
+                const mod = linkedModules.root.compiled
                 words = mod.program
                 hasAwait = !!mod.hasAwait
-                if (!hasAwait && hasSelfImport(linked)) {
-                    try {
-                        const selfScript = transformRootSelfImportModule(linked)
-                        const [selfWords] = compile(selfScript, { evalMode: true })
-                        words = selfWords
-                    } catch {}
-                }
                 if (preludeSrc) {
                     preludeSrc += `\nglobalThis.assert = assert; globalThis.Test262Error = Test262Error; if (typeof $DONOTEVALUATE !== 'undefined') globalThis.$DONOTEVALUATE = $DONOTEVALUATE; globalThis.$262 = $262; globalThis.__t262_import = __t262_import;\n`
-                    try {
-                        const modPrelude = buildStaticModulePrelude(linked)
-                        if (modPrelude) {
-                            const [testCompile] = compile(preludeSrc + modPrelude, { evalMode: true })
-                            preludeWords = testCompile
-                        } else {
-                            ;[preludeWords] = compile(preludeSrc, { evalMode: true })
-                        }
-                    } catch {
-                        ;[preludeWords] = compile(preludeSrc, { evalMode: true })
-                    }
+                    ;[preludeWords] = compile(preludeSrc, { evalMode: true })
                 }
             } else {
                 ;[words] = compile(preludeSrc + contents, { evalMode: true })
@@ -441,11 +425,150 @@ function __t262_import(spec, kind) {
                     }
                     return { ok: false, phase: 'runtime', error: 'prelude failed' }
                 }
-                for (let i = 0; i < words.length; i++) exp.vm_put_extra_word(h, i, words[i])
-                if (exp.vm_prepare_extra(h, words.length) !== 0) {
-                    return { ok: false, phase: 'runtime', error: 'vm_prepare_extra failed' }
+                if (linkedModules && typeof exp.vm_module_alloc === 'function') {
+                    // Instantiate all modules in graph with real live bindings + exotic namespaces
+                    for (const rec of linkedModules.order) {
+                        const uBytes = enc.encode(rec.id)
+                        const uPtr = exp.vm_io_buf_alloc(h, uBytes.length)
+                        new Uint8Array(exp.memory.buffer, uPtr, uBytes.length).set(uBytes)
+                        rec.vmModId = exp.vm_module_alloc(h, uBytes.length)
+                    }
+                    for (const rec of linkedModules.order) {
+                        const prog = rec.compiled.program
+                        for (let i = 0; i < prog.length; i++) exp.vm_put_extra_word(h, i, prog[i])
+                        const lrc = exp.vm_module_load_bytecode(h, rec.vmModId, rec.compiled.bodyOffset, prog.length)
+                        if (lrc === 3) {
+                            const len = exp.vm_format_error(h)
+                            const ptr = exp.vm_io_buf_ptr(h)
+                            return { ok: false, phase: 'runtime', error: dec.decode(new Uint8Array(exp.memory.buffer, ptr, len)) }
+                        }
+                        if (lrc !== 0) {
+                            return { ok: false, phase: 'runtime', error: 'vm_module_load_bytecode failed' }
+                        }
+                        attachProgramSource(h, prog)
+                    }
+                    const collectExportedNames = (rec, seen = new Set()) => {
+                        if (seen.has(rec)) return new Set()
+                        seen.add(rec)
+                        const names = new Set(rec.compiled.exports.keys())
+                        for (const req of rec.compiled.stars) {
+                            const dep = rec.deps.get(req)
+                            if (dep) {
+                                for (const n of collectExportedNames(dep, seen)) {
+                                    if (n !== 'default') names.add(n)
+                                }
+                            }
+                        }
+                        return names
+                    }
+                    for (const rec of linkedModules.order) {
+                        const names = [...collectExportedNames(rec)].sort()
+                        const nsEntries = []
+                        let totalBytes = 0
+                        for (const ename of names) {
+                            const res = linkedModules.resolveExport(rec, ename)
+                            if (!res || res === AMBIGUOUS || !res.rec) continue
+                            const eBytes = enc.encode(ename)
+                            const tBytes = enc.encode(res.name || ename)
+                            nsEntries.push({ eBytes, tModId: res.rec.vmModId, tBytes })
+                            totalBytes += 12 + eBytes.length + tBytes.length
+                        }
+                        const ptr = exp.vm_io_buf_alloc(h, totalBytes)
+                        const mem = new Uint8Array(exp.memory.buffer, ptr, totalBytes)
+                        const dv = new DataView(exp.memory.buffer, ptr, totalBytes)
+                        let off = 0
+                        for (const item of nsEntries) {
+                            dv.setUint32(off, item.eBytes.length, true)
+                            dv.setUint32(off + 4, item.tModId, true)
+                            dv.setUint32(off + 8, item.tBytes.length, true)
+                            off += 12
+                            mem.set(item.eBytes, off)
+                            off += item.eBytes.length
+                            mem.set(item.tBytes, off)
+                            off += item.tBytes.length
+                        }
+                        exp.vm_module_finish_namespace(h, rec.vmModId, nsEntries.length)
+                    }
+                    for (const rec of linkedModules.order) {
+                        for (const [localName, ref] of rec.compiled.imports.entries()) {
+                            const dep = rec.deps.get(ref.request)
+                            if (!dep) continue
+                            const lBytes = enc.encode(localName)
+                            if (ref.name === null) {
+                                const ptr = exp.vm_io_buf_alloc(h, lBytes.length)
+                                new Uint8Array(exp.memory.buffer, ptr, lBytes.length).set(lBytes)
+                                exp.vm_module_bind_import(h, rec.vmModId, dep.vmModId, lBytes.length, 0)
+                            } else {
+                                const res = linkedModules.resolveExport(dep, ref.name)
+                                if (!res || res === AMBIGUOUS || !res.rec) continue
+                                const tBytes = enc.encode(res.name || ref.name)
+                                const ptr = exp.vm_io_buf_alloc(h, lBytes.length + tBytes.length)
+                                const mem = new Uint8Array(exp.memory.buffer, ptr, lBytes.length + tBytes.length)
+                                mem.set(lBytes, 0)
+                                mem.set(tBytes, lBytes.length)
+                                exp.vm_module_bind_import(h, rec.vmModId, res.rec.vmModId, lBytes.length, tBytes.length)
+                            }
+                        }
+                    }
+                    // Evaluate dependency modules in post-order before root module
+                    for (let mi = 0; mi < linkedModules.order.length - 1; mi++) {
+                        const depRec = linkedModules.order[mi]
+                        if (exp.vm_module_start_evaluate(h, depRec.vmModId) !== 0) {
+                            return { ok: false, phase: 'runtime', error: 'vm_module_start_evaluate dep failed' }
+                        }
+                        let dfuel = 0
+                        let dCompiles = 0
+                        while (true) {
+                            const dst = exp.vm_step(h, 500_000)
+                            dfuel += 500_000
+                            if (dst === 0) break
+                            if (dst === 1 && dfuel < 4_000_000) continue
+                            if (dst === 4 && ++dCompiles <= 50) {
+                                const len = exp.vm_compile_source(h)
+                                const ptr = exp.vm_io_buf_ptr(h)
+                                const evalSrc = dec.decode(new Uint8Array(exp.memory.buffer, ptr, len))
+                                const cflags = typeof exp.vm_compile_flags === 'function' ? exp.vm_compile_flags(h) : 0
+                                try {
+                                    const [evalWords] = compile(evalSrc, {
+                                        evalMode: true,
+                                        runtimeEval: (cflags & 1) !== 0,
+                                        withStrict: (cflags & 2) !== 0,
+                                        allowDirectEvalNewTarget: (cflags & 4) !== 0,
+                                        allowDirectEvalSuperProperty: (cflags & 8) !== 0,
+                                    })
+                                    for (let i = 0; i < evalWords.length; i++) exp.vm_compile_put_word(h, i, evalWords[i])
+                                    if (exp.vm_compile_finish(h, evalWords.length) !== 0) {
+                                        return { ok: false, phase: 'runtime', error: 'dep vm_compile_finish failed' }
+                                    }
+                                    attachProgramSource(h, evalWords)
+                                } catch (e) {
+                                    const msgBytes = enc.encode(String(e?.message || e))
+                                    const msgPtr = exp.vm_io_buf_alloc(h, msgBytes.length)
+                                    new Uint8Array(exp.memory.buffer, msgPtr, msgBytes.length).set(msgBytes)
+                                    exp.vm_compile_fail(h, msgBytes.length)
+                                }
+                                continue
+                            }
+                            if (dst === 3) {
+                                const len = exp.vm_format_error(h)
+                                const ptr = exp.vm_io_buf_ptr(h)
+                                return { ok: false, phase: 'runtime', error: dec.decode(new Uint8Array(exp.memory.buffer, ptr, len)) }
+                            }
+                            return { ok: false, phase: 'runtime', error: 'module dep evaluation failed' }
+                        }
+                    }
+                    // Prepare root module for main execution loop below
+                    const rootRec = linkedModules.root
+                    if (exp.vm_module_start_evaluate(h, rootRec.vmModId) !== 0) {
+                        return { ok: false, phase: 'runtime', error: 'vm_module_start_evaluate root failed' }
+                    }
+                } else {
+                    for (let i = 0; i < words.length; i++) exp.vm_put_extra_word(h, i, words[i])
+                    if (exp.vm_prepare_extra(h, words.length) !== 0) {
+                        return { ok: false, phase: 'runtime', error: 'vm_prepare_extra failed' }
+                    }
+                    attachProgramSource(h, words)
                 }
-                attachProgramSource(h, words)
             } else {
                 for (let i = 0; i < words.length; i++) exp.vm_put_word(h, i, words[i])
                 if (exp.vm_prepare(h, words.length) !== 0) {

@@ -518,6 +518,102 @@ pub extern "C" fn vm_drain_microtasks(handle: u32, fuel: u32) -> i32 {
     }
 }
 
+/// Allocate a new ES Module record with its own `module_env` and `import.meta` (url in `io_buf[..url_len]`).
+#[no_mangle]
+pub extern "C" fn vm_module_alloc(handle: u32, url_len: u32) -> u32 {
+    unsafe {
+        match get_slot_mut(handle) {
+            Some(slot) => {
+                let n = (url_len as usize).min(slot.io_buf.len());
+                let url = String::from_utf8_lossy(&slot.io_buf[..n]).into_owned();
+                slot.vm.module_alloc(&url)
+            }
+            None => u32::MAX,
+        }
+    }
+}
+
+/// Load staged extra bytecode for `mod_id` and instantiate its bindings up to `body_offset`.
+#[no_mangle]
+pub extern "C" fn vm_module_load_bytecode(handle: u32, mod_id: u32, body_offset: u32, end: u32) -> i32 {
+    unsafe {
+        match get_slot_mut(handle) {
+            Some(slot) => match slot.vm.module_load_bytecode(mod_id, body_offset as usize, end as usize) {
+                Ok(0) => STATUS_DONE,
+                Ok(STATUS_THROWN) => STATUS_THROWN,
+                _ => STATUS_ERROR,
+            },
+            None => STATUS_ERROR,
+        }
+    }
+}
+
+/// Bind an imported identifier on `mod_id`'s `module_env` to `(target_mod_id, export_name)`.
+/// Names are in `io_buf[0..local_len]` and `io_buf[local_len..local_len+export_len]`.
+/// If `export_len == 0`, binds `local_name` to `target_mod_id`'s namespace object.
+#[no_mangle]
+pub extern "C" fn vm_module_bind_import(
+    handle: u32,
+    mod_id: u32,
+    target_mod_id: u32,
+    local_len: u32,
+    export_len: u32,
+) {
+    unsafe {
+        if let Some(slot) = get_slot_mut(handle) {
+            let ll = local_len as usize;
+            let el = export_len as usize;
+            if ll + el <= slot.io_buf.len() {
+                let local_name = String::from_utf8_lossy(&slot.io_buf[..ll]).into_owned();
+                let export_name = if el == 0 {
+                    None
+                } else {
+                    Some(String::from_utf8_lossy(&slot.io_buf[ll..ll + el]).into_owned())
+                };
+                slot.vm.module_bind_import(mod_id, target_mod_id, &local_name, export_name.as_deref());
+            }
+        }
+    }
+}
+
+/// Build the exotic Module Namespace object for `mod_id`.
+/// `io_buf` contains `count` records: `[export_len:u32, target_mod_id:u32, target_local_len:u32, export_bytes, target_local_bytes]`.
+#[no_mangle]
+pub extern "C" fn vm_module_finish_namespace(handle: u32, mod_id: u32, count: u32) {
+    unsafe {
+        if let Some(slot) = get_slot_mut(handle) {
+            let mut entries = Vec::with_capacity(count as usize);
+            let mut off = 0usize;
+            let buf = &slot.io_buf;
+            for _ in 0..count {
+                if off + 12 > buf.len() { break; }
+                let el = u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]) as usize;
+                let tmod = u32::from_le_bytes([buf[off + 4], buf[off + 5], buf[off + 6], buf[off + 7]]);
+                let tl = u32::from_le_bytes([buf[off + 8], buf[off + 9], buf[off + 10], buf[off + 11]]) as usize;
+                off += 12;
+                if off + el + tl > buf.len() { break; }
+                let ename = String::from_utf8_lossy(&buf[off..off + el]).into_owned();
+                off += el;
+                let tname = String::from_utf8_lossy(&buf[off..off + tl]).into_owned();
+                off += tl;
+                entries.push((ename, tmod, tname));
+            }
+            slot.vm.module_finish_namespace(mod_id, &entries);
+        }
+    }
+}
+
+/// Prepare VM execution state to evaluate `mod_id` from `body_offset` via normal `vm_step()`.
+#[no_mangle]
+pub extern "C" fn vm_module_start_evaluate(handle: u32, mod_id: u32) -> i32 {
+    unsafe {
+        match get_slot_mut(handle) {
+            Some(slot) => if slot.vm.module_start_evaluate(mod_id) { 0 } else { -1 },
+            None => -1,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;

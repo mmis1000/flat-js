@@ -2808,6 +2808,21 @@ pub fn call_leaf_builtin(
                                 *value = heap.get_env(ma.0).get_slot(slot);
                             }
                         }
+                    } else if let Some(mns) = &o.module_ns {
+                        if let PropKey::Str(ksr) = key {
+                            if let Some(&(_, tenv, tname)) = mns.iter().find(|(k, _, _)| *k == ksr) {
+                                let te = heap.get_env(tenv);
+                                if let Some(slot) = te.resolve_index(tname) {
+                                    if (te.get_flag(slot) & crate::heap::SLOT_TDZ) != 0 {
+                                        let nstr = strings.get(tname).to_rust_string();
+                                        return Err(make_error_obj(heap, strings, wk, realm.reference_error_proto, "ReferenceError", &format!("Cannot access '{nstr}' before initialization")));
+                                    }
+                                    if let PropKind::Data { ref mut value, .. } = d.kind {
+                                        *value = te.get_slot(slot);
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 Some(d)
@@ -6349,15 +6364,24 @@ pub fn call_leaf_builtin(
             let Some(br) = arg(0).as_bigint() else {
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Temporal.Instant requires a BigInt epochNanoseconds"));
             };
-            let ns_f64 = match heap.get(br) {
-                HeapObj::BigInt(bi) => bi.to_f64(),
+            let (in_range, ms) = match heap.get(br) {
+                HeapObj::BigInt(bi) => {
+                    let limit = JsBigInt::parse_str("8640000000000000000000").unwrap();
+                    let neg_limit = limit.neg();
+                    if bi < &neg_limit || bi > &limit {
+                        (false, 0.0)
+                    } else {
+                        let million = JsBigInt::from_i64(1_000_000);
+                        let (mut q, r) = bi.div_rem(&million).unwrap_or((JsBigInt::zero(), JsBigInt::zero()));
+                        if bi < &JsBigInt::zero() && !r.is_zero() {
+                            q = q.sub(&JsBigInt::from_i64(1));
+                        }
+                        (true, q.to_f64())
+                    }
+                }
                 _ => return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Temporal.Instant requires a BigInt")),
             };
-            if !ns_f64.is_finite() || ns_f64.abs() > 8.64e21 {
-                return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Instant epochNanoseconds out of range"));
-            }
-            let ms = (ns_f64 / 1_000_000.0).floor();
-            if ms.abs() > 8_640_000_000_000_000.0 {
+            if !in_range {
                 return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Instant epochNanoseconds out of range"));
             }
             Ok(crate::temporal::temporal_instant_from_ms(ms, realm.temp_instant_proto, heap, strings))
