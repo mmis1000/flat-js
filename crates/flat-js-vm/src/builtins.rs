@@ -647,6 +647,9 @@ pub const B_GENERATOR_FUNCTION_CTOR: u16 = 427;
 pub const B_ASYNC_FUNCTION_CTOR: u16 = 428;
 pub const B_ASYNC_GENERATOR_FUNCTION_CTOR: u16 = 429;
 pub const B_REFLECT_GET_PROTO: u16 = 430;
+pub const B_SYMBOL_VALUE_OF: u16 = 431;
+pub const B_SYMBOL_DESC_GET: u16 = 432;
+pub const B_BIGINT_VALUE_OF: u16 = 433;
 
 pub fn is_native_constructor(id: u16) -> bool {
     matches!(
@@ -988,7 +991,18 @@ pub fn init_realm(
     def_method(heap, strings, function_proto, symbol_ctor, "for", B_SYMBOL_FOR, 1);
     def_method(heap, strings, function_proto, symbol_ctor, "keyFor", B_SYMBOL_KEY_FOR, 1);
     def_method(heap, strings, function_proto, symbol_proto, "toString", B_SYMBOL_TO_STRING, 0);
-    def_method(heap, strings, function_proto, symbol_proto, "valueOf", B_PRIMITIVE_VALUE_OF, 0);
+    def_method(heap, strings, function_proto, symbol_proto, "valueOf", B_SYMBOL_VALUE_OF, 0);
+    let sym_to_prim = make_native_fn(heap, strings, function_proto, B_SYMBOL_VALUE_OF, "[Symbol.toPrimitive]", 1);
+    heap.define_own_prop(symbol_proto, PropKey::Sym(SYM_TO_PRIMITIVE), PropDesc::readonly(JsValue::from_obj(sym_to_prim), false, true));
+    let s_sym_tag = strings.intern_str("Symbol");
+    heap.define_own_prop(symbol_proto, PropKey::Sym(SYM_TO_STRING_TAG), PropDesc::readonly(JsValue::from_str(s_sym_tag), false, true));
+    let sym_desc_get = make_native_fn(heap, strings, function_proto, B_SYMBOL_DESC_GET, "get description", 0);
+    let k_desc = strings.intern_str("description");
+    heap.define_own_str_prop(symbol_proto, k_desc, PropDesc {
+        kind: PropKind::Accessor { get: Some(sym_desc_get), set: None },
+        enumerable: false,
+        configurable: true,
+    });
     for (name, id) in [
         ("iterator", SYM_ITERATOR),
         ("toPrimitive", SYM_TO_PRIMITIVE),
@@ -1020,7 +1034,7 @@ pub fn init_realm(
     def_method(heap, strings, function_proto, bigint_ctor, "asUintN", B_BIGINT_AS_UINT_N, 2);
     def_method(heap, strings, function_proto, bigint_proto, "toString", B_BIGINT_TO_STRING, 0);
     def_method(heap, strings, function_proto, bigint_proto, "toLocaleString", B_BIGINT_TO_STRING, 0);
-    def_method(heap, strings, function_proto, bigint_proto, "valueOf", B_PRIMITIVE_VALUE_OF, 0);
+    def_method(heap, strings, function_proto, bigint_proto, "valueOf", B_BIGINT_VALUE_OF, 0);
 
     // Array.prototype & Array
     let array_ctor = make_native_fn(heap, strings, function_proto, B_ARRAY_CTOR, "Array", 1);
@@ -3061,6 +3075,9 @@ pub fn call_leaf_builtin(
             Ok(JsValue::TRUE)
         }
         B_SYMBOL_CTOR => {
+            if !args.is_empty() && arg(0).is_sym() {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot convert a Symbol value to a string"));
+            }
             let desc = if args.is_empty() || arg(0).is_undefined() {
                 None
             } else {
@@ -3069,8 +3086,60 @@ pub fn call_leaf_builtin(
             Ok(JsValue::from_sym(symbols.create(desc)))
         }
         B_SYMBOL_FOR => {
+            if arg(0).is_sym() {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot convert a Symbol value to a string"));
+            }
             let key = value_to_string(arg(0), heap, strings, wk);
             Ok(JsValue::from_sym(symbols.sym_for(key)))
+        }
+        B_SYMBOL_VALUE_OF => {
+            if this_val.is_sym() {
+                return Ok(this_val);
+            }
+            if let Some(r) = this_val.as_obj() {
+                if let HeapObj::Object(o) = heap.get(r) {
+                    if let Some(pv) = o.primitive {
+                        if pv.is_sym() {
+                            return Ok(pv);
+                        }
+                    }
+                }
+            }
+            Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Symbol.prototype.valueOf requires that 'this' be a Symbol"))
+        }
+        B_SYMBOL_DESC_GET => {
+            let sym_id = if this_val.is_sym() {
+                Some(this_val.as_sym_unchecked())
+            } else if let Some(r) = this_val.as_obj() {
+                match heap.get(r) {
+                    HeapObj::Object(o) => o.primitive.filter(|pv| pv.is_sym()).map(|pv| pv.as_sym_unchecked()),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let Some(id) = sym_id else {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Symbol.prototype.description requires that 'this' be a Symbol"));
+            };
+            match symbols.description(id) {
+                Some(sr) => Ok(JsValue::from_str(sr)),
+                None => Ok(JsValue::UNDEFINED),
+            }
+        }
+        B_BIGINT_VALUE_OF => {
+            if this_val.is_bigint() {
+                return Ok(this_val);
+            }
+            if let Some(r) = this_val.as_obj() {
+                if let HeapObj::Object(o) = heap.get(r) {
+                    if let Some(pv) = o.primitive {
+                        if pv.is_bigint() {
+                            return Ok(pv);
+                        }
+                    }
+                }
+            }
+            Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "BigInt.prototype.valueOf requires that 'this' be a BigInt"))
         }
         B_SYMBOL_KEY_FOR => {
             if !arg(0).is_sym() {

@@ -15,7 +15,7 @@ use crate::builtins::{
     B_PROMISE_ALL, B_PROMISE_ALL_SETTLED, B_PROMISE_ANY, B_PROMISE_CATCH, B_PROMISE_CTOR,
     B_PROMISE_FINALLY, B_PROMISE_RACE, B_PROMISE_REJECT, B_PROMISE_RESOLVE, B_PROMISE_THEN,
     B_PROMISE_WITH_RESOLVERS, B_PROXY_CTOR, B_PROXY_REVOCABLE, B_REFLECT_APPLY,
-    B_REFLECT_CONSTRUCT, B_REFLECT_GET, B_REFLECT_SET, B_STRING_CTOR,
+    B_REFLECT_CONSTRUCT, B_REFLECT_GET, B_REFLECT_SET, B_STRING_CTOR, B_SYMBOL_CTOR, B_SYMBOL_FOR,
 };
 use crate::heap::{
     prop_list_define, prop_list_delete, prop_list_get, prop_list_set_data, Heap, HeapObj, JsArray,
@@ -7052,7 +7052,7 @@ impl Vm {
                             if let HeapObj::NativeFn(nf) = self.heap.get(cr) {
                                 let hint = match nf.id {
                                     B_NUMBER_CTOR | B_BIGINT_CTOR => Some("number"),
-                                    B_STRING_CTOR => Some("string"),
+                                    B_STRING_CTOR | B_SYMBOL_CTOR | B_SYMBOL_FOR => Some("string"),
                                     _ => None,
                                 };
                                 if let Some(h) = hint {
@@ -7136,7 +7136,7 @@ impl Vm {
                             if let HeapObj::NativeFn(nf) = self.heap.get(cr) {
                                 let hint = match nf.id {
                                     B_NUMBER_CTOR | B_BIGINT_CTOR => Some("number"),
-                                    B_STRING_CTOR => Some("string"),
+                                    B_STRING_CTOR | B_SYMBOL_CTOR | B_SYMBOL_FOR => Some("string"),
                                     _ => None,
                                 };
                                 if let Some(h) = hint {
