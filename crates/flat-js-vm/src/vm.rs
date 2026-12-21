@@ -10095,6 +10095,23 @@ impl Vm {
                                 // Native returned immediately; return cur_this if not object
                                 if !self.stack[ret_dst].is_obj() {
                                     self.stack[ret_dst] = cur_this;
+                                } else if let Some(inst) = self.stack[ret_dst].as_obj() {
+                                    // Builtin super() returned a new exotic/builtin instance (e.g. Temporal, Promise, Array, Map):
+                                    // bind `self.this_val = inst` and set `inst`'s [[Prototype]] to `new.target.prototype`!
+                                    if let Some(nt_proto) = self.heap
+                                        .env_resolve_opt(scope, self.wk.special_new_target)
+                                        .and_then(|(er, slot)| self.heap.get_env(er).get_slot(slot).as_obj())
+                                        .and_then(|nt| {
+                                            self.lookup_proto_prop(Some(nt), PropKey::Str(self.wk.prototype))
+                                                .and_then(|d| match d.kind {
+                                                    PropKind::Data { value, .. } => value.as_obj(),
+                                                    _ => None,
+                                                })
+                                        })
+                                    {
+                                        self.heap.set_proto(inst, Some(nt_proto));
+                                    }
+                                    self.this_val = JsValue::from_obj(inst);
                                 }
                                 if let (Some(inst), Some(ctor_ref)) = (self.stack[ret_dst].as_obj(), cur_ctor) {
                                     let inst_inits = self.clone_class_instance_inits(ctor_ref);

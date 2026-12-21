@@ -669,21 +669,75 @@
             if (!(this instanceof Dur)) throw new TypeErrorCtor("Incompatible receiver");
             if (roundTo === undefined) throw new TypeErrorCtor("roundTo is required");
             let opts;
+            let lu;
+            let su;
+            let roundingMode = "halfExpand";
+            let roundingIncrement = 1;
             if (typeof roundTo === "string") {
-                validateUnitOpt(roundTo, "smallestUnit", false);
-                opts = { smallestUnit: roundTo };
-            } else if (roundTo !== null && typeof roundTo === "object") {
+                su = validateUnitOpt(roundTo, "smallestUnit", false);
+                opts = { smallestUnit: su };
+            } else if (roundTo !== null && (typeof roundTo === "object" || typeof roundTo === "function")) {
                 opts = roundTo;
-                const lu = validateUnitOpt(opts.largestUnit, "largestUnit", true);
-                const su = validateUnitOpt(opts.smallestUnit, "smallestUnit", false);
+                lu = validateUnitOpt(opts.largestUnit, "largestUnit", true);
+                if (opts.roundingIncrement !== undefined) {
+                    const incNum = Number(opts.roundingIncrement);
+                    if (!isFinite(incNum)) throw new RangeErrorCtor("Invalid roundingIncrement");
+                    const incInt = Math.trunc(incNum);
+                    if (incInt < 1 || incInt > 1e9) throw new RangeErrorCtor("roundingIncrement out of range");
+                    roundingIncrement = incInt;
+                }
+                if (opts.roundingMode !== undefined) {
+                    const rm = String(opts.roundingMode);
+                    if (!VALID_ROUNDING_MODES[rm]) throw new RangeErrorCtor("Invalid roundingMode");
+                    roundingMode = rm;
+                }
+                su = validateUnitOpt(opts.smallestUnit, "smallestUnit", false);
                 if (lu === undefined && su === undefined) {
                     throw new RangeErrorCtor("At least one of largestUnit or smallestUnit is required");
                 }
-                if (opts.roundingMode !== undefined && (typeof opts.roundingMode !== "string" || !VALID_ROUNDING_MODES[opts.roundingMode])) {
-                    throw new RangeErrorCtor("Invalid roundingMode");
-                }
             } else {
                 throw new TypeErrorCtor("roundTo must be a string or object");
+            }
+            const unitNs = {
+                nanosecond: 1n, nanoseconds: 1n,
+                microsecond: 1000n, microseconds: 1000n,
+                millisecond: 1000000n, milliseconds: 1000000n,
+                second: 1000000000n, seconds: 1000000000n,
+                minute: 60000000000n, minutes: 60000000000n,
+                hour: 3600000000000n, hours: 3600000000000n,
+                day: 86400000000000n, days: 86400000000000n,
+            };
+            const effSu = su || "nanosecond";
+            if (this.years === 0 && this.months === 0 && this.weeks === 0 && unitNs[effSu] !== undefined) {
+                const step = unitNs[effSu] * BigInt(roundingIncrement);
+                let ns = durationTotalNs(this);
+                const neg = ns < 0n;
+                const absNs = neg ? -ns : ns;
+                const q = absNs / step;
+                const r = absNs % step;
+                let roundedQ = q;
+                if (r !== 0n) {
+                    const twice = r * 2n;
+                    if (roundingMode === "ceil") roundedQ = neg ? q : q + 1n;
+                    else if (roundingMode === "floor") roundedQ = neg ? q + 1n : q;
+                    else if (roundingMode === "expand") roundedQ = q + 1n;
+                    else if (roundingMode === "trunc") roundedQ = q;
+                    else if (roundingMode === "halfCeil") roundedQ = twice > step || (twice === step && !neg) ? q + 1n : q;
+                    else if (roundingMode === "halfFloor") roundedQ = twice > step || (twice === step && neg) ? q + 1n : q;
+                    else if (roundingMode === "halfTrunc") roundedQ = twice > step ? q + 1n : q;
+                    else if (roundingMode === "halfEven") roundedQ = twice > step || (twice === step && (q & 1n) === 1n) ? q + 1n : q;
+                    else roundedQ = twice >= step ? q + 1n : q; // halfExpand
+                }
+                let rem = roundedQ * step;
+                const sgn = neg && rem !== 0n ? -1 : 1;
+                const days = Number(rem / 86400000000000n) * sgn; rem %= 86400000000000n;
+                const hours = Number(rem / 3600000000000n) * sgn; rem %= 3600000000000n;
+                const minutes = Number(rem / 60000000000n) * sgn; rem %= 60000000000n;
+                const seconds = Number(rem / 1000000000n) * sgn; rem %= 1000000000n;
+                const ms = Number(rem / 1000000n) * sgn; rem %= 1000000n;
+                const us = Number(rem / 1000n) * sgn; rem %= 1000n;
+                const nsec = Number(rem) * sgn;
+                return new Dur(0, 0, 0, days, hours, minutes, seconds, ms, us, nsec);
             }
             return new Dur(this.years, this.months, this.weeks, this.days, this.hours, this.minutes, this.seconds, this.milliseconds, this.microseconds, this.nanoseconds);
         },

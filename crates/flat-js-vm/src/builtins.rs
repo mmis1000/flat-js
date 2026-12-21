@@ -6257,10 +6257,42 @@ pub fn call_leaf_builtin(
         }
         B_TEMP_DURATION_CTOR => {
             let mut vals = [0.0_f64; 10];
+            let mut sign: i8 = 0;
             for i in 0..10 {
                 if i < args.len() && !arg(i).is_undefined() {
-                    vals[i] = value_to_f64(arg(i), strings);
+                    let v = to_number_checked(arg(i), heap, strings, wk, realm)?;
+                    if !v.is_finite() || v.fract() != 0.0 {
+                        return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Duration fields must be finite integers"));
+                    }
+                    let clean = if v == 0.0 { 0.0 } else { v };
+                    if clean > 0.0 {
+                        if sign < 0 {
+                            return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Duration fields must have the same sign"));
+                        }
+                        sign = 1;
+                    } else if clean < 0.0 {
+                        if sign > 0 {
+                            return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Duration fields must have the same sign"));
+                        }
+                        sign = -1;
+                    }
+                    vals[i] = clean;
                 }
+            }
+            // ES262 IsValidDuration: |years|, |months|, |weeks| < 2**32; total time < 2**53 seconds
+            const MAX_YMW: f64 = 4294967296.0; // 2**32
+            if vals[0].abs() >= MAX_YMW || vals[1].abs() >= MAX_YMW || vals[2].abs() >= MAX_YMW {
+                return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Duration calendar field out of range"));
+            }
+            let total_secs = vals[3].abs() * 86400.0
+                + vals[4].abs() * 3600.0
+                + vals[5].abs() * 60.0
+                + vals[6].abs()
+                + vals[7].abs() * 1e-3
+                + vals[8].abs() * 1e-6
+                + vals[9].abs() * 1e-9;
+            if !total_secs.is_finite() || total_secs >= 9007199254740992.0 {
+                return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Duration time field out of range"));
             }
             Ok(crate::temporal::make_duration(vals, realm.temp_duration_proto, heap, strings))
         }
