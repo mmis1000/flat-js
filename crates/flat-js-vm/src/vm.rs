@@ -192,10 +192,23 @@ pub(crate) enum FrameType {
     DerivedClassInit { proto: Option<GcRef>, ctor: GcRef },
 }
 
+const YS_STAGE_STEP: u8 = 0;
+const YS_STAGE_GET_ITER: u8 = 1;
+const YS_STAGE_GET_ASYNC_ITER_GETTER: u8 = 2;
+const YS_STAGE_GET_SYNC_ITER_GETTER: u8 = 3;
+const YS_STAGE_GET_METHOD_GETTER: u8 = 4;
+const YS_STAGE_GET_DONE_GETTER: u8 = 5;
+const YS_STAGE_GET_VALUE_GETTER: u8 = 6;
+
 #[derive(Clone, Debug)]
 pub(crate) struct YieldStarCont {
     pub gen_ref: GcRef,
-    pub getting_iter: bool,
+    pub stage: u8,
+    pub target: JsValue,
+    pub resume_kind: u8,
+    pub resume_val: JsValue,
+    pub has_arg: bool,
+    pub done_flag: bool,
     pub op_pc: usize,
     pub next_pc: usize,
     pub slot: usize,
@@ -1026,6 +1039,8 @@ impl Vm {
                 NativeContinuation::YieldStarNext(ys) => {
                     self.root_refs_scratch.push(ys.gen_ref);
                     self.root_refs_scratch.push(ys.caller_scope);
+                    if let Some(r) = ys.target.as_gc_ref() { self.root_refs_scratch.push(r); }
+                    if let Some(r) = ys.resume_val.as_gc_ref() { self.root_refs_scratch.push(r); }
                     if let Some(r) = ys.caller_this_val.as_gc_ref() { self.root_refs_scratch.push(r); }
                     if let Some(r) = ys.caller_callee.as_gc_ref() { self.root_refs_scratch.push(r); }
                 }
@@ -2710,7 +2725,7 @@ impl Vm {
         }
     }
 
-    fn finish_yield_star_step(&mut self, ys: YieldStarCont, iter_res: JsValue) {
+    fn finish_yield_star_step(&mut self, mut ys: YieldStarCont, mut iter_res: JsValue) {
         self.prog_id = ys.caller_prog_id;
         self.scope = ys.caller_scope;
         self.arg_base = ys.caller_arg_base;
@@ -2724,7 +2739,90 @@ impl Vm {
         self.try_base = ys.caller_try_base;
         self.sp = ys.slot;
 
-        if ys.getting_iter {
+        // Stage 2: result of `get [Symbol.asyncIterator]()`
+        if ys.stage == YS_STAGE_GET_ASYNC_ITER_GETTER {
+            if iter_res.is_nullish() {
+                match self.get_property_or_env(ys.target, JsValue::from_sym(SYM_ITERATOR)) {
+                    Ok(PropGet::Value(v)) => {
+                        ys.stage = YS_STAGE_GET_SYNC_ITER_GETTER;
+                        self.finish_yield_star_step(ys, v);
+                        return;
+                    }
+                    Ok(PropGet::Getter(getter, recv)) => {
+                        ys.stage = YS_STAGE_GET_SYNC_ITER_GETTER;
+                        self.ensure_stack(ys.slot + 1);
+                        let saved_flen = self.frames.len();
+                        let saved_glen = self.gen_callers.len();
+                        match self.invoke_callable(JsValue::from_obj(getter), recv, ys.slot, 0, ys.slot, INVOKE_APPLY, false) {
+                            CallOutcome::EnteredFrame => {
+                                let cidx = self.continuations.len();
+                                self.continuations.push(NativeContinuation::YieldStarNext(ys));
+                                self.attach_continuation(saved_flen, saved_glen, cidx);
+                            }
+                            CallOutcome::Returned => {
+                                let gv = self.stack[ys.slot];
+                                self.finish_yield_star_step(ys, gv);
+                            }
+                            CallOutcome::Throw(err) => {
+                                self.pc = ys.next_pc;
+                                if !self.throw_value(err) { self.last_error = err; }
+                            }
+                            _ => {}
+                        }
+                        return;
+                    }
+                    Err(err) => {
+                        self.pc = ys.next_pc;
+                        if !self.throw_value(err) { self.last_error = err; }
+                        return;
+                    }
+                    _ => {
+                        let err = make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Value is not iterable");
+                        self.pc = ys.next_pc;
+                        if !self.throw_value(err) { self.last_error = err; }
+                        return;
+                    }
+                }
+            }
+            ys.stage = YS_STAGE_GET_SYNC_ITER_GETTER;
+            self.finish_yield_star_step(ys, iter_res);
+            return;
+        }
+
+        // Stage 3: have iterator method `iter_res` (from `@@asyncIterator` or `@@iterator`); invoke it
+        if ys.stage == YS_STAGE_GET_SYNC_ITER_GETTER {
+            if !iter_res.as_obj().map_or(false, |r| self.is_callable_ref(r)) {
+                let err = make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Value is not iterable");
+                self.pc = ys.next_pc;
+                if !self.throw_value(err) { self.last_error = err; }
+                return;
+            }
+            ys.stage = YS_STAGE_GET_ITER;
+            let iterable = ys.target;
+            self.ensure_stack(ys.slot + 1);
+            let saved_flen = self.frames.len();
+            let saved_glen = self.gen_callers.len();
+            match self.invoke_callable(iter_res, iterable, ys.slot, 0, ys.slot, INVOKE_APPLY, false) {
+                CallOutcome::EnteredFrame => {
+                    let cidx = self.continuations.len();
+                    self.continuations.push(NativeContinuation::YieldStarNext(ys));
+                    self.attach_continuation(saved_flen, saved_glen, cidx);
+                }
+                CallOutcome::Returned => {
+                    let ir = self.stack[ys.slot];
+                    self.finish_yield_star_step(ys, ir);
+                }
+                CallOutcome::Throw(err) => {
+                    self.pc = ys.next_pc;
+                    if !self.throw_value(err) { self.last_error = err; }
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        // Stage 1: result of calling `@@asyncIterator()` / `@@iterator()`
+        if ys.stage == YS_STAGE_GET_ITER {
             let Some(ir) = iter_res.as_obj() else {
                 let err = make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Iterator result is not an object");
                 self.pc = ys.next_pc;
@@ -2738,40 +2836,173 @@ impl Vm {
             return;
         }
 
-        if !iter_res.is_obj() {
-            let err = make_error_obj(
-                &mut self.heap, &mut self.strings, &self.wk,
-                self.realm.type_error_proto, "TypeError",
-                "Iterator result is not an object",
-            );
-            self.pc = ys.next_pc;
-            if !self.throw_value(err) { self.last_error = err; }
+        // Stage 4: result of `get next()` / `get throw()` / `get return()`
+        if ys.stage == YS_STAGE_GET_METHOD_GETTER {
+            let step_fn = iter_res;
+            if ys.resume_kind == GEN_RESUME_THROW && step_fn.is_nullish() {
+                if let HeapObj::Generator(g) = self.heap.get_mut(ys.gen_ref) {
+                    g.delegate = None;
+                }
+                let err = make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "The iterator does not provide a 'throw' method.");
+                self.pc = ys.next_pc;
+                if !self.throw_value(err) { self.last_error = err; }
+                return;
+            }
+            if ys.resume_kind == GEN_RESUME_RETURN && step_fn.is_nullish() {
+                if let HeapObj::Generator(g) = self.heap.get_mut(ys.gen_ref) {
+                    g.delegate = None;
+                }
+                self.pc = ys.next_pc;
+                let _ = self.execute_return(ys.resume_val);
+                return;
+            }
+            let del_val = ys.target;
+            let slot = ys.slot;
+            self.ensure_stack(slot + 3);
+            let call_argc = if ys.has_arg {
+                self.stack[slot] = ys.resume_val;
+                1
+            } else {
+                0
+            };
+            ys.stage = YS_STAGE_STEP;
+            let saved_flen = self.frames.len();
+            let saved_glen = self.gen_callers.len();
+            match self.invoke_callable(step_fn, del_val, slot, call_argc, slot, INVOKE_APPLY, false) {
+                CallOutcome::EnteredFrame => {
+                    let cidx = self.continuations.len();
+                    self.continuations.push(NativeContinuation::YieldStarNext(ys));
+                    self.attach_continuation(saved_flen, saved_glen, cidx);
+                }
+                CallOutcome::Returned => {
+                    let res = self.stack[slot];
+                    self.finish_yield_star_step(ys, res);
+                }
+                CallOutcome::Throw(err) => {
+                    self.pc = ys.next_pc;
+                    if !self.throw_value(err) { self.last_error = err; }
+                }
+                _ => {}
+            }
             return;
         }
 
-        let done = match self.get_property_or_env(iter_res, JsValue::from_str(self.wk.done)) {
-            Ok(PropGet::Value(v)) => self.is_truthy(v),
-            Err(err) => {
+        // Stage 0: result of calling `next()`/`throw()`/`return()`
+        let done = if ys.stage == YS_STAGE_STEP {
+            let is_ag = matches!(self.heap.get(ys.gen_ref), HeapObj::Generator(g) if g.is_async_gen);
+            if is_ag {
+                if let Some(pr) = iter_res.as_obj() {
+                    if let HeapObj::Promise(p) = self.heap.get(pr) {
+                        if p.state == PROMISE_REJECTED {
+                            let reason = p.result;
+                            if let HeapObj::Generator(g) = self.heap.get_mut(ys.gen_ref) {
+                                g.delegate = None;
+                            }
+                            self.pc = ys.next_pc;
+                            if !self.throw_value(reason) { self.last_error = reason; }
+                            return;
+                        } else if p.state == PROMISE_FULFILLED {
+                            iter_res = p.result;
+                        }
+                    }
+                }
+            }
+            if !iter_res.is_obj() {
+                let err = make_error_obj(
+                    &mut self.heap, &mut self.strings, &self.wk,
+                    self.realm.type_error_proto, "TypeError",
+                    "Iterator result is not an object",
+                );
                 self.pc = ys.next_pc;
                 if !self.throw_value(err) { self.last_error = err; }
                 return;
             }
-            _ => true,
-        };
-        let val = match self.get_property_or_env(iter_res, JsValue::from_str(self.wk.value)) {
-            Ok(PropGet::Value(v)) => v,
-            Err(err) => {
-                self.pc = ys.next_pc;
-                if !self.throw_value(err) { self.last_error = err; }
-                return;
+            ys.target = iter_res;
+            match self.get_property_or_env(iter_res, JsValue::from_str(self.wk.done)) {
+                Ok(PropGet::Value(v)) => self.is_truthy(v),
+                Ok(PropGet::Getter(getter, recv)) => {
+                    ys.stage = YS_STAGE_GET_DONE_GETTER;
+                    self.ensure_stack(ys.slot + 1);
+                    let saved_flen = self.frames.len();
+                    let saved_glen = self.gen_callers.len();
+                    match self.invoke_callable(JsValue::from_obj(getter), recv, ys.slot, 0, ys.slot, INVOKE_APPLY, false) {
+                        CallOutcome::EnteredFrame => {
+                            let cidx = self.continuations.len();
+                            self.continuations.push(NativeContinuation::YieldStarNext(ys));
+                            self.attach_continuation(saved_flen, saved_glen, cidx);
+                        }
+                        CallOutcome::Returned => {
+                            let dv = self.stack[ys.slot];
+                            self.finish_yield_star_step(ys, dv);
+                        }
+                        CallOutcome::Throw(err) => {
+                            self.pc = ys.next_pc;
+                            if !self.throw_value(err) { self.last_error = err; }
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
+                Err(err) => {
+                    self.pc = ys.next_pc;
+                    if !self.throw_value(err) { self.last_error = err; }
+                    return;
+                }
+                _ => true,
             }
-            _ => JsValue::UNDEFINED,
+        } else if ys.stage == YS_STAGE_GET_DONE_GETTER {
+            self.is_truthy(iter_res)
+        } else {
+            ys.done_flag
         };
+
+        let val = if ys.stage == YS_STAGE_GET_VALUE_GETTER {
+            iter_res
+        } else {
+            ys.done_flag = done;
+            match self.get_property_or_env(ys.target, JsValue::from_str(self.wk.value)) {
+                Ok(PropGet::Value(v)) => v,
+                Ok(PropGet::Getter(getter, recv)) => {
+                    ys.stage = YS_STAGE_GET_VALUE_GETTER;
+                    self.ensure_stack(ys.slot + 1);
+                    let saved_flen = self.frames.len();
+                    let saved_glen = self.gen_callers.len();
+                    match self.invoke_callable(JsValue::from_obj(getter), recv, ys.slot, 0, ys.slot, INVOKE_APPLY, false) {
+                        CallOutcome::EnteredFrame => {
+                            let cidx = self.continuations.len();
+                            self.continuations.push(NativeContinuation::YieldStarNext(ys));
+                            self.attach_continuation(saved_flen, saved_glen, cidx);
+                        }
+                        CallOutcome::Returned => {
+                            let vv = self.stack[ys.slot];
+                            self.finish_yield_star_step(ys, vv);
+                        }
+                        CallOutcome::Throw(err) => {
+                            self.pc = ys.next_pc;
+                            if !self.throw_value(err) { self.last_error = err; }
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
+                Err(err) => {
+                    self.pc = ys.next_pc;
+                    if !self.throw_value(err) { self.last_error = err; }
+                    return;
+                }
+                _ => JsValue::UNDEFINED,
+            }
+        };
+
         if done {
             if let HeapObj::Generator(g) = self.heap.get_mut(ys.gen_ref) {
                 g.delegate = None;
             }
             self.pc = ys.next_pc;
+            if ys.resume_kind == GEN_RESUME_RETURN {
+                let _ = self.execute_return(val);
+                return;
+            }
             self.ensure_stack(self.sp + 1);
             self.stack[self.sp] = val;
             self.sp += 1;
@@ -9080,32 +9311,19 @@ impl Vm {
                                 })),
                                 HeapObj::Generator(_) | HeapObj::Iterator(_) => ir,
                                 _ => {
-                                    // Call custom `[Symbol.asyncIterator]()` (for async gen) or `[Symbol.iterator]()`
+                                    // Get & call custom `[Symbol.asyncIterator]()` (for async gen) or `[Symbol.iterator]()`
+                                    // supporting both data properties and getters non-reentrantly!
                                     let is_ag = match self.heap.get(gc.gen_ref) { HeapObj::Generator(g) => g.is_async_gen, _ => false };
-                                    let mut im = if is_ag {
-                                        match self.get_property_or_env(iterable, JsValue::from_sym(SYM_ASYNC_ITERATOR)) {
-                                            Ok(PropGet::Value(v)) if !v.is_nullish() => v,
-                                            Err(err) => handle_throw!(err),
-                                            _ => JsValue::UNDEFINED,
-                                        }
-                                    } else { JsValue::UNDEFINED };
-                                    if im.is_nullish() {
-                                        im = match self.get_property_or_env(iterable, JsValue::from_sym(SYM_ITERATOR)) {
-                                            Ok(PropGet::Value(v)) => v,
-                                            Err(err) => handle_throw!(err),
-                                            _ => JsValue::UNDEFINED,
-                                        };
-                                    }
-                                    if !im.is_obj() {
-                                        let err = make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Value is not iterable");
-                                        handle_throw!(err);
-                                    }
-                                    // Call custom `[Symbol.asyncIterator]()` / `[Symbol.iterator]()` via YieldStarCont(getting_iter=true)
                                     let slot = sp;
                                     self.ensure_stack(slot + 1);
-                                    let ys = YieldStarCont {
+                                    let base_ys = YieldStarCont {
                                         gen_ref: gc.gen_ref,
-                                        getting_iter: true,
+                                        stage: YS_STAGE_GET_ITER,
+                                        target: iterable,
+                                        resume_kind: GEN_RESUME_NEXT,
+                                        resume_val: JsValue::UNDEFINED,
+                                        has_arg: false,
+                                        done_flag: false,
                                         op_pc,
                                         next_pc: pc,
                                         slot,
@@ -9121,6 +9339,76 @@ impl Vm {
                                         caller_strict: self.strict,
                                         caller_try_base: self.try_base,
                                     };
+                                    let mut im = JsValue::UNDEFINED;
+                                    if is_ag {
+                                        match self.get_property_or_env(iterable, JsValue::from_sym(SYM_ASYNC_ITERATOR)) {
+                                            Ok(PropGet::Value(v)) => { im = v; }
+                                            Ok(PropGet::Getter(getter, recv)) => {
+                                                let mut ys = base_ys.clone();
+                                                ys.stage = YS_STAGE_GET_ASYNC_ITER_GETTER;
+                                                sync_to_self!();
+                                                let saved_flen = self.frames.len();
+                                                let saved_glen = self.gen_callers.len();
+                                                match self.invoke_callable(JsValue::from_obj(getter), recv, slot, 0, slot, INVOKE_APPLY, false) {
+                                                    CallOutcome::EnteredFrame => {
+                                                        let cidx = self.continuations.len();
+                                                        self.continuations.push(NativeContinuation::YieldStarNext(ys));
+                                                        self.attach_continuation(saved_flen, saved_glen, cidx);
+                                                        sync_from_self!();
+                                                        continue;
+                                                    }
+                                                    CallOutcome::Returned => {
+                                                        let gv = self.stack[slot];
+                                                        self.finish_yield_star_step(ys, gv);
+                                                        sync_from_self!();
+                                                        continue;
+                                                    }
+                                                    CallOutcome::HostCall(id) => return StepResult::HostCall(id),
+                                                    CallOutcome::CompileRequest => return StepResult::CompileRequest,
+                                                    CallOutcome::Throw(err) => handle_throw!(err),
+                                                }
+                                            }
+                                            Err(err) => handle_throw!(err),
+                                            _ => {}
+                                        }
+                                    }
+                                    if im.is_nullish() {
+                                        match self.get_property_or_env(iterable, JsValue::from_sym(SYM_ITERATOR)) {
+                                            Ok(PropGet::Value(v)) => { im = v; }
+                                            Ok(PropGet::Getter(getter, recv)) => {
+                                                let mut ys = base_ys.clone();
+                                                ys.stage = YS_STAGE_GET_SYNC_ITER_GETTER;
+                                                sync_to_self!();
+                                                let saved_flen = self.frames.len();
+                                                let saved_glen = self.gen_callers.len();
+                                                match self.invoke_callable(JsValue::from_obj(getter), recv, slot, 0, slot, INVOKE_APPLY, false) {
+                                                    CallOutcome::EnteredFrame => {
+                                                        let cidx = self.continuations.len();
+                                                        self.continuations.push(NativeContinuation::YieldStarNext(ys));
+                                                        self.attach_continuation(saved_flen, saved_glen, cidx);
+                                                        sync_from_self!();
+                                                        continue;
+                                                    }
+                                                    CallOutcome::Returned => {
+                                                        let gv = self.stack[slot];
+                                                        self.finish_yield_star_step(ys, gv);
+                                                        sync_from_self!();
+                                                        continue;
+                                                    }
+                                                    CallOutcome::HostCall(id) => return StepResult::HostCall(id),
+                                                    CallOutcome::CompileRequest => return StepResult::CompileRequest,
+                                                    CallOutcome::Throw(err) => handle_throw!(err),
+                                                }
+                                            }
+                                            Err(err) => handle_throw!(err),
+                                            _ => {}
+                                        }
+                                    }
+                                    if !im.as_obj().map_or(false, |r| self.is_callable_ref(r)) {
+                                        let err = make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Value is not iterable");
+                                        handle_throw!(err);
+                                    }
+                                    let ys = base_ys;
                                     sync_to_self!();
                                     let saved_flen = self.frames.len();
                                     let saved_glen = self.gen_callers.len();
@@ -9253,8 +9541,57 @@ impl Vm {
                         } else {
                             JsValue::from_str(self.wk.next)
                         };
+                        let slot = sp;
+                        let has_arg = existing_del.is_some() || r_kind != GEN_RESUME_NEXT;
                         let step_fn = match self.get_property_or_env(JsValue::from_obj(del_ref), method_key) {
                             Ok(PropGet::Value(v)) => v,
+                            Ok(PropGet::Getter(getter, recv)) => {
+                                self.ensure_stack(slot + 3);
+                                let ys = YieldStarCont {
+                                    gen_ref: gc.gen_ref,
+                                    stage: YS_STAGE_GET_METHOD_GETTER,
+                                    target: JsValue::from_obj(del_ref),
+                                    resume_kind: r_kind,
+                                    resume_val: r_val,
+                                    has_arg,
+                                    done_flag: false,
+                                    op_pc,
+                                    next_pc: pc,
+                                    slot,
+                                    caller_prog_id: self.prog_id,
+                                    caller_scope: scope,
+                                    caller_arg_base: self.arg_base,
+                                    caller_arg_count: self.arg_count,
+                                    caller_is_top_level: self.is_top_level,
+                                    caller_is_eval: self.is_eval,
+                                    caller_this_val: self.this_val,
+                                    caller_callee: self.callee,
+                                    caller_invoke_type: self.invoke_type,
+                                    caller_strict: self.strict,
+                                    caller_try_base: self.try_base,
+                                };
+                                sync_to_self!();
+                                let saved_flen = self.frames.len();
+                                let saved_glen = self.gen_callers.len();
+                                match self.invoke_callable(JsValue::from_obj(getter), recv, slot, 0, slot, INVOKE_APPLY, false) {
+                                    CallOutcome::EnteredFrame => {
+                                        let cidx = self.continuations.len();
+                                        self.continuations.push(NativeContinuation::YieldStarNext(ys));
+                                        self.attach_continuation(saved_flen, saved_glen, cidx);
+                                        sync_from_self!();
+                                        continue;
+                                    }
+                                    CallOutcome::Returned => {
+                                        let gv = self.stack[slot];
+                                        self.finish_yield_star_step(ys, gv);
+                                        sync_from_self!();
+                                        continue;
+                                    }
+                                    CallOutcome::HostCall(id) => return StepResult::HostCall(id),
+                                    CallOutcome::CompileRequest => return StepResult::CompileRequest,
+                                    CallOutcome::Throw(err) => handle_throw!(err),
+                                }
+                            }
                             Err(err) => handle_throw!(err),
                             _ => JsValue::UNDEFINED,
                         };
@@ -9280,9 +9617,8 @@ impl Vm {
                             sync_from_self!();
                             continue;
                         }
-                        let slot = sp;
                         self.ensure_stack(slot + 3);
-                        let call_argc = if existing_del.is_some() || r_kind != GEN_RESUME_NEXT {
+                        let call_argc = if has_arg {
                             self.stack[slot] = r_val;
                             1
                         } else {
@@ -9290,7 +9626,12 @@ impl Vm {
                         };
                         let ys = YieldStarCont {
                             gen_ref: gc.gen_ref,
-                            getting_iter: false,
+                            stage: YS_STAGE_STEP,
+                            target: JsValue::from_obj(del_ref),
+                            resume_kind: r_kind,
+                            resume_val: r_val,
+                            has_arg,
+                            done_flag: false,
                             op_pc,
                             next_pc: pc,
                             slot,
