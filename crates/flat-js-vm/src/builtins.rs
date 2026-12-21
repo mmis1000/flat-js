@@ -1648,6 +1648,8 @@ pub fn init_realm(
 
     // %ThrowTypeError% + Function.prototype.{caller, arguments}
     let throw_type_error = make_native_fn(heap, strings, function_proto, B_THROW_TYPE_ERROR, "", 0);
+    heap.define_own_str_prop(throw_type_error, wk.length, PropDesc::readonly(JsValue::from_i32(0), false, false));
+    heap.define_own_str_prop(throw_type_error, wk.name, PropDesc::readonly(JsValue::from_str(wk.empty), false, false));
     let k_caller = strings.intern_str("caller");
     let k_arguments = strings.intern_str("arguments");
     let tte_desc = PropDesc {
@@ -1703,7 +1705,12 @@ pub fn init_realm(
     ];
     for (name, val) in globals {
         let k = strings.intern_str(name);
-        heap.define_own_str_prop(global_obj, k, PropDesc::method(val, false));
+        let desc = if matches!(name, "undefined" | "NaN" | "Infinity") {
+            PropDesc::readonly(val, false, false)
+        } else {
+            PropDesc::method(val, false)
+        };
+        heap.define_own_str_prop(global_obj, k, desc);
     }
     for (name, val) in [
         ("Float64Array", JsValue::from_obj(f64_ctor)),
@@ -2670,6 +2677,9 @@ pub fn call_leaf_builtin(
                     }
                 }
             } else {
+                if tr == realm.throw_type_error {
+                    return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot define property, object is not extensible"));
+                }
                 if let HeapObj::Object(o) = heap.get(tr) {
                     if !o.extensible {
                         return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot define property, object is not extensible"));
@@ -2928,21 +2938,31 @@ pub fn call_leaf_builtin(
             Ok(target)
         }
         B_OBJECT_IS_EXTENSIBLE => {
-            let ext = arg(0).as_obj().map_or(false, |r| match heap.get(r) {
-                HeapObj::Object(o) => o.extensible,
-                _ => true,
+            let ext = arg(0).as_obj().map_or(false, |r| {
+                if r == realm.throw_type_error {
+                    return false;
+                }
+                match heap.get(r) {
+                    HeapObj::Object(o) => o.extensible,
+                    _ => true,
+                }
             });
             Ok(JsValue::from_bool(ext))
         }
         B_OBJECT_IS_FROZEN => {
-            let frozen = arg(0).as_obj().map_or(true, |r| match heap.get(r) {
-                HeapObj::Object(o) => !o.extensible && o.props.iter().all(|(_, d)| {
-                    !d.configurable && match d.kind {
-                        PropKind::Data { writable, .. } => !writable,
-                        PropKind::Accessor { .. } => true,
-                    }
-                }),
-                _ => false,
+            let frozen = arg(0).as_obj().map_or(true, |r| {
+                if r == realm.throw_type_error {
+                    return true;
+                }
+                match heap.get(r) {
+                    HeapObj::Object(o) => !o.extensible && o.props.iter().all(|(_, d)| {
+                        !d.configurable && match d.kind {
+                            PropKind::Data { writable, .. } => !writable,
+                            PropKind::Accessor { .. } => true,
+                        }
+                    }),
+                    _ => false,
+                }
             });
             Ok(JsValue::from_bool(frozen))
         }

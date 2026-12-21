@@ -364,6 +364,26 @@ pub(crate) struct IterWrapCont {
 }
 
 #[derive(Clone, Debug)]
+pub(crate) struct IterCloseCont {
+    pub stage: u8, // 0 = waiting for `get return()`, 1 = waiting for `return()`
+    pub iter_val: JsValue,
+    pub suppress: bool,
+    pub saved_sp: usize,
+    pub next_pc: usize,
+    pub caller_prog_id: usize,
+    pub caller_scope: GcRef,
+    pub caller_arg_base: usize,
+    pub caller_arg_count: usize,
+    pub caller_is_top_level: bool,
+    pub caller_is_eval: bool,
+    pub caller_this_val: JsValue,
+    pub caller_callee: JsValue,
+    pub caller_invoke_type: u8,
+    pub caller_strict: bool,
+    pub caller_try_base: usize,
+}
+
+#[derive(Clone, Debug)]
 pub(crate) enum NativeContinuation {
     ArrayCallback(ArrayCallbackFrame),
     ClassInit(ClassInitFrame),
@@ -374,6 +394,7 @@ pub(crate) enum NativeContinuation {
     InstanceOfCheck(InstanceOfCont),
     WithUnscopables(WithUnscopablesCont),
     IterWrapResult(IterWrapCont),
+    IterClose(IterCloseCont),
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -1173,6 +1194,12 @@ impl Vm {
                     self.root_refs_scratch.push(iw.caller_scope);
                     if let Some(r) = iw.caller_this_val.as_gc_ref() { self.root_refs_scratch.push(r); }
                     if let Some(r) = iw.caller_callee.as_gc_ref() { self.root_refs_scratch.push(r); }
+                }
+                NativeContinuation::IterClose(ic) => {
+                    if let Some(r) = ic.iter_val.as_gc_ref() { self.root_refs_scratch.push(r); }
+                    self.root_refs_scratch.push(ic.caller_scope);
+                    if let Some(r) = ic.caller_this_val.as_gc_ref() { self.root_refs_scratch.push(r); }
+                    if let Some(r) = ic.caller_callee.as_gc_ref() { self.root_refs_scratch.push(r); }
                 }
                 NativeContinuation::ApplyDecorators(dc) => {
                     self.root_refs_scratch.push(dc.ctor_ref);
@@ -2675,6 +2702,25 @@ impl Vm {
                                 self.try_base = iw.caller_try_base;
                                 self.sp = iw.ret_dst;
                             }
+                            NativeContinuation::IterClose(ic) => {
+                                self.prog_id = ic.caller_prog_id;
+                                self.pc = ic.next_pc;
+                                self.scope = ic.caller_scope;
+                                self.arg_base = ic.caller_arg_base;
+                                self.arg_count = ic.caller_arg_count;
+                                self.is_top_level = ic.caller_is_top_level;
+                                self.is_eval = ic.caller_is_eval;
+                                self.this_val = ic.caller_this_val;
+                                self.callee = ic.caller_callee;
+                                self.invoke_type = ic.caller_invoke_type;
+                                self.strict = ic.caller_strict;
+                                self.try_base = ic.caller_try_base;
+                                self.sp = ic.saved_sp;
+                                if ic.suppress {
+                                    // Abrupt completion suppresses errors thrown during IteratorClose
+                                    return true;
+                                }
+                            }
                         }
                     }
                     continue;
@@ -2966,6 +3012,66 @@ impl Vm {
                 self.ensure_stack(self.sp + 1);
                 self.stack[self.sp] = iter_res;
                 self.sp += 1;
+            }
+            NativeContinuation::IterClose(ic) => {
+                self.prog_id = ic.caller_prog_id;
+                self.pc = ic.next_pc;
+                self.scope = ic.caller_scope;
+                self.arg_base = ic.caller_arg_base;
+                self.arg_count = ic.caller_arg_count;
+                self.is_top_level = ic.caller_is_top_level;
+                self.is_eval = ic.caller_is_eval;
+                self.this_val = ic.caller_this_val;
+                self.callee = ic.caller_callee;
+                self.invoke_type = ic.caller_invoke_type;
+                self.strict = ic.caller_strict;
+                self.try_base = ic.caller_try_base;
+                self.sp = ic.saved_sp;
+                if ic.stage == 0 {
+                    // `get return()` finished -> invoke `ret_val` if non-nullish
+                    let ret_fn = ret_val;
+                    if !ret_fn.is_nullish() {
+                        if !ret_fn.as_obj().map_or(false, |r| self.is_callable_ref(r)) {
+                            if !ic.suppress {
+                                let err = make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Iterator return is not a function");
+                                if !self.throw_value(err) { self.last_error = err; }
+                            }
+                        } else {
+                            let slot = ic.saved_sp;
+                            self.ensure_stack(slot + 2);
+                            let saved_flen = self.frames.len();
+                            let saved_glen = self.gen_callers.len();
+                            let next_ic = IterCloseCont { stage: 1, ..ic };
+                            match self.invoke_callable(ret_fn, next_ic.iter_val, slot, 0, slot, INVOKE_APPLY, false) {
+                                CallOutcome::EnteredFrame => {
+                                    let cidx = self.continuations.len();
+                                    self.continuations.push(NativeContinuation::IterClose(next_ic));
+                                    self.attach_continuation(saved_flen, saved_glen, cidx);
+                                }
+                                CallOutcome::Returned => {
+                                    let res = self.stack[slot];
+                                    self.sp = slot;
+                                    if !next_ic.suppress && !res.is_obj() {
+                                        let err = make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Iterator result is not an object");
+                                        if !self.throw_value(err) { self.last_error = err; }
+                                    }
+                                }
+                                CallOutcome::Throw(err) => {
+                                    if !next_ic.suppress {
+                                        if !self.throw_value(err) { self.last_error = err; }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                } else {
+                    // `return()` finished -> verify result is an object unless suppressed
+                    if !ic.suppress && !ret_val.is_obj() {
+                        let err = make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Iterator result is not an object");
+                        if !self.throw_value(err) { self.last_error = err; }
+                    }
+                }
             }
         }
     }
@@ -3533,6 +3639,45 @@ impl Vm {
             CallOutcome::Throw(err) => {
                 self.pc = ys.next_pc;
                 if !self.throw_value(err) { self.last_error = err; }
+            }
+            _ => {}
+        }
+    }
+
+    fn resume_native_continuation_iter_close_from_getter(&mut self, ic: IterCloseCont, ret_fn: JsValue) {
+        if ret_fn.is_nullish() {
+            return;
+        }
+        if !ret_fn.as_obj().map_or(false, |r| self.is_callable_ref(r)) {
+            if !ic.suppress {
+                let err = make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Iterator return is not a function");
+                if !self.throw_value(err) { self.last_error = err; }
+            }
+            return;
+        }
+        let slot = ic.saved_sp;
+        self.ensure_stack(slot + 2);
+        let saved_flen = self.frames.len();
+        let saved_glen = self.gen_callers.len();
+        let next_ic = IterCloseCont { stage: 1, ..ic };
+        match self.invoke_callable(ret_fn, next_ic.iter_val, slot, 0, slot, INVOKE_APPLY, false) {
+            CallOutcome::EnteredFrame => {
+                let cidx = self.continuations.len();
+                self.continuations.push(NativeContinuation::IterClose(next_ic));
+                self.attach_continuation(saved_flen, saved_glen, cidx);
+            }
+            CallOutcome::Returned => {
+                let res = self.stack[slot];
+                self.sp = slot;
+                if !next_ic.suppress && !res.is_obj() {
+                    let err = make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Iterator result is not an object");
+                    if !self.throw_value(err) { self.last_error = err; }
+                }
+            }
+            CallOutcome::Throw(err) => {
+                if !next_ic.suppress {
+                    if !self.throw_value(err) { self.last_error = err; }
+                }
             }
             _ => {}
         }
@@ -8950,39 +9095,165 @@ impl Vm {
                     let iter_val = self.stack[sp];
                     let suppress = self.is_truthy(self.stack[sp + 1]);
                     let ret_key = JsValue::from_str(self.strings.intern_str("return"));
-                    if let Ok(PropGet::Value(ret_fn)) = self.get_property_or_env(iter_val, ret_key) {
-                        if !ret_fn.is_nullish() {
-                            if !ret_fn.is_obj() {
-                                if !suppress {
-                                    let err = make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Iterator return is not a function");
-                                    handle_throw!(err);
-                                }
-                            } else {
-                                let saved_sp = sp;
-                                sync_to_self!();
-                                let before_frames = self.frames.len();
-                                match self.invoke_callable(ret_fn, iter_val, saved_sp, 0, saved_sp, INVOKE_APPLY, false) {
-                                    CallOutcome::EnteredFrame => {
-                                        if let Some(f) = self.frames.get_mut(before_frames) {
-                                            f.restore_sp = saved_sp;
-                                        }
-                                        sync_from_self!();
+                    let saved_sp = sp;
+                    match self.get_property_or_env(iter_val, ret_key) {
+                        Ok(PropGet::Value(ret_fn)) => {
+                            if !ret_fn.is_nullish() {
+                                if !ret_fn.as_obj().map_or(false, |r| self.is_callable_ref(r)) {
+                                    if !suppress {
+                                        let err = make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Iterator return is not a function");
+                                        handle_throw!(err);
                                     }
-                                    CallOutcome::Returned => {
-                                        self.sp = saved_sp;
-                                        sync_from_self!();
-                                    }
-                                    CallOutcome::HostCall(id) => return StepResult::HostCall(id),
-                                    CallOutcome::CompileRequest => return StepResult::CompileRequest,
-                                    CallOutcome::Throw(err) => {
-                                        if !suppress {
-                                            handle_throw!(err);
+                                } else {
+                                    let ic = IterCloseCont {
+                                        stage: 1,
+                                        iter_val,
+                                        suppress,
+                                        saved_sp,
+                                        next_pc: pc,
+                                        caller_prog_id: self.prog_id,
+                                        caller_scope: scope,
+                                        caller_arg_base: self.arg_base,
+                                        caller_arg_count: self.arg_count,
+                                        caller_is_top_level: self.is_top_level,
+                                        caller_is_eval: self.is_eval,
+                                        caller_this_val: self.this_val,
+                                        caller_callee: self.callee,
+                                        caller_invoke_type: self.invoke_type,
+                                        caller_strict: self.strict,
+                                        caller_try_base: self.try_base,
+                                    };
+                                    sync_to_self!();
+                                    let saved_flen = self.frames.len();
+                                    let saved_glen = self.gen_callers.len();
+                                    match self.invoke_callable(ret_fn, iter_val, saved_sp, 0, saved_sp, INVOKE_APPLY, false) {
+                                        CallOutcome::EnteredFrame => {
+                                            let cidx = self.continuations.len();
+                                            self.continuations.push(NativeContinuation::IterClose(ic));
+                                            self.attach_continuation(saved_flen, saved_glen, cidx);
+                                            sync_from_self!();
                                         }
-                                        sync_from_self!();
+                                        CallOutcome::Returned => {
+                                            let res = self.stack[saved_sp];
+                                            self.sp = saved_sp;
+                                            sync_from_self!();
+                                            if !suppress && !res.is_obj() {
+                                                let err = make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Iterator result is not an object");
+                                                handle_throw!(err);
+                                            }
+                                        }
+                                        CallOutcome::HostCall(id) => return StepResult::HostCall(id),
+                                        CallOutcome::CompileRequest => return StepResult::CompileRequest,
+                                        CallOutcome::Throw(err) => {
+                                            if !suppress {
+                                                handle_throw!(err);
+                                            }
+                                            sync_from_self!();
+                                        }
                                     }
                                 }
                             }
                         }
+                        Ok(PropGet::Getter(getter, recv)) => {
+                            let ic = IterCloseCont {
+                                stage: 0,
+                                iter_val,
+                                suppress,
+                                saved_sp,
+                                next_pc: pc,
+                                caller_prog_id: self.prog_id,
+                                caller_scope: scope,
+                                caller_arg_base: self.arg_base,
+                                caller_arg_count: self.arg_count,
+                                caller_is_top_level: self.is_top_level,
+                                caller_is_eval: self.is_eval,
+                                caller_this_val: self.this_val,
+                                caller_callee: self.callee,
+                                caller_invoke_type: self.invoke_type,
+                                caller_strict: self.strict,
+                                caller_try_base: self.try_base,
+                            };
+                            sync_to_self!();
+                            let saved_flen = self.frames.len();
+                            let saved_glen = self.gen_callers.len();
+                            match self.invoke_callable(JsValue::from_obj(getter), recv, saved_sp, 0, saved_sp, INVOKE_APPLY, false) {
+                                CallOutcome::EnteredFrame => {
+                                    let cidx = self.continuations.len();
+                                    self.continuations.push(NativeContinuation::IterClose(ic));
+                                    self.attach_continuation(saved_flen, saved_glen, cidx);
+                                    sync_from_self!();
+                                }
+                                CallOutcome::Returned => {
+                                    let ret_fn = self.stack[saved_sp];
+                                    self.sp = saved_sp;
+                                    self.resume_native_continuation_iter_close_from_getter(ic, ret_fn);
+                                    sync_from_self!();
+                                }
+                                CallOutcome::HostCall(id) => return StepResult::HostCall(id),
+                                CallOutcome::CompileRequest => return StepResult::CompileRequest,
+                                CallOutcome::Throw(err) => {
+                                    if !suppress {
+                                        handle_throw!(err);
+                                    }
+                                    sync_from_self!();
+                                }
+                            }
+                        }
+                        Ok(PropGet::ProxyTrap { trap, target, handler, .. }) => {
+                            let ic = IterCloseCont {
+                                stage: 0,
+                                iter_val,
+                                suppress,
+                                saved_sp,
+                                next_pc: pc,
+                                caller_prog_id: self.prog_id,
+                                caller_scope: scope,
+                                caller_arg_base: self.arg_base,
+                                caller_arg_count: self.arg_count,
+                                caller_is_top_level: self.is_top_level,
+                                caller_is_eval: self.is_eval,
+                                caller_this_val: self.this_val,
+                                caller_callee: self.callee,
+                                caller_invoke_type: self.invoke_type,
+                                caller_strict: self.strict,
+                                caller_try_base: self.try_base,
+                            };
+                            self.ensure_stack(saved_sp + 4);
+                            self.stack[saved_sp] = JsValue::from_obj(target);
+                            self.stack[saved_sp + 1] = ret_key;
+                            self.stack[saved_sp + 2] = iter_val;
+                            sync_to_self!();
+                            let saved_flen = self.frames.len();
+                            let saved_glen = self.gen_callers.len();
+                            match self.invoke_callable(JsValue::from_obj(trap), JsValue::from_obj(handler), saved_sp, 3, saved_sp, INVOKE_APPLY, false) {
+                                CallOutcome::EnteredFrame => {
+                                    let cidx = self.continuations.len();
+                                    self.continuations.push(NativeContinuation::IterClose(ic));
+                                    self.attach_continuation(saved_flen, saved_glen, cidx);
+                                    sync_from_self!();
+                                }
+                                CallOutcome::Returned => {
+                                    let ret_fn = self.stack[saved_sp];
+                                    self.sp = saved_sp;
+                                    self.resume_native_continuation_iter_close_from_getter(ic, ret_fn);
+                                    sync_from_self!();
+                                }
+                                CallOutcome::HostCall(id) => return StepResult::HostCall(id),
+                                CallOutcome::CompileRequest => return StepResult::CompileRequest,
+                                CallOutcome::Throw(err) => {
+                                    if !suppress {
+                                        handle_throw!(err);
+                                    }
+                                    sync_from_self!();
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            if !suppress {
+                                handle_throw!(err);
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 // 71: EntryIsDone
