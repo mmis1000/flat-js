@@ -741,15 +741,44 @@
     defMethods(PMD, {
         from(item) {
             const options = arguments.length >= 2 ? arguments[1] : undefined;
-            checkOverflowOption(options);
+            const overflow = checkOverflowOption(options);
             if (item instanceof PMD) return new PMD(item.month, item.day);
             if (typeof item === "string") {
-                const m = /^(?:--)?(\d{2})-?(\d{2})/.exec(item);
-                if (!m) throw new RangeErrorCtor("Invalid PlainMonthDay string");
-                return new PMD(Number(m[1]), Number(m[2]));
+                let m = /^(?:--)?(\d{2})-?(\d{2})(?:\[[^\]]*\])*$/.exec(item);
+                if (m) return new PMD(Number(m[1]), Number(m[2]));
+                const parsed = parseIsoDateStrict(item);
+                if (parsed) return new PMD(parsed.month, parsed.day);
+                throw new RangeErrorCtor("Invalid PlainMonthDay string");
             }
             if (item === null || typeof item !== "object") throw new TypeErrorCtor("Invalid PlainMonthDay input");
-            return new PMD(toIntFinite(item.month, "month"), toIntFinite(item.day, "day"));
+            if (item.calendar !== undefined) {
+                const cal = String(item.calendar).toLowerCase();
+                if (cal !== "iso8601") throw new RangeErrorCtor("Unsupported calendar: " + item.calendar);
+            }
+            let mo;
+            if (item.monthCode !== undefined) {
+                const mc = String(item.monthCode);
+                const mm = /^M(\d{2})$/.exec(mc);
+                if (!mm) throw new RangeErrorCtor("Invalid monthCode: " + mc);
+                mo = Number(mm[1]);
+                if (item.month !== undefined && toIntFinite(item.month, "month") !== mo) {
+                    throw new RangeErrorCtor("month and monthCode disagree");
+                }
+            } else if (item.month !== undefined) {
+                mo = toIntFinite(item.month, "month");
+            } else {
+                throw new TypeErrorCtor("Missing month or monthCode");
+            }
+            if (item.day === undefined) throw new TypeErrorCtor("Missing day");
+            let d = toIntFinite(item.day, "day");
+            if (overflow === "constrain") {
+                if (mo < 1) mo = 1;
+                if (mo > 12) mo = 12;
+                const maxD = daysInMonth(1972, mo);
+                if (d < 1) d = 1;
+                if (d > maxD) d = maxD;
+            }
+            return new PMD(mo, d);
         },
     });
     defMethods(PMD.prototype, {
@@ -763,15 +792,90 @@
             if (item === null || typeof item !== "object") throw new TypeErrorCtor("year object required");
             return new PD(toIntFinite(item.year, "year"), this.month, this.day, this.calendarId);
         },
+        toJSON() {
+            if (!(this instanceof PMD)) throw new TypeErrorCtor("Incompatible receiver");
+            return this.toString();
+        },
         toLocaleString() { return this.toString(); },
     });
 
     const ZDT = Temporal.ZonedDateTime;
     setTag(ZDT.prototype, "Temporal.ZonedDateTime");
+    const vmDefineAccessor = __vm__.defineAccessor;
+    function zdtDate(z) {
+        if (!(z instanceof ZDT)) throw new TypeErrorCtor("Incompatible receiver");
+        return new Date(z.epochMilliseconds);
+    }
+    vmDefineAccessor(ZDT.prototype, "year", function () { return zdtDate(this).getUTCFullYear(); }, undefined);
+    vmDefineAccessor(ZDT.prototype, "month", function () { return zdtDate(this).getUTCMonth() + 1; }, undefined);
+    vmDefineAccessor(ZDT.prototype, "monthCode", function () {
+        const m = zdtDate(this).getUTCMonth() + 1;
+        return m < 10 ? "M0" + m : "M" + m;
+    }, undefined);
+    vmDefineAccessor(ZDT.prototype, "day", function () { return zdtDate(this).getUTCDate(); }, undefined);
+    vmDefineAccessor(ZDT.prototype, "hour", function () { return zdtDate(this).getUTCHours(); }, undefined);
+    vmDefineAccessor(ZDT.prototype, "minute", function () { return zdtDate(this).getUTCMinutes(); }, undefined);
+    vmDefineAccessor(ZDT.prototype, "second", function () { return zdtDate(this).getUTCSeconds(); }, undefined);
+    vmDefineAccessor(ZDT.prototype, "millisecond", function () { return zdtDate(this).getUTCMilliseconds(); }, undefined);
+    vmDefineAccessor(ZDT.prototype, "microsecond", function () {
+        if (!(this instanceof ZDT)) throw new TypeErrorCtor("Incompatible receiver");
+        return 0;
+    }, undefined);
+    vmDefineAccessor(ZDT.prototype, "nanosecond", function () {
+        if (!(this instanceof ZDT)) throw new TypeErrorCtor("Incompatible receiver");
+        return 0;
+    }, undefined);
+    defMethods(ZDT, {
+        compare(one, two) {
+            const a = one instanceof ZDT ? one : ZDT.from(one);
+            const b = two instanceof ZDT ? two : ZDT.from(two);
+            const na = a.epochNanoseconds;
+            const nb = b.epochNanoseconds;
+            return na < nb ? -1 : na > nb ? 1 : 0;
+        },
+        from(item) {
+            if (item instanceof ZDT) return new ZDT(item.epochNanoseconds, item.timeZoneId, item.calendarId);
+            if (item === null || typeof item !== "object") throw new TypeErrorCtor("Invalid ZonedDateTime input");
+            const tz = item.timeZone !== undefined ? String(item.timeZone) : "UTC";
+            const y = toIntFinite(item.year, "year");
+            const mo = item.month !== undefined ? toIntFinite(item.month, "month") : 1;
+            const d = item.day !== undefined ? toIntFinite(item.day, "day") : 1;
+            const hr = item.hour !== undefined ? toIntFinite(item.hour, "hour") : 0;
+            const mn = item.minute !== undefined ? toIntFinite(item.minute, "minute") : 0;
+            const sc = item.second !== undefined ? toIntFinite(item.second, "second") : 0;
+            const ms = item.millisecond !== undefined ? toIntFinite(item.millisecond, "millisecond") : 0;
+            return new ZDT(BigInt(Date.UTC(y, mo - 1, d, hr, mn, sc, ms)) * 1000000n, tz);
+        },
+    });
     defMethods(ZDT.prototype, {
         toInstant() {
             if (!(this instanceof ZDT)) throw new TypeErrorCtor("Incompatible receiver");
             return Inst.fromEpochMilliseconds(this.epochMilliseconds);
+        },
+        toPlainDate() {
+            const d = zdtDate(this);
+            return new PD(d.getUTCFullYear(), d.getUTCMonth() + 1, d.getUTCDate());
+        },
+        toPlainTime() {
+            const d = zdtDate(this);
+            return new PT(d.getUTCHours(), d.getUTCMinutes(), d.getUTCSeconds(), d.getUTCMilliseconds(), 0, 0);
+        },
+        toPlainDateTime() {
+            const d = zdtDate(this);
+            return new PDT(d.getUTCFullYear(), d.getUTCMonth() + 1, d.getUTCDate(), d.getUTCHours(), d.getUTCMinutes(), d.getUTCSeconds(), d.getUTCMilliseconds(), 0, 0);
+        },
+        toPlainYearMonth() {
+            const d = zdtDate(this);
+            return new PYM(d.getUTCFullYear(), d.getUTCMonth() + 1);
+        },
+        toPlainMonthDay() {
+            const d = zdtDate(this);
+            return new PMD(d.getUTCMonth() + 1, d.getUTCDate());
+        },
+        equals(other) {
+            if (!(this instanceof ZDT)) throw new TypeErrorCtor("Incompatible receiver");
+            const b = other instanceof ZDT ? other : ZDT.from(other);
+            return this.epochNanoseconds === b.epochNanoseconds && this.timeZoneId === b.timeZoneId;
         },
         toString() {
             if (!(this instanceof ZDT)) throw new TypeErrorCtor("Incompatible receiver");
@@ -779,6 +883,15 @@
         },
         toJSON() { return this.toString(); },
         toLocaleString() { return this.toString(); },
+    });
+
+    // --- Date.prototype.toTemporalInstant ---
+    defMethods(Date.prototype, {
+        toTemporalInstant() {
+            const ms = this.getTime();
+            if (!isFinite(ms)) throw new RangeErrorCtor("Invalid Date");
+            return Inst.fromEpochMilliseconds(ms);
+        },
     });
 
     setTag(Temporal, "Temporal");

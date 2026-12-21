@@ -2554,4 +2554,51 @@
     def(dateProto, "setUTCFullYear", function setUTCFullYear(yr, mo, dt) {
         return setFullYearImpl.apply(this, arguments);
     }, 3);
+
+    // --- ShadowRealm (basic TC39 ShadowRealm constructor & prototype) ---
+    if (typeof ShadowRealm === "undefined") {
+        const ShadowRealmCtor = function ShadowRealm() {
+            if (new.target === undefined) {
+                throw new TypeErrorCtor("Constructor ShadowRealm requires 'new'");
+            }
+        };
+        __vm__.setMeta(ShadowRealmCtor, "ShadowRealm", 0, true);
+        if (typeof Symbol.toStringTag !== "undefined") {
+            defineProperty(ShadowRealmCtor.prototype, Symbol.toStringTag, {
+                value: "ShadowRealm",
+                writable: false,
+                enumerable: false,
+                configurable: true,
+            });
+        }
+        def(ShadowRealmCtor.prototype, "evaluate", function evaluate(sourceText) {
+            if (!(this instanceof ShadowRealmCtor)) {
+                throw new TypeErrorCtor("ShadowRealm.prototype.evaluate requires a ShadowRealm");
+            }
+            if (typeof sourceText !== "string") {
+                throw new TypeErrorCtor("sourceText must be a string");
+            }
+            const res = (0, eval)(sourceText);
+            if (res !== null && typeof res === "object") {
+                throw new TypeErrorCtor("ShadowRealm.prototype.evaluate cannot return an object");
+            }
+            return res;
+        }, 1);
+        def(ShadowRealmCtor.prototype, "importValue", function importValue(specifier, exportName) {
+            if (!(this instanceof ShadowRealmCtor)) {
+                return PromiseCtor.reject(new TypeErrorCtor("ShadowRealm.prototype.importValue requires a ShadowRealm"));
+            }
+            const spec = "" + specifier;
+            if (typeof exportName !== "string") {
+                return PromiseCtor.reject(new TypeErrorCtor("exportName must be a string"));
+            }
+            return PromiseCtor.reject(new TypeErrorCtor("Cannot import " + exportName + " from " + spec));
+        }, 2);
+        defineProperty(globalThis, "ShadowRealm", {
+            value: ShadowRealmCtor,
+            writable: true,
+            enumerable: false,
+            configurable: true,
+        });
+    }
 })();
