@@ -656,6 +656,8 @@ pub const B_VM_VALIDATE_TA: u16 = 434;
 pub const B_FN_HAS_INSTANCE: u16 = 435;
 pub const B_DV_GET_F16: u16 = 436;
 pub const B_DV_SET_F16: u16 = 437;
+pub const B_RE_HAS_INDICES_GET: u16 = 438;
+pub const B_RE_UNICODE_SETS_GET: u16 = 439;
 
 pub fn is_native_constructor(id: u16) -> bool {
     matches!(
@@ -860,11 +862,13 @@ pub fn init_realm(
     def_method(heap, strings, function_proto, regexp_proto, "toString", B_REGEXP_TO_STRING, 0);
     def_getter(heap, strings, function_proto, regexp_proto, "source", B_RE_SOURCE_GET);
     def_getter(heap, strings, function_proto, regexp_proto, "flags", B_RE_FLAGS_GET);
+    def_getter(heap, strings, function_proto, regexp_proto, "hasIndices", B_RE_HAS_INDICES_GET);
     def_getter(heap, strings, function_proto, regexp_proto, "global", B_RE_GLOBAL_GET);
     def_getter(heap, strings, function_proto, regexp_proto, "ignoreCase", B_RE_ICASE_GET);
     def_getter(heap, strings, function_proto, regexp_proto, "multiline", B_RE_MULTILINE_GET);
     def_getter(heap, strings, function_proto, regexp_proto, "dotAll", B_RE_DOTALL_GET);
     def_getter(heap, strings, function_proto, regexp_proto, "unicode", B_RE_UNICODE_GET);
+    def_getter(heap, strings, function_proto, regexp_proto, "unicodeSets", B_RE_UNICODE_SETS_GET);
     def_getter(heap, strings, function_proto, regexp_proto, "sticky", B_RE_STICKY_GET);
 
     // Proxy
@@ -5349,8 +5353,8 @@ pub fn call_leaf_builtin(
             }
             Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Method get Set.prototype.size called on incompatible receiver"))
         }
-        B_RE_SOURCE_GET | B_RE_FLAGS_GET | B_RE_GLOBAL_GET | B_RE_ICASE_GET
-        | B_RE_MULTILINE_GET | B_RE_DOTALL_GET | B_RE_UNICODE_GET | B_RE_STICKY_GET => {
+        B_RE_SOURCE_GET | B_RE_FLAGS_GET | B_RE_HAS_INDICES_GET | B_RE_GLOBAL_GET | B_RE_ICASE_GET
+        | B_RE_MULTILINE_GET | B_RE_DOTALL_GET | B_RE_UNICODE_GET | B_RE_UNICODE_SETS_GET | B_RE_STICKY_GET => {
             if let Some(r) = this_val.as_obj() {
                 if r == realm.regexp_proto {
                     return Ok(match id {
@@ -5360,14 +5364,17 @@ pub fn call_leaf_builtin(
                     });
                 }
                 if let HeapObj::RegExp(re) = heap.get(r) {
+                    let flags_str = strings.get(re.flags).to_rust_string();
                     return Ok(match id {
                         B_RE_SOURCE_GET => JsValue::from_str(re.source),
                         B_RE_FLAGS_GET => JsValue::from_str(re.flags),
+                        B_RE_HAS_INDICES_GET => JsValue::from_bool(flags_str.contains('d')),
                         B_RE_GLOBAL_GET => JsValue::from_bool(re.global),
                         B_RE_ICASE_GET => JsValue::from_bool(re.ignore_case),
                         B_RE_MULTILINE_GET => JsValue::from_bool(re.multiline),
                         B_RE_DOTALL_GET => JsValue::from_bool(re.dot_all),
                         B_RE_UNICODE_GET => JsValue::from_bool(re.unicode),
+                        B_RE_UNICODE_SETS_GET => JsValue::from_bool(flags_str.contains('v')),
                         _ => JsValue::from_bool(re.sticky),
                     });
                 }
@@ -6715,8 +6722,11 @@ fn regexp_exec_impl(
     wk: &WellKnownStrings,
     realm: &Realm,
 ) -> Result<JsValue, JsValue> {
-    let (global, sticky, last_idx) = match heap.get(re_ref) {
-        HeapObj::RegExp(re) => (re.global, re.sticky, re.last_index),
+    let (global, sticky, last_idx, has_indices) = match heap.get(re_ref) {
+        HeapObj::RegExp(re) => {
+            let fs = strings.get(re.flags).to_rust_string();
+            (re.global, re.sticky, re.last_index, fs.contains('d'))
+        }
         _ => return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Expected RegExp")),
     };
     let start_pos = if global || sticky { last_idx } else { 0 };
@@ -6726,41 +6736,109 @@ fn regexp_exec_impl(
         }
         return Ok(JsValue::NULL);
     }
-    let found: Option<(usize, usize, Vec<Option<String>>)> = match heap.get(re_ref) {
+    let byte_to_u16 = |b: usize| -> usize {
+        if hay.is_ascii() { b } else { hay[..b].encode_utf16().count() }
+    };
+    type FoundMatch = (usize, usize, Vec<Option<(String, usize, usize)>>, Vec<(String, Option<(String, usize, usize)>)>);
+    let found: Option<FoundMatch> = match heap.get(re_ref) {
         HeapObj::RegExp(re) => re.regex.find_from(hay, start_pos).next().and_then(|m| {
             let r = m.range();
             if sticky && r.start != start_pos {
                 return None;
             }
             let mut groups = Vec::with_capacity(1 + m.captures.len());
-            groups.push(Some(hay[r.clone()].to_string()));
+            groups.push(Some((hay[r.clone()].to_string(), byte_to_u16(r.start), byte_to_u16(r.end))));
             for g in &m.captures {
-                groups.push(g.as_ref().map(|gr| hay[gr.clone()].to_string()));
+                groups.push(g.as_ref().map(|gr| (hay[gr.clone()].to_string(), byte_to_u16(gr.start), byte_to_u16(gr.end))));
             }
-            Some((r.start, r.end, groups))
+            let mut named = Vec::new();
+            for (n, gr_opt) in m.named_groups() {
+                named.push((
+                    n.to_string(),
+                    gr_opt.map(|gr| (hay[gr.clone()].to_string(), byte_to_u16(gr.start), byte_to_u16(gr.end))),
+                ));
+            }
+            Some((r.start, r.end, groups, named))
         }),
         _ => None,
     };
     match found {
-        Some((start, end, groups)) => {
+        Some((start, end, groups, named)) => {
             if global || sticky {
                 if let HeapObj::RegExp(re) = heap.get_mut(re_ref) {
                     re.last_index = end;
                 }
             }
             let mut arr = JsArray::new(Some(realm.array_proto));
-            for g in groups {
+            let mut idx_arr_opt = if has_indices { Some(JsArray::new(Some(realm.array_proto))) } else { None };
+            for g in &groups {
                 match g {
-                    Some(s) => arr.elements.push(JsValue::from_str(strings.intern_str(&s))),
-                    None => arr.elements.push(JsValue::UNDEFINED),
+                    Some((s, s16, e16)) => {
+                        arr.elements.push(JsValue::from_str(strings.intern_str(s)));
+                        if let Some(ia) = idx_arr_opt.as_mut() {
+                            let mut pair = JsArray::new(Some(realm.array_proto));
+                            pair.elements.push(JsValue::from_i32(*s16 as i32));
+                            pair.elements.push(JsValue::from_i32(*e16 as i32));
+                            let pr = heap.alloc(HeapObj::Array(pair));
+                            ia.elements.push(JsValue::from_obj(pr));
+                        }
+                    }
+                    None => {
+                        arr.elements.push(JsValue::UNDEFINED);
+                        if let Some(ia) = idx_arr_opt.as_mut() {
+                            ia.elements.push(JsValue::UNDEFINED);
+                        }
+                    }
                 }
             }
             let arr_ref = heap.alloc(HeapObj::Array(arr));
             let k_idx = strings.intern_str("index");
             let k_inp = strings.intern_str("input");
+            let k_groups = strings.intern_str("groups");
             let inp_sr = strings.intern_str(hay);
-            heap.define_own_str_prop(arr_ref, k_idx, PropDesc::data(JsValue::from_i32(start as i32)));
+            let start_u16 = byte_to_u16(start);
+            heap.define_own_str_prop(arr_ref, k_idx, PropDesc::data(JsValue::from_i32(start_u16 as i32)));
             heap.define_own_str_prop(arr_ref, k_inp, PropDesc::data(JsValue::from_str(inp_sr)));
+            if !named.is_empty() {
+                let mut gobj = JsObject::new(None);
+                for (n, v) in &named {
+                    let nk = strings.intern_str(n);
+                    let nv = match v {
+                        Some((s, _, _)) => JsValue::from_str(strings.intern_str(s)),
+                        None => JsValue::UNDEFINED,
+                    };
+                    prop_list_define(&mut gobj.props, PropKey::Str(nk), PropDesc::data(nv));
+                }
+                let gr = heap.alloc(HeapObj::Object(gobj));
+                heap.define_own_str_prop(arr_ref, k_groups, PropDesc::data(JsValue::from_obj(gr)));
+            } else {
+                heap.define_own_str_prop(arr_ref, k_groups, PropDesc::data(JsValue::UNDEFINED));
+            }
+            if let Some(ia) = idx_arr_opt {
+                let ia_ref = heap.alloc(HeapObj::Array(ia));
+                if !named.is_empty() {
+                    let mut igobj = JsObject::new(None);
+                    for (n, v) in &named {
+                        let nk = strings.intern_str(n);
+                        let nv = match v {
+                            Some((_, s16, e16)) => {
+                                let mut pair = JsArray::new(Some(realm.array_proto));
+                                pair.elements.push(JsValue::from_i32(*s16 as i32));
+                                pair.elements.push(JsValue::from_i32(*e16 as i32));
+                                JsValue::from_obj(heap.alloc(HeapObj::Array(pair)))
+                            }
+                            None => JsValue::UNDEFINED,
+                        };
+                        prop_list_define(&mut igobj.props, PropKey::Str(nk), PropDesc::data(nv));
+                    }
+                    let igr = heap.alloc(HeapObj::Object(igobj));
+                    heap.define_own_str_prop(ia_ref, k_groups, PropDesc::data(JsValue::from_obj(igr)));
+                } else {
+                    heap.define_own_str_prop(ia_ref, k_groups, PropDesc::data(JsValue::UNDEFINED));
+                }
+                let k_indices = strings.intern_str("indices");
+                heap.define_own_str_prop(arr_ref, k_indices, PropDesc::data(JsValue::from_obj(ia_ref)));
+            }
             Ok(JsValue::from_obj(arr_ref))
         }
         None => {

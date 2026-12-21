@@ -3631,4 +3631,70 @@
             __vm__.setMeta(dvProto[name], name, 2, false);
         }
     }
+
+    // --- RegExp constructor & RegExp.prototype.flags getter (ES262 22.2.3.1 & 22.2.6.4) ---
+    if (typeof RegExp === "function") {
+        const NativeRegExp = RegExp;
+        const reProto = NativeRegExp.prototype;
+        const symMatch = Symbol.match;
+        const isRegExp = function (arg) {
+            if (arg === null || (typeof arg !== "object" && typeof arg !== "function")) return false;
+            const matcher = arg[symMatch];
+            if (matcher !== undefined) return Boolean(matcher);
+            return arg instanceof NativeRegExp;
+        };
+        const flagsGetter = function flags() {
+            const R = this;
+            if (R === null || (typeof R !== "object" && typeof R !== "function")) {
+                throw new TypeErrorCtor("RegExp.prototype.flags getter called on non-object");
+            }
+            let result = "";
+            if (R.hasIndices) result += "d";
+            if (R.global) result += "g";
+            if (R.ignoreCase) result += "i";
+            if (R.multiline) result += "m";
+            if (R.dotAll) result += "s";
+            if (R.unicode) result += "u";
+            if (R.unicodeSets) result += "v";
+            if (R.sticky) result += "y";
+            return result;
+        };
+        __vm__.setMeta(flagsGetter, "get flags", 0, false);
+        defineProperty(reProto, "flags", { get: flagsGetter, enumerable: false, configurable: true });
+
+        const RegExpWrapper = function RegExp(pattern, flags) {
+            const patternIsRegExp = isRegExp(pattern);
+            const newTarget = new.target !== undefined ? new.target : RegExpWrapper;
+            if (new.target === undefined && patternIsRegExp && flags === undefined) {
+                const patternCtor = pattern.constructor;
+                if (patternCtor === newTarget) return pattern;
+            }
+            let P;
+            let F;
+            if (pattern instanceof NativeRegExp) {
+                P = pattern.source;
+                F = flags === undefined ? pattern.flags : flags;
+            } else if (patternIsRegExp) {
+                P = pattern.source;
+                F = flags === undefined ? pattern.flags : flags;
+            } else {
+                P = pattern;
+                F = flags;
+            }
+            const pStr = P === undefined ? "" : String(P);
+            const fStr = F === undefined ? "" : String(F);
+            const re = new NativeRegExp(pStr, fStr);
+            if (newTarget !== RegExpWrapper) {
+                const ntProto = newTarget.prototype;
+                if (ntProto !== null && (typeof ntProto === "object" || typeof ntProto === "function")) {
+                    Object.setPrototypeOf(re, ntProto);
+                }
+            }
+            return re;
+        };
+        __vm__.setMeta(RegExpWrapper, "RegExp", 2, true);
+        defineProperty(RegExpWrapper, "prototype", { value: reProto, writable: false, enumerable: false, configurable: false });
+        defineProperty(reProto, "constructor", { value: RegExpWrapper, writable: true, enumerable: false, configurable: true });
+        defineProperty(globalThis, "RegExp", { value: RegExpWrapper, writable: true, enumerable: false, configurable: true });
+    }
 })();
