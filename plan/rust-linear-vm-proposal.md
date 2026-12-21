@@ -195,3 +195,26 @@ This creates sentinel collisions (e.g. `usize::MAX` shared between nested `step(
 4. **Relationship to Section 5.2 (Build-Time Precompiled JS Builtins)**
    - The `FrameType` in-VM trampoline is mandatory for all implicit language hooks (`ToPrimitive`, getters/setters, `Proxy` traps, `YieldStar`, `ArraySpread`, `ClassInit`, `ApplyDecorators`) and Rust-backed re-entrant builtins.
    - Section 5.2 JS builtins (`Array`/`Map`/`Set` callbacks, `sort`, `replace` with replacer fn, `JSON.stringify`, `Iterator` helpers, `Promise` combinators) do **not** require the Rust VM to run the compiler: the existing Node.js/TS compiler (`src/compiler/`) runs at build time and emits a static `i32[]` bytestream embedded directly into the `.wasm` image (e.g. via `include_bytes!` / generated Rust array). Both mechanisms can be wired immediately without waiting on compiler self-hosting.
+
+---
+
+## 12. JS-Runtime Parity Checklist (Semantics Simplified During Initial Port)
+
+The following semantics existed in the original JS runtime (`src/runtime/`, `src/modules.ts`) and were simplified or omitted during the initial Rust VM port. All items must be restored to full parity for complete ES262 / `test262` conformance:
+
+1. **`eval` var bindings (`runtimeEval` / `EvalSourceFileInPlace`)**:
+   - Compile `eval` sources with `runtimeEval: true` (not just `{ evalMode: true }`) in all host compile trampolines (`src/rust-vm.ts`, `scripts/wasm-prototype/test262-rust-full.cjs`).
+   - Handle `FunctionTypes.EvalSourceFileInPlace` in `vm.rs` `EnterFunction` (`op 11`) matching `src/runtime/opcodes/function.ts`: place `var`/`function` bindings directly on `var_env` (and `global_obj` when global), place only lexical (`let`/`const`/`class`) bindings on `eval`'s own `JsEnv`, and eliminate duplicate-slot mirroring in `SetStatic`.
+2. **Direct `eval` compiler context flags**:
+   - Pass `withStrict`, `allowDirectEvalNewTarget`, `allowDirectEvalSuperProperty`, `hasPrivateName`, and `inClassInitializer` through the compile trampoline (`vm_compile_flags` + private-name query if needed), matching `src/runtime/execution.ts:1514-1526`.
+3. **`globalThis` vs `root_env` unification**:
+   - Match `src/runtime/execution.ts:696-755`: route non-lexical global reads/writes/deletes directly through `realm.global_obj` instead of maintaining two stores (`root_env` + `realm.global_obj`) mirrored via `sync_global_name`, eliminating accessor, descriptor, and `delete` desyncs.
+4. **Sloppy-mode mapped `arguments` object**:
+   - Match `src/runtime/opcodes/function.ts:215-295`: live-link `arguments[i]` to simple parameters in sloppy mode (reading/writing parameter slots on mutation) and attach `%ThrowTypeError%` for strict `arguments.callee`.
+5. **ES Modules (`ModuleRecord` + live namespaces)**:
+   - Match `src/modules.ts:36-140`: execute compiled module bytecode with real live module bindings (TDZ on uninitialized exports, circular dependency graphs, `import.defer`, top-level `await`) and exotic Module Namespace objects instead of regex IIFE rewrites + `globalThis` getters in `test262-rust-full.cjs`.
+6. **`Function.prototype.toString()` source text**:
+   - Preserve program source / span metadata for compiled user JS functions so `Function.prototype.toString()` returns exact source text instead of `"function <name>() { [bytecode] }"`.
+7. **`with` statement (`[Symbol.unscopables]` getters & `Proxy` traps) & multi-Realm support**:
+   - Invoke `[Symbol.unscopables]` getters and `Proxy` `has`/`get`/`set` traps non-reentrantly inside `with` environments (replacing static data-property-only `is_unscopable()`).
+   - Support multiple independent `Realm` instances inside `Vm` so `$262.createRealm()` creates a genuine isolated realm with its own intrinsics and `globalThis`.

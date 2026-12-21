@@ -245,6 +245,14 @@ pub extern "C" fn vm_compile_source(handle: u32) -> u32 {
 }
 
 #[no_mangle]
+pub extern "C" fn vm_compile_flags(handle: u32) -> u32 {
+    unsafe {
+        let Some(slot) = get_slot_mut(handle) else { return 0; };
+        slot.vm.pending_compile_flags()
+    }
+}
+
+#[no_mangle]
 pub extern "C" fn vm_compile_put_word(handle: u32, idx: u32, word: f64) {
     unsafe {
         if let Some(slot) = get_slot_mut(handle) {

@@ -166,6 +166,7 @@ pub struct CompiledProgram {
 pub struct PendingCompile {
     pub source: String,
     pub direct: bool,
+    pub compile_flags: u32,
     pub ret_dst: usize,
     pub override_proto: Option<GcRef>,
     pub staging_code: Vec<i32>,
@@ -773,6 +774,10 @@ impl Vm {
 
     pub fn pending_compile_source(&self) -> Option<&str> {
         self.pending_compile.as_ref().map(|p| p.source.as_str())
+    }
+
+    pub fn pending_compile_flags(&self) -> u32 {
+        self.pending_compile.as_ref().map_or(0, |p| p.compile_flags)
     }
 
     pub fn compile_put_word(&mut self, idx: usize, word: f64) {
@@ -4134,14 +4139,25 @@ impl Vm {
                         return CallOutcome::Returned;
                     }
                     let src = self.strings.get(first.as_str_unchecked()).to_rust_string();
-                    let full_src = if direct_eval && self.strict {
-                        format!("\"use strict\";\n{src}")
-                    } else {
-                        src
-                    };
+                    let mut compile_flags: u32 = 0;
+                    if !self.next_eval_is_script {
+                        compile_flags |= 1; // runtimeEval
+                    }
+                    if direct_eval && self.strict {
+                        compile_flags |= 2; // withStrict
+                    }
+                    if direct_eval {
+                        if self.heap.env_resolve_opt(self.scope, self.wk.special_new_target).is_some() {
+                            compile_flags |= 4; // allowDirectEvalNewTarget
+                        }
+                        if self.heap.env_resolve_opt(self.scope, self.wk.special_super_home).is_some() {
+                            compile_flags |= 8; // allowDirectEvalSuperProperty
+                        }
+                    }
                     self.pending_compile = Some(PendingCompile {
-                        source: full_src,
+                        source: src,
                         direct: direct_eval,
+                        compile_flags,
                         ret_dst,
                         override_proto: None,
                         staging_code: Vec::new(),
@@ -4192,6 +4208,7 @@ impl Vm {
                     self.pending_compile = Some(PendingCompile {
                         source: src,
                         direct: false,
+                        compile_flags: 0,
                         ret_dst,
                         override_proto,
                         staging_code: Vec::new(),
@@ -6417,12 +6434,32 @@ impl Vm {
                                     self.heap.get_env_mut(var_env).push_binding(name, JsValue::UNDEFINED, 0);
                                 }
                             }
+                            // Put ONLY lexical (`let`/`const`/`class`) bindings on eval's own lexical JsEnv;
+                            // `var`/`function` bindings live exclusively on `var_env` (and `global_obj` when global).
+                            let mut lex_names = Vec::new();
+                            let mut lex_flags = Vec::new();
+                            for i in 0..self.name_scratch.len() {
+                                if (self.flag_scratch[i] & SLOT_VAR) == 0 {
+                                    lex_names.push(self.name_scratch[i]);
+                                    lex_flags.push(self.flag_scratch[i]);
+                                }
+                            }
+                            self.heap.alloc(HeapObj::Env(JsEnv::new_with_flags(
+                                Some(scope),
+                                &lex_names,
+                                &lex_flags,
+                            )))
+                        } else {
+                            let mut env = JsEnv::new_with_flags(
+                                Some(scope),
+                                &self.name_scratch,
+                                &self.flag_scratch,
+                            );
+                            if self.is_eval && strict {
+                                env.env_kind = ENV_VAR;
+                            }
+                            self.heap.alloc(HeapObj::Env(env))
                         }
-                        self.heap.alloc(HeapObj::Env(JsEnv::new_with_flags(
-                            Some(scope),
-                            &self.name_scratch,
-                            &self.flag_scratch,
-                        )))
                     };
                     scope = new_scope;
 
@@ -6688,16 +6725,11 @@ impl Vm {
                     };
                     let env = self.heap.get_env_mut(env_ref);
                     let mut sync_global_name: Option<StrRef> = None;
-                    let mut sync_eval_var_name: Option<StrRef> = None;
                     if op == 27 {
                         env.set_flag(idx, env.get_flag(idx) & !SLOT_TDZ);
                         env.set_slot(idx, val);
-                        if (env.get_flag(idx) & SLOT_VAR) != 0 {
-                            if env_ref == self.root_env {
-                                sync_global_name = Some(env.names()[idx]);
-                            } else if self.is_eval && !self.strict {
-                                sync_eval_var_name = Some(env.names()[idx]);
-                            }
+                        if env_ref == self.root_env && (env.get_flag(idx) & SLOT_VAR) != 0 {
+                            sync_global_name = Some(env.names()[idx]);
                         }
                     } else if op == 29 {
                         let f = env.get_flag(idx);
@@ -6737,38 +6769,14 @@ impl Vm {
                             }
                         } else {
                             env.set_slot(idx, val);
-                            if (f & SLOT_VAR) != 0 {
-                                if env_ref == self.root_env {
-                                    sync_global_name = Some(env.names()[idx]);
-                                } else if self.is_eval && !self.strict {
-                                    sync_eval_var_name = Some(env.names()[idx]);
-                                }
+                            if env_ref == self.root_env && (f & SLOT_VAR) != 0 {
+                                sync_global_name = Some(env.names()[idx]);
                             }
                         }
                     } else {
                         env.set_slot(idx, val);
-                        if (env.get_flag(idx) & SLOT_VAR) != 0 {
-                            if env_ref == self.root_env {
-                                sync_global_name = Some(env.names()[idx]);
-                            } else if self.is_eval && !self.strict {
-                                sync_eval_var_name = Some(env.names()[idx]);
-                            }
-                        }
-                    }
-                    if let Some(ev_name) = sync_eval_var_name {
-                        let mut cur = self.heap.get_env(env_ref).parent;
-                        while let Some(er) = cur {
-                            let ek = self.heap.get_env(er).env_kind;
-                            if ek == ENV_VAR || ek == ENV_PARAM || ek == ENV_GLOBAL {
-                                if let Some(slot) = self.heap.get_env(er).resolve_index(ev_name) {
-                                    self.heap.get_env_mut(er).set_slot(slot, val);
-                                }
-                                if er == self.root_env {
-                                    sync_global_name = Some(ev_name);
-                                }
-                                break;
-                            }
-                            cur = self.heap.get_env(er).parent;
+                        if env_ref == self.root_env && (env.get_flag(idx) & SLOT_VAR) != 0 {
+                            sync_global_name = Some(env.names()[idx]);
                         }
                     }
                     if let Some(gname) = sync_global_name {

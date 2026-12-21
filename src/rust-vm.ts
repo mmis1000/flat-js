@@ -29,6 +29,7 @@ export interface RustVmWasmExports {
     vm_format_error(handle: number): number
     vm_format_vm_error(handle: number): number
     vm_compile_source(handle: number): number
+    vm_compile_flags?(handle: number): number
     vm_compile_put_word(handle: number, idx: number, word: number): void
     vm_compile_finish(handle: number, end: number): number
     vm_compile_fail(handle: number, msgLen: number): number
@@ -184,8 +185,15 @@ export class RustVmSession {
                 const len = this.exp.vm_compile_source(this.handle)
                 const ptr = this.exp.vm_io_buf_ptr(this.handle)
                 const src = textDecoder.decode(new Uint8Array(this.exp.memory.buffer, ptr, len))
+                const flags = typeof this.exp.vm_compile_flags === 'function' ? this.exp.vm_compile_flags(this.handle) : 0
                 try {
-                    const [words] = compile(src, { evalMode: true })
+                    const [words] = compile(src, {
+                        evalMode: true,
+                        runtimeEval: (flags & 1) !== 0,
+                        withStrict: (flags & 2) !== 0,
+                        allowDirectEvalNewTarget: (flags & 4) !== 0,
+                        allowDirectEvalSuperProperty: (flags & 8) !== 0,
+                    })
                     for (let i = 0; i < words.length; i++) {
                         this.exp.vm_compile_put_word(this.handle, i, words[i])
                     }

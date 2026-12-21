@@ -397,8 +397,15 @@ function __t262_import(spec, kind) {
                         const len = exp.vm_compile_source(h)
                         const ptr = exp.vm_io_buf_ptr(h)
                         const evalSrc = dec.decode(new Uint8Array(exp.memory.buffer, ptr, len))
+                        const cflags = typeof exp.vm_compile_flags === 'function' ? exp.vm_compile_flags(h) : 0
                         try {
-                            const [evalWords] = compile(evalSrc, { evalMode: true })
+                            const [evalWords] = compile(evalSrc, {
+                                evalMode: true,
+                                runtimeEval: (cflags & 1) !== 0,
+                                withStrict: (cflags & 2) !== 0,
+                                allowDirectEvalNewTarget: (cflags & 4) !== 0,
+                                allowDirectEvalSuperProperty: (cflags & 8) !== 0,
+                            })
                             for (let i = 0; i < evalWords.length; i++) exp.vm_compile_put_word(h, i, evalWords[i])
                             if (exp.vm_compile_finish(h, evalWords.length) !== 0) {
                                 return { ok: false, phase: 'runtime', error: 'prelude vm_compile_finish failed' }
@@ -502,8 +509,15 @@ function __t262_import(spec, kind) {
                     const len = exp.vm_compile_source(h)
                     const ptr = exp.vm_io_buf_ptr(h)
                     const evalSrc = dec.decode(new Uint8Array(exp.memory.buffer, ptr, len))
+                    const cflags = typeof exp.vm_compile_flags === 'function' ? exp.vm_compile_flags(h) : 0
                     try {
-                        const [evalWords] = compile(evalSrc, { evalMode: true })
+                        const [evalWords] = compile(evalSrc, {
+                            evalMode: true,
+                            runtimeEval: (cflags & 1) !== 0,
+                            withStrict: (cflags & 2) !== 0,
+                            allowDirectEvalNewTarget: (cflags & 4) !== 0,
+                            allowDirectEvalSuperProperty: (cflags & 8) !== 0,
+                        })
                         for (let i = 0; i < evalWords.length; i++) exp.vm_compile_put_word(h, i, evalWords[i])
                         if (exp.vm_compile_finish(h, evalWords.length) !== 0) {
                             return { ok: false, phase: 'runtime', error: 'vm_compile_finish failed' }
