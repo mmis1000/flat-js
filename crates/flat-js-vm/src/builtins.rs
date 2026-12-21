@@ -6251,15 +6251,27 @@ pub fn call_leaf_builtin(
         B_TEMP_NOW_PLAIN_DATE => crate::temporal::make_plain_date(1970, 1, 1, "iso8601", realm.temp_plain_date_proto, heap, strings, wk, realm),
         B_TEMP_NOW_PLAIN_TIME => crate::temporal::make_plain_time(0, 0, 0, 0, 0, 0, realm.temp_plain_time_proto, heap, strings, wk, realm),
         B_TEMP_INSTANT_CTOR => {
-            let ms = if let Some(br) = arg(0).as_bigint() {
-                match heap.get(br) { HeapObj::BigInt(bi) => (bi.to_f64() / 1_000_000.0).trunc(), _ => 0.0 }
-            } else {
-                value_to_f64(arg(0), strings) / 1_000_000.0
+            let Some(br) = arg(0).as_bigint() else {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Temporal.Instant requires a BigInt epochNanoseconds"));
             };
+            let ns_f64 = match heap.get(br) {
+                HeapObj::BigInt(bi) => bi.to_f64(),
+                _ => return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Temporal.Instant requires a BigInt")),
+            };
+            if !ns_f64.is_finite() || ns_f64.abs() > 8.64e21 {
+                return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Instant epochNanoseconds out of range"));
+            }
+            let ms = (ns_f64 / 1_000_000.0).floor();
+            if ms.abs() > 8_640_000_000_000_000.0 {
+                return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Instant epochNanoseconds out of range"));
+            }
             Ok(crate::temporal::temporal_instant_from_ms(ms, realm.temp_instant_proto, heap, strings))
         }
         B_TEMP_INSTANT_FROM_MS => {
-            let ms = value_to_f64(arg(0), strings);
+            let ms = to_number_checked(arg(0), heap, strings, wk, realm)?;
+            if !ms.is_finite() || ms.fract() != 0.0 || ms.abs() > 8_640_000_000_000_000.0 {
+                return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Instant epochMilliseconds out of range"));
+            }
             Ok(crate::temporal::temporal_instant_from_ms(ms, realm.temp_instant_proto, heap, strings))
         }
         B_TEMP_DURATION_CTOR => {

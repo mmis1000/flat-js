@@ -3695,6 +3695,147 @@
         __vm__.setMeta(RegExpWrapper, "RegExp", 2, true);
         defineProperty(RegExpWrapper, "prototype", { value: reProto, writable: false, enumerable: false, configurable: false });
         defineProperty(reProto, "constructor", { value: RegExpWrapper, writable: true, enumerable: false, configurable: true });
+        if (typeof NativeRegExp.escape === "function") {
+            defineProperty(RegExpWrapper, "escape", { value: NativeRegExp.escape, writable: true, enumerable: false, configurable: true });
+        }
+        const reSpeciesDesc = objGetOwnPropDesc(NativeRegExp, symSpecies);
+        if (reSpeciesDesc) defineProperty(RegExpWrapper, symSpecies, reSpeciesDesc);
         defineProperty(globalThis, "RegExp", { value: RegExpWrapper, writable: true, enumerable: false, configurable: true });
+    }
+
+    // --- AsyncDisposableStack (ES2025 Explicit Resource Management, private WeakMap state) ---
+    if (typeof AsyncDisposableStack === "function") {
+        const adsState = new WeakMap();
+        const adsProto = Object.create(Object.prototype);
+        const AsyncDisposableStackCtor = function AsyncDisposableStack() {
+            if (!new.target) throw new TypeErrorCtor("Constructor AsyncDisposableStack requires 'new'");
+            const obj = Object.create(
+                new.target !== AsyncDisposableStackCtor && new.target.prototype && typeof new.target.prototype === "object"
+                    ? new.target.prototype
+                    : adsProto
+            );
+            adsState.set(obj, { disposed: false, stack: [] });
+            return obj;
+        };
+        __vm__.setMeta(AsyncDisposableStackCtor, "AsyncDisposableStack", 0, true);
+        defineProperty(AsyncDisposableStackCtor, "prototype", { value: adsProto, writable: false, enumerable: false, configurable: false });
+        defineProperty(adsProto, "constructor", { value: AsyncDisposableStackCtor, writable: true, enumerable: false, configurable: true });
+        defineProperty(adsProto, Symbol.toStringTag, { value: "AsyncDisposableStack", writable: false, enumerable: false, configurable: true });
+
+        const getAdsState = function (recv, name) {
+            const st = (recv !== null && (typeof recv === "object" || typeof recv === "function")) ? adsState.get(recv) : undefined;
+            if (!st) throw new TypeErrorCtor("AsyncDisposableStack.prototype." + name + " called on incompatible receiver");
+            return st;
+        };
+        const disposedGetter = function disposed() {
+            return getAdsState(this, "disposed").disposed;
+        };
+        __vm__.setMeta(disposedGetter, "get disposed", 0, false);
+        defineProperty(adsProto, "disposed", { get: disposedGetter, enumerable: false, configurable: true });
+
+        def(adsProto, "use", function use(value) {
+            const st = getAdsState(this, "use");
+            if (st.disposed) throw new ReferenceError("AsyncDisposableStack has already been disposed");
+            if (value === null || value === undefined) return value;
+            if (typeof value !== "object" && typeof value !== "function") {
+                throw new TypeErrorCtor("AsyncDisposableStack.prototype.use requires an object or null/undefined");
+            }
+            let method = value[Symbol.asyncDispose];
+            let isSync = false;
+            if (method === undefined || method === null) {
+                method = value[Symbol.dispose];
+                isSync = true;
+            }
+            if (typeof method !== "function") {
+                throw new TypeErrorCtor("Object is not async disposable");
+            }
+            st.stack.push({ value: value, method: method, isSync: isSync });
+            return value;
+        }, 1);
+
+        def(adsProto, "adopt", function adopt(value, onDisposeAsync) {
+            const st = getAdsState(this, "adopt");
+            if (st.disposed) throw new ReferenceError("AsyncDisposableStack has already been disposed");
+            if (typeof onDisposeAsync !== "function") {
+                throw new TypeErrorCtor("onDisposeAsync must be a function");
+            }
+            st.stack.push({
+                value: undefined,
+                method: function () { return onDisposeAsync(value); },
+                isSync: false,
+            });
+            return value;
+        }, 2);
+
+        def(adsProto, "defer", function defer(onDisposeAsync) {
+            const st = getAdsState(this, "defer");
+            if (st.disposed) throw new ReferenceError("AsyncDisposableStack has already been disposed");
+            if (typeof onDisposeAsync !== "function") {
+                throw new TypeErrorCtor("onDisposeAsync must be a function");
+            }
+            st.stack.push({ value: undefined, method: onDisposeAsync, isSync: false });
+        }, 1);
+
+        def(adsProto, "move", function move() {
+            const st = getAdsState(this, "move");
+            if (st.disposed) throw new ReferenceError("AsyncDisposableStack has already been disposed");
+            const next = new AsyncDisposableStackCtor();
+            const nextSt = adsState.get(next);
+            nextSt.stack = st.stack;
+            st.stack = [];
+            st.disposed = true;
+            return next;
+        }, 0);
+
+        const disposeAsyncFn = function disposeAsync() {
+            const recv = this;
+            return new PromiseCtor(function (resolve, reject) {
+                let st;
+                try {
+                    st = getAdsState(recv, "disposeAsync");
+                } catch (e) {
+                    reject(e);
+                    return;
+                }
+                if (st.disposed) {
+                    resolve(undefined);
+                    return;
+                }
+                st.disposed = true;
+                const items = st.stack;
+                st.stack = [];
+                let hasErr = false;
+                let errVal;
+                const recordErr = function (e) {
+                    if (hasErr) errVal = new SuppressedError(e, errVal, "An error was suppressed during disposal");
+                    else { hasErr = true; errVal = e; }
+                };
+                const step = function (i) {
+                    if (i < 0) {
+                        if (hasErr) reject(errVal);
+                        else resolve(undefined);
+                        return;
+                    }
+                    const item = items[i];
+                    let res;
+                    try {
+                        res = fnCall.call(item.method, item.value);
+                    } catch (e) {
+                        recordErr(e);
+                        step(i - 1);
+                        return;
+                    }
+                    PromiseCtor.resolve(res).then(
+                        function () { step(i - 1); },
+                        function (e) { recordErr(e); step(i - 1); }
+                    );
+                };
+                step(items.length - 1);
+            });
+        };
+        __vm__.setMeta(disposeAsyncFn, "disposeAsync", 0, false);
+        defineProperty(adsProto, "disposeAsync", { value: disposeAsyncFn, writable: true, enumerable: false, configurable: true });
+        defineProperty(adsProto, Symbol.asyncDispose, { value: disposeAsyncFn, writable: true, enumerable: false, configurable: true });
+        defineProperty(globalThis, "AsyncDisposableStack", { value: AsyncDisposableStackCtor, writable: true, enumerable: false, configurable: true });
     }
 })();

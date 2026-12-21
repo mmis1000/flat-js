@@ -816,6 +816,33 @@
             return this.toString();
         },
     });
+    const nativeDurToString = Dur.prototype.toString;
+    defMethods(Dur.prototype, {
+        toString(options) {
+            if (!(this instanceof Dur)) throw new TypeErrorCtor("Incompatible receiver");
+            if (options !== undefined) {
+                if (options === null || (typeof options !== "object" && typeof options !== "function")) {
+                    throw new TypeErrorCtor("options must be an object");
+                }
+                if (options.fractionalSecondDigits !== undefined && options.fractionalSecondDigits !== "auto") {
+                    const d = Number(options.fractionalSecondDigits);
+                    if (!isFinite(d) || d < 0 || d > 9) throw new RangeErrorCtor("Invalid fractionalSecondDigits");
+                }
+                if (options.roundingMode !== undefined) {
+                    const rm = String(options.roundingMode);
+                    if (!VALID_ROUNDING_MODES[rm]) throw new RangeErrorCtor("Invalid roundingMode");
+                }
+                if (options.smallestUnit !== undefined) {
+                    const su = String(options.smallestUnit);
+                    if (su !== "second" && su !== "seconds" && su !== "millisecond" && su !== "milliseconds" &&
+                        su !== "microsecond" && su !== "microseconds" && su !== "nanosecond" && su !== "nanoseconds") {
+                        throw new RangeErrorCtor("Invalid smallestUnit for Duration.prototype.toString");
+                    }
+                }
+            }
+            return nativeDurToString.call(this);
+        },
+    });
 
     // --- Temporal.Instant ---
     const Inst = Temporal.Instant;
@@ -886,6 +913,64 @@
         since(other) {
             if (!(this instanceof Inst)) throw new TypeErrorCtor("Incompatible receiver");
             return Inst.from(other).until(this);
+        },
+        round(roundTo) {
+            if (!(this instanceof Inst)) throw new TypeErrorCtor("Incompatible receiver");
+            if (roundTo === undefined) throw new TypeErrorCtor("roundTo is required");
+            let su;
+            let roundingMode = "halfExpand";
+            let roundingIncrement = 1;
+            const validUnits = {
+                hour: 3600000000000n, hours: 3600000000000n,
+                minute: 60000000000n, minutes: 60000000000n,
+                second: 1000000000n, seconds: 1000000000n,
+                millisecond: 1000000n, milliseconds: 1000000n,
+                microsecond: 1000n, microseconds: 1000n,
+                nanosecond: 1n, nanoseconds: 1n,
+            };
+            if (typeof roundTo === "string") {
+                if (validUnits[roundTo] === undefined) throw new RangeErrorCtor("Invalid smallestUnit");
+                su = roundTo;
+            } else if (roundTo !== null && (typeof roundTo === "object" || typeof roundTo === "function")) {
+                if (roundTo.roundingIncrement !== undefined) {
+                    const incNum = Number(roundTo.roundingIncrement);
+                    if (!isFinite(incNum)) throw new RangeErrorCtor("Invalid roundingIncrement");
+                    const incInt = Math.trunc(incNum);
+                    if (incInt < 1 || incInt > 1e9) throw new RangeErrorCtor("roundingIncrement out of range");
+                    roundingIncrement = incInt;
+                }
+                if (roundTo.roundingMode !== undefined) {
+                    const rm = String(roundTo.roundingMode);
+                    if (!VALID_ROUNDING_MODES[rm]) throw new RangeErrorCtor("Invalid roundingMode");
+                    roundingMode = rm;
+                }
+                if (roundTo.smallestUnit === undefined) throw new RangeErrorCtor("smallestUnit is required");
+                su = String(roundTo.smallestUnit);
+                if (validUnits[su] === undefined) throw new RangeErrorCtor("Invalid smallestUnit");
+            } else {
+                throw new TypeErrorCtor("roundTo must be a string or object");
+            }
+            const step = validUnits[su] * BigInt(roundingIncrement);
+            const ns = this.epochNanoseconds;
+            const neg = ns < 0n;
+            const absNs = neg ? -ns : ns;
+            const q = absNs / step;
+            const r = absNs % step;
+            let roundedQ = q;
+            if (r !== 0n) {
+                const twice = r * 2n;
+                if (roundingMode === "ceil") roundedQ = neg ? q : q + 1n;
+                else if (roundingMode === "floor") roundedQ = neg ? q + 1n : q;
+                else if (roundingMode === "expand") roundedQ = q + 1n;
+                else if (roundingMode === "trunc") roundedQ = q;
+                else if (roundingMode === "halfCeil") roundedQ = twice > step || (twice === step && !neg) ? q + 1n : q;
+                else if (roundingMode === "halfFloor") roundedQ = twice > step || (twice === step && neg) ? q + 1n : q;
+                else if (roundingMode === "halfTrunc") roundedQ = twice > step ? q + 1n : q;
+                else if (roundingMode === "halfEven") roundedQ = twice > step || (twice === step && (q & 1n) === 1n) ? q + 1n : q;
+                else roundedQ = twice >= step ? q + 1n : q;
+            }
+            const outNs = (neg ? -roundedQ : roundedQ) * step;
+            return new Inst(outNs);
         },
         toZonedDateTimeISO(tz) {
             if (!(this instanceof Inst)) throw new TypeErrorCtor("Incompatible receiver");
