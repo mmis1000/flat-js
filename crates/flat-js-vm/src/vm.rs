@@ -10727,9 +10727,15 @@ impl Vm {
                             }
                             HeapObj::Array(_) => {
                                 if let Some(idx) = self.parse_array_index(key) {
-                                    if let HeapObj::Array(arr) = self.heap.get_mut(r) {
-                                        if idx < arr.elements.len() {
-                                            arr.elements[idx] = JsValue::EMPTY;
+                                    let k_idx = PropKey::Str(self.strings.intern_str(&idx.to_string()));
+                                    if let Some(props) = self.heap.own_props_mut(r) {
+                                        ok = prop_list_delete(props, k_idx);
+                                    }
+                                    if ok {
+                                        if let HeapObj::Array(arr) = self.heap.get_mut(r) {
+                                            if idx < arr.elements.len() {
+                                                arr.elements[idx] = JsValue::EMPTY;
+                                            }
                                         }
                                     }
                                 } else {

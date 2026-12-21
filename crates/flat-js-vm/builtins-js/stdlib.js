@@ -2856,9 +2856,9 @@
 
     // --- Error.isError (ES2026) ---
     if (typeof Error === "function") {
+        const vmIsError = __vm__.isError;
         def(Error, "isError", function isError(arg) {
-            if (arg === null || typeof arg !== "object") return false;
-            return arg instanceof Error;
+            return vmIsError(arg);
         }, 1);
     }
 
@@ -3917,7 +3917,7 @@
                     proto = p;
                 }
             }
-            const obj = Object.create(proto);
+            const obj = __vm__.markError(Object.create(proto));
             if (message !== undefined) {
                 const msgStr = `${message}`;
                 defineProperty(obj, "message", { value: msgStr, writable: true, enumerable: false, configurable: true });

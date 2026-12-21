@@ -660,6 +660,8 @@ pub const B_RE_HAS_INDICES_GET: u16 = 438;
 pub const B_RE_UNICODE_SETS_GET: u16 = 439;
 pub const B_VM_EVAL_DEFERRED_MOD: u16 = 440;
 pub const B_VM_PROXY_INFO: u16 = 441;
+pub const B_VM_IS_ERROR: u16 = 442;
+pub const B_VM_MARK_ERROR: u16 = 443;
 
 pub fn is_native_constructor(id: u16) -> bool {
     matches!(
@@ -1945,6 +1947,7 @@ pub fn make_error_obj(
     msg: &str,
 ) -> JsValue {
     let mut obj = JsObject::new(Some(proto));
+    obj.is_error = true;
     let ns = strings.intern_str(name);
     let ms = strings.intern_str(msg);
     prop_list_define(&mut obj.props, PropKey::Str(wk.name), PropDesc::method(JsValue::from_str(ns), false));
@@ -2600,9 +2603,6 @@ pub fn call_leaf_builtin(
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute"));
             }
             if key == PropKey::Str(wk.length) && matches!(heap.get(tr), HeapObj::Array(_)) {
-                if is_accessor || (has_e && enumerable) || (has_c && configurable) {
-                    return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot redefine property: length"));
-                }
                 let (cur_len, cur_writable) = match heap.get(tr) {
                     HeapObj::Array(a) => {
                         let cw = a.props.as_deref()
@@ -2613,24 +2613,23 @@ pub fn call_leaf_builtin(
                     }
                     _ => (0, true),
                 };
-                if !cur_writable && has_w && writable {
-                    return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot redefine property: length"));
-                }
                 let mut final_len = cur_len;
                 if has_val {
                     let f = to_number_checked(val, heap, strings, wk, realm)?;
                     if !f.is_finite() || f < 0.0 || f > 4294967295.0 || f.trunc() != f {
                         return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Invalid array length"));
                     }
-                    let new_len = f as usize;
-                    if !cur_writable && new_len != cur_len {
-                        return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot redefine property: length"));
-                    }
-                    final_len = new_len;
-                    if new_len <= 1_000_000 {
-                        if let HeapObj::Array(a) = heap.get_mut(tr) {
-                            a.elements.resize(new_len, JsValue::EMPTY);
-                        }
+                    final_len = f as usize;
+                }
+                if is_accessor || (has_e && enumerable) || (has_c && configurable) {
+                    return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot redefine property: length"));
+                }
+                if !cur_writable && ((has_w && writable) || (has_val && final_len != cur_len)) {
+                    return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot redefine property: length"));
+                }
+                if has_val && final_len <= 1_000_000 {
+                    if let HeapObj::Array(a) = heap.get_mut(tr) {
+                        a.elements.resize(final_len, JsValue::EMPTY);
                     }
                 }
                 let new_w = if has_w { writable } else { cur_writable };
@@ -4884,6 +4883,7 @@ pub fn call_leaf_builtin(
         // --- Errors ---
         B_SUPPRESSED_ERROR_CTOR => {
             let mut obj = JsObject::new(Some(realm.suppressed_error_proto));
+            obj.is_error = true;
             let k_err = PropKey::Str(strings.intern_str("error"));
             let k_sup = PropKey::Str(strings.intern_str("suppressed"));
             prop_list_define(&mut obj.props, k_err, PropDesc::data(arg(0)));
@@ -4914,6 +4914,7 @@ pub fn call_leaf_builtin(
             };
             let msg_idx = if id == B_AGGREGATE_ERROR_CTOR { 1 } else { 0 };
             let mut obj = JsObject::new(Some(proto));
+            obj.is_error = true;
             if args.len() > msg_idx && !arg(msg_idx).is_undefined() {
                 if arg(msg_idx).is_sym() {
                     return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot convert a Symbol value to a string"));
@@ -5571,6 +5572,21 @@ pub fn call_leaf_builtin(
                 }
             }
             Ok(JsValue::UNDEFINED)
+        }
+        B_VM_IS_ERROR => {
+            let is_err = arg(0).as_obj().map_or(false, |r| match heap.get(r) {
+                HeapObj::Object(o) => o.is_error,
+                _ => false,
+            });
+            Ok(JsValue::from_bool(is_err))
+        }
+        B_VM_MARK_ERROR => {
+            if let Some(r) = arg(0).as_obj() {
+                if let HeapObj::Object(o) = heap.get_mut(r) {
+                    o.is_error = true;
+                }
+            }
+            Ok(arg(0))
         }
         B_TA_SUBARRAY | B_TA_SLICE => {
             let Some(r) = this_val.as_obj() else {
@@ -7739,5 +7755,7 @@ pub fn make_stdlib_internals(
     def_method(heap, strings, function_proto, obj, "defineRootHook", B_VM_DEFINE_ROOT_HOOK, 2);
     def_method(heap, strings, function_proto, obj, "validateTA", B_VM_VALIDATE_TA, 1);
     def_method(heap, strings, function_proto, obj, "proxyInfo", B_VM_PROXY_INFO, 1);
+    def_method(heap, strings, function_proto, obj, "isError", B_VM_IS_ERROR, 1);
+    def_method(heap, strings, function_proto, obj, "markError", B_VM_MARK_ERROR, 1);
     obj
 }

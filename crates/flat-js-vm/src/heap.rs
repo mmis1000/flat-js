@@ -538,6 +538,7 @@ pub struct JsObject {
     pub proto: Option<GcRef>,
     pub props: PropList,
     pub extensible: bool,
+    pub is_error: bool,
     pub primitive: Option<JsValue>,
     /// ES262 10.4.4 Mapped Arguments exotic object: `(param_env, [(PropKey, env_slot)])`.
     pub mapped_args: Option<Box<(GcRef, Vec<(PropKey, usize)>)>>,
@@ -551,6 +552,7 @@ impl JsObject {
             proto,
             props: Vec::new(),
             extensible: true,
+            is_error: false,
             primitive: None,
             mapped_args: None,
             module_ns: None,
@@ -562,6 +564,7 @@ impl JsObject {
             proto,
             props: Vec::new(),
             extensible: true,
+            is_error: false,
             primitive: Some(primitive),
             mapped_args: None,
             module_ns: None,

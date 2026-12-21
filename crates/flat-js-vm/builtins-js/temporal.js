@@ -1071,7 +1071,10 @@
         toPlainDate(item) {
             if (!(this instanceof PYM)) throw new TypeErrorCtor("Incompatible receiver");
             if (item === null || typeof item !== "object") throw new TypeErrorCtor("day object required");
-            return new PD(this.year, this.month, toIntFinite(item.day, "day"), this.calendarId);
+            const rawD = toIntFinite(item.day, "day");
+            const maxD = daysInMonth(this.year, this.month);
+            const d = rawD < 1 ? 1 : rawD > maxD ? maxD : rawD;
+            return new PD(this.year, this.month, d, this.calendarId);
         },
         toLocaleString() { return this.toString(); },
     });
@@ -1323,4 +1326,25 @@
 
     setTag(Temporal, "Temporal");
     setTag(Temporal.Now, "Temporal.Now");
+    // --- Wrap Temporal constructors for ES2026 ToIntegerWithTruncation (Infinity -> RangeError + valueOf order) ---
+    {
+        const OrigPD = PD;
+        function PlainDateCtor(isoYear, isoMonth, isoDay) {
+            if (new.target === undefined) throw new TypeErrorCtor("Temporal.PlainDate requires 'new'");
+            const y = toIntFinite(isoYear, "year");
+            const m = toIntFinite(isoMonth, "month");
+            const d = toIntFinite(isoDay, "day");
+            const cal = arguments.length >= 4 && arguments[3] !== undefined ? `${arguments[3]}` : "iso8601";
+            const inst = new OrigPD(y, m, d, cal);
+            if (new.target !== PlainDateCtor && new.target.prototype && typeof new.target.prototype === "object") {
+                Object.setPrototypeOf(inst, new.target.prototype);
+            }
+            return inst;
+        }
+        defineProperty(PlainDateCtor, "prototype", { value: OrigPD.prototype, writable: false, enumerable: false, configurable: false });
+        defineProperty(OrigPD.prototype, "constructor", { value: PlainDateCtor, writable: true, enumerable: false, configurable: true });
+        for (const k of ["from", "compare"]) defineProperty(PlainDateCtor, k, Object.getOwnPropertyDescriptor(OrigPD, k));
+        __vm__.setMeta(PlainDateCtor, "PlainDate", 3, true);
+        defineProperty(Temporal, "PlainDate", { value: PlainDateCtor, writable: true, enumerable: false, configurable: true });
+    }
 })();

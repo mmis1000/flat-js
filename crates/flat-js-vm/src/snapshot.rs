@@ -189,6 +189,7 @@ impl Vm {
                     w.u8(2);
                     w.opt_ref(o.proto);
                     w.bool(o.extensible);
+                    w.bool(o.is_error);
                     match o.primitive {
                         Some(pv) => { w.u8(1); w.val(pv); }
                         None => w.u8(0),
@@ -529,6 +530,7 @@ impl Vm {
                 2 => {
                     let proto = r.opt_ref()?;
                     let extensible = r.bool()?;
+                    let is_error = r.bool()?;
                     let primitive = if r.u8()? != 0 { Some(r.val()?) } else { None };
                     let mapped_args = if r.u8()? != 0 {
                         let env = GcRef(r.u32()?);
@@ -548,7 +550,7 @@ impl Vm {
                         None
                     };
                     let props = r.props()?;
-                    Some(HeapObj::Object(JsObject { proto, props, extensible, primitive, mapped_args, module_ns: None }))
+                    Some(HeapObj::Object(JsObject { proto, props, extensible, is_error, primitive, mapped_args, module_ns: None }))
                 }
                 3 => {
                     let proto = r.opt_ref()?;
