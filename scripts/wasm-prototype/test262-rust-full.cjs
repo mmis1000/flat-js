@@ -179,7 +179,7 @@ function __t262_import(spec, kind) {
                 words = mod.program
                 hasAwait = !!mod.hasAwait
                 if (preludeSrc) {
-                    preludeSrc += `\nglobalThis.assert = assert; globalThis.Test262Error = Test262Error; globalThis.$DONOTEVALUATE = $DONOTEVALUATE; globalThis.$262 = $262; globalThis.__t262_import = __t262_import;\n`
+                    preludeSrc += `\nglobalThis.assert = assert; globalThis.Test262Error = Test262Error; if (typeof $DONOTEVALUATE !== 'undefined') globalThis.$DONOTEVALUATE = $DONOTEVALUATE; globalThis.$262 = $262; globalThis.__t262_import = __t262_import;\n`
                     ;[preludeWords] = compile(preludeSrc, { evalMode: true })
                 }
             } else {

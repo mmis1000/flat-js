@@ -174,25 +174,43 @@
             };
             return vmSetMeta(fn, "", 1, false);
         }, undefined);
+        const toDateMs = function (x) {
+            if (x !== null && typeof x === "object") {
+                if (typeof x.epochMilliseconds === "number") return x.epochMilliseconds;
+                if (typeof x.year === "number" && typeof x.month === "number" && typeof x.day === "number") {
+                    return Date.UTC(x.year, x.month - 1, x.day, x.hour || 0, x.minute || 0, x.second || 0, x.millisecond || 0);
+                }
+                if (typeof x.hour === "number" && typeof x.minute === "number") {
+                    return Date.UTC(1970, 0, 1, x.hour, x.minute, x.second || 0, x.millisecond || 0);
+                }
+                if (typeof x.year === "number" && typeof x.month === "number") {
+                    return Date.UTC(x.year, x.month - 1, 1);
+                }
+                if (typeof x.monthCode === "string" && typeof x.day === "number") {
+                    return Date.UTC(1972, (parseInt(x.monthCode.slice(1), 10) || 1) - 1, x.day);
+                }
+            }
+            return +x;
+        };
         defMethods(DateTimeFormatCtor.prototype, {
             formatToParts(date) {
                 if (!(this instanceof DateTimeFormatCtor)) throw new TypeErrorCtor("Incompatible receiver");
-                const s = origDtFormat.call(this, date);
+                const s = origDtFormat.call(this, date === undefined ? Date.now() : toDateMs(date));
                 return [{ type: "literal", value: s }];
             },
             formatRange(startDate, endDate) {
                 if (!(this instanceof DateTimeFormatCtor)) throw new TypeErrorCtor("Incompatible receiver");
                 if (startDate === undefined || endDate === undefined) throw new TypeErrorCtor("startDate and endDate are required");
-                const a = Number(startDate);
-                const b = Number(endDate);
+                const a = toDateMs(startDate);
+                const b = toDateMs(endDate);
                 if (!isFinite(a) || !isFinite(b)) throw new RangeErrorCtor("Invalid date range");
                 return origDtFormat.call(this, a) + " \u2013 " + origDtFormat.call(this, b);
             },
             formatRangeToParts(startDate, endDate) {
                 if (!(this instanceof DateTimeFormatCtor)) throw new TypeErrorCtor("Incompatible receiver");
                 if (startDate === undefined || endDate === undefined) throw new TypeErrorCtor("startDate and endDate are required");
-                const a = Number(startDate);
-                const b = Number(endDate);
+                const a = toDateMs(startDate);
+                const b = toDateMs(endDate);
                 if (!isFinite(a) || !isFinite(b)) throw new RangeErrorCtor("Invalid date range");
                 return [
                     { type: "literal", value: origDtFormat.call(this, a), source: "startRange" },
@@ -261,6 +279,153 @@
                 return [{ type: "literal", value: s }];
             },
         });
+    }
+
+    // --- Intl.Segmenter.prototype.segment, %SegmentsPrototype%, %SegmentIteratorPrototype% ---
+    if (Intl.Segmenter) {
+        const nativeSegCtor = Intl.Segmenter;
+        const segProto = nativeSegCtor.prototype;
+        const nativeSegResolved = segProto.resolvedOptions;
+        const segState = new WeakMap();
+        const segmentsState = new WeakMap();
+        const segIterState = new WeakMap();
+
+        const isWordChar = function (ch) {
+            const c = ch.charCodeAt(0);
+            return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c >= 0xC0;
+        };
+        const computeSegments = function (str, granularity) {
+            const segs = [];
+            const len = str.length;
+            let i = 0;
+            if (granularity === "word") {
+                while (i < len) {
+                    const start = i;
+                    const ch = str.charAt(i);
+                    const wordLike = isWordChar(ch);
+                    if (wordLike) {
+                        i++;
+                        while (i < len && isWordChar(str.charAt(i))) i++;
+                    } else if (ch === " " || ch === "\t") {
+                        i++;
+                        while (i < len && (str.charAt(i) === " " || str.charAt(i) === "\t")) i++;
+                    } else {
+                        const code = str.charCodeAt(i);
+                        i += (code >= 0xD800 && code <= 0xDBFF && i + 1 < len) ? 2 : 1;
+                    }
+                    segs.push({ segment: str.slice(start, i), index: start, input: str, isWordLike: wordLike });
+                }
+            } else if (granularity === "sentence") {
+                while (i < len) {
+                    const start = i;
+                    while (i < len) {
+                        const ch = str.charAt(i);
+                        i++;
+                        if (ch === "." || ch === "!" || ch === "?" || ch === "\n") {
+                            while (i < len && str.charAt(i) === " ") i++;
+                            break;
+                        }
+                    }
+                    segs.push({ segment: str.slice(start, i), index: start, input: str });
+                }
+            } else {
+                while (i < len) {
+                    const start = i;
+                    const code = str.charCodeAt(i);
+                    i += (code >= 0xD800 && code <= 0xDBFF && i + 1 < len) ? 2 : 1;
+                    segs.push({ segment: str.slice(start, i), index: start, input: str });
+                }
+            }
+            return segs;
+        };
+
+        const SegmentIteratorPrototype = Object.create(Iterator.prototype);
+        setTag(SegmentIteratorPrototype, "Segmenter String Iterator");
+        vmDefineBuiltin(SegmentIteratorPrototype, "next", function next() {
+            const st = (this !== null && typeof this === "object") ? segIterState.get(this) : undefined;
+            if (!st) throw new TypeErrorCtor("SegmentIterator.prototype.next called on incompatible receiver");
+            if (st.idx >= st.segs.length) return { value: undefined, done: true };
+            const item = st.segs[st.idx++];
+            const copy = st.granularity === "word"
+                ? { segment: item.segment, index: item.index, input: item.input, isWordLike: item.isWordLike }
+                : { segment: item.segment, index: item.index, input: item.input };
+            return { value: copy, done: false };
+        }, 0, false);
+
+        const SegmentsPrototype = Object.create(Object.prototype);
+        vmDefineBuiltin(SegmentsPrototype, "containing", function containing(index) {
+            const st = (this !== null && typeof this === "object") ? segmentsState.get(this) : undefined;
+            if (!st) throw new TypeErrorCtor("Segments.prototype.containing called on incompatible receiver");
+            const n = +index;
+            const k = (n !== n || n === 0) ? 0 : (n === Infinity || n === -Infinity ? n : n - (n % 1));
+            if (k < 0 || k >= st.input.length) return undefined;
+            for (let i = 0; i < st.segs.length; i++) {
+                const item = st.segs[i];
+                if (k >= item.index && k < item.index + item.segment.length) {
+                    return st.granularity === "word"
+                        ? { segment: item.segment, index: item.index, input: item.input, isWordLike: item.isWordLike }
+                        : { segment: item.segment, index: item.index, input: item.input };
+                }
+            }
+            return undefined;
+        }, 1, false);
+        vmDefineBuiltin(SegmentsPrototype, Symbol.iterator, function iterator() {
+            const st = (this !== null && typeof this === "object") ? segmentsState.get(this) : undefined;
+            if (!st) throw new TypeErrorCtor("Segments.prototype[@@iterator] called on incompatible receiver");
+            const iter = Object.create(SegmentIteratorPrototype);
+            segIterState.set(iter, { segs: st.segs, idx: 0, granularity: st.granularity });
+            return iter;
+        }, 0, false);
+
+        const WrappedSegmenter = function Segmenter(locales, options) {
+            if (!new.target) throw new TypeErrorCtor("Constructor Intl.Segmenter requires 'new'");
+            let granularity = "grapheme";
+            let localeMatcher = "best fit";
+            if (options !== undefined) {
+                if (options === null || (typeof options !== "object" && typeof options !== "function")) {
+                    throw new TypeErrorCtor("options must be an object");
+                }
+                if (options.localeMatcher !== undefined) {
+                    localeMatcher = "" + options.localeMatcher;
+                    if (localeMatcher !== "lookup" && localeMatcher !== "best fit") {
+                        throw new RangeErrorCtor("Invalid localeMatcher: " + localeMatcher);
+                    }
+                }
+                if (options.granularity !== undefined) {
+                    granularity = "" + options.granularity;
+                    if (granularity !== "grapheme" && granularity !== "word" && granularity !== "sentence") {
+                        throw new RangeErrorCtor("Invalid granularity: " + granularity);
+                    }
+                }
+            }
+            const inst = new nativeSegCtor(locales);
+            if (new.target !== WrappedSegmenter && new.target.prototype && typeof new.target.prototype === "object") {
+                Object.setPrototypeOf(inst, new.target.prototype);
+            }
+            segState.set(inst, { granularity: granularity });
+            return inst;
+        };
+        vmSetMeta(WrappedSegmenter, "Segmenter", 0, true);
+        defineProperty(WrappedSegmenter, "prototype", { value: segProto, writable: false, enumerable: false, configurable: false });
+        defineProperty(segProto, "constructor", { value: WrappedSegmenter, writable: true, enumerable: false, configurable: true });
+        defineProperty(WrappedSegmenter, "supportedLocalesOf", { value: nativeSegCtor.supportedLocalesOf, writable: true, enumerable: false, configurable: true });
+        defineProperty(Intl, "Segmenter", { value: WrappedSegmenter, writable: true, enumerable: false, configurable: true });
+
+        vmDefineBuiltin(segProto, "segment", function segment(input) {
+            const st = (this !== null && typeof this === "object") ? segState.get(this) : undefined;
+            if (!st) throw new TypeErrorCtor("Intl.Segmenter.prototype.segment called on incompatible receiver");
+            const s = "" + input;
+            const segs = computeSegments(s, st.granularity);
+            const obj = Object.create(SegmentsPrototype);
+            segmentsState.set(obj, { input: s, segs: segs, granularity: st.granularity });
+            return obj;
+        }, 1, false);
+        vmDefineBuiltin(segProto, "resolvedOptions", function resolvedOptions() {
+            const st = (this !== null && typeof this === "object") ? segState.get(this) : undefined;
+            if (!st) throw new TypeErrorCtor("Intl.Segmenter.prototype.resolvedOptions called on incompatible receiver");
+            const base = nativeSegResolved.call(this);
+            return { locale: base.locale, granularity: st.granularity };
+        }, 0, false);
     }
 
     // --- Intl.Locale.prototype helpers ---
