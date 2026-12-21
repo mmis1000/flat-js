@@ -173,6 +173,15 @@ impl JsValue {
     }
 
     #[inline(always)]
+    pub const fn as_sym(self) -> Option<u32> {
+        if self.is_sym() {
+            Some(self.0 as u32)
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
     pub const fn is_bigint(self) -> bool {
         (self.0 >> 32) == (BIGINT_PREFIX >> 32)
     }

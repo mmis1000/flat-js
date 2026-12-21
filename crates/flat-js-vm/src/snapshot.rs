@@ -240,6 +240,8 @@ impl Vm {
                     w.opt_ref(wm.proto);
                     w.u32(wm.entries.len() as u32);
                     for &(k, v) in &wm.entries { w.u32(k.0); w.val(v); }
+                    w.u32(wm.sym_entries.len() as u32);
+                    for &(k, v) in &wm.sym_entries { w.u32(k); w.val(v); }
                 }
                 Some(HeapObj::ArrayBuffer(ab)) => {
                     w.u8(9);
@@ -553,7 +555,10 @@ impl Vm {
                     let len = r.u32()? as usize;
                     let mut entries = Vec::with_capacity(len);
                     for _ in 0..len { entries.push((GcRef(r.u32()?), r.val()?)); }
-                    Some(HeapObj::WeakMap(JsWeakMap { entries, proto }))
+                    let slen = r.u32()? as usize;
+                    let mut sym_entries = Vec::with_capacity(slen);
+                    for _ in 0..slen { sym_entries.push((r.u32()?, r.val()?)); }
+                    Some(HeapObj::WeakMap(JsWeakMap { entries, sym_entries, proto }))
                 }
                 9 => {
                     let proto = r.opt_ref()?;

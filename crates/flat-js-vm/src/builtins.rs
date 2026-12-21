@@ -653,6 +653,7 @@ pub const B_SYMBOL_VALUE_OF: u16 = 431;
 pub const B_SYMBOL_DESC_GET: u16 = 432;
 pub const B_BIGINT_VALUE_OF: u16 = 433;
 pub const B_VM_VALIDATE_TA: u16 = 434;
+pub const B_FN_HAS_INSTANCE: u16 = 435;
 
 pub fn is_native_constructor(id: u16) -> bool {
     matches!(
@@ -846,6 +847,8 @@ pub fn init_realm(
     def_method(heap, strings, function_proto, promise_proto, "then", B_PROMISE_THEN, 2);
     def_method(heap, strings, function_proto, promise_proto, "catch", B_PROMISE_CATCH, 1);
     def_method(heap, strings, function_proto, promise_proto, "finally", B_PROMISE_FINALLY, 1);
+    let s_promise_tag = strings.intern_str("Promise");
+    heap.define_own_prop(promise_proto, PropKey::Sym(SYM_TO_STRING_TAG), PropDesc::readonly(JsValue::from_str(s_promise_tag), false, true));
 
     // RegExp & RegExp.prototype
     let regexp_ctor = make_native_fn(heap, strings, function_proto, B_REGEXP_CTOR, "RegExp", 2);
@@ -868,6 +871,8 @@ pub fn init_realm(
 
     // Reflect (all 13 ES262 methods)
     let reflect_obj = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
+    let s_reflect_tag = strings.intern_str("Reflect");
+    heap.define_own_prop(reflect_obj, PropKey::Sym(SYM_TO_STRING_TAG), PropDesc::readonly(JsValue::from_str(s_reflect_tag), false, true));
     def_method(heap, strings, function_proto, reflect_obj, "get", B_REFLECT_GET, 2);
     def_method(heap, strings, function_proto, reflect_obj, "set", B_REFLECT_SET, 3);
     def_method(heap, strings, function_proto, reflect_obj, "apply", B_REFLECT_APPLY, 3);
@@ -955,6 +960,8 @@ pub fn init_realm(
     def_method(heap, strings, function_proto, function_proto, "apply", B_FN_APPLY, 2);
     def_method(heap, strings, function_proto, function_proto, "bind", B_FN_BIND, 1);
     def_method(heap, strings, function_proto, function_proto, "toString", B_FN_PROTO_TO_STRING, 0);
+    let fn_has_instance = make_native_fn(heap, strings, function_proto, B_FN_HAS_INSTANCE, "[Symbol.hasInstance]", 1);
+    heap.define_own_prop(function_proto, PropKey::Sym(SYM_HAS_INSTANCE), PropDesc::readonly(JsValue::from_obj(fn_has_instance), false, false));
 
     // %GeneratorFunction%, %AsyncFunction%, %AsyncGeneratorFunction% & prototypes
     let gen_fn_ctor = make_native_fn(heap, strings, function_ctor, B_GENERATOR_FUNCTION_CTOR, "GeneratorFunction", 1);
@@ -1261,21 +1268,21 @@ pub fn init_realm(
     // Error constructors
     let error_ctor = make_native_fn(heap, strings, function_proto, B_ERROR_CTOR, "Error", 1);
     wire_ctor(heap, wk, error_ctor, error_proto);
-    let type_error_ctor = make_native_fn(heap, strings, function_proto, B_TYPE_ERROR_CTOR, "TypeError", 1);
+    let type_error_ctor = make_native_fn(heap, strings, error_ctor, B_TYPE_ERROR_CTOR, "TypeError", 1);
     wire_ctor(heap, wk, type_error_ctor, type_error_proto);
-    let ref_error_ctor = make_native_fn(heap, strings, function_proto, B_REF_ERROR_CTOR, "ReferenceError", 1);
+    let ref_error_ctor = make_native_fn(heap, strings, error_ctor, B_REF_ERROR_CTOR, "ReferenceError", 1);
     wire_ctor(heap, wk, ref_error_ctor, reference_error_proto);
-    let range_error_ctor = make_native_fn(heap, strings, function_proto, B_RANGE_ERROR_CTOR, "RangeError", 1);
+    let range_error_ctor = make_native_fn(heap, strings, error_ctor, B_RANGE_ERROR_CTOR, "RangeError", 1);
     wire_ctor(heap, wk, range_error_ctor, range_error_proto);
-    let syntax_error_ctor = make_native_fn(heap, strings, function_proto, B_SYNTAX_ERROR_CTOR, "SyntaxError", 1);
+    let syntax_error_ctor = make_native_fn(heap, strings, error_ctor, B_SYNTAX_ERROR_CTOR, "SyntaxError", 1);
     wire_ctor(heap, wk, syntax_error_ctor, syntax_error_proto);
-    let eval_error_ctor = make_native_fn(heap, strings, function_proto, B_EVAL_ERROR_CTOR, "EvalError", 1);
+    let eval_error_ctor = make_native_fn(heap, strings, error_ctor, B_EVAL_ERROR_CTOR, "EvalError", 1);
     wire_ctor(heap, wk, eval_error_ctor, eval_error_proto);
-    let uri_error_ctor = make_native_fn(heap, strings, function_proto, B_URI_ERROR_CTOR, "URIError", 1);
+    let uri_error_ctor = make_native_fn(heap, strings, error_ctor, B_URI_ERROR_CTOR, "URIError", 1);
     wire_ctor(heap, wk, uri_error_ctor, uri_error_proto);
-    let agg_error_ctor = make_native_fn(heap, strings, function_proto, B_AGGREGATE_ERROR_CTOR, "AggregateError", 2);
+    let agg_error_ctor = make_native_fn(heap, strings, error_ctor, B_AGGREGATE_ERROR_CTOR, "AggregateError", 2);
     wire_ctor(heap, wk, agg_error_ctor, aggregate_error_proto);
-    let sup_error_ctor = make_native_fn(heap, strings, function_proto, B_SUPPRESSED_ERROR_CTOR, "SuppressedError", 3);
+    let sup_error_ctor = make_native_fn(heap, strings, error_ctor, B_SUPPRESSED_ERROR_CTOR, "SuppressedError", 3);
     wire_ctor(heap, wk, sup_error_ctor, suppressed_error_proto);
 
     // Map / Set / WeakMap
@@ -1291,6 +1298,8 @@ pub fn init_realm(
     heap.define_own_prop(map_proto, PropKey::Sym(SYM_ITERATOR), PropDesc::method(JsValue::from_obj(map_iter_fn), false));
     let k_entries = strings.intern_str("entries");
     heap.define_own_str_prop(map_proto, k_entries, PropDesc::method(JsValue::from_obj(map_iter_fn), false));
+    let s_map_tag = strings.intern_str("Map");
+    heap.define_own_prop(map_proto, PropKey::Sym(SYM_TO_STRING_TAG), PropDesc::readonly(JsValue::from_str(s_map_tag), false, true));
 
     let set_ctor = make_native_fn(heap, strings, function_proto, B_SET_CTOR, "Set", 0);
     wire_ctor(heap, wk, set_ctor, set_proto);
@@ -1312,6 +1321,8 @@ pub fn init_realm(
     let k_keys = strings.intern_str("keys");
     heap.define_own_str_prop(set_proto, k_values, PropDesc::method(JsValue::from_obj(set_iter_fn), false));
     heap.define_own_str_prop(set_proto, k_keys, PropDesc::method(JsValue::from_obj(set_iter_fn), false));
+    let s_set_tag = strings.intern_str("Set");
+    heap.define_own_prop(set_proto, PropKey::Sym(SYM_TO_STRING_TAG), PropDesc::readonly(JsValue::from_str(s_set_tag), false, true));
 
     let weakmap_ctor = make_native_fn(heap, strings, function_proto, B_WEAKMAP_CTOR, "WeakMap", 0);
     wire_ctor(heap, wk, weakmap_ctor, weakmap_proto);
@@ -1319,6 +1330,8 @@ pub fn init_realm(
     def_method(heap, strings, function_proto, weakmap_proto, "set", B_WEAKMAP_SET, 2);
     def_method(heap, strings, function_proto, weakmap_proto, "has", B_WEAKMAP_HAS, 1);
     def_method(heap, strings, function_proto, weakmap_proto, "delete", B_WEAKMAP_DELETE, 1);
+    let s_weakmap_tag = strings.intern_str("WeakMap");
+    heap.define_own_prop(weakmap_proto, PropKey::Sym(SYM_TO_STRING_TAG), PropDesc::readonly(JsValue::from_str(s_weakmap_tag), false, true));
 
     let weakset_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
     let weakset_ctor = make_native_fn(heap, strings, function_proto, B_WEAKSET_CTOR, "WeakSet", 0);
@@ -1326,11 +1339,15 @@ pub fn init_realm(
     def_method(heap, strings, function_proto, weakset_proto, "add", B_WEAKSET_ADD, 1);
     def_method(heap, strings, function_proto, weakset_proto, "has", B_WEAKSET_HAS, 1);
     def_method(heap, strings, function_proto, weakset_proto, "delete", B_WEAKSET_DELETE, 1);
+    let s_weakset_tag = strings.intern_str("WeakSet");
+    heap.define_own_prop(weakset_proto, PropKey::Sym(SYM_TO_STRING_TAG), PropDesc::readonly(JsValue::from_str(s_weakset_tag), false, true));
 
     let weakref_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
     let weakref_ctor = make_native_fn(heap, strings, function_proto, B_WEAKREF_CTOR, "WeakRef", 1);
     wire_ctor(heap, wk, weakref_ctor, weakref_proto);
     def_method(heap, strings, function_proto, weakref_proto, "deref", B_WEAKREF_DEREF, 0);
+    let s_weakref_tag = strings.intern_str("WeakRef");
+    heap.define_own_prop(weakref_proto, PropKey::Sym(SYM_TO_STRING_TAG), PropDesc::readonly(JsValue::from_str(s_weakref_tag), false, true));
 
     let encode_uri_fn = make_native_fn(heap, strings, function_proto, B_ENCODE_URI, "encodeURI", 1);
     let decode_uri_fn = make_native_fn(heap, strings, function_proto, B_DECODE_URI, "decodeURI", 1);
@@ -1349,6 +1366,8 @@ pub fn init_realm(
     def_method(heap, strings, function_proto, array_buffer_proto, "slice", B_AB_SLICE, 2);
     def_method(heap, strings, function_proto, array_buffer_proto, "transfer", B_AB_TRANSFER, 0);
     def_method(heap, strings, function_proto, array_buffer_proto, "transferToFixedLength", B_AB_TRANSFER, 0);
+    let s_ab_tag = strings.intern_str("ArrayBuffer");
+    heap.define_own_prop(array_buffer_proto, PropKey::Sym(SYM_TO_STRING_TAG), PropDesc::readonly(JsValue::from_str(s_ab_tag), false, true));
 
     let sab_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
     let sab_ctor = make_native_fn(heap, strings, function_proto, B_SAB_CTOR, "SharedArrayBuffer", 1);
@@ -1358,6 +1377,8 @@ pub fn init_realm(
     def_getter(heap, strings, function_proto, sab_proto, "maxByteLength", B_AB_MAX_BYTE_LENGTH_GET);
     def_method(heap, strings, function_proto, sab_proto, "grow", B_AB_RESIZE, 1);
     def_method(heap, strings, function_proto, sab_proto, "slice", B_AB_SLICE, 2);
+    let s_sab_tag = strings.intern_str("SharedArrayBuffer");
+    heap.define_own_prop(sab_proto, PropKey::Sym(SYM_TO_STRING_TAG), PropDesc::readonly(JsValue::from_str(s_sab_tag), false, true));
 
     let atomics_obj = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
     let atomics_tag = strings.intern_str("Atomics");
@@ -1401,9 +1422,13 @@ pub fn init_realm(
     wire_ctor(heap, wk, fin_reg_ctor, fin_reg_proto);
     def_method(heap, strings, function_proto, fin_reg_proto, "register", B_FIN_REG_NOOP, 2);
     def_method(heap, strings, function_proto, fin_reg_proto, "unregister", B_FIN_REG_NOOP, 1);
+    let s_fin_tag = strings.intern_str("FinalizationRegistry");
+    heap.define_own_prop(fin_reg_proto, PropKey::Sym(SYM_TO_STRING_TAG), PropDesc::readonly(JsValue::from_str(s_fin_tag), false, true));
 
     let dv_ctor = make_native_fn(heap, strings, function_proto, B_DV_CTOR, "DataView", 1);
     wire_ctor(heap, wk, dv_ctor, data_view_proto);
+    let s_dv_tag = strings.intern_str("DataView");
+    heap.define_own_prop(data_view_proto, PropKey::Sym(SYM_TO_STRING_TAG), PropDesc::readonly(JsValue::from_str(s_dv_tag), false, true));
     def_getter(heap, strings, function_proto, data_view_proto, "byteLength", B_DV_BYTE_LENGTH_GET);
     def_getter(heap, strings, function_proto, data_view_proto, "byteOffset", B_DV_BYTE_OFFSET_GET);
     def_getter(heap, strings, function_proto, data_view_proto, "buffer", B_DV_BUFFER_GET);
@@ -1627,6 +1652,8 @@ pub fn init_realm(
 
     // JSON
     let json_obj = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
+    let s_json_tag = strings.intern_str("JSON");
+    heap.define_own_prop(json_obj, PropKey::Sym(SYM_TO_STRING_TAG), PropDesc::readonly(JsValue::from_str(s_json_tag), false, true));
     def_method(heap, strings, function_proto, json_obj, "stringify", B_JSON_STRINGIFY, 3);
     def_method(heap, strings, function_proto, json_obj, "parse", B_JSON_PARSE, 2);
 
@@ -3250,6 +3277,19 @@ pub fn call_leaf_builtin(
                             "[object Date]"
                         } else if matches!(
                             o.proto,
+                            Some(p) if p == realm.error_proto
+                                || p == realm.type_error_proto
+                                || p == realm.reference_error_proto
+                                || p == realm.range_error_proto
+                                || p == realm.syntax_error_proto
+                                || p == realm.eval_error_proto
+                                || p == realm.uri_error_proto
+                                || p == realm.aggregate_error_proto
+                                || p == realm.suppressed_error_proto
+                        ) {
+                            "[object Error]"
+                        } else if matches!(
+                            o.proto,
                             Some(p) if p == realm.boolean_proto
                                 || p == realm.number_proto
                                 || p == realm.string_proto
@@ -4521,53 +4561,125 @@ pub fn call_leaf_builtin(
         }
         B_ENCODE_URI | B_ENCODE_URI_COMP => {
             let sr = value_to_string(arg(0), heap, strings, wk);
-            let s = strings.get(sr).to_rust_string();
+            let units = strings.get(sr).to_utf16();
             let comp = id == B_ENCODE_URI_COMP;
-            let mut out = String::with_capacity(s.len());
-            for b in s.as_bytes() {
-                let keep = b.is_ascii_alphanumeric()
-                    || matches!(b, b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')')
-                    || (!comp && matches!(b, b';' | b'/' | b'?' | b':' | b'@' | b'&' | b'=' | b'+' | b'$' | b',' | b'#'));
-                if keep {
-                    out.push(*b as char);
+            let mut out = String::with_capacity(units.len());
+            let mut i = 0;
+            while i < units.len() {
+                let u = units[i];
+                if (0xDC00..=0xDFFF).contains(&u) {
+                    return Err(make_error_obj(heap, strings, wk, realm.uri_error_proto, "URIError", "URI malformed"));
+                }
+                let ch = if (0xD800..=0xDBFF).contains(&u) {
+                    if i + 1 >= units.len() {
+                        return Err(make_error_obj(heap, strings, wk, realm.uri_error_proto, "URIError", "URI malformed"));
+                    }
+                    let u2 = units[i + 1];
+                    if !(0xDC00..=0xDFFF).contains(&u2) {
+                        return Err(make_error_obj(heap, strings, wk, realm.uri_error_proto, "URIError", "URI malformed"));
+                    }
+                    i += 2;
+                    let cp = 0x10000 + (((u as u32) - 0xD800) << 10) + ((u2 as u32) - 0xDC00);
+                    char::from_u32(cp).unwrap()
                 } else {
-                    out.push_str(&format!("%{:02X}", b));
+                    i += 1;
+                    char::from_u32(u as u32).unwrap()
+                };
+                if ch.is_ascii() {
+                    let b = ch as u8;
+                    let keep = b.is_ascii_alphanumeric()
+                        || matches!(b, b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')')
+                        || (!comp && matches!(b, b';' | b'/' | b'?' | b':' | b'@' | b'&' | b'=' | b'+' | b'$' | b',' | b'#'));
+                    if keep {
+                        out.push(ch);
+                    } else {
+                        out.push_str(&format!("%{:02X}", b));
+                    }
+                } else {
+                    let mut buf = [0u8; 4];
+                    for &b in ch.encode_utf8(&mut buf).as_bytes() {
+                        out.push_str(&format!("%{:02X}", b));
+                    }
                 }
             }
             Ok(JsValue::from_str(strings.intern_str(&out)))
         }
         B_DECODE_URI | B_DECODE_URI_COMP => {
             let sr = value_to_string(arg(0), heap, strings, wk);
-            let s = strings.get(sr).to_rust_string();
-            let bytes = s.as_bytes();
-            let mut out = Vec::with_capacity(bytes.len());
+            let units = strings.get(sr).to_utf16();
+            let comp = id == B_DECODE_URI_COMP;
+            let mut out: Vec<u16> = Vec::with_capacity(units.len());
             let mut i = 0;
-            while i < bytes.len() {
-                if bytes[i] == b'%' {
-                    if i + 2 >= bytes.len() {
+            while i < units.len() {
+                let u = units[i];
+                if u == b'%' as u16 {
+                    let start = i;
+                    if i + 2 >= units.len() {
                         return Err(make_error_obj(heap, strings, wk, realm.uri_error_proto, "URIError", "URI malformed"));
                     }
-                    let hex = core::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
-                    let Ok(val) = u8::from_str_radix(hex, 16) else {
+                    let parse_hex_byte = |pos: usize| -> Option<u8> {
+                        if pos + 2 >= units.len() || units[pos] != b'%' as u16 {
+                            return None;
+                        }
+                        let (h1, h2) = (units[pos + 1], units[pos + 2]);
+                        if h1 > 127 || h2 > 127 {
+                            return None;
+                        }
+                        let s2 = [h1 as u8, h2 as u8];
+                        let hex = core::str::from_utf8(&s2).ok()?;
+                        u8::from_str_radix(hex, 16).ok()
+                    };
+                    let Some(b0) = parse_hex_byte(i) else {
                         return Err(make_error_obj(heap, strings, wk, realm.uri_error_proto, "URIError", "URI malformed"));
                     };
-                    out.push(val);
                     i += 3;
+                    if b0 < 0x80 {
+                        if !comp && matches!(b0, b';' | b'/' | b'?' | b':' | b'@' | b'&' | b'=' | b'+' | b'$' | b',' | b'#') {
+                            out.extend_from_slice(&units[start..i]);
+                        } else {
+                            out.push(b0 as u16);
+                        }
+                    } else {
+                        let n = if b0 & 0xE0 == 0xC0 { 2 }
+                            else if b0 & 0xF0 == 0xE0 { 3 }
+                            else if b0 & 0xF8 == 0xF0 { 4 }
+                            else { return Err(make_error_obj(heap, strings, wk, realm.uri_error_proto, "URIError", "URI malformed")); };
+                        let mut utf8_bytes = [0u8; 4];
+                        utf8_bytes[0] = b0;
+                        for j in 1..n {
+                            let Some(bj) = parse_hex_byte(i) else {
+                                return Err(make_error_obj(heap, strings, wk, realm.uri_error_proto, "URIError", "URI malformed"));
+                            };
+                            if bj & 0xC0 != 0x80 {
+                                return Err(make_error_obj(heap, strings, wk, realm.uri_error_proto, "URIError", "URI malformed"));
+                            }
+                            utf8_bytes[j] = bj;
+                            i += 3;
+                        }
+                        match core::str::from_utf8(&utf8_bytes[..n]) {
+                            Ok(decoded_str) => {
+                                let mut ubuf = [0u16; 2];
+                                for ch in decoded_str.chars() {
+                                    out.extend_from_slice(ch.encode_utf16(&mut ubuf));
+                                }
+                            }
+                            Err(_) => return Err(make_error_obj(heap, strings, wk, realm.uri_error_proto, "URIError", "URI malformed")),
+                        }
+                    }
                 } else {
-                    out.push(bytes[i]);
+                    out.push(u);
                     i += 1;
                 }
             }
-            match String::from_utf8(out) {
-                Ok(decoded) => Ok(JsValue::from_str(strings.intern_str(&decoded))),
-                Err(_) => Err(make_error_obj(heap, strings, wk, realm.uri_error_proto, "URIError", "URI malformed")),
-            }
+            Ok(JsValue::from_str(strings.intern_utf16(&out)))
         }
         B_WEAKREF_CTOR => {
-            if !arg(0).is_obj() {
+            let target = arg(0);
+            let valid = target.is_obj() || target.as_sym().map_or(false, |sid| symbols.key_for(sid).is_none());
+            if !valid {
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Invalid value used as weak ref target"));
             }
-            let obj = JsObject::new_boxed(Some(realm.weakref_proto), arg(0));
+            let obj = JsObject::new_boxed(Some(realm.weakref_proto), target);
             Ok(JsValue::from_obj(heap.alloc(HeapObj::Object(obj))))
         }
         B_WEAKREF_DEREF => {
@@ -4880,33 +4992,58 @@ pub fn call_leaf_builtin(
             }
         }
         B_WEAKSET_CTOR => {
-            Ok(JsValue::from_obj(heap.alloc(HeapObj::WeakMap(JsWeakMap { entries: Vec::new(), proto: Some(realm.weakset_proto) }))))
+            Ok(JsValue::from_obj(heap.alloc(HeapObj::WeakMap(JsWeakMap::new(Some(realm.weakset_proto))))))
         }
         B_WEAKSET_ADD => {
-            if let (Some(r), Some(kr)) = (this_val.as_obj(), arg(0).as_obj()) {
+            let Some(r) = this_val.as_obj() else {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Method WeakSet.prototype.add called on incompatible receiver"));
+            };
+            if let Some(kr) = arg(0).as_obj() {
                 if let HeapObj::WeakMap(w) = heap.get_mut(r) {
-                    if !w.entries.iter().any(|&(ek, _)| ek == kr) {
-                        w.entries.push((kr, JsValue::TRUE));
-                    }
+                    w.set(kr, JsValue::TRUE);
                     return Ok(this_val);
+                }
+            } else if let Some(sid) = arg(0).as_sym() {
+                if symbols.key_for(sid).is_none() {
+                    if let HeapObj::WeakMap(w) = heap.get_mut(r) {
+                        w.set_sym(sid, JsValue::TRUE);
+                        return Ok(this_val);
+                    }
                 }
             }
             Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Invalid value used in weak set"))
         }
         B_WEAKSET_HAS => {
-            if let (Some(r), Some(kr)) = (this_val.as_obj(), arg(0).as_obj()) {
-                if let HeapObj::WeakMap(w) = heap.get(r) {
-                    return Ok(JsValue::from_bool(w.entries.iter().any(|&(ek, _)| ek == kr)));
+            let Some(r) = this_val.as_obj() else {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Method WeakSet.prototype.has called on incompatible receiver"));
+            };
+            let HeapObj::WeakMap(w) = heap.get(r) else {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Method WeakSet.prototype.has called on incompatible receiver"));
+            };
+            if let Some(kr) = arg(0).as_obj() {
+                return Ok(JsValue::from_bool(w.has(kr)));
+            } else if let Some(sid) = arg(0).as_sym() {
+                if symbols.key_for(sid).is_none() {
+                    return Ok(JsValue::from_bool(w.has_sym(sid)));
                 }
             }
             Ok(JsValue::FALSE)
         }
         B_WEAKSET_DELETE => {
-            if let (Some(r), Some(kr)) = (this_val.as_obj(), arg(0).as_obj()) {
+            let Some(r) = this_val.as_obj() else {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Method WeakSet.prototype.delete called on incompatible receiver"));
+            };
+            if !matches!(heap.get(r), HeapObj::WeakMap(_)) {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Method WeakSet.prototype.delete called on incompatible receiver"));
+            }
+            if let Some(kr) = arg(0).as_obj() {
                 if let HeapObj::WeakMap(w) = heap.get_mut(r) {
-                    if let Some(pos) = w.entries.iter().position(|&(ek, _)| ek == kr) {
-                        w.entries.remove(pos);
-                        return Ok(JsValue::TRUE);
+                    return Ok(JsValue::from_bool(w.delete(kr)));
+                }
+            } else if let Some(sid) = arg(0).as_sym() {
+                if symbols.key_for(sid).is_none() {
+                    if let HeapObj::WeakMap(w) = heap.get_mut(r) {
+                        return Ok(JsValue::from_bool(w.delete_sym(sid)));
                     }
                 }
             }
@@ -4924,37 +5061,114 @@ pub fn call_leaf_builtin(
         // --- WeakMap ---
         B_WEAKMAP_CTOR => Ok(JsValue::from_obj(heap.alloc(HeapObj::WeakMap(JsWeakMap::new(Some(realm.weakmap_proto)))))),
         B_WEAKMAP_GET => {
-            if let (Some(r), Some(kr)) = (this_val.as_obj(), arg(0).as_obj()) {
-                if let HeapObj::WeakMap(wm) = heap.get(r) {
-                    return Ok(wm.get(kr));
+            let Some(r) = this_val.as_obj() else {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Method WeakMap.prototype.get called on incompatible receiver"));
+            };
+            let HeapObj::WeakMap(wm) = heap.get(r) else {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Method WeakMap.prototype.get called on incompatible receiver"));
+            };
+            if let Some(kr) = arg(0).as_obj() {
+                return Ok(wm.get(kr));
+            } else if let Some(sid) = arg(0).as_sym() {
+                if symbols.key_for(sid).is_none() {
+                    return Ok(wm.get_sym(sid));
                 }
             }
             Ok(JsValue::UNDEFINED)
         }
         B_WEAKMAP_SET => {
-            let Some(kr) = arg(0).as_obj() else {
-                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Invalid value used as weak map key"));
+            let Some(r) = this_val.as_obj() else {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Method WeakMap.prototype.set called on incompatible receiver"));
             };
-            if let Some(r) = this_val.as_obj() {
+            if !matches!(heap.get(r), HeapObj::WeakMap(_)) {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Method WeakMap.prototype.set called on incompatible receiver"));
+            }
+            if let Some(kr) = arg(0).as_obj() {
                 if let HeapObj::WeakMap(wm) = heap.get_mut(r) {
                     wm.set(kr, arg(1));
                 }
+                return Ok(this_val);
+            } else if let Some(sid) = arg(0).as_sym() {
+                if symbols.key_for(sid).is_none() {
+                    if let HeapObj::WeakMap(wm) = heap.get_mut(r) {
+                        wm.set_sym(sid, arg(1));
+                    }
+                    return Ok(this_val);
+                }
             }
-            Ok(this_val)
+            Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Invalid value used as weak map key"))
         }
         B_WEAKMAP_HAS => {
-            if let (Some(r), Some(kr)) = (this_val.as_obj(), arg(0).as_obj()) {
-                if let HeapObj::WeakMap(wm) = heap.get(r) {
-                    return Ok(JsValue::from_bool(wm.has(kr)));
+            let Some(r) = this_val.as_obj() else {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Method WeakMap.prototype.has called on incompatible receiver"));
+            };
+            let HeapObj::WeakMap(wm) = heap.get(r) else {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Method WeakMap.prototype.has called on incompatible receiver"));
+            };
+            if let Some(kr) = arg(0).as_obj() {
+                return Ok(JsValue::from_bool(wm.has(kr)));
+            } else if let Some(sid) = arg(0).as_sym() {
+                if symbols.key_for(sid).is_none() {
+                    return Ok(JsValue::from_bool(wm.has_sym(sid)));
                 }
             }
             Ok(JsValue::FALSE)
         }
         B_WEAKMAP_DELETE => {
-            if let (Some(r), Some(kr)) = (this_val.as_obj(), arg(0).as_obj()) {
+            let Some(r) = this_val.as_obj() else {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Method WeakMap.prototype.delete called on incompatible receiver"));
+            };
+            if !matches!(heap.get(r), HeapObj::WeakMap(_)) {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Method WeakMap.prototype.delete called on incompatible receiver"));
+            }
+            if let Some(kr) = arg(0).as_obj() {
                 if let HeapObj::WeakMap(wm) = heap.get_mut(r) {
                     return Ok(JsValue::from_bool(wm.delete(kr)));
                 }
+            } else if let Some(sid) = arg(0).as_sym() {
+                if symbols.key_for(sid).is_none() {
+                    if let HeapObj::WeakMap(wm) = heap.get_mut(r) {
+                        return Ok(JsValue::from_bool(wm.delete_sym(sid)));
+                    }
+                }
+            }
+            Ok(JsValue::FALSE)
+        }
+        B_FN_HAS_INSTANCE => {
+            let Some(mut target_ref) = this_val.as_obj() else {
+                return Ok(JsValue::FALSE);
+            };
+            // Unwrap BoundFn chain
+            for _ in 0..64 {
+                if let HeapObj::BoundFn(bf) = heap.get(target_ref) {
+                    target_ref = bf.target;
+                } else {
+                    break;
+                }
+            }
+            let is_callable = matches!(
+                heap.get(target_ref),
+                HeapObj::Fn(_) | HeapObj::NativeFn(_) | HeapObj::BoundFn(_) | HeapObj::PromiseResolver(_) | HeapObj::Proxy(_)
+            );
+            if !is_callable {
+                return Ok(JsValue::FALSE);
+            }
+            let Some(mut cur_obj) = arg(0).as_obj() else {
+                return Ok(JsValue::FALSE);
+            };
+            let proto_val = lookup_data_prop_chain(heap, target_ref, PropKey::Str(wk.prototype))
+                .unwrap_or(JsValue::UNDEFINED);
+            let Some(proto_ref) = proto_val.as_obj() else {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Function has non-object prototype in instanceof check"));
+            };
+            for _ in 0..256 {
+                let Some(next) = heap.proto_of(cur_obj) else {
+                    return Ok(JsValue::FALSE);
+                };
+                if next == proto_ref {
+                    return Ok(JsValue::TRUE);
+                }
+                cur_obj = next;
             }
             Ok(JsValue::FALSE)
         }

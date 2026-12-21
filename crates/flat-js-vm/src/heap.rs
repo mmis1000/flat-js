@@ -643,6 +643,7 @@ pub struct JsSet {
 #[derive(Default)]
 pub struct JsWeakMap {
     pub entries: Vec<(GcRef, JsValue)>,
+    pub sym_entries: Vec<(u32, JsValue)>,
     pub proto: Option<GcRef>,
 }
 
@@ -650,6 +651,7 @@ impl JsWeakMap {
     pub fn new(proto: Option<GcRef>) -> Self {
         Self {
             entries: Vec::new(),
+            sym_entries: Vec::new(),
             proto,
         }
     }
@@ -680,6 +682,38 @@ impl JsWeakMap {
     pub fn delete(&mut self, key: GcRef) -> bool {
         if let Some(pos) = self.entries.iter().position(|&(k, _)| k == key) {
             self.entries.remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn set_sym(&mut self, key: u32, val: JsValue) {
+        for (k, v) in &mut self.sym_entries {
+            if *k == key {
+                *v = val;
+                return;
+            }
+        }
+        self.sym_entries.push((key, val));
+    }
+
+    pub fn get_sym(&self, key: u32) -> JsValue {
+        for &(k, v) in &self.sym_entries {
+            if k == key {
+                return v;
+            }
+        }
+        JsValue::UNDEFINED
+    }
+
+    pub fn has_sym(&self, key: u32) -> bool {
+        self.sym_entries.iter().any(|&(k, _)| k == key)
+    }
+
+    pub fn delete_sym(&mut self, key: u32) -> bool {
+        if let Some(pos) = self.sym_entries.iter().position(|&(k, _)| k == key) {
+            self.sym_entries.remove(pos);
             true
         } else {
             false
@@ -1439,6 +1473,11 @@ impl Heap {
                 Some(HeapObj::WeakMap(w)) => {
                     if let Some(p) = w.proto {
                         child_refs.push(p);
+                    }
+                    for &(_, v) in &w.sym_entries {
+                        if let Some(cr) = v.as_gc_ref() {
+                            child_refs.push(cr);
+                        }
                     }
                     self.weak_maps.push(r);
                 }
