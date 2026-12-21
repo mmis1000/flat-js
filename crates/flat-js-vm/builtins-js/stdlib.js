@@ -4256,4 +4256,367 @@
         defineProperty(U8Proto, "toBase64", { value: toBase64, writable: true, enumerable: false, configurable: true });
         defineProperty(U8Proto, "toHex", { value: toHex, writable: true, enumerable: false, configurable: true });
     }
+
+    // --- Full ES262 Proxy trap dispatch for Object.* / Reflect.* / `in` ---
+    {
+        const proxyInfo = __vm__.proxyInfo;
+        const origDefProp = Object.defineProperty;
+        const origGetOwnDesc = Object.getOwnPropertyDescriptor;
+        const origReflDefProp = Reflect.defineProperty;
+        const origReflGetOwnDesc = Reflect.getOwnPropertyDescriptor;
+        const origReflOwnKeys = Reflect.ownKeys;
+        const origReflHas = Reflect.has;
+        const origReflDel = Reflect.deleteProperty;
+        const origGetProto = Object.getPrototypeOf;
+        const origSetProto = Object.setPrototypeOf;
+        const origIsExt = Object.isExtensible;
+        const origPrevExt = Object.preventExtensions;
+        const origObjKeys = Object.keys;
+        const origGetOwnNames = Object.getOwnPropertyNames;
+        const origGetOwnSyms = Object.getOwnPropertySymbols;
+
+        function getTrap(handler, trapName) {
+            const trap = handler[trapName];
+            if (trap === undefined || trap === null) return undefined;
+            if (typeof trap !== "function") {
+                throw new TypeErrorCtor("Proxy trap '" + trapName + "' is not a function");
+            }
+            return trap;
+        }
+        function isObjLike(v) {
+            return v !== null && (typeof v === "object" || typeof v === "function");
+        }
+        function toPropKey(p) {
+            return typeof p === "symbol" ? p : `${p}`;
+        }
+
+        function reflDefineProperty(O, P, Attributes) {
+            if (!isObjLike(O)) throw new TypeErrorCtor("Reflect.defineProperty called on non-object");
+            const key = toPropKey(P);
+            const pi = proxyInfo(O);
+            if (pi === null) throw new TypeErrorCtor("Cannot perform 'defineProperty' on a proxy that has been revoked");
+            if (pi !== undefined) {
+                const target = pi[0], handler = pi[1];
+                const trap = getTrap(handler, "defineProperty");
+                if (trap === undefined) return reflDefineProperty(target, key, Attributes);
+                const ok = Boolean(trap.call(handler, target, key, Attributes));
+                if (!ok) return false;
+                const targetDesc = reflGetOwnPropDesc(target, key);
+                const ext = reflIsExtensible(target);
+                const settingNonCfg = Attributes && "configurable" in Attributes && !Attributes.configurable;
+                if (targetDesc === undefined) {
+                    if (!ext || settingNonCfg) {
+                        throw new TypeErrorCtor("'defineProperty' on proxy: trap returned truish for defining non-configurable or non-extensible property");
+                    }
+                } else {
+                    if (!targetDesc.configurable && !settingNonCfg && Attributes && "configurable" in Attributes && Attributes.configurable) {
+                        throw new TypeErrorCtor("'defineProperty' on proxy: trap returned truish for redefining non-configurable property");
+                    }
+                }
+                return true;
+            }
+            try {
+                origDefProp(O, key, Attributes);
+                return true;
+            } catch (e) {
+                if (!isObjLike(Attributes)) throw e;
+                return false;
+            }
+        }
+
+        function objDefineProperty(O, P, Attributes) {
+            if (!isObjLike(O)) throw new TypeErrorCtor("Object.defineProperty called on non-object");
+            const pi = proxyInfo(O);
+            if (pi !== undefined) {
+                const ok = reflDefineProperty(O, P, Attributes);
+                if (!ok) throw new TypeErrorCtor("'defineProperty' on proxy: trap returned falsish");
+                return O;
+            }
+            return origDefProp(O, P, Attributes);
+        }
+
+        function reflGetOwnPropDesc(O, P) {
+            if (!isObjLike(O)) throw new TypeErrorCtor("Reflect.getOwnPropertyDescriptor called on non-object");
+            const key = toPropKey(P);
+            const pi = proxyInfo(O);
+            if (pi === null) throw new TypeErrorCtor("Cannot perform 'getOwnPropertyDescriptor' on a proxy that has been revoked");
+            if (pi !== undefined) {
+                const target = pi[0], handler = pi[1];
+                const trap = getTrap(handler, "getOwnPropertyDescriptor");
+                if (trap === undefined) return reflGetOwnPropDesc(target, key);
+                const res = trap.call(handler, target, key);
+                if (res !== undefined && !isObjLike(res)) {
+                    throw new TypeErrorCtor("'getOwnPropertyDescriptor' on proxy: trap returned neither object nor undefined");
+                }
+                const targetDesc = reflGetOwnPropDesc(target, key);
+                if (res === undefined) {
+                    if (targetDesc !== undefined && (!targetDesc.configurable || !reflIsExtensible(target))) {
+                        throw new TypeErrorCtor("'getOwnPropertyDescriptor' on proxy: trap returned undefined for non-configurable property");
+                    }
+                    return undefined;
+                }
+                return res;
+            }
+            return origGetOwnDesc(O, key);
+        }
+
+        function objGetOwnPropDesc(O, P) {
+            if (O === null || O === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
+            const pi = proxyInfo(O);
+            if (pi !== undefined) return reflGetOwnPropDesc(O, P);
+            return origGetOwnDesc(O, P);
+        }
+
+        function reflOwnKeys(O) {
+            if (!isObjLike(O)) throw new TypeErrorCtor("Reflect.ownKeys called on non-object");
+            const pi = proxyInfo(O);
+            if (pi === null) throw new TypeErrorCtor("Cannot perform 'ownKeys' on a proxy that has been revoked");
+            if (pi !== undefined) {
+                const target = pi[0], handler = pi[1];
+                const trap = getTrap(handler, "ownKeys");
+                if (trap === undefined) return reflOwnKeys(target);
+                const list = trap.call(handler, target);
+                if (!isObjLike(list)) throw new TypeErrorCtor("'ownKeys' on proxy: trap returned non-object");
+                const len = Number(list.length) || 0;
+                const keys = [];
+                const seen = new Set();
+                for (let i = 0; i < len; i++) {
+                    const k = list[i];
+                    if (typeof k !== "string" && typeof k !== "symbol") {
+                        throw new TypeErrorCtor("'ownKeys' on proxy: trap result must contain only strings and symbols");
+                    }
+                    if (seen.has(k)) {
+                        throw new TypeErrorCtor("'ownKeys' on proxy: trap returned duplicate key");
+                    }
+                    seen.add(k);
+                    keys.push(k);
+                }
+                return keys;
+            }
+            return origReflOwnKeys(O);
+        }
+
+        function objGetOwnPropNames(O) {
+            if (O === null || O === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
+            const pi = proxyInfo(O);
+            if (pi !== undefined) {
+                const all = reflOwnKeys(O);
+                const out = [];
+                for (let i = 0; i < all.length; i++) if (typeof all[i] === "string") out.push(all[i]);
+                return out;
+            }
+            return origGetOwnNames(O);
+        }
+
+        function objGetOwnPropSyms(O) {
+            if (O === null || O === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
+            const pi = proxyInfo(O);
+            if (pi !== undefined) {
+                const all = reflOwnKeys(O);
+                const out = [];
+                for (let i = 0; i < all.length; i++) if (typeof all[i] === "symbol") out.push(all[i]);
+                return out;
+            }
+            return origGetOwnSyms(O);
+        }
+
+        function objKeys(O) {
+            if (O === null || O === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
+            const pi = proxyInfo(O);
+            if (pi !== undefined) {
+                const all = reflOwnKeys(O);
+                const out = [];
+                for (let i = 0; i < all.length; i++) {
+                    if (typeof all[i] === "string") {
+                        const d = reflGetOwnPropDesc(O, all[i]);
+                        if (d !== undefined && d.enumerable) out.push(all[i]);
+                    }
+                }
+                return out;
+            }
+            return origObjKeys(O);
+        }
+
+        function reflHas(O, P) {
+            if (!isObjLike(O)) throw new TypeErrorCtor("Reflect.has called on non-object");
+            const key = toPropKey(P);
+            const pi = proxyInfo(O);
+            if (pi === null) throw new TypeErrorCtor("Cannot perform 'has' on a proxy that has been revoked");
+            if (pi !== undefined) {
+                const target = pi[0], handler = pi[1];
+                const trap = getTrap(handler, "has");
+                if (trap === undefined) return reflHas(target, key);
+                const ok = Boolean(trap.call(handler, target, key));
+                if (!ok) {
+                    const td = reflGetOwnPropDesc(target, key);
+                    if (td !== undefined && (!td.configurable || !reflIsExtensible(target))) {
+                        throw new TypeErrorCtor("'has' on proxy: trap returned falsish for non-configurable or non-extensible property");
+                    }
+                }
+                return ok;
+            }
+            return origReflHas(O, key);
+        }
+
+        function reflDeleteProperty(O, P) {
+            if (!isObjLike(O)) throw new TypeErrorCtor("Reflect.deleteProperty called on non-object");
+            const key = toPropKey(P);
+            const pi = proxyInfo(O);
+            if (pi === null) throw new TypeErrorCtor("Cannot perform 'deleteProperty' on a proxy that has been revoked");
+            if (pi !== undefined) {
+                const target = pi[0], handler = pi[1];
+                const trap = getTrap(handler, "deleteProperty");
+                if (trap === undefined) return reflDeleteProperty(target, key);
+                const ok = Boolean(trap.call(handler, target, key));
+                if (!ok) return false;
+                const td = reflGetOwnPropDesc(target, key);
+                if (td !== undefined && (!td.configurable || !reflIsExtensible(target))) {
+                    throw new TypeErrorCtor("'deleteProperty' on proxy: trap returned truish for non-configurable property");
+                }
+                return true;
+            }
+            return origReflDel(O, key);
+        }
+
+        function reflGetProto(O) {
+            if (!isObjLike(O)) throw new TypeErrorCtor("Reflect.getPrototypeOf called on non-object");
+            const pi = proxyInfo(O);
+            if (pi === null) throw new TypeErrorCtor("Cannot perform 'getPrototypeOf' on a proxy that has been revoked");
+            if (pi !== undefined) {
+                const target = pi[0], handler = pi[1];
+                const trap = getTrap(handler, "getPrototypeOf");
+                if (trap === undefined) return reflGetProto(target);
+                const res = trap.call(handler, target);
+                if (res !== null && !isObjLike(res)) {
+                    throw new TypeErrorCtor("'getPrototypeOf' on proxy: trap returned neither object nor null");
+                }
+                if (!reflIsExtensible(target) && res !== reflGetProto(target)) {
+                    throw new TypeErrorCtor("'getPrototypeOf' on proxy: trap returned different prototype for non-extensible target");
+                }
+                return res;
+            }
+            return origGetProto(O);
+        }
+
+        function objGetProto(O) {
+            if (O === null || O === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
+            const pi = proxyInfo(O);
+            if (pi !== undefined) return reflGetProto(O);
+            return origGetProto(O);
+        }
+
+        function reflSetProto(O, proto) {
+            if (!isObjLike(O)) throw new TypeErrorCtor("Reflect.setPrototypeOf called on non-object");
+            if (proto !== null && !isObjLike(proto)) throw new TypeErrorCtor("Object prototype may only be an Object or null");
+            const pi = proxyInfo(O);
+            if (pi === null) throw new TypeErrorCtor("Cannot perform 'setPrototypeOf' on a proxy that has been revoked");
+            if (pi !== undefined) {
+                const target = pi[0], handler = pi[1];
+                const trap = getTrap(handler, "setPrototypeOf");
+                if (trap === undefined) return reflSetProto(target, proto);
+                const ok = Boolean(trap.call(handler, target, proto));
+                if (!ok) return false;
+                if (!reflIsExtensible(target) && proto !== reflGetProto(target)) {
+                    throw new TypeErrorCtor("'setPrototypeOf' on proxy: trap returned truish for non-extensible target");
+                }
+                return true;
+            }
+            try {
+                origSetProto(O, proto);
+                return true;
+            } catch (_) {
+                return false;
+            }
+        }
+
+        function objSetProto(O, proto) {
+            if (O === null || O === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
+            const pi = proxyInfo(O);
+            if (pi !== undefined) {
+                if (!reflSetProto(O, proto)) throw new TypeErrorCtor("'setPrototypeOf' on proxy: trap returned falsish");
+                return O;
+            }
+            return origSetProto(O, proto);
+        }
+
+        function reflIsExtensible(O) {
+            if (!isObjLike(O)) throw new TypeErrorCtor("Reflect.isExtensible called on non-object");
+            const pi = proxyInfo(O);
+            if (pi === null) throw new TypeErrorCtor("Cannot perform 'isExtensible' on a proxy that has been revoked");
+            if (pi !== undefined) {
+                const target = pi[0], handler = pi[1];
+                const trap = getTrap(handler, "isExtensible");
+                if (trap === undefined) return reflIsExtensible(target);
+                const res = Boolean(trap.call(handler, target));
+                if (res !== reflIsExtensible(target)) {
+                    throw new TypeErrorCtor("'isExtensible' on proxy: trap result does not reflect extensibility of proxy target");
+                }
+                return res;
+            }
+            return origIsExt(O);
+        }
+
+        function objIsExtensible(O) {
+            if (!isObjLike(O)) return false;
+            const pi = proxyInfo(O);
+            if (pi !== undefined) return reflIsExtensible(O);
+            return origIsExt(O);
+        }
+
+        function reflPreventExtensions(O) {
+            if (!isObjLike(O)) throw new TypeErrorCtor("Reflect.preventExtensions called on non-object");
+            const pi = proxyInfo(O);
+            if (pi === null) throw new TypeErrorCtor("Cannot perform 'preventExtensions' on a proxy that has been revoked");
+            if (pi !== undefined) {
+                const target = pi[0], handler = pi[1];
+                const trap = getTrap(handler, "preventExtensions");
+                if (trap === undefined) return reflPreventExtensions(target);
+                const ok = Boolean(trap.call(handler, target));
+                if (ok && reflIsExtensible(target)) {
+                    throw new TypeErrorCtor("'preventExtensions' on proxy: trap returned truish but target is extensible");
+                }
+                return ok;
+            }
+            origPrevExt(O);
+            return true;
+        }
+
+        function objPreventExtensions(O) {
+            if (!isObjLike(O)) return O;
+            const pi = proxyInfo(O);
+            if (pi !== undefined) {
+                if (!reflPreventExtensions(O)) throw new TypeErrorCtor("'preventExtensions' on proxy: trap returned falsish");
+                return O;
+            }
+            return origPrevExt(O);
+        }
+
+        __vm__.defineRootHook("[proxyHas]", reflHas);
+
+        const wrapMeta = [
+            [Object, "defineProperty", objDefineProperty, 3],
+            [Reflect, "defineProperty", reflDefineProperty, 3],
+            [Object, "getOwnPropertyDescriptor", objGetOwnPropDesc, 2],
+            [Reflect, "getOwnPropertyDescriptor", reflGetOwnPropDesc, 2],
+            [Reflect, "ownKeys", reflOwnKeys, 1],
+            [Object, "getOwnPropertyNames", objGetOwnPropNames, 1],
+            [Object, "getOwnPropertySymbols", objGetOwnPropSyms, 1],
+            [Object, "keys", objKeys, 1],
+            [Reflect, "has", reflHas, 2],
+            [Reflect, "deleteProperty", reflDeleteProperty, 2],
+            [Object, "getPrototypeOf", objGetProto, 1],
+            [Reflect, "getPrototypeOf", reflGetProto, 1],
+            [Object, "setPrototypeOf", objSetProto, 2],
+            [Reflect, "setPrototypeOf", reflSetProto, 2],
+            [Object, "isExtensible", objIsExtensible, 1],
+            [Reflect, "isExtensible", reflIsExtensible, 1],
+            [Object, "preventExtensions", objPreventExtensions, 1],
+            [Reflect, "preventExtensions", reflPreventExtensions, 1],
+        ];
+        for (let i = 0; i < wrapMeta.length; i++) {
+            const [obj, name, fn, len] = wrapMeta[i];
+            __vm__.setMeta(fn, name, len, false);
+            origDefProp(obj, name, { value: fn, writable: true, enumerable: false, configurable: true });
+        }
+    }
 })();

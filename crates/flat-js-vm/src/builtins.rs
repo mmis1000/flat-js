@@ -659,6 +659,7 @@ pub const B_DV_SET_F16: u16 = 437;
 pub const B_RE_HAS_INDICES_GET: u16 = 438;
 pub const B_RE_UNICODE_SETS_GET: u16 = 439;
 pub const B_VM_EVAL_DEFERRED_MOD: u16 = 440;
+pub const B_VM_PROXY_INFO: u16 = 441;
 
 pub fn is_native_constructor(id: u16) -> bool {
     matches!(
@@ -5556,6 +5557,21 @@ pub fn call_leaf_builtin(
             }
             Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Method requires a TypedArray receiver"))
         }
+        B_VM_PROXY_INFO => {
+            if let Some(r) = arg(0).as_obj() {
+                if let HeapObj::Proxy(px) = heap.get(r) {
+                    let (t, h) = (px.target, px.handler);
+                    if let Some(hr) = h {
+                        let mut arr = JsArray::new(Some(realm.array_proto));
+                        arr.elements.push(JsValue::from_obj(t));
+                        arr.elements.push(JsValue::from_obj(hr));
+                        return Ok(JsValue::from_obj(heap.alloc(HeapObj::Array(arr))));
+                    }
+                    return Ok(JsValue::NULL);
+                }
+            }
+            Ok(JsValue::UNDEFINED)
+        }
         B_TA_SUBARRAY | B_TA_SLICE => {
             let Some(r) = this_val.as_obj() else {
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "TypedArray method called on incompatible receiver"));
@@ -7722,5 +7738,6 @@ pub fn make_stdlib_internals(
     def_method(heap, strings, function_proto, obj, "defineAccessor", B_VM_DEFINE_ACCESSOR, 4);
     def_method(heap, strings, function_proto, obj, "defineRootHook", B_VM_DEFINE_ROOT_HOOK, 2);
     def_method(heap, strings, function_proto, obj, "validateTA", B_VM_VALIDATE_TA, 1);
+    def_method(heap, strings, function_proto, obj, "proxyInfo", B_VM_PROXY_INFO, 1);
     obj
 }

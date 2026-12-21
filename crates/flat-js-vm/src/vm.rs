@@ -213,6 +213,7 @@ pub(crate) enum FrameType {
     CompileSetProto(GcRef),
     DerivedClassInit { proto: Option<GcRef>, ctor: GcRef },
     ModuleEval(u32),
+    ProxyConstructCheck,
 }
 
 const YS_STAGE_STEP: u8 = 0;
@@ -3236,6 +3237,33 @@ impl Vm {
                 m.status = MOD_EVALUATED;
             }
         }
+        if matches!(caller.kind, FrameType::ProxyConstructCheck) && !effective.is_obj() {
+            let err = make_error_obj(
+                &mut self.heap, &mut self.strings, &self.wk,
+                self.realm.type_error_proto, "TypeError",
+                "'construct' on proxy: trap returned non-object",
+            );
+            // Restore caller state first so throw_value unwinds from caller
+            self.prog_id = caller.prog_id;
+            self.pc = caller.pc;
+            self.scope = caller.scope;
+            self.arg_base = caller.arg_base;
+            self.arg_count = caller.arg_count;
+            self.is_top_level = caller.is_top_level;
+            self.is_eval = caller.is_eval;
+            self.eval_result = caller.saved_eval_result;
+            self.this_val = caller.this_val;
+            self.callee = caller.callee;
+            self.invoke_type = caller.invoke_type;
+            self.strict = caller.strict;
+            self.try_base = caller.try_base;
+            self.sp = caller.ret_dst;
+            if !self.throw_value(err) {
+                self.last_error = err;
+                return Some(JsValue::UNDEFINED);
+            }
+            return None;
+        }
         let mut derived_init_after: Option<GcRef> = None;
         if let FrameType::CompileSetProto(proto_ref) = caller.kind {
             if let Some(obj) = effective.as_obj() {
@@ -5336,7 +5364,14 @@ impl Vm {
                 if let Some(PropDesc { kind: PropKind::Data { value: tv, .. }, .. }) =
                     self.lookup_proto_prop(Some(h), PropKey::Str(k_trap))
                 {
-                    if let Some(trap_ref) = tv.as_obj() {
+                    if !tv.is_nullish() {
+                        let Some(trap_ref) = tv.as_obj().filter(|&r| self.is_callable_ref(r)) else {
+                            return CallOutcome::Throw(make_error_obj(
+                                &mut self.heap, &mut self.strings, &self.wk,
+                                self.realm.type_error_proto, "TypeError",
+                                "Proxy trap is not a function",
+                            ));
+                        };
                         let args_vec = self.stack[arg_start..arg_start + arg_count].to_vec();
                         let args_arr = self.heap.alloc(HeapObj::Array(JsArray::from_vec(
                             args_vec,
@@ -5352,7 +5387,8 @@ impl Vm {
                             self.stack[ret_dst + 2] = JsValue::from_obj(args_arr);
                         }
                         self.sp = ret_dst + 3;
-                        return self.invoke_callable(
+                        let before_flen = self.frames.len();
+                        let outcome = self.invoke_callable(
                             JsValue::from_obj(trap_ref),
                             JsValue::from_obj(h),
                             ret_dst,
@@ -5361,6 +5397,28 @@ impl Vm {
                             INVOKE_APPLY,
                             false,
                         );
+                        if invoke_type == INVOKE_CONSTRUCT {
+                            match outcome {
+                                CallOutcome::EnteredFrame => {
+                                    if let Some(f) = self.frames.get_mut(before_flen) {
+                                        if matches!(f.kind, FrameType::Normal) {
+                                            f.kind = FrameType::ProxyConstructCheck;
+                                        }
+                                    }
+                                }
+                                CallOutcome::Returned => {
+                                    if !self.stack[ret_dst].is_obj() {
+                                        return CallOutcome::Throw(make_error_obj(
+                                            &mut self.heap, &mut self.strings, &self.wk,
+                                            self.realm.type_error_proto, "TypeError",
+                                            "'construct' on proxy: trap returned non-object",
+                                        ));
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        return outcome;
                     }
                 }
                 self.invoke_callable(
@@ -10008,6 +10066,30 @@ impl Vm {
                         if let HeapObj::PrivateBrand(pb) = self.heap.get(br) {
                             let has = pb.entries.iter().any(|(k, _)| *k == rr);
                             self.stack[sp - 1] = JsValue::from_bool(has);
+                            continue;
+                        }
+                    }
+                    if matches!(self.heap.get(rr), HeapObj::Proxy(_)) {
+                        let hook_name = self.strings.intern_str("[proxyHas]");
+                        let hook_fn = self
+                            .heap
+                            .env_resolve_opt(self.root_env, hook_name)
+                            .map(|(er, slot)| self.heap.get_env(er).get_slot(slot))
+                            .unwrap_or(JsValue::UNDEFINED);
+                        if hook_fn.is_obj() {
+                            let ret_dst = sp - 1;
+                            let arg_start = sp;
+                            self.ensure_stack(arg_start + 3);
+                            self.stack[arg_start] = right;
+                            self.stack[arg_start + 1] = left;
+                            sp = arg_start + 2;
+                            sync_to_self!();
+                            match self.invoke_callable(hook_fn, JsValue::UNDEFINED, arg_start, 2, ret_dst, INVOKE_APPLY, false) {
+                                CallOutcome::EnteredFrame | CallOutcome::Returned => sync_from_self!(),
+                                CallOutcome::HostCall(id) => return StepResult::HostCall(id),
+                                CallOutcome::CompileRequest => return StepResult::CompileRequest,
+                                CallOutcome::Throw(err) => handle_throw!(err),
+                            }
                             continue;
                         }
                     }

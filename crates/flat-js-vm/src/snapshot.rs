@@ -384,6 +384,7 @@ impl Vm {
                     w.u32(ctor.0);
                 }
                 FrameType::ModuleEval(mid) => { w.u8(5); w.u32(mid); }
+                FrameType::ProxyConstructCheck => { w.u8(6); }
             }
             w.u32(f.prog_id as u32);
             w.u32(f.pc as u32);
@@ -749,6 +750,7 @@ impl Vm {
                     FrameType::DerivedClassInit { proto, ctor }
                 }
                 5 => FrameType::ModuleEval(r.u32()?),
+                6 => FrameType::ProxyConstructCheck,
                 _ => return Err(VmError::SnapshotError),
             };
             vm.frames.push(CallFrame {
