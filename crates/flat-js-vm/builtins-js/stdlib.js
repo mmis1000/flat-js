@@ -844,36 +844,54 @@
     const taProtoParent = Object.getPrototypeOf(Uint8Array.prototype);
     const taProto = (taProtoParent && taProtoParent !== Object.prototype) ? taProtoParent : Uint8Array.prototype;
     if (taProto && taProto !== Object.prototype) {
+        const vmValidateTA = __vm__.validateTA;
+        function validateTypedArray(O) {
+            return vmValidateTA(O);
+        }
+        function taSpeciesCreate(exemplar, len) {
+            const C = exemplar.constructor;
+            if (C === undefined) return new Uint8Array(len);
+            if (C === null || (typeof C !== "object" && typeof C !== "function")) {
+                throw new TypeErrorCtor("TypedArray constructor is not an object");
+            }
+            const S = C[Symbol.species];
+            if (S === undefined || S === null) return new C(len);
+            if (typeof S !== "function") throw new TypeErrorCtor("Species is not a constructor");
+            const out = new S(len);
+            const outLen = validateTypedArray(out);
+            if (outLen < len) throw new TypeErrorCtor("Derived TypedArray constructor created too small array");
+            return out;
+        }
         def(taProto, "forEach", function forEach(cb) {
+            const len = validateTypedArray(this);
             if (typeof cb !== "function") throw new TypeErrorCtor("Callback is not a function");
             const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
-            const len = this.length;
             for (let i = 0; i < len; i++) fnCall.call(cb, thisArg, this[i], i, this);
-        });
+        }, 1);
         def(taProto, "map", function map(cb) {
+            const len = validateTypedArray(this);
             if (typeof cb !== "function") throw new TypeErrorCtor("Callback is not a function");
             const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
-            const len = this.length;
-            const out = new this.constructor(len);
+            const out = taSpeciesCreate(this, len);
             for (let i = 0; i < len; i++) out[i] = fnCall.call(cb, thisArg, this[i], i, this);
             return out;
-        });
+        }, 1);
         def(taProto, "filter", function filter(cb) {
+            const len = validateTypedArray(this);
             if (typeof cb !== "function") throw new TypeErrorCtor("Callback is not a function");
             const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
-            const len = this.length;
             const kept = [];
             for (let i = 0; i < len; i++) {
                 const v = this[i];
                 if (fnCall.call(cb, thisArg, v, i, this)) kept.push(v);
             }
-            const out = new this.constructor(kept.length);
+            const out = taSpeciesCreate(this, kept.length);
             for (let i = 0; i < kept.length; i++) out[i] = kept[i];
             return out;
-        });
+        }, 1);
         def(taProto, "reduce", function reduce(cb) {
+            const len = validateTypedArray(this);
             if (typeof cb !== "function") throw new TypeErrorCtor("Callback is not a function");
-            const len = this.length;
             let i = 0;
             let acc;
             if (arguments.length >= 2) {
@@ -885,10 +903,10 @@
             }
             for (; i < len; i++) acc = cb(acc, this[i], i, this);
             return acc;
-        });
+        }, 1);
         def(taProto, "reduceRight", function reduceRight(cb) {
+            const len = validateTypedArray(this);
             if (typeof cb !== "function") throw new TypeErrorCtor("Callback is not a function");
-            const len = this.length;
             let i = len - 1;
             let acc;
             if (arguments.length >= 2) {
@@ -899,62 +917,64 @@
             }
             for (; i >= 0; i--) acc = cb(acc, this[i], i, this);
             return acc;
-        });
+        }, 1);
         def(taProto, "some", function some(cb) {
+            const len = validateTypedArray(this);
             if (typeof cb !== "function") throw new TypeErrorCtor("Callback is not a function");
             const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
-            const len = this.length;
             for (let i = 0; i < len; i++) if (fnCall.call(cb, thisArg, this[i], i, this)) return true;
             return false;
-        });
+        }, 1);
         def(taProto, "every", function every(cb) {
+            const len = validateTypedArray(this);
             if (typeof cb !== "function") throw new TypeErrorCtor("Callback is not a function");
             const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
-            const len = this.length;
             for (let i = 0; i < len; i++) if (!fnCall.call(cb, thisArg, this[i], i, this)) return false;
             return true;
-        });
+        }, 1);
         def(taProto, "find", function find(cb) {
+            const len = validateTypedArray(this);
             if (typeof cb !== "function") throw new TypeErrorCtor("Callback is not a function");
             const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
-            const len = this.length;
             for (let i = 0; i < len; i++) {
                 const v = this[i];
                 if (fnCall.call(cb, thisArg, v, i, this)) return v;
             }
             return undefined;
-        });
+        }, 1);
         def(taProto, "findIndex", function findIndex(cb) {
+            const len = validateTypedArray(this);
             if (typeof cb !== "function") throw new TypeErrorCtor("Callback is not a function");
             const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
-            const len = this.length;
             for (let i = 0; i < len; i++) if (fnCall.call(cb, thisArg, this[i], i, this)) return i;
             return -1;
-        });
+        }, 1);
         def(taProto, "findLast", function findLast(cb) {
+            const len = validateTypedArray(this);
             if (typeof cb !== "function") throw new TypeErrorCtor("Callback is not a function");
             const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
-            for (let i = this.length - 1; i >= 0; i--) {
+            for (let i = len - 1; i >= 0; i--) {
                 const v = this[i];
                 if (fnCall.call(cb, thisArg, v, i, this)) return v;
             }
             return undefined;
-        });
+        }, 1);
         def(taProto, "findLastIndex", function findLastIndex(cb) {
+            const len = validateTypedArray(this);
             if (typeof cb !== "function") throw new TypeErrorCtor("Callback is not a function");
             const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
-            for (let i = this.length - 1; i >= 0; i--) if (fnCall.call(cb, thisArg, this[i], i, this)) return i;
+            for (let i = len - 1; i >= 0; i--) if (fnCall.call(cb, thisArg, this[i], i, this)) return i;
             return -1;
-        });
+        }, 1);
         def(taProto, "sort", function sort(comparefn) {
             if (comparefn !== undefined && typeof comparefn !== "function") {
                 throw new TypeErrorCtor("The comparison function must be either a function or undefined");
             }
-            const len = this.length;
+            const len = validateTypedArray(this);
             const items = new ArrayCtor(len);
             for (let i = 0; i < len; i++) items[i] = this[i];
             const cmp = comparefn !== undefined
-                ? function (a, b) { return Number(comparefn(a, b)); }
+                ? function (a, b) { return +comparefn(a, b); }
                 : function (a, b) {
                     if (a !== a && b !== b) return 0;
                     if (a !== a) return 1;
@@ -972,73 +992,65 @@
             mergeSort(items, cmp);
             for (let i = 0; i < len; i++) this[i] = items[i];
             return this;
-        });
+        }, 1);
         def(taProto, "toSorted", function toSorted(comparefn) {
-            const copy = new this.constructor(this.length);
-            for (let i = 0; i < this.length; i++) copy[i] = this[i];
+            if (comparefn !== undefined && typeof comparefn !== "function") {
+                throw new TypeErrorCtor("The comparison function must be either a function or undefined");
+            }
+            const len = validateTypedArray(this);
+            const copy = new this.constructor(len);
+            for (let i = 0; i < len; i++) copy[i] = this[i];
             return copy.sort(comparefn);
-        });
+        }, 1);
         def(taProto, "toReversed", function toReversed() {
-            const len = this.length;
+            const len = validateTypedArray(this);
             const copy = new this.constructor(len);
             for (let i = 0; i < len; i++) copy[i] = this[len - 1 - i];
             return copy;
-        });
-        const vmValidateTA = __vm__.validateTA;
-        function validateTypedArray(O) {
-            return vmValidateTA(O);
-        }
+        }, 0);
         def(taProto, "at", function at(index) {
-            validateTypedArray(this);
-            const len = this.length;
+            const len = validateTypedArray(this);
             let k = toIntOrInf(index);
             if (k < 0) k += len;
             if (k < 0 || k >= len) return undefined;
             return this[k];
         }, 1);
         def(taProto, "with", function withMethod(index, value) {
-            validateTypedArray(this);
-            const len = this.length;
+            const len = validateTypedArray(this);
             let k = toIntOrInf(index);
             if (k < 0) k += len;
-            if (k < 0 || k >= len) throw new RangeErrorCtor("Invalid typed array index");
+            const isBI = (typeof BigInt64Array === "function" && this instanceof BigInt64Array)
+                || (typeof BigUint64Array === "function" && this instanceof BigUint64Array);
+            const val = isBI ? BigInt(value) : +value;
+            const curLen = validateTypedArray(this);
+            if (k < 0 || k >= curLen) throw new RangeErrorCtor("Invalid typed array index");
             const out = new this.constructor(len);
-            for (let i = 0; i < len; i++) out[i] = i === k ? value : this[i];
+            for (let i = 0; i < len; i++) out[i] = i === k ? val : this[i];
             return out;
         }, 2);
         def(taProto, "indexOf", function indexOf(searchElement, fromIndex) {
-            const len = this.length;
+            const len = validateTypedArray(this);
             if (len === 0) return -1;
-            let n = fromIndex === undefined ? 0 : Number(fromIndex);
-            if (n !== n) n = 0;
-            else if (n === Infinity) return -1;
-            else if (n === -Infinity) n = 0;
-            else n = n - (n % 1);
+            const n = arguments.length >= 2 ? toIntOrInf(fromIndex) : 0;
+            if (n >= len) return -1;
             let k = n >= 0 ? n : len + n;
             if (k < 0) k = 0;
             for (; k < len; k++) if (this[k] === searchElement) return k;
             return -1;
         }, 1);
         def(taProto, "lastIndexOf", function lastIndexOf(searchElement, fromIndex) {
-            const len = this.length;
+            const len = validateTypedArray(this);
             if (len === 0) return -1;
-            let n = arguments.length >= 2 ? Number(fromIndex) : len - 1;
-            if (n !== n) n = 0;
-            else if (n === Infinity) n = len - 1;
-            else if (n === -Infinity) return -1;
-            else n = n - (n % 1);
+            const n = arguments.length >= 2 ? toIntOrInf(fromIndex) : len - 1;
             let k = n >= 0 ? (n < len - 1 ? n : len - 1) : len + n;
             for (; k >= 0; k--) if (this[k] === searchElement) return k;
             return -1;
         }, 1);
         def(taProto, "includes", function includes(searchElement, fromIndex) {
-            const len = this.length;
+            const len = validateTypedArray(this);
             if (len === 0) return false;
-            let n = fromIndex === undefined ? 0 : Number(fromIndex);
-            if (n !== n) n = 0;
-            else if (n === Infinity) return false;
-            else if (n === -Infinity) n = 0;
-            else n = n - (n % 1);
+            const n = arguments.length >= 2 ? toIntOrInf(fromIndex) : 0;
+            if (n >= len) return false;
             let k = n >= 0 ? n : len + n;
             if (k < 0) k = 0;
             for (; k < len; k++) {
@@ -1048,17 +1060,18 @@
             return false;
         }, 1);
         def(taProto, "join", function join(separator) {
-            const sep = separator === undefined ? "," : String(separator);
-            const len = this.length;
+            const len = validateTypedArray(this);
+            const sep = separator === undefined ? "," : "" + separator;
             let out = "";
             for (let i = 0; i < len; i++) {
                 if (i > 0) out += sep;
-                out += String(this[i]);
+                const el = this[i];
+                if (el !== undefined) out += "" + el;
             }
             return out;
         }, 1);
         def(taProto, "reverse", function reverse() {
-            const len = this.length;
+            const len = validateTypedArray(this);
             const mid = (len / 2) | 0;
             for (let i = 0; i < mid; i++) {
                 const j = len - 1 - i;
@@ -1068,22 +1081,38 @@
             }
             return this;
         }, 0);
+        def(taProto, "fill", function fill(value, start, end) {
+            const len = validateTypedArray(this);
+            const isBI = (typeof BigInt64Array === "function" && this instanceof BigInt64Array)
+                || (typeof BigUint64Array === "function" && this instanceof BigUint64Array);
+            const val = isBI ? BigInt(value) : +value;
+            let k = start === undefined ? 0 : toIntOrInf(start);
+            k = k < 0 ? Math.max(len + k, 0) : Math.min(k, len);
+            let fin = end === undefined ? len : toIntOrInf(end);
+            fin = fin < 0 ? Math.max(len + fin, 0) : Math.min(fin, len);
+            const curLen = validateTypedArray(this);
+            if (fin > curLen) fin = curLen;
+            for (; k < fin; k++) this[k] = val;
+            return this;
+        }, 1);
         def(taProto, "copyWithin", function copyWithin(target, start, end) {
-            const len = this.length;
-            let to = Number(target);
-            to = to !== to ? 0 : to - (to % 1);
+            const len = validateTypedArray(this);
+            let to = toIntOrInf(target);
             to = to < 0 ? Math.max(len + to, 0) : Math.min(to, len);
-            let from = Number(start);
-            from = from !== from ? 0 : from - (from % 1);
+            let from = toIntOrInf(start);
             from = from < 0 ? Math.max(len + from, 0) : Math.min(from, len);
-            let fin = end === undefined ? len : Number(end);
-            fin = fin !== fin ? 0 : fin - (fin % 1);
+            let fin = end === undefined ? len : toIntOrInf(end);
             fin = fin < 0 ? Math.max(len + fin, 0) : Math.min(fin, len);
             let count = Math.min(fin - from, len - to);
             if (count > 0) {
-                const tmp = new ArrayCtor(count);
-                for (let i = 0; i < count; i++) tmp[i] = this[from + i];
-                for (let i = 0; i < count; i++) this[to + i] = tmp[i];
+                const curLen = validateTypedArray(this);
+                if (from + count > curLen) count = curLen - from;
+                if (to + count > curLen) count = curLen - to;
+                if (count > 0) {
+                    const tmp = new ArrayCtor(count);
+                    for (let i = 0; i < count; i++) tmp[i] = this[from + i];
+                    for (let i = 0; i < count; i++) this[to + i] = tmp[i];
+                }
             }
             return this;
         }, 2);
@@ -1154,10 +1183,8 @@
                     for (let i = 0; i < len; i++) items.push(obj[i]);
                 }
                 const out = new this(items.length);
-                if (out === null || typeof out !== "object" || !ArrayBuffer.isView(out) || out instanceof DataView) {
-                    throw new TypeErrorCtor("TypedArray constructor did not return a TypedArray");
-                }
-                if (out.length < items.length) {
+                const outLen = validateTypedArray(out);
+                if (outLen < items.length) {
                     throw new TypeErrorCtor("Derived TypedArray constructor created too small array");
                 }
                 for (let i = 0; i < items.length; i++) {
@@ -1165,6 +1192,68 @@
                 }
                 return out;
             }, 1);
+
+            // Wrap all 11 concrete TypedArray constructors so `new TA(arrayLike)` & `new TA(iterable)` work!
+            const taNames = [
+                "Int8Array", "Uint8Array", "Uint8ClampedArray",
+                "Int16Array", "Uint16Array", "Int32Array", "Uint32Array",
+                "Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array",
+            ];
+            for (let t = 0; t < taNames.length; t++) {
+                const taName = taNames[t];
+                const NativeTA = globalThis[taName];
+                if (typeof NativeTA !== "function") continue;
+                const concreteProto = NativeTA.prototype;
+                const bpe = NativeTA.BYTES_PER_ELEMENT;
+                const isBI = taName === "BigInt64Array" || taName === "BigUint64Array";
+                const WrappedTA = function (arg0, arg1, arg2) {
+                    if (!new.target) throw new TypeErrorCtor("Constructor " + taName + " requires 'new'");
+                    let inst;
+                    if (arguments.length === 0 || arg0 === null || typeof arg0 !== "object") {
+                        const len = toIndex(arg0);
+                        inst = new NativeTA(len);
+                    } else if (arg0 instanceof ArrayBuffer || arg0 instanceof SharedArrayBuffer) {
+                        const bo = arg1 === undefined ? 0 : toIndex(arg1);
+                        if (bo % bpe !== 0) throw new RangeErrorCtor("byteOffset must be a multiple of BYTES_PER_ELEMENT");
+                        if (arg2 === undefined) {
+                            inst = new NativeTA(arg0, bo);
+                        } else {
+                            const len = toIndex(arg2);
+                            inst = new NativeTA(arg0, bo, len);
+                        }
+                    } else if (ArrayBuffer.isView(arg0) && !(arg0 instanceof DataView)) {
+                        inst = new NativeTA(arg0);
+                    } else {
+                        const usingIter = arg0[symIterator];
+                        if (usingIter !== undefined && usingIter !== null) {
+                            if (typeof usingIter !== "function") throw new TypeErrorCtor("Symbol.iterator is not a function");
+                            const items = [];
+                            const it = fnCall.call(usingIter, arg0);
+                            while (true) {
+                                const step = it.next();
+                                if (step.done) break;
+                                items.push(step.value);
+                            }
+                            inst = new NativeTA(items.length);
+                            for (let i = 0; i < items.length; i++) inst[i] = isBI ? BigInt(items[i]) : +items[i];
+                        } else {
+                            const len = toLength(arg0.length);
+                            inst = new NativeTA(len);
+                            for (let i = 0; i < len; i++) inst[i] = isBI ? BigInt(arg0[i]) : +arg0[i];
+                        }
+                    }
+                    if (new.target !== WrappedTA && new.target.prototype && typeof new.target.prototype === "object") {
+                        Object.setPrototypeOf(inst, new.target.prototype);
+                    }
+                    return inst;
+                };
+                __vm__.setMeta(WrappedTA, taName, 3, true);
+                Object.setPrototypeOf(WrappedTA, taCtor);
+                defineProperty(WrappedTA, "prototype", { value: concreteProto, writable: false, enumerable: false, configurable: false });
+                defineProperty(WrappedTA, "BYTES_PER_ELEMENT", { value: bpe, writable: false, enumerable: false, configurable: false });
+                defineProperty(concreteProto, "constructor", { value: WrappedTA, writable: true, enumerable: false, configurable: true });
+                defineProperty(globalThis, taName, { value: WrappedTA, writable: true, enumerable: false, configurable: true });
+            }
         }
     }
 
