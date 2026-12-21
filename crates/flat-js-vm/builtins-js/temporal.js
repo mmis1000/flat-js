@@ -187,18 +187,42 @@
         if (typeof str !== "string" || str.length === 0) {
             throw new RangeErrorCtor("Invalid ISO duration string");
         }
-        const m = /^([+-])?P(?:(\d+)Y)?(?:(\d+)M)?(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)(?:[.,](\d{1,9}))?S)?)?$/i.exec(str);
+        const m = /^([+-])?P(?:(\d+)Y)?(?:(\d+)M)?(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)(?:[.,](\d{1,9}))?H)?(?:(\d+)(?:[.,](\d{1,9}))?M)?(?:(\d+)(?:[.,](\d{1,9}))?S)?)?$/i.exec(str);
         if (!m) throw new RangeErrorCtor("Invalid ISO duration: " + str);
+        if (!m[2] && !m[3] && !m[4] && !m[5] && !m[6] && !m[8] && !m[10]) {
+            throw new RangeErrorCtor("Invalid ISO duration: " + str);
+        }
+        if (m[7] !== undefined && (m[8] !== undefined || m[10] !== undefined)) {
+            throw new RangeErrorCtor("Fractional hours cannot be followed by minutes or seconds");
+        }
+        if (m[9] !== undefined && m[10] !== undefined) {
+            throw new RangeErrorCtor("Fractional minutes cannot be followed by seconds");
+        }
         const sign = m[1] === "-" ? -1 : 1;
         const g = function (idx) { return m[idx] !== undefined ? sign * Number(m[idx]) : 0; };
-        let ms = 0, us = 0, ns = 0;
-        if (m[9] !== undefined) {
-            const frac = Number((m[9] + "000000000").slice(0, 9));
+        let h = g(6), min = g(8), sec = g(10), ms = 0, us = 0, ns = 0;
+        if (m[7] !== undefined) {
+            const fracNs = BigInt((m[7] + "000000000").slice(0, 9)) * 3600n;
+            let rem = fracNs;
+            min = sign * Number(rem / 60000000000n); rem %= 60000000000n;
+            sec = sign * Number(rem / 1000000000n); rem %= 1000000000n;
+            ms = sign * Number(rem / 1000000n); rem %= 1000000n;
+            us = sign * Number(rem / 1000n); rem %= 1000n;
+            ns = sign * Number(rem);
+        } else if (m[9] !== undefined) {
+            const fracNs = BigInt((m[9] + "000000000").slice(0, 9)) * 60n;
+            let rem = fracNs;
+            sec = sign * Number(rem / 1000000000n); rem %= 1000000000n;
+            ms = sign * Number(rem / 1000000n); rem %= 1000000n;
+            us = sign * Number(rem / 1000n); rem %= 1000n;
+            ns = sign * Number(rem);
+        } else if (m[11] !== undefined) {
+            const frac = Number((m[11] + "000000000").slice(0, 9));
             ms = sign * Math.floor(frac / 1000000);
             us = sign * Math.floor((frac % 1000000) / 1000);
             ns = sign * (frac % 1000);
         }
-        return new Temporal.Duration(g(2), g(3), g(4), g(5), g(6), g(7), g(8), ms, us, ns);
+        return new Temporal.Duration(g(2), g(3), g(4), g(5), h, min, sec, ms, us, ns);
     }
 
     function coerceDuration(item) {
@@ -664,6 +688,30 @@
                 g("hours", this.hours), g("minutes", this.minutes), g("seconds", this.seconds),
                 g("milliseconds", this.milliseconds), g("microseconds", this.microseconds), g("nanoseconds", this.nanoseconds)
             );
+        },
+        add(other) {
+            if (!(this instanceof Dur)) throw new TypeErrorCtor("Incompatible receiver");
+            const b = coerceDuration(other);
+            if (this.years !== 0 || this.months !== 0 || this.weeks !== 0 || b.years !== 0 || b.months !== 0 || b.weeks !== 0) {
+                throw new RangeErrorCtor("Duration.prototype.add does not support calendar units (years, months, weeks)");
+            }
+            const total = durationTotalNs(this) + durationTotalNs(b);
+            const neg = total < 0n;
+            let rem = neg ? -total : total;
+            const sgn = neg && rem !== 0n ? -1 : 1;
+            const days = Number(rem / 86400000000000n) * sgn; rem %= 86400000000000n;
+            const hours = Number(rem / 3600000000000n) * sgn; rem %= 3600000000000n;
+            const minutes = Number(rem / 60000000000n) * sgn; rem %= 60000000000n;
+            const seconds = Number(rem / 1000000000n) * sgn; rem %= 1000000000n;
+            const ms = Number(rem / 1000000n) * sgn; rem %= 1000000n;
+            const us = Number(rem / 1000n) * sgn; rem %= 1000n;
+            const nsec = Number(rem) * sgn;
+            return new Dur(0, 0, 0, days, hours, minutes, seconds, ms, us, nsec);
+        },
+        subtract(other) {
+            if (!(this instanceof Dur)) throw new TypeErrorCtor("Incompatible receiver");
+            const b = coerceDuration(other);
+            return this.add(b.negated());
         },
         round(roundTo) {
             if (!(this instanceof Dur)) throw new TypeErrorCtor("Incompatible receiver");

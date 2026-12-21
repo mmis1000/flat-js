@@ -6279,20 +6279,33 @@ pub fn call_leaf_builtin(
                     vals[i] = clean;
                 }
             }
-            // ES262 IsValidDuration: |years|, |months|, |weeks| < 2**32; total time < 2**53 seconds
+            // ES262 IsValidDuration: |years|, |months|, |weeks| < 2**32;
+            // |total_time_ns| < 2**53 * 10**9 (computed in exact i128!)
             const MAX_YMW: f64 = 4294967296.0; // 2**32
             if vals[0].abs() >= MAX_YMW || vals[1].abs() >= MAX_YMW || vals[2].abs() >= MAX_YMW {
                 return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Duration calendar field out of range"));
             }
-            let total_secs = vals[3].abs() * 86400.0
-                + vals[4].abs() * 3600.0
-                + vals[5].abs() * 60.0
-                + vals[6].abs()
-                + vals[7].abs() * 1e-3
-                + vals[8].abs() * 1e-6
-                + vals[9].abs() * 1e-9;
-            if !total_secs.is_finite() || total_secs >= 9007199254740992.0 {
-                return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Duration time field out of range"));
+            const MAX_TIME_NS: i128 = 9_007_199_254_740_992_i128 * 1_000_000_000_i128;
+            let mut total_ns: i128 = 0;
+            let weights: [i128; 7] = [
+                86_400_000_000_000,
+                3_600_000_000_000,
+                60_000_000_000,
+                1_000_000_000,
+                1_000_000,
+                1_000,
+                1,
+            ];
+            for (idx, &w) in weights.iter().enumerate() {
+                let a = vals[3 + idx].abs();
+                if a >= (MAX_TIME_NS as f64) / (w as f64) {
+                    return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Duration time field out of range"));
+                }
+                let term = (a as i128).saturating_mul(w);
+                total_ns = total_ns.saturating_add(term);
+                if total_ns >= MAX_TIME_NS {
+                    return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Duration time field out of range"));
+                }
             }
             Ok(crate::temporal::make_duration(vals, realm.temp_duration_proto, heap, strings))
         }
