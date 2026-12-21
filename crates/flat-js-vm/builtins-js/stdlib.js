@@ -1934,8 +1934,22 @@
         return O;
     }, 1);
 
+    const nativeArrIndexOf = arrProto.indexOf;
+    const arrIsArray = Array.isArray;
     def(arrProto, "indexOf", function indexOf(searchElement, fromIndex) {
         if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
+        if (arguments.length <= 1 && arrIsArray(this)) {
+            const idx = fnCall.call(nativeArrIndexOf, this, searchElement);
+            if (idx >= 0) return idx;
+            const l = this.length;
+            if (l <= 64) {
+                let hasHole = false;
+                for (let i = 0; i < l; i++) {
+                    if (!(i in this)) { hasHole = true; break; }
+                }
+                if (!hasHole) return -1;
+            }
+        }
         const O = Object(this);
         const len = toLength(O.length);
         if (len === 0) return -1;
@@ -2341,6 +2355,130 @@
             return out;
         };
         def(RegExp.prototype, symReplace, defaultRegExpReplace, 2);
+    }
+
+    if (typeof Symbol.matchAll !== "undefined") {
+        const rxIterState = new WeakMap();
+        const RegExpStringIteratorPrototype = Object.create(Iterator.prototype);
+        defineProperty(RegExpStringIteratorPrototype, Symbol.toStringTag, {
+            value: "RegExp String Iterator",
+            writable: false,
+            enumerable: false,
+            configurable: true,
+        });
+        def(RegExpStringIteratorPrototype, "next", function next() {
+            const st = (this !== null && typeof this === "object") ? rxIterState.get(this) : undefined;
+            if (!st) {
+                throw new TypeErrorCtor("RegExp String Iterator.prototype.next called on incompatible receiver");
+            }
+            if (st.done) return { value: undefined, done: true };
+            const match = st.matcher.exec(st.str);
+            if (match === null) {
+                st.done = true;
+                return { value: undefined, done: true };
+            }
+            if (st.global) {
+                if ("" + match[0] === "") {
+                    const thisIndex = toLength(st.matcher.lastIndex);
+                    st.matcher.lastIndex = thisIndex + 1;
+                }
+            } else {
+                st.done = true;
+            }
+            return { value: match, done: false };
+        }, 0);
+
+        def(RegExp.prototype, Symbol.matchAll, function matchAllSym(string) {
+            if (this === null || typeof this !== "object") {
+                throw new TypeErrorCtor("RegExp.prototype[@@matchAll] requires an object");
+            }
+            const S = "" + string;
+            const C = this.constructor === undefined ? RegExp : (this.constructor[Symbol.species] || this.constructor);
+            const flags = "" + this.flags;
+            const matcher = new C(this, flags);
+            matcher.lastIndex = toLength(this.lastIndex);
+            const global = flags.indexOf("g") >= 0;
+            const iter = Object.create(RegExpStringIteratorPrototype);
+            rxIterState.set(iter, { matcher: matcher, str: S, global: global, done: false });
+            return iter;
+        }, 1);
+
+        def(strProto, "matchAll", function matchAll(regexp) {
+            if (this === null || this === undefined) {
+                throw new TypeErrorCtor("String.prototype.matchAll called on null or undefined");
+            }
+            if (regexp !== undefined && regexp !== null) {
+                if (regexp instanceof RegExp || regexp[Symbol.match]) {
+                    const flags = regexp.flags;
+                    if (flags === undefined || flags === null) {
+                        throw new TypeErrorCtor("String.prototype.matchAll called with a non-global RegExp argument");
+                    }
+                    if (("" + flags).indexOf("g") === -1) {
+                        throw new TypeErrorCtor("String.prototype.matchAll called with a non-global RegExp argument");
+                    }
+                }
+                const matcher = regexp[Symbol.matchAll];
+                if (matcher !== undefined && matcher !== null) {
+                    return fnCall.call(matcher, regexp, this);
+                }
+            }
+            const S = "" + this;
+            const rx = new RegExp(regexp, "g");
+            return rx[Symbol.matchAll](S);
+        }, 1);
+    }
+
+    // --- %IteratorPrototype%[@@dispose] & %AsyncIteratorPrototype%[@@asyncDispose] ---
+    if (typeof Symbol.dispose !== "undefined") {
+        def(Iterator.prototype, Symbol.dispose, function dispose() {
+            const ret = this.return;
+            if (ret !== undefined && ret !== null) {
+                if (typeof ret !== "function") throw new TypeErrorCtor("return is not a function");
+                fnCall.call(ret, this);
+            }
+        }, 0);
+    }
+    if (typeof Symbol.asyncDispose !== "undefined") {
+        const asyncGenProto = Object.getPrototypeOf((async function* () {}).prototype);
+        const AsyncIteratorPrototype = Object.getPrototypeOf(asyncGenProto);
+        if (AsyncIteratorPrototype && AsyncIteratorPrototype !== Object.prototype) {
+            def(AsyncIteratorPrototype, Symbol.asyncDispose, function asyncDispose() {
+                const O = this;
+                return new Promise(function (resolve, reject) {
+                    let ret;
+                    try {
+                        ret = O.return;
+                    } catch (e) {
+                        reject(e);
+                        return;
+                    }
+                    if (ret === undefined || ret === null) {
+                        resolve(undefined);
+                        return;
+                    }
+                    if (typeof ret !== "function") {
+                        reject(new TypeErrorCtor("return is not a function"));
+                        return;
+                    }
+                    let result;
+                    try {
+                        result = fnCall.call(ret, O);
+                    } catch (e) {
+                        reject(e);
+                        return;
+                    }
+                    Promise.resolve(result).then(function () { resolve(undefined); }, reject);
+                });
+            }, 0);
+        }
+    }
+
+    // --- Error.isError (ES2026) ---
+    if (typeof Error === "function") {
+        def(Error, "isError", function isError(arg) {
+            if (arg === null || typeof arg !== "object") return false;
+            return arg instanceof Error;
+        }, 1);
     }
 
     def(strProto, "split", function split(separator, limit) {

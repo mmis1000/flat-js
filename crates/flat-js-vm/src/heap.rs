@@ -30,6 +30,7 @@ pub const SYM_SPLIT: u32 = 11;
 pub const SYM_DISPOSE: u32 = 12;
 pub const SYM_ASYNC_DISPOSE: u32 = 13;
 pub const SYM_METADATA: u32 = 14;
+pub const SYM_MATCH_ALL: u32 = 15;
 
 pub struct SymbolTable {
     pub(crate) descriptions: Vec<Option<StrRef>>,
@@ -58,6 +59,7 @@ impl SymbolTable {
             "Symbol.dispose",
             "Symbol.asyncDispose",
             "Symbol.metadata",
+            "Symbol.matchAll",
         ];
         for name in well_known {
             let sr = strings.intern_str(name);

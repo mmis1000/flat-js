@@ -6,7 +6,7 @@ use crate::heap::{
     JsArrayBuffer, JsBoundFn, JsDataView, JsIterKind, JsIterator, JsMap, JsNativeFn, JsObject,
     JsRegExp, JsSet, JsTypedArray, JsWeakMap, PropDesc, PropKey, PropKind, StringPool, SymbolTable,
     TypedArrayKind, SYM_ASYNC_DISPOSE, SYM_ASYNC_ITERATOR, SYM_DISPOSE, SYM_HAS_INSTANCE,
-    SYM_IS_CONCAT_SPREADABLE, SYM_ITERATOR, SYM_MATCH, SYM_METADATA, SYM_REPLACE, SYM_SEARCH,
+    SYM_IS_CONCAT_SPREADABLE, SYM_ITERATOR, SYM_MATCH, SYM_MATCH_ALL, SYM_METADATA, SYM_REPLACE, SYM_SEARCH,
     SYM_SPECIES, SYM_SPLIT, SYM_TO_PRIMITIVE, SYM_TO_STRING_TAG, SYM_UNSCOPABLES,
 };
 use crate::value::{
@@ -1004,6 +1004,7 @@ pub fn init_realm(
         ("dispose", SYM_DISPOSE),
         ("asyncDispose", SYM_ASYNC_DISPOSE),
         ("metadata", SYM_METADATA),
+        ("matchAll", SYM_MATCH_ALL),
     ] {
         let ks = strings.intern_str(name);
         heap.define_own_str_prop(symbol_ctor, ks, PropDesc::readonly(JsValue::from_sym(id), false, false));
@@ -1012,6 +1013,8 @@ pub fn init_realm(
     // BigInt
     let bigint_ctor = make_native_fn(heap, strings, function_proto, B_BIGINT_CTOR, "BigInt", 1);
     wire_ctor(heap, wk, bigint_ctor, bigint_proto);
+    let s_bigint_tag = strings.intern_str("BigInt");
+    heap.define_own_prop(bigint_proto, PropKey::Sym(SYM_TO_STRING_TAG), PropDesc::readonly(JsValue::from_str(s_bigint_tag), false, true));
     def_method(heap, strings, function_proto, bigint_ctor, "asIntN", B_BIGINT_AS_INT_N, 2);
     def_method(heap, strings, function_proto, bigint_ctor, "asUintN", B_BIGINT_AS_UINT_N, 2);
     def_method(heap, strings, function_proto, bigint_proto, "toString", B_BIGINT_TO_STRING, 0);
@@ -3347,7 +3350,8 @@ pub fn call_leaf_builtin(
                         0
                     };
                     for i in from..arr.elements.len() {
-                        if JsValue::strict_eq(arr.elements[i], search) {
+                        let el = arr.elements[i];
+                        if !el.is_empty() && JsValue::strict_eq(el, search) {
                             return Ok(JsValue::from_i32(i as i32));
                         }
                     }
