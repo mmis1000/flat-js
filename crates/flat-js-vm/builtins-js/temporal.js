@@ -68,7 +68,7 @@
         }
         const ov = options.overflow;
         if (ov === undefined) return "constrain";
-        const s = "" + ov;
+        const s = `${ov}`;
         if (s !== "constrain" && s !== "reject") {
             throw new RangeErrorCtor("Invalid overflow option: " + s);
         }
@@ -327,7 +327,7 @@
             if (item.calendar !== undefined) {
                 cal = (item.calendar !== null && typeof item.calendar === "object" && typeof item.calendar.calendarId === "string")
                     ? item.calendar.calendarId
-                    : "" + item.calendar;
+                    : `${item.calendar}`;
                 if (cal.length === 0) throw new RangeErrorCtor("Invalid calendar");
             } else if (item.calendarId !== undefined) {
                 cal = "" + item.calendarId;

@@ -535,6 +535,8 @@ pub struct JsObject {
     pub props: PropList,
     pub extensible: bool,
     pub primitive: Option<JsValue>,
+    /// ES262 10.4.4 Mapped Arguments exotic object: `(param_env, [(PropKey, env_slot)])`.
+    pub mapped_args: Option<Box<(GcRef, Vec<(PropKey, usize)>)>>,
 }
 
 impl JsObject {
@@ -544,6 +546,7 @@ impl JsObject {
             props: Vec::new(),
             extensible: true,
             primitive: None,
+            mapped_args: None,
         }
     }
 
@@ -553,6 +556,7 @@ impl JsObject {
             props: Vec::new(),
             extensible: true,
             primitive: Some(primitive),
+            mapped_args: None,
         }
     }
 }
@@ -1368,6 +1372,9 @@ impl Heap {
                         if let Some(cr) = pv.as_gc_ref() {
                             child_refs.push(cr);
                         }
+                    }
+                    if let Some(ma) = &o.mapped_args {
+                        child_refs.push(ma.0);
                     }
                     for (_, d) in &o.props {
                         match d.kind {

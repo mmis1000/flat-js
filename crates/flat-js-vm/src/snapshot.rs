@@ -193,6 +193,21 @@ impl Vm {
                         Some(pv) => { w.u8(1); w.val(pv); }
                         None => w.u8(0),
                     }
+                    match &o.mapped_args {
+                        Some(ma) => {
+                            w.u8(1);
+                            w.u32(ma.0 .0);
+                            w.u32(ma.1.len() as u32);
+                            for &(pk, slot) in &ma.1 {
+                                match pk {
+                                    crate::heap::PropKey::Str(sr) => { w.u8(0); w.u32(sr.0); }
+                                    crate::heap::PropKey::Sym(id) => { w.u8(1); w.u32(id); }
+                                }
+                                w.u32(slot as u32);
+                            }
+                        }
+                        None => w.u8(0),
+                    }
                     w.props(&o.props);
                 }
                 Some(HeapObj::Array(a)) => {
@@ -513,8 +528,25 @@ impl Vm {
                     let proto = r.opt_ref()?;
                     let extensible = r.bool()?;
                     let primitive = if r.u8()? != 0 { Some(r.val()?) } else { None };
+                    let mapped_args = if r.u8()? != 0 {
+                        let env = GcRef(r.u32()?);
+                        let n = r.u32()? as usize;
+                        let mut map = Vec::with_capacity(n);
+                        for _ in 0..n {
+                            let pk = if r.u8()? == 0 {
+                                crate::heap::PropKey::Str(StrRef(r.u32()?))
+                            } else {
+                                crate::heap::PropKey::Sym(r.u32()?)
+                            };
+                            let slot = r.u32()? as usize;
+                            map.push((pk, slot));
+                        }
+                        Some(Box::new((env, map)))
+                    } else {
+                        None
+                    };
                     let props = r.props()?;
-                    Some(HeapObj::Object(JsObject { proto, props, extensible, primitive }))
+                    Some(HeapObj::Object(JsObject { proto, props, extensible, primitive, mapped_args }))
                 }
                 3 => {
                     let proto = r.opt_ref()?;

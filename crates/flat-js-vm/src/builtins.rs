@@ -2591,7 +2591,20 @@ pub fn call_leaf_builtin(
                 }
                 return Ok(target);
             }
-            let existing = heap.own_props(tr).and_then(|p| prop_list_get(p, key).copied());
+            let mapped_target = match heap.get(tr) {
+                HeapObj::Object(o) => o.mapped_args.as_ref().and_then(|ma| {
+                    ma.1.iter().find(|(k, _)| *k == key).map(|&(_, slot)| (ma.0, slot))
+                }),
+                _ => None,
+            };
+            let existing = heap.own_props(tr).and_then(|p| prop_list_get(p, key).copied()).map(|mut d| {
+                if let Some((env, slot)) = mapped_target {
+                    if let PropKind::Data { ref mut value, .. } = d.kind {
+                        *value = heap.get_env(env).get_slot(slot);
+                    }
+                }
+                d
+            });
             let desc = if let Some(cur) = existing {
                 let cur_is_acc = matches!(cur.kind, PropKind::Accessor { .. });
                 if !cur.configurable {
@@ -2683,6 +2696,26 @@ pub fn call_leaf_builtin(
                 }
             } else {
                 heap.define_own_prop(tr, key, desc);
+                if let Some((env, slot)) = mapped_target {
+                    if is_accessor {
+                        if let HeapObj::Object(o) = heap.get_mut(tr) {
+                            if let Some(ma) = &mut o.mapped_args {
+                                ma.1.retain(|(k, _)| *k != key);
+                            }
+                        }
+                    } else {
+                        if has_val {
+                            heap.get_env_mut(env).set_slot(slot, val);
+                        }
+                        if has_w && !writable {
+                            if let HeapObj::Object(o) = heap.get_mut(tr) {
+                                if let Some(ma) = &mut o.mapped_args {
+                                    ma.1.retain(|(k, _)| *k != key);
+                                }
+                            }
+                        }
+                    }
+                }
             }
             Ok(target)
         }
@@ -2740,7 +2773,16 @@ pub fn call_leaf_builtin(
                 }
                 tr = px.target;
             }
-            let desc_opt = if let Some(d) = heap.own_props(tr).and_then(|p| prop_list_get(p, key).copied()) {
+            let desc_opt = if let Some(mut d) = heap.own_props(tr).and_then(|p| prop_list_get(p, key).copied()) {
+                if let HeapObj::Object(o) = heap.get(tr) {
+                    if let Some(ma) = &o.mapped_args {
+                        if let Some(&(_, slot)) = ma.1.iter().find(|(k, _)| *k == key) {
+                            if let PropKind::Data { ref mut value, .. } = d.kind {
+                                *value = heap.get_env(ma.0).get_slot(slot);
+                            }
+                        }
+                    }
+                }
                 Some(d)
             } else {
                 match heap.get(tr) {
@@ -3944,6 +3986,13 @@ pub fn call_leaf_builtin(
                 PropKey::Str(value_to_string(arg(1), heap, strings, wk))
             };
             let ok = heap.own_props_mut(r).map_or(true, |p| prop_list_delete(p, key));
+            if ok {
+                if let HeapObj::Object(o) = heap.get_mut(r) {
+                    if let Some(ma) = &mut o.mapped_args {
+                        ma.1.retain(|(k, _)| *k != key);
+                    }
+                }
+            }
             Ok(JsValue::from_bool(ok))
         }
         B_REFLECT_OWN_KEYS => {

@@ -1400,6 +1400,20 @@ impl Vm {
             guard += 1;
             if let Some(props) = self.heap.own_props(r) {
                 if let Some(d) = prop_list_get(props, key) {
+                    if let HeapObj::Object(o) = self.heap.get(r) {
+                        if let Some(ma) = &o.mapped_args {
+                            if let Some(&(_, slot)) = ma.1.iter().find(|(k, _)| *k == key) {
+                                if let PropKind::Data { writable, .. } = d.kind {
+                                    let live = self.heap.get_env(ma.0).get_slot(slot);
+                                    return Some(PropDesc {
+                                        kind: PropKind::Data { value: live, writable },
+                                        enumerable: d.enumerable,
+                                        configurable: d.configurable,
+                                    });
+                                }
+                            }
+                        }
+                    }
                     return Some(*d);
                 }
             }
@@ -2144,6 +2158,15 @@ impl Vm {
                     }
                     return Ok(PropSet::Done);
                 }
+                let mapped_target = match self.heap.get(r) {
+                    HeapObj::Object(o) => o.mapped_args.as_ref().and_then(|ma| {
+                        ma.1.iter().find(|(pk, _)| *pk == k).map(|&(_, slot)| (ma.0, slot))
+                    }),
+                    _ => None,
+                };
+                if let Some((env, slot)) = mapped_target {
+                    self.heap.get_env_mut(env).set_slot(slot, val);
+                }
                 if let Some(props) = self.heap.own_props_mut(r) {
                     prop_list_set_data(props, k, val);
                 }
@@ -2215,6 +2238,15 @@ impl Vm {
                         }
                         PropKind::Data { writable: true, .. } => {}
                     }
+                }
+                let mapped_target = match self.heap.get(r) {
+                    HeapObj::Object(o) => o.mapped_args.as_ref().and_then(|ma| {
+                        ma.1.iter().find(|(pk, _)| *pk == k).map(|&(_, slot)| (ma.0, slot))
+                    }),
+                    _ => None,
+                };
+                if let Some((env, slot)) = mapped_target {
+                    self.heap.get_env_mut(env).set_slot(slot, val);
                 }
                 if let Some(props) = self.heap.own_props_mut(r) {
                     prop_list_set_data(props, k, val);
@@ -2314,6 +2346,15 @@ impl Vm {
                         }
                         return Ok(PropSet::Done);
                     }
+                }
+                let mapped_target = match self.heap.get(r) {
+                    HeapObj::Object(o) => o.mapped_args.as_ref().and_then(|ma| {
+                        ma.1.iter().find(|(pk, _)| *pk == k).map(|&(_, slot)| (ma.0, slot))
+                    }),
+                    _ => None,
+                };
+                if let Some((env, slot)) = mapped_target {
+                    self.heap.get_env_mut(env).set_slot(slot, val);
                 }
                 if let Some(props) = self.heap.own_props_mut(r) {
                     prop_list_set_data(props, k, val);
@@ -7402,7 +7443,8 @@ impl Vm {
                     let rest_idx = self.stack[sp].to_i32_fast();
                     sp -= 1;
                     let has_param_exprs = self.is_truthy(self.stack[sp]);
-                    sp -= 1; // simpleParameterList
+                    sp -= 1;
+                    let simple_param_list = self.is_truthy(self.stack[sp]);
                     sp -= 1;
                     let param_count = self.stack[sp].to_i32_fast();
                     if !is_global_script && !self.is_eval && fn_type >= 3 {
@@ -7412,6 +7454,8 @@ impl Vm {
                     let arg_base = self.arg_base;
                     let arg_count = self.arg_count;
 
+                    let mut param_keys: Vec<StrRef> = Vec::new();
+                    let mut param_slots: Vec<usize> = Vec::new();
                     for i in 0..param_count {
                         sp -= 1;
                         let key = self.stack[sp].as_str_unchecked();
@@ -7429,7 +7473,11 @@ impl Vm {
                         } else {
                             JsValue::UNDEFINED
                         };
-                        self.heap.get_env_mut(scope).push_binding(key, val, 0);
+                        let slot_idx = self.heap.get_env_mut(scope).push_binding(key, val, 0);
+                        if simple_param_list && !strict {
+                            param_keys.push(key);
+                            param_slots.push(slot_idx);
+                        }
                     }
 
                     // Bind immutable self-name for named function expressions (`FunctionExpression`,
@@ -7508,12 +7556,26 @@ impl Vm {
                                 }
                             }
                             let callee_k = self.strings.intern_str("callee");
-                            if !strict {
+                            if !strict && simple_param_list {
                                 prop_list_define(
                                     &mut args_obj.props,
                                     PropKey::Str(callee_k),
                                     PropDesc::method(self.callee, false),
                                 );
+                                let mapped_len = (param_keys.len()).min(arg_count);
+                                if mapped_len > 0 {
+                                    let mut seen: Vec<StrRef> = Vec::with_capacity(mapped_len);
+                                    let mut map: Vec<(PropKey, usize)> = Vec::with_capacity(mapped_len);
+                                    for i in (0..mapped_len).rev() {
+                                        let pk = param_keys[i];
+                                        if !seen.contains(&pk) {
+                                            seen.push(pk);
+                                            let idx_k = self.strings.intern_str(&i.to_string());
+                                            map.push((PropKey::Str(idx_k), param_slots[i]));
+                                        }
+                                    }
+                                    args_obj.mapped_args = Some(Box::new((scope, map)));
+                                }
                             } else {
                                 let tte = self.realm.throw_type_error;
                                 prop_list_define(
@@ -9611,6 +9673,13 @@ impl Vm {
                                 let k = self.to_property_key(key);
                                 if let Some(props) = self.heap.own_props_mut(r) {
                                     ok = prop_list_delete(props, k);
+                                }
+                                if ok {
+                                    if let HeapObj::Object(o) = self.heap.get_mut(r) {
+                                        if let Some(ma) = &mut o.mapped_args {
+                                            ma.1.retain(|(pk, _)| *pk != k);
+                                        }
+                                    }
                                 }
                             }
                         }
