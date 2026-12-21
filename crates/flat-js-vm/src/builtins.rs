@@ -659,7 +659,6 @@ pub fn is_native_constructor(id: u16) -> bool {
             | B_STRING_CTOR
             | B_NUMBER_CTOR
             | B_BOOLEAN_CTOR
-            | B_BIGINT_CTOR
             | B_DATE_CTOR
             | B_REGEXP_CTOR
             | B_ERROR_CTOR
@@ -3152,13 +3151,22 @@ pub fn call_leaf_builtin(
                     HeapObj::Object(o) => {
                         if o.proto == Some(realm.date_proto) {
                             "[object Date]"
-                        } else if let Some(pv) = o.primitive {
-                            if pv.is_bool() { "[object Boolean]" }
-                            else if pv.is_number() { "[object Number]" }
-                            else if pv.is_str() { "[object String]" }
-                            else if pv.is_sym() { "[object Symbol]" }
-                            else if pv.is_bigint() { "[object BigInt]" }
-                            else { "[object Object]" }
+                        } else if matches!(
+                            o.proto,
+                            Some(p) if p == realm.boolean_proto
+                                || p == realm.number_proto
+                                || p == realm.string_proto
+                                || p == realm.symbol_proto
+                                || p == realm.bigint_proto
+                        ) {
+                            match o.primitive {
+                                Some(pv) if pv.is_bool() => "[object Boolean]",
+                                Some(pv) if pv.is_number() => "[object Number]",
+                                Some(pv) if pv.is_str() => "[object String]",
+                                Some(pv) if pv.is_sym() => "[object Symbol]",
+                                Some(pv) if pv.is_bigint() => "[object BigInt]",
+                                _ => "[object Object]",
+                            }
                         } else {
                             "[object Object]"
                         }
@@ -5587,32 +5595,35 @@ pub fn call_leaf_builtin(
             Ok(JsValue::from_obj(heap.alloc(HeapObj::Array(out))))
         }
         B_DISP_STACK_CTOR => {
-            let mut obj = JsObject::new(Some(realm.object_proto));
-            let k_d = PropKey::Str(strings.intern_str("__disposed"));
-            prop_list_define(&mut obj.props, k_d, PropDesc::data(JsValue::FALSE));
+            let obj = JsObject::new_boxed(Some(realm.object_proto), JsValue::FALSE);
             Ok(JsValue::from_obj(heap.alloc(HeapObj::Object(obj))))
         }
         B_DISP_STACK_DISPOSED_GET => {
-            let k_d = PropKey::Str(strings.intern_str("__disposed"));
-            let d = this_val.as_obj().and_then(|r| lookup_data_prop_chain(heap, r, k_d)).unwrap_or(JsValue::FALSE);
+            let d = this_val
+                .as_obj()
+                .and_then(|r| match heap.get(r) {
+                    HeapObj::Object(o) => o.primitive,
+                    _ => None,
+                })
+                .unwrap_or(JsValue::FALSE);
             Ok(d)
         }
         B_DISP_STACK_USE => Ok(arg(0)),
         B_DISP_STACK_DISPOSE => {
             if let Some(r) = this_val.as_obj() {
-                let k_d = PropKey::Str(strings.intern_str("__disposed"));
-                heap.define_own_prop(r, k_d, PropDesc::data(JsValue::TRUE));
+                if let HeapObj::Object(o) = heap.get_mut(r) {
+                    o.primitive = Some(JsValue::TRUE);
+                }
             }
             Ok(JsValue::UNDEFINED)
         }
         B_DISP_STACK_MOVE => {
             if let Some(r) = this_val.as_obj() {
-                let k_d = PropKey::Str(strings.intern_str("__disposed"));
-                heap.define_own_prop(r, k_d, PropDesc::data(JsValue::TRUE));
+                if let HeapObj::Object(o) = heap.get_mut(r) {
+                    o.primitive = Some(JsValue::TRUE);
+                }
             }
-            let mut obj = JsObject::new(Some(realm.object_proto));
-            let k_d = PropKey::Str(strings.intern_str("__disposed"));
-            prop_list_define(&mut obj.props, k_d, PropDesc::data(JsValue::FALSE));
+            let obj = JsObject::new_boxed(Some(realm.object_proto), JsValue::FALSE);
             Ok(JsValue::from_obj(heap.alloc(HeapObj::Object(obj))))
         }
         B_ATOMICS_IS_LOCK_FREE => {
@@ -5756,8 +5767,13 @@ pub fn call_leaf_builtin(
             crate::intl::intl_locale_ctor(arg(0), realm.intl_locale_proto, heap, strings, wk, realm)
         }
         B_INTL_LOCALE_TO_STRING => {
-            let kt = PropKey::Str(strings.intern_str("__tag"));
-            let v = this_val.as_obj().and_then(|r| lookup_data_prop_chain(heap, r, kt)).unwrap_or(JsValue::from_str(wk.empty));
+            let v = this_val
+                .as_obj()
+                .and_then(|r| match heap.get(r) {
+                    HeapObj::Object(o) => o.primitive,
+                    _ => None,
+                })
+                .unwrap_or(JsValue::from_str(wk.empty));
             Ok(v)
         }
         B_INTL_COLLATOR_CTOR => crate::intl::intl_make_service_instance(arg(0), realm.intl_collator_proto, heap, strings, wk, realm),
@@ -5770,8 +5786,12 @@ pub fn call_leaf_builtin(
         B_INTL_SEG_CTOR => crate::intl::intl_make_service_instance(arg(0), realm.intl_seg_proto, heap, strings, wk, realm),
         B_INTL_DUR_CTOR => crate::intl::intl_make_service_instance(arg(0), realm.intl_dur_proto, heap, strings, wk, realm),
         B_INTL_RESOLVED_OPTIONS => {
-            let kl = PropKey::Str(strings.intern_str("__locale"));
-            let loc = this_val.as_obj().and_then(|r| lookup_data_prop_chain(heap, r, kl))
+            let loc = this_val
+                .as_obj()
+                .and_then(|r| match heap.get(r) {
+                    HeapObj::Object(o) => o.primitive,
+                    _ => None,
+                })
                 .unwrap_or_else(|| JsValue::from_str(strings.intern_str("en")));
             let mut out = JsObject::new(Some(realm.object_proto));
             let k = PropKey::Str(strings.intern_str("locale"));

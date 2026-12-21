@@ -223,7 +223,7 @@ pub fn intl_locale_ctor(
         let vs = JsValue::from_str(strings.intern_str(v));
         prop_list_define(&mut obj.props, ks, PropDesc::data(vs));
     };
-    def_str(&mut obj, strings, "__tag", &canon);
+    obj.primitive = Some(JsValue::from_str(strings.intern_str(&canon)));
     def_str(&mut obj, strings, "baseName", &base_name);
     def_str(&mut obj, strings, "language", &language);
     if let Some(sc) = script { def_str(&mut obj, strings, "script", &sc); }
@@ -241,10 +241,8 @@ pub fn intl_make_service_instance(
 ) -> Result<JsValue, JsValue> {
     let list = canonicalize_locale_list(locales_val, heap, strings, wk, realm)?;
     let locale = list.into_iter().next().unwrap_or_else(|| "en".to_string());
-    let mut obj = JsObject::new(Some(proto));
-    let kl = PropKey::Str(strings.intern_str("__locale"));
     let vl = JsValue::from_str(strings.intern_str(&locale));
-    prop_list_define(&mut obj.props, kl, PropDesc::data(vl));
+    let obj = JsObject::new_boxed(Some(proto), vl);
     Ok(JsValue::from_obj(heap.alloc(HeapObj::Object(obj))))
 }
 

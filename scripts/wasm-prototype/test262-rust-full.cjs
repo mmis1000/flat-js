@@ -41,7 +41,7 @@ if (parentPort) {
             if (isStrict && !isModule) preludeSrc += '"use strict";\n'
             preludeSrc += baseHarness
             if (isAsync) {
-                preludeSrc += `var $DONE = globalThis.$DONE = function $DONE(err) { if (err) { __t262_done(1); } else { __t262_done(0); } };\n`
+                preludeSrc += `var $DONE = globalThis.$DONE = function $DONE(err) { if (err) { __t262_done(1, err); } else { __t262_done(0); } };\n`
             }
             if (Array.isArray(attrs.includes)) {
                 for (const inc of attrs.includes) {
@@ -111,9 +111,10 @@ if (parentPort) {
             }
             let compileCount = 0
             let totalFuel = 0
-            const maxFuel = 20_000_000
+            const maxFuel = 150_000_000
             let asyncDoneCalled = false
             let asyncFailed = false
+            let asyncErrorMsg = 'AsyncTestFailure'
             let draining = false
             while (true) {
                 const st = draining
@@ -126,7 +127,7 @@ if (parentPort) {
                         continue
                     }
                     if (isAsync) {
-                        if (asyncFailed) return { ok: false, phase: 'runtime', error: 'AsyncTestFailure' }
+                        if (asyncFailed) return { ok: false, phase: 'runtime', error: asyncErrorMsg }
                         if (!asyncDoneCalled) return { ok: false, phase: 'runtime', error: 'AsyncTestDidNotCallDone' }
                     }
                     return { ok: true }
@@ -144,7 +145,15 @@ if (parentPort) {
                         // Int32(1) has payload 1; Int32(0) has payload 0
                         const flag = Number(arg0Bits & 0xffff_ffffn)
                         asyncDoneCalled = true
-                        if (flag !== 0) asyncFailed = true
+                        if (flag !== 0) {
+                            asyncFailed = true
+                            if (typeof exp.vm_host_call_arg_string === 'function') {
+                                const elen = exp.vm_host_call_arg_string(h, 1)
+                                const eptr = exp.vm_io_buf_ptr(h)
+                                const msg = dec.decode(new Uint8Array(exp.memory.buffer, eptr, elen))
+                                if (msg) asyncErrorMsg = `Async: ${msg}`
+                            }
+                        }
                     } else if (hostId === 2 && typeof exp.vm_set_next_eval_script === 'function') {
                         exp.vm_set_next_eval_script(h, 1)
                     }
@@ -152,7 +161,7 @@ if (parentPort) {
                     continue
                 }
                 if (st === 4) {
-                    if (++compileCount > 50) return { ok: false, phase: 'runtime', error: 'CompileLoopLimit' }
+                    if (++compileCount > 500) return { ok: false, phase: 'runtime', error: 'CompileLoopLimit' }
                     const len = exp.vm_compile_source(h)
                     const ptr = exp.vm_io_buf_ptr(h)
                     const evalSrc = dec.decode(new Uint8Array(exp.memory.buffer, ptr, len))

@@ -347,6 +347,23 @@ pub extern "C" fn vm_host_call_arg_bits(handle: u32, idx: u32) -> u64 {
     }
 }
 
+/// Format host-call argument `idx` as UTF-8 into `io_buf` and return its byte length.
+#[no_mangle]
+pub extern "C" fn vm_host_call_arg_string(handle: u32, idx: u32) -> u32 {
+    unsafe {
+        let Some(slot) = get_slot_mut(handle) else { return 0; };
+        let val = slot
+            .vm
+            .pending_host_call()
+            .and_then(|hc| hc.args.get(idx as usize).copied())
+            .unwrap_or(JsValue::UNDEFINED);
+        let s = slot.vm.format_value(val);
+        slot.io_buf.clear();
+        slot.io_buf.extend_from_slice(s.as_bytes());
+        slot.io_buf.len() as u32
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn vm_host_return_bits(handle: u32, bits: u64) -> i32 {
     unsafe {

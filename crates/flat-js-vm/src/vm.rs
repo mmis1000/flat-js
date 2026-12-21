@@ -9,7 +9,7 @@ use crate::builtins::{
     advance_builtin_iterator, call_leaf_builtin, init_realm, is_native_constructor, make_error_obj,
     value_to_f64, value_to_string, Realm, WellKnownStrings, B_ARRAY_EVERY, B_ARRAY_FILTER, B_ARRAY_FIND,
     B_ARRAY_FIND_INDEX, B_ARRAY_FOR_EACH, B_ARRAY_MAP, B_ARRAY_REDUCE, B_ARRAY_SOME,
-    B_BOOLEAN_CTOR, B_DATE_CTOR, B_DEFAULT_CLASS_CTOR, B_FN_APPLY, B_FN_CALL, B_FUNCTION_CTOR,
+    B_BIGINT_CTOR, B_BOOLEAN_CTOR, B_DATE_CTOR, B_DEFAULT_CLASS_CTOR, B_FN_APPLY, B_FN_CALL, B_FUNCTION_CTOR,
     B_ASYNC_FUNCTION_CTOR, B_ASYNC_GENERATOR_FUNCTION_CTOR, B_GENERATOR_FUNCTION_CTOR,
     B_GEN_NEXT, B_GEN_RETURN, B_GEN_THROW, B_GLOBAL_EVAL, B_NUMBER_CTOR, B_OBJECT_PROTO_VALUE_OF,
     B_PROMISE_ALL, B_PROMISE_ALL_SETTLED, B_PROMISE_ANY, B_PROMISE_CATCH, B_PROMISE_CTOR,
@@ -6925,10 +6925,31 @@ impl Vm {
                 }
                 // 52: CallResolved | 54: CallAsEvalResolved
                 52 | 54 => {
-                    sp -= 1;
-                    let count = self.stack[sp].to_i32_fast() as usize;
-                    let arg_start = sp - count;
+                    let count = self.stack[sp - 1].to_i32_fast() as usize;
+                    let arg_start = sp - 1 - count;
                     let callee = self.stack[arg_start - 1];
+                    if count > 0 && self.stack[arg_start].is_obj() {
+                        if let Some(cr) = callee.as_obj() {
+                            if let HeapObj::NativeFn(nf) = self.heap.get(cr) {
+                                let hint = match nf.id {
+                                    B_NUMBER_CTOR | B_BIGINT_CTOR => Some("number"),
+                                    B_STRING_CTOR => Some("string"),
+                                    _ => None,
+                                };
+                                if let Some(h) = hint {
+                                    sync_to_self!();
+                                    match self.coerce_object_at(arg_start, h, op_pc) {
+                                        CoerceOutcome::Ready => {}
+                                        CoerceOutcome::Called => { sync_from_self!(); continue; }
+                                        CoerceOutcome::HostCall(id) => return StepResult::HostCall(id),
+                                        CoerceOutcome::CompileRequest => return StepResult::CompileRequest,
+                                        CoerceOutcome::Throw(err) => { sync_from_self!(); handle_throw!(err); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    sp -= 1;
                     let target = self.stack[arg_start - 3];
                     let ret_dst = arg_start - 3;
                     let this_for_call = if target.as_obj().map_or(false, |r| matches!(self.heap.get(r), HeapObj::Env(_))) {
@@ -6952,10 +6973,31 @@ impl Vm {
                 }
                 // 55: New
                 55 => {
-                    sp -= 1;
-                    let count = self.stack[sp].to_i32_fast() as usize;
-                    let arg_start = sp - count;
+                    let count = self.stack[sp - 1].to_i32_fast() as usize;
+                    let arg_start = sp - 1 - count;
                     let callee = self.stack[arg_start - 1];
+                    if count > 0 && self.stack[arg_start].is_obj() {
+                        if let Some(cr) = callee.as_obj() {
+                            if let HeapObj::NativeFn(nf) = self.heap.get(cr) {
+                                let hint = match nf.id {
+                                    B_NUMBER_CTOR => Some("number"),
+                                    B_STRING_CTOR => Some("string"),
+                                    _ => None,
+                                };
+                                if let Some(h) = hint {
+                                    sync_to_self!();
+                                    match self.coerce_object_at(arg_start, h, op_pc) {
+                                        CoerceOutcome::Ready => {}
+                                        CoerceOutcome::Called => { sync_from_self!(); continue; }
+                                        CoerceOutcome::HostCall(id) => return StepResult::HostCall(id),
+                                        CoerceOutcome::CompileRequest => return StepResult::CompileRequest,
+                                        CoerceOutcome::Throw(err) => { sync_from_self!(); handle_throw!(err); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    sp -= 1;
                     let ret_dst = arg_start - 1;
                     sync_to_self!();
                     match self.invoke_callable(callee, JsValue::UNDEFINED, arg_start, count, ret_dst, INVOKE_CONSTRUCT, false) {
@@ -6967,10 +7009,31 @@ impl Vm {
                 }
                 // 56: CallValue
                 56 => {
-                    sp -= 1;
-                    let count = self.stack[sp].to_i32_fast() as usize;
-                    let arg_start = sp - count;
+                    let count = self.stack[sp - 1].to_i32_fast() as usize;
+                    let arg_start = sp - 1 - count;
                     let callee = self.stack[arg_start - 1];
+                    if count > 0 && self.stack[arg_start].is_obj() {
+                        if let Some(cr) = callee.as_obj() {
+                            if let HeapObj::NativeFn(nf) = self.heap.get(cr) {
+                                let hint = match nf.id {
+                                    B_NUMBER_CTOR | B_BIGINT_CTOR => Some("number"),
+                                    B_STRING_CTOR => Some("string"),
+                                    _ => None,
+                                };
+                                if let Some(h) = hint {
+                                    sync_to_self!();
+                                    match self.coerce_object_at(arg_start, h, op_pc) {
+                                        CoerceOutcome::Ready => {}
+                                        CoerceOutcome::Called => { sync_from_self!(); continue; }
+                                        CoerceOutcome::HostCall(id) => return StepResult::HostCall(id),
+                                        CoerceOutcome::CompileRequest => return StepResult::CompileRequest,
+                                        CoerceOutcome::Throw(err) => { sync_from_self!(); handle_throw!(err); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    sp -= 1;
                     let ret_dst = arg_start - 1;
                     sync_to_self!();
                     match self.invoke_callable(callee, JsValue::UNDEFINED, arg_start, count, ret_dst, INVOKE_APPLY, false) {
