@@ -8553,7 +8553,22 @@ impl Vm {
                 // 137: Yield
                 137 => {
                     sp -= 1;
-                    let yielded_val = self.stack[sp];
+                    let mut yielded_val = self.stack[sp];
+                    let is_ag_cur = self.gen_callers.last().map_or(false, |gc| {
+                        matches!(self.heap.get(gc.gen_ref), HeapObj::Generator(g) if g.is_async_gen)
+                    });
+                    if is_ag_cur {
+                        if let Some(pr) = yielded_val.as_obj() {
+                            if let HeapObj::Promise(p) = self.heap.get(pr) {
+                                if p.state == PROMISE_REJECTED {
+                                    let reason = p.result;
+                                    handle_throw!(reason);
+                                } else if p.state == PROMISE_FULFILLED {
+                                    yielded_val = p.result;
+                                }
+                            }
+                        }
+                    }
                     let gc = self.gen_callers.pop().expect("yield outside generator");
                     let saved_stack = self.stack[gc.gen_sp_base..sp].to_vec();
                     let saved_try_frames: Vec<TryFrame> = self.try_frames.drain(gc.gen_try_base..).map(|mut tf| {
@@ -8758,6 +8773,23 @@ impl Vm {
                             self.stack[sp] = val;
                             sp += 1;
                         } else {
+                            let mut yield_v = val;
+                            let is_ag_cur = matches!(self.heap.get(gc.gen_ref), HeapObj::Generator(g) if g.is_async_gen);
+                            if is_ag_cur {
+                                if let Some(pr) = yield_v.as_obj() {
+                                    if let HeapObj::Promise(p) = self.heap.get(pr) {
+                                        if p.state == PROMISE_REJECTED {
+                                            let reason = p.result;
+                                            if let HeapObj::Generator(g) = self.heap.get_mut(gc.gen_ref) {
+                                                g.delegate = None;
+                                            }
+                                            handle_throw!(reason);
+                                        } else if p.state == PROMISE_FULFILLED {
+                                            yield_v = p.result;
+                                        }
+                                    }
+                                }
+                            }
                             // Suspend outer generator at `op_pc` so next `.next()` re-enters `YieldStar`!
                             let gc = self.gen_callers.pop().unwrap();
                             let saved_stack = self.stack[gc.gen_sp_base..sp].to_vec();
@@ -8778,7 +8810,7 @@ impl Vm {
                                 }
                                 _ => None,
                             };
-                            let res_obj = self.make_iter_result(val, false);
+                            let res_obj = self.make_iter_result(yield_v, false);
                             let ret_val = if let Some(ap) = async_gen_p {
                                 self.settle_promise(ap, false, res_obj);
                                 JsValue::from_obj(ap)

@@ -3067,4 +3067,34 @@
             return 0;
         }, 3);
     }
+
+    // --- Object.values & Object.entries with ES262 EnumerableOwnPropertyNames (getters + dynamic enumerability) ---
+    def(Object, "values", function values(O) {
+        if (O === null || O === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
+        const obj = Object(O);
+        const names = Object.getOwnPropertyNames(obj);
+        const out = [];
+        for (let i = 0; i < names.length; i++) {
+            const k = names[i];
+            const desc = Object.getOwnPropertyDescriptor(obj, k);
+            if (desc !== undefined && desc.enumerable) {
+                out.push(obj[k]);
+            }
+        }
+        return out;
+    }, 1);
+    def(Object, "entries", function entries(O) {
+        if (O === null || O === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
+        const obj = Object(O);
+        const names = Object.getOwnPropertyNames(obj);
+        const out = [];
+        for (let i = 0; i < names.length; i++) {
+            const k = names[i];
+            const desc = Object.getOwnPropertyDescriptor(obj, k);
+            if (desc !== undefined && desc.enumerable) {
+                out.push([k, obj[k]]);
+            }
+        }
+        return out;
+    }, 1);
 })();
