@@ -26,11 +26,129 @@ if (parentPort) {
         return harnessCache.get(name)
     }
 
-    const $262Prelude = `var $262 = { global: globalThis, evalScript: function(s) { __t262_mark_script(); return (0, eval)(s); }, createRealm: function() { return $262; }, gc: function() {}, detachArrayBuffer: function(ab) { if (ab && typeof ab.transfer === 'function') ab.transfer(); } };\n`
+    const $262Prelude = `var $262 = { global: globalThis, evalScript: function(s) { __t262_mark_script(); return (0, eval)(s); }, createRealm: function() { return $262; }, gc: function() {}, detachArrayBuffer: function(ab) { if (ab && typeof ab.transfer === 'function') ab.transfer(); } };
+var __t262_mod_cache = Object.create(null);
+function __t262_import(spec, kind) {
+    var payload = __t262_load_mod(String(spec), String(kind || 'eval'));
+    if (typeof payload !== 'string') throw new SyntaxError('Cannot load module: ' + spec);
+    if (payload.indexOf('ERR:') === 0) throw new SyntaxError(payload.slice(4));
+    var sep = payload.indexOf('\\n');
+    var key = payload.slice(0, sep);
+    var code = payload.slice(sep + 1);
+    if (key in __t262_mod_cache) return __t262_mod_cache[key];
+    var ns = (0, eval)(code);
+    __t262_mod_cache[key] = ns;
+    return ns;
+}
+`
     const baseHarness = `${loadHarness('sta.js')}\n${loadHarness('assert.js')}\n${$262Prelude}`
 
+    const AMBIGUOUS = Symbol('ambiguous')
+    function linkAndValidateModuleGraph(entryAbsPath, entrySource) {
+        const records = new Map()
+        const order = []
+        function loadRec(absPath, srcOverride) {
+            if (records.has(absPath)) return records.get(absPath)
+            let src = srcOverride
+            if (src === undefined) {
+                if (!fs.existsSync(absPath)) {
+                    throw new SyntaxError('Cannot find module: ' + absPath)
+                }
+                src = fs.readFileSync(absPath, 'utf8')
+            }
+            const compiled = compileModule(src)
+            const rec = { id: absPath, src, compiled, deps: new Map() }
+            records.set(absPath, rec)
+            for (const req of compiled.requests) {
+                if (req.phase === 'source') {
+                    throw new SyntaxError('JavaScript modules have no source phase representation')
+                }
+                const depAbs = path.resolve(path.dirname(absPath), req.specifier)
+                const depRec = loadRec(depAbs)
+                rec.deps.set(req, depRec)
+            }
+            order.push(rec)
+            return rec
+        }
+        const root = loadRec(entryAbsPath, entrySource)
+        function resolveExport(rec, name, seen = new Map()) {
+            let names = seen.get(rec)
+            if (!names) { names = new Set(); seen.set(rec, names) }
+            if (names.has(name)) return undefined
+            names.add(name)
+            const direct = rec.compiled.exports.get(name)
+            if (direct !== undefined) {
+                const ref = typeof direct === 'string' ? rec.compiled.imports.get(direct) : direct
+                if (!ref) return { rec, name: direct }
+                const dep = rec.deps.get(ref.request)
+                return ref.name === null ? { rec: dep, name: null } : resolveExport(dep, ref.name, seen)
+            }
+            if (name === 'default') return undefined
+            let found = undefined
+            for (const req of rec.compiled.stars) {
+                const res = resolveExport(rec.deps.get(req), name, seen)
+                if (res === AMBIGUOUS) return AMBIGUOUS
+                if (!res) continue
+                if (found && (res.rec !== found.rec || res.name !== found.name)) return AMBIGUOUS
+                found = res
+            }
+            return found
+        }
+        for (const rec of order) {
+            for (const val of rec.compiled.exports.values()) {
+                if (typeof val !== 'string') {
+                    const dep = rec.deps.get(val.request)
+                    if (val.name !== null) {
+                        const res = resolveExport(dep, val.name)
+                        if (!res || res === AMBIGUOUS) {
+                            throw new SyntaxError('Unresolved or ambiguous export: ' + val.name)
+                        }
+                    }
+                }
+            }
+            for (const ref of rec.compiled.imports.values()) {
+                const dep = rec.deps.get(ref.request)
+                if (ref.name !== null) {
+                    const res = resolveExport(dep, ref.name)
+                    if (!res || res === AMBIGUOUS) {
+                        throw new SyntaxError('Unresolved or ambiguous import: ' + ref.name)
+                    }
+                }
+            }
+        }
+        return { root, records, order, resolveExport }
+    }
+
+    function transformSimpleModuleToIIFE(rec) {
+        // Transform a fixture module's exports into an executable strict IIFE returning a live Module namespace object
+        const exportMap = []
+        let body = rec.src
+            .replace(/^\s*export\s+default\s+function\s+([A-Za-z_$][\w$]*)/gm, (_, n) => { exportMap.push(['default', n]); return `function ${n}` })
+            .replace(/^\s*export\s+default\s+class\s+([A-Za-z_$][\w$]*)/gm, (_, n) => { exportMap.push(['default', n]); return `class ${n}` })
+            .replace(/^\s*export\s+default\s+/gm, () => { exportMap.push(['default', '__t262_default__']); return `var __t262_default__ = ` })
+            .replace(/^\s*export\s+(var|let|const|function\*?|async\s+function\*?|class)\s+([A-Za-z_$][\w$]*)/gm, (_, kw, n) => { exportMap.push([n, n]); return `${kw} ${n}` })
+            .replace(/^\s*export\s*\{([^}]*)\}\s*;?/gm, (_, list) => {
+                for (const part of list.split(',')) {
+                    const m = part.trim().match(/^([A-Za-z_$][\w$]*)(?:\s+as\s+([A-Za-z_$][\w$]*|"[^"]*"|'[^']*'))?$/)
+                    if (m) {
+                        const local = m[1]
+                        const expName = m[2] ? m[2].replace(/^["']|["']$/g, '') : local
+                        exportMap.push([expName, local])
+                    }
+                }
+                return ''
+            })
+        // Deduplicate & sort export names per ES262 Module Namespace
+        const uniq = new Map()
+        for (const [k, v] of exportMap) uniq.set(k, v)
+        const keys = [...uniq.keys()].sort()
+        const getters = keys.map(k => `Object.defineProperty(__ns, ${JSON.stringify(k)}, { enumerable: true, configurable: false, get: function() { return ${uniq.get(k)}; } });`).join('\n')
+        return `(function() { "use strict";\n${body}\nvar __ns = Object.create(null);\n${getters}\nObject.defineProperty(__ns, Symbol.toStringTag, { value: "Module", writable: false, enumerable: false, configurable: false });\nObject.preventExtensions(__ns);\nreturn __ns;\n})()`
+    }
+
     function runOne(test) {
-        const { attrs, contents, scenario } = test
+        const { attrs, contents, scenario, file } = test
+        const testAbsPath = file ? path.resolve(TEST262_DIR, file) : path.join(TEST262_DIR, 'test', 'unknown.js')
         const isAsync = !!attrs.flags.async
         const isRaw = !!attrs.flags.raw
         const isModule = !!attrs.flags.module
@@ -56,11 +174,12 @@ if (parentPort) {
         let hasAwait = false
         try {
             if (isModule) {
-                const mod = compileModule(contents)
+                const linked = linkAndValidateModuleGraph(testAbsPath, contents)
+                const mod = linked.root.compiled
                 words = mod.program
                 hasAwait = !!mod.hasAwait
                 if (preludeSrc) {
-                    preludeSrc += `\nglobalThis.assert = assert; globalThis.Test262Error = Test262Error; globalThis.$DONOTEVALUATE = $DONOTEVALUATE; globalThis.$262 = $262;\n`
+                    preludeSrc += `\nglobalThis.assert = assert; globalThis.Test262Error = Test262Error; globalThis.$DONOTEVALUATE = $DONOTEVALUATE; globalThis.$262 = $262; globalThis.__t262_import = __t262_import;\n`
                     ;[preludeWords] = compile(preludeSrc, { evalMode: true })
                 }
             } else {
@@ -84,6 +203,10 @@ if (parentPort) {
                     const mPtr = exp.vm_io_buf_alloc(h, mBytes.length)
                     new Uint8Array(exp.memory.buffer, mPtr, mBytes.length).set(mBytes)
                     exp.vm_define_host_global(h, mBytes.length, 2)
+                    const lBytes = enc.encode('__t262_load_mod')
+                    const lPtr = exp.vm_io_buf_alloc(h, lBytes.length)
+                    new Uint8Array(exp.memory.buffer, lPtr, lBytes.length).set(lBytes)
+                    exp.vm_define_host_global(h, lBytes.length, 3)
                 }
             }
             if (preludeWords) {
@@ -111,7 +234,7 @@ if (parentPort) {
             }
             let compileCount = 0
             let totalFuel = 0
-            const maxFuel = 150_000_000
+            const maxFuel = 20_000_000
             let asyncDoneCalled = false
             let asyncFailed = false
             let asyncErrorMsg = 'AsyncTestFailure'
@@ -156,6 +279,24 @@ if (parentPort) {
                         }
                     } else if (hostId === 2 && typeof exp.vm_set_next_eval_script === 'function') {
                         exp.vm_set_next_eval_script(h, 1)
+                    } else if (hostId === 3 && typeof exp.vm_host_return_string === 'function') {
+                        const slen = exp.vm_host_call_arg_string(h, 0)
+                        const sptr = exp.vm_io_buf_ptr(h)
+                        const spec = dec.decode(new Uint8Array(exp.memory.buffer, sptr, slen))
+                        let payload = ''
+                        try {
+                            const targetAbs = path.resolve(path.dirname(testAbsPath), spec)
+                            const linked = linkAndValidateModuleGraph(targetAbs)
+                            const code = transformSimpleModuleToIIFE(linked.root)
+                            payload = `${targetAbs}\n${code}`
+                        } catch (e) {
+                            payload = `ERR:${e && e.message ? e.message : String(e)}`
+                        }
+                        const pBytes = enc.encode(payload)
+                        const pPtr = exp.vm_io_buf_alloc(h, pBytes.length)
+                        new Uint8Array(exp.memory.buffer, pPtr, pBytes.length).set(pBytes)
+                        exp.vm_host_return_string(h, pBytes.length)
+                        continue
                     }
                     exp.vm_host_return_bits(h, 0xfff8_0000_0000_0000n)
                     continue

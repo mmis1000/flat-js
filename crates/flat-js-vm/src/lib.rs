@@ -377,6 +377,21 @@ pub extern "C" fn vm_host_return_bits(handle: u32, bits: u64) -> i32 {
     }
 }
 
+/// Return a UTF-8 string stored in `io_buf[0..len]` as the result of the pending host call.
+#[no_mangle]
+pub extern "C" fn vm_host_return_string(handle: u32, len: u32) -> i32 {
+    unsafe {
+        let Some(slot) = get_slot_mut(handle) else { return -1; };
+        let Ok(s) = core::str::from_utf8(&slot.io_buf[..len as usize]) else { return -1; };
+        let owned = s.to_string();
+        let sr = slot.vm.strings.intern_str(&owned);
+        match slot.vm.resume_host_return(JsValue::from_str(sr)) {
+            Ok(()) => 0,
+            Err(_) => -1,
+        }
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn vm_host_return_f64(handle: u32, v: f64) -> i32 {
     vm_host_return_bits(handle, JsValue::from_number(v).0)
