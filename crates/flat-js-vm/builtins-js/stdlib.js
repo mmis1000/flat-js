@@ -583,6 +583,51 @@
             });
         }
 
+        const iterHelperProto = Object.create(iterProto);
+        defineProperty(iterHelperProto, Symbol.toStringTag, {
+            value: "Iterator Helper",
+            writable: false,
+            enumerable: false,
+            configurable: true,
+        });
+        const helperState = new WeakMap();
+        def(iterHelperProto, "next", function next() {
+            const st = isObjVal(this) ? helperState.get(this) : undefined;
+            if (!st) throw new TypeErrorCtor("Iterator Helper.prototype.next called on incompatible receiver");
+            if (st.executing) throw new TypeErrorCtor("Iterator helper is already executing");
+            if (st.done) return { value: undefined, done: true };
+            st.executing = true;
+            try {
+                return st.step();
+            } catch (e) {
+                st.done = true;
+                throw e;
+            } finally {
+                st.executing = false;
+            }
+        }, 0);
+        def(iterHelperProto, "return", function returnMethod() {
+            const st = isObjVal(this) ? helperState.get(this) : undefined;
+            if (!st) throw new TypeErrorCtor("Iterator Helper.prototype.return called on incompatible receiver");
+            if (st.executing) throw new TypeErrorCtor("Iterator helper is already executing");
+            if (st.done) return { value: undefined, done: true };
+            st.done = true;
+            st.executing = true;
+            try {
+                if (st.onReturn) st.onReturn();
+            } finally {
+                st.executing = false;
+            }
+            return { value: undefined, done: true };
+        }, 0);
+        function makeIterHelper(stepFn, onReturnFn) {
+            const h = Object.create(iterHelperProto);
+            const st = { done: false, executing: false, step: null, onReturn: onReturnFn };
+            st.step = function () { return stepFn(st); };
+            helperState.set(h, st);
+            return h;
+        }
+
         def(iterProto, "map", function map(mapper) {
             if (this == null || typeof this !== "object") throw new TypeErrorCtor("Iterator.prototype.map requires an object receiver");
             const iter = this;
@@ -591,22 +636,21 @@
                 throw new TypeErrorCtor("mapper is not a function");
             }
             const next = getNextMethod(iter);
-            return (function* () {
-                let i = 0;
-                while (true) {
-                    const step = fnCall.call(next, iter);
-                    if (step.done) return;
-                    let mapped;
-                    try {
-                        mapped = mapper(step.value, i++);
-                    } catch (e) {
-                        closeIter(iter);
-                        throw e;
-                    }
-                    yield mapped;
+            let i = 0;
+            return makeIterHelper(function (st) {
+                const step = fnCall.call(next, iter);
+                if (step.done) { st.done = true; return { value: undefined, done: true }; }
+                const v = step.value;
+                let mapped;
+                try {
+                    mapped = mapper(v, i++);
+                } catch (e) {
+                    closeIter(iter);
+                    throw e;
                 }
-            })();
-        });
+                return { value: mapped, done: false };
+            }, function () { closeIter(iter); });
+        }, 1);
 
         def(iterProto, "filter", function filter(predicate) {
             if (this == null || typeof this !== "object") throw new TypeErrorCtor("Iterator.prototype.filter requires an object receiver");
@@ -616,75 +660,78 @@
                 throw new TypeErrorCtor("predicate is not a function");
             }
             const next = getNextMethod(iter);
-            return (function* () {
-                let i = 0;
+            let i = 0;
+            return makeIterHelper(function (st) {
                 while (true) {
                     const step = fnCall.call(next, iter);
-                    if (step.done) return;
+                    if (step.done) { st.done = true; return { value: undefined, done: true }; }
+                    const v = step.value;
                     let ok;
                     try {
-                        ok = predicate(step.value, i++);
+                        ok = predicate(v, i++);
                     } catch (e) {
                         closeIter(iter);
                         throw e;
                     }
-                    if (ok) yield step.value;
+                    if (ok) return { value: v, done: false };
                 }
-            })();
-        });
+            }, function () { closeIter(iter); });
+        }, 1);
 
         def(iterProto, "take", function take(limit) {
             if (this == null || typeof this !== "object") throw new TypeErrorCtor("Iterator.prototype.take requires an object receiver");
             const iter = this;
-            let n;
+            let intLimit;
             try {
-                n = Number(limit);
-                if (n !== n || n < 0) throw new RangeErrorCtor("limit must be a non-negative number");
+                const n = Number(limit);
+                if (n !== n) throw new RangeErrorCtor("limit must not be NaN");
+                intLimit = n === Infinity || n === -Infinity ? n : (n - (n % 1));
+                if (intLimit < 0) throw new RangeErrorCtor("limit must be a non-negative number");
             } catch (e) {
                 closeIter(iter);
                 throw e;
             }
-            const intLimit = n === Infinity ? Infinity : n - (n % 1);
             const next = getNextMethod(iter);
-            return (function* () {
-                let remaining = intLimit;
-                while (remaining > 0) {
-                    remaining--;
-                    const step = fnCall.call(next, iter);
-                    if (step.done) return;
-                    yield step.value;
+            let remaining = intLimit;
+            return makeIterHelper(function (st) {
+                if (remaining === 0) {
+                    st.done = true;
+                    closeIter(iter);
+                    return { value: undefined, done: true };
                 }
-                closeIter(iter);
-            })();
-        });
+                if (remaining !== Infinity) remaining--;
+                const step = fnCall.call(next, iter);
+                if (step.done) { st.done = true; return { value: undefined, done: true }; }
+                return { value: step.value, done: false };
+            }, function () { closeIter(iter); });
+        }, 1);
 
         def(iterProto, "drop", function drop(limit) {
             if (this == null || typeof this !== "object") throw new TypeErrorCtor("Iterator.prototype.drop requires an object receiver");
             const iter = this;
-            let n;
+            let intLimit;
             try {
-                n = Number(limit);
-                if (n !== n || n < 0) throw new RangeErrorCtor("limit must be a non-negative number");
+                const n = Number(limit);
+                if (n !== n) throw new RangeErrorCtor("limit must not be NaN");
+                intLimit = n === Infinity || n === -Infinity ? n : (n - (n % 1));
+                if (intLimit < 0) throw new RangeErrorCtor("limit must be a non-negative number");
             } catch (e) {
                 closeIter(iter);
                 throw e;
             }
-            const intLimit = n === Infinity ? Infinity : n - (n % 1);
             const next = getNextMethod(iter);
-            return (function* () {
-                let remaining = intLimit;
+            let remaining = intLimit;
+            return makeIterHelper(function (st) {
                 while (remaining > 0) {
-                    remaining--;
+                    if (remaining !== Infinity) remaining--;
                     const step = fnCall.call(next, iter);
-                    if (step.done) return;
+                    if (step.done) { st.done = true; return { value: undefined, done: true }; }
                 }
-                while (true) {
-                    const step = fnCall.call(next, iter);
-                    if (step.done) return;
-                    yield step.value;
-                }
-            })();
-        });
+                const step = fnCall.call(next, iter);
+                if (step.done) { st.done = true; return { value: undefined, done: true }; }
+                return { value: step.value, done: false };
+            }, function () { closeIter(iter); });
+        }, 1);
 
         def(iterProto, "flatMap", function flatMap(mapper) {
             if (this == null || typeof this !== "object") throw new TypeErrorCtor("Iterator.prototype.flatMap requires an object receiver");
@@ -694,25 +741,51 @@
                 throw new TypeErrorCtor("mapper is not a function");
             }
             const next = getNextMethod(iter);
-            return (function* () {
-                let i = 0;
+            let i = 0;
+            let innerIter = null;
+            let innerNext = null;
+            return makeIterHelper(function (st) {
                 while (true) {
+                    if (innerIter !== null) {
+                        const innerStep = fnCall.call(innerNext, innerIter);
+                        if (!innerStep.done) return { value: innerStep.value, done: false };
+                        innerIter = null;
+                        innerNext = null;
+                    }
                     const step = fnCall.call(next, iter);
-                    if (step.done) return;
-                    let mapped;
+                    if (step.done) { st.done = true; return { value: undefined, done: true }; }
+                    const v = step.value;
                     try {
-                        mapped = mapper(step.value, i++);
-                        if (mapped == null || typeof mapped !== "object") {
+                        const mapped = mapper(v, i++);
+                        if (!isObjVal(mapped)) {
                             throw new TypeErrorCtor("Iterator.prototype.flatMap mapper must return an iterable");
                         }
+                        const symIt = mapped[symIterator];
+                        if (symIt !== undefined && symIt !== null) {
+                            if (typeof symIt !== "function") throw new TypeErrorCtor("Symbol.iterator is not a function");
+                            innerIter = fnCall.call(symIt, mapped);
+                        } else {
+                            innerIter = mapped;
+                        }
+                        if (!isObjVal(innerIter)) throw new TypeErrorCtor("Iterator is not an object");
+                        innerNext = getNextMethod(innerIter);
                     } catch (e) {
+                        innerIter = null;
+                        innerNext = null;
                         closeIter(iter);
                         throw e;
                     }
-                    yield* mapped;
                 }
-            })();
-        });
+            }, function () {
+                if (innerIter !== null) {
+                    const ii = innerIter;
+                    innerIter = null;
+                    innerNext = null;
+                    try { closeIter(ii); } catch (e) { closeIter(iter); throw e; }
+                }
+                closeIter(iter);
+            });
+        }, 1);
 
         def(iterProto, "reduce", function reduce(reducer) {
             if (this == null || typeof this !== "object") throw new TypeErrorCtor("Iterator.prototype.reduce requires an object receiver");
@@ -734,14 +807,15 @@
             while (true) {
                 const step = fnCall.call(next, this);
                 if (step.done) return acc;
+                const v = step.value;
                 try {
-                    acc = reducer(acc, step.value, i++);
+                    acc = reducer(acc, v, i++);
                 } catch (e) {
                     closeIter(this);
                     throw e;
                 }
             }
-        });
+        }, 1);
 
         def(iterProto, "forEach", function forEach(fn) {
             if (this == null || typeof this !== "object") throw new TypeErrorCtor("Iterator.prototype.forEach requires an object receiver");
@@ -754,14 +828,15 @@
             while (true) {
                 const step = fnCall.call(next, this);
                 if (step.done) return undefined;
+                const v = step.value;
                 try {
-                    fn(step.value, i++);
+                    fn(v, i++);
                 } catch (e) {
                     closeIter(this);
                     throw e;
                 }
             }
-        });
+        }, 1);
 
         def(iterProto, "some", function some(predicate) {
             if (this == null || typeof this !== "object") throw new TypeErrorCtor("Iterator.prototype.some requires an object receiver");
@@ -774,9 +849,10 @@
             while (true) {
                 const step = fnCall.call(next, this);
                 if (step.done) return false;
+                const v = step.value;
                 let ok;
                 try {
-                    ok = predicate(step.value, i++);
+                    ok = predicate(v, i++);
                 } catch (e) {
                     closeIter(this);
                     throw e;
@@ -786,7 +862,7 @@
                     return true;
                 }
             }
-        });
+        }, 1);
 
         def(iterProto, "every", function every(predicate) {
             if (this == null || typeof this !== "object") throw new TypeErrorCtor("Iterator.prototype.every requires an object receiver");
@@ -799,9 +875,10 @@
             while (true) {
                 const step = fnCall.call(next, this);
                 if (step.done) return true;
+                const v = step.value;
                 let ok;
                 try {
-                    ok = predicate(step.value, i++);
+                    ok = predicate(v, i++);
                 } catch (e) {
                     closeIter(this);
                     throw e;
@@ -811,7 +888,7 @@
                     return false;
                 }
             }
-        });
+        }, 1);
 
         def(iterProto, "find", function find(predicate) {
             if (this == null || typeof this !== "object") throw new TypeErrorCtor("Iterator.prototype.find requires an object receiver");
@@ -824,19 +901,20 @@
             while (true) {
                 const step = fnCall.call(next, this);
                 if (step.done) return undefined;
+                const v = step.value;
                 let ok;
                 try {
-                    ok = predicate(step.value, i++);
+                    ok = predicate(v, i++);
                 } catch (e) {
                     closeIter(this);
                     throw e;
                 }
                 if (ok) {
                     closeIter(this);
-                    return step.value;
+                    return v;
                 }
             }
-        });
+        }, 1);
 
         def(iterProto, "toArray", function toArray() {
             if (this == null || typeof this !== "object") throw new TypeErrorCtor("Iterator.prototype.toArray requires an object receiver");
@@ -5292,6 +5370,9 @@
         __vm__.defineRootHook("[proxyHas]", reflHas);
         __vm__.defineRootHook("[proxySet]", proxySetStrict);
         __vm__.defineRootHook("[proxyDelete]", proxyDeleteStrict);
+        __vm__.defineRootHook("[defineField]", function (obj, key, val) {
+            defineProperty(obj, key, { value: val, writable: true, enumerable: true, configurable: true });
+        });
 
         const origFreeze = Object.freeze;
         const origSeal = Object.seal;

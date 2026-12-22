@@ -77,6 +77,7 @@ pub(crate) struct ClassInitFrame {
     receiver: GcRef,
     items: Vec<ClassInitItem>,
     index: usize,
+    skip_finalize: bool,
     ret_dst: usize,
     restore_sp: usize,
     push_receiver: bool,
@@ -4023,6 +4024,7 @@ impl Vm {
                         receiver: obj,
                         items: inst_inits,
                         index: 0,
+                        skip_finalize: false,
                         ret_dst: caller.ret_dst,
                         restore_sp: if caller.restore_sp > 0 { caller.restore_sp } else { caller.ret_dst + 1 },
                         push_receiver: true,
@@ -5800,19 +5802,95 @@ impl Vm {
                 }
             } else {
                 let k = self.to_property_key(*name);
+                // ES262 CreateDataPropertyOrThrow: reject non-extensible objects when property does not exist
+                let non_ext_new = match self.heap.get(receiver) {
+                    HeapObj::Object(o) => !o.extensible && prop_list_get(&o.props, k).is_none(),
+                    HeapObj::Array(a) => !a.extensible && a.props.as_deref().map_or(true, |p| prop_list_get(p, k).is_none()),
+                    _ => false,
+                };
+                if non_ext_new {
+                    return Err(make_error_obj(
+                        &mut self.heap, &mut self.strings, &self.wk,
+                        self.realm.type_error_proto, "TypeError",
+                        "Cannot define property on non-extensible object",
+                    ));
+                }
                 self.heap.define_own_prop(receiver, k, PropDesc::data(val));
             }
         }
         Ok(())
     }
 
-    fn advance_class_init_frame(&mut self, mut cif: ClassInitFrame, init_ret: JsValue) {
-        let item = cif.items[cif.index].clone();
-        if let Err(err) = self.finalize_class_init_item(cif.receiver, &item, init_ret) {
-            if !self.throw_value(err) {
-                self.last_error = err;
+    fn define_proxy_class_field(&mut self, mut cif: ClassInitFrame, name: JsValue, val: JsValue) -> CallOutcome {
+        let hook_name = self.strings.intern_str("[defineField]");
+        let hook_fn = self
+            .heap
+            .env_resolve_opt(self.root_env, hook_name)
+            .map(|(er, slot)| self.heap.get_env(er).get_slot(slot))
+            .unwrap_or(JsValue::UNDEFINED);
+        if !hook_fn.is_obj() {
+            cif.index += 1;
+            return self.drive_class_init_frame(cif);
+        }
+        let receiver = cif.receiver;
+        let arg_start = self.sp;
+        self.ensure_stack(arg_start + 4);
+        self.stack[arg_start] = JsValue::from_obj(receiver);
+        self.stack[arg_start + 1] = name;
+        self.stack[arg_start + 2] = val;
+        self.sp = arg_start + 3;
+        cif.skip_finalize = true;
+        let cont_idx = self.continuations.len();
+        self.continuations.push(NativeContinuation::ClassInit(cif));
+        let saved_frames_len = self.frames.len();
+        self.is_top_level = false;
+        match self.invoke_callable(hook_fn, JsValue::UNDEFINED, arg_start, 3, arg_start, INVOKE_APPLY, false) {
+            CallOutcome::EnteredFrame => {
+                if let Some(f) = self.frames.get_mut(saved_frames_len) {
+                    f.kind = FrameType::NativeContinuation(cont_idx);
+                }
+                CallOutcome::EnteredFrame
             }
-            return;
+            CallOutcome::Returned => {
+                let mut cif2 = match self.continuations.pop() {
+                    Some(NativeContinuation::ClassInit(c)) => c,
+                    _ => unreachable!(),
+                };
+                cif2.skip_finalize = false;
+                cif2.index += 1;
+                self.drive_class_init_frame(cif2)
+            }
+            CallOutcome::Throw(err) => {
+                self.continuations.pop();
+                CallOutcome::Throw(err)
+            }
+            other => other,
+        }
+    }
+
+    fn advance_class_init_frame(&mut self, mut cif: ClassInitFrame, init_ret: JsValue) {
+        if cif.skip_finalize {
+            cif.skip_finalize = false;
+        } else {
+            let item = cif.items[cif.index].clone();
+            if let ClassInitItem::Field { name, storage: None, .. } = item {
+                if matches!(self.heap.get(cif.receiver), HeapObj::Proxy(_)) {
+                    match self.define_proxy_class_field(cif, name, init_ret) {
+                        CallOutcome::EnteredFrame | CallOutcome::Returned => {}
+                        CallOutcome::Throw(err) => {
+                            if !self.throw_value(err) { self.last_error = err; }
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
+            }
+            if let Err(err) = self.finalize_class_init_item(cif.receiver, &item, init_ret) {
+                if !self.throw_value(err) {
+                    self.last_error = err;
+                }
+                return;
+            }
         }
         cif.index += 1;
         match self.drive_class_init_frame(cif) {
@@ -5869,6 +5947,11 @@ impl Vm {
                                 Some(NativeContinuation::ClassInit(c)) => c,
                                 _ => unreachable!(),
                             };
+                            if let ClassInitItem::Field { name, storage: None, .. } = item {
+                                if matches!(self.heap.get(cif.receiver), HeapObj::Proxy(_)) {
+                                    return self.define_proxy_class_field(cif, name, val);
+                                }
+                            }
                             if let Err(err) = self.finalize_class_init_item(cif.receiver, &item, val) {
                                 return CallOutcome::Throw(err);
                             }
@@ -6664,6 +6747,7 @@ impl Vm {
                                 receiver: inst_ref,
                                 items: inst_inits,
                                 index: 0,
+                                skip_finalize: false,
                                 ret_dst: self.sp,
                                 restore_sp: self.sp,
                                 push_receiver: false,
@@ -6890,6 +6974,7 @@ impl Vm {
                                                 receiver: inst,
                                                 items: inst_inits,
                                                 index: 0,
+                                                skip_finalize: false,
                                                 ret_dst,
                                                 restore_sp: ret_dst + 1,
                                                 push_receiver: true,
@@ -6938,6 +7023,7 @@ impl Vm {
                             receiver: inst,
                             items: inst_inits,
                             index: 0,
+                            skip_finalize: false,
                             ret_dst,
                             restore_sp: ret_dst + 1,
                             push_receiver: true,
@@ -14089,6 +14175,7 @@ impl Vm {
                                             receiver: inst,
                                             items: inst_inits,
                                             index: 0,
+                                            skip_finalize: false,
                                             ret_dst,
                                             restore_sp: ret_dst + 1,
                                             push_receiver: true,
@@ -14421,6 +14508,7 @@ impl Vm {
                                 receiver: ctor_ref,
                                 items,
                                 index: 0,
+                                skip_finalize: false,
                                 ret_dst: sp,
                                 restore_sp: sp,
                                 push_receiver: false,
@@ -14814,6 +14902,7 @@ impl Vm {
                                 receiver: res_ref,
                                 items,
                                 index: 0,
+                                skip_finalize: false,
                                 ret_dst: sp,
                                 restore_sp: sp + 1,
                                 push_receiver: true,
