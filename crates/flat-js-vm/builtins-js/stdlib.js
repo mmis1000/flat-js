@@ -2663,6 +2663,49 @@
         return A;
     }, 0);
 
+    const symIsConcatSpreadable = Symbol.isConcatSpreadable;
+    function isConcatSpreadable(O) {
+        if (!isObjVal(O)) return false;
+        const spreadable = O[symIsConcatSpreadable];
+        if (spreadable !== undefined) return !!spreadable;
+        return ArrayCtor.isArray(O);
+    }
+
+    def(arrProto, "concat", function concat() {
+        if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
+        const O = Object(this);
+        const A = arraySpeciesCreate(O, 0);
+        let n = 0;
+        const totalItems = 1 + arguments.length;
+        for (let idx = 0; idx < totalItems; idx++) {
+            const E = idx === 0 ? O : arguments[idx - 1];
+            if (isConcatSpreadable(E)) {
+                const len = toLength(E.length);
+                if (n + len > 9007199254740991) throw new TypeErrorCtor("Invalid array length");
+                let k = 0;
+                while (k < len) {
+                    const nk = vmNextPresentIndex(E, k, len);
+                    if (nk > k) {
+                        n += nk - k;
+                        k = nk;
+                        if (k >= len) break;
+                    }
+                    if (k in E) {
+                        defineProperty(A, n, { value: E[k], writable: true, enumerable: true, configurable: true });
+                    }
+                    n++;
+                    k++;
+                }
+            } else {
+                if (n >= 9007199254740991) throw new TypeErrorCtor("Invalid array length");
+                defineProperty(A, n, { value: E, writable: true, enumerable: true, configurable: true });
+                n++;
+            }
+        }
+        A.length = n;
+        return A;
+    }, 1);
+
     def(ArrayCtor, "from", function from(items, mapfn, thisArg) {
         const C = this;
         const mapping = mapfn !== undefined;
@@ -3085,6 +3128,29 @@
         const rx = new RegExp(regexp, undefined);
         return rx[symSearch](S);
     }, 1);
+
+    // Ensure String.prototype methods perform full JS ToString(RequireObjectCoercible(this))
+    const nativeStrIter = strProto[symIterator];
+    if (typeof nativeStrIter === "function") {
+        def(strProto, symIterator, function () {
+            if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
+            return fnCall.call(nativeStrIter, "" + this);
+        }, 0);
+    }
+    const strCoerceMethods = ["trim", "trimStart", "trimEnd", "toLowerCase", "toUpperCase", "toLocaleLowerCase", "toLocaleUpperCase"];
+    for (let i = 0; i < strCoerceMethods.length; i++) {
+        const mName = strCoerceMethods[i];
+        const origM = strProto[mName];
+        if (typeof origM === "function") {
+            def(strProto, mName, function () {
+                if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
+                return fnCall.call(origM, "" + this);
+            }, 0);
+        }
+    }
+    // Keep trimLeft/trimRight aliases pointing to the exact same function object as trimStart/trimEnd
+    defineProperty(strProto, "trimLeft", { value: strProto.trimStart, writable: true, enumerable: false, configurable: true });
+    defineProperty(strProto, "trimRight", { value: strProto.trimEnd, writable: true, enumerable: false, configurable: true });
 
     // --- Date.prototype setters, [Symbol.toPrimitive], toJSON, toDateString, toTimeString ---
     const dateProto = Date.prototype;

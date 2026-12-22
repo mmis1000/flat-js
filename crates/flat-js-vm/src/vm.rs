@@ -2574,27 +2574,11 @@ impl Vm {
                 }
                 Ok(PropGet::Value(JsValue::UNDEFINED))
             }
-            HeapObj::TypedArray(ta) => {
+            HeapObj::TypedArray(_) => {
                 if let Some(idx) = self.parse_array_index(key) {
                     return Ok(PropGet::Value(self.read_typed_array(r, idx)));
                 }
-                let len = ta.length;
-                let bo = ta.byte_offset;
-                let buf = ta.buffer;
-                let esize = ta.kind.elem_size();
                 let k = self.to_property_key(key);
-                if k == PropKey::Str(self.wk.length) {
-                    return Ok(PropGet::Value(JsValue::from_i32(len as i32)));
-                }
-                if k == PropKey::Str(self.wk.byte_length) {
-                    return Ok(PropGet::Value(JsValue::from_i32((len * esize) as i32)));
-                }
-                if k == PropKey::Str(self.wk.byte_offset) {
-                    return Ok(PropGet::Value(JsValue::from_i32(bo as i32)));
-                }
-                if k == PropKey::Str(self.wk.buffer) {
-                    return Ok(PropGet::Value(JsValue::from_obj(buf)));
-                }
                 if let Some(d) = self.lookup_proto_prop(Some(r), k) {
                     return Ok(self.desc_to_prop_get(d, target));
                 }
@@ -5115,6 +5099,20 @@ impl Vm {
         };
         let len: usize = match self.heap.get(ar) {
             HeapObj::Array(a) => a.elements.len(),
+            HeapObj::TypedArray(t) => match t.effective_length(&self.heap) {
+                Some(eff) => eff,
+                None => {
+                    let err = make_error_obj(
+                        &mut self.heap,
+                        &mut self.strings,
+                        &self.wk,
+                        self.realm.type_error_proto,
+                        "TypeError",
+                        "TypedArray buffer is detached or out of bounds",
+                    );
+                    return CallOutcome::Throw(err);
+                }
+            },
             _ => match self.get_property_or_env(JsValue::from_obj(ar), JsValue::from_str(self.wk.length)) {
                 Ok(PropGet::Value(v)) => {
                     let f = value_to_f64(v, &self.strings);
@@ -5958,7 +5956,7 @@ impl Vm {
     fn array_like_len(&mut self, r: GcRef) -> usize {
         match self.heap.get(r) {
             HeapObj::Array(a) => return a.elements.len(),
-            HeapObj::TypedArray(t) => return t.length,
+            HeapObj::TypedArray(t) => return t.effective_length(&self.heap).unwrap_or(0),
             HeapObj::Object(o) => {
                 if let Some(pv) = o.primitive {
                     if let Some(sr) = pv.as_str() {
@@ -5984,7 +5982,8 @@ impl Vm {
         match self.heap.get(r) {
             HeapObj::Array(a) => a.get_present(idx),
             HeapObj::TypedArray(t) => {
-                if idx < t.length { Some(self.read_typed_array(r, idx)) } else { None }
+                let len = t.effective_length(&self.heap).unwrap_or(0);
+                if idx < len { Some(self.read_typed_array(r, idx)) } else { None }
             }
             HeapObj::Object(o) => {
                 if let Some(pv) = o.primitive {
@@ -8159,7 +8158,7 @@ impl Vm {
             HeapObj::Array(a) => Ok(a.elements.iter().map(|&v| if v.is_empty() { JsValue::UNDEFINED } else { v }).collect()),
             HeapObj::Set(s) => Ok(s.entries.clone()),
             HeapObj::TypedArray(t) => {
-                let len = t.length;
+                let len = t.effective_length(&self.heap).unwrap_or(0);
                 let mut out = Vec::with_capacity(len);
                 for i in 0..len {
                     out.push(self.read_typed_array(r, i));
@@ -14068,7 +14067,7 @@ impl Vm {
                                 HeapObj::Array(src) => Some(src.elements.clone()),
                                 HeapObj::Set(s) => Some(s.entries.clone()),
                                 HeapObj::TypedArray(t) => {
-                                    let len = t.length;
+                                    let len = t.effective_length(&self.heap).unwrap_or(0);
                                     let mut v = Vec::with_capacity(len);
                                     for i in 0..len { v.push(self.read_typed_array(ir, i)); }
                                     Some(v)
