@@ -754,6 +754,7 @@ fn make_native_fn(
     ];
     heap.alloc(HeapObj::NativeFn(JsNativeFn {
         id,
+        realm_id: 0,
         name: n,
         length,
         proto: Some(function_proto),

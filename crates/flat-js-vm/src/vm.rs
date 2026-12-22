@@ -191,6 +191,8 @@ pub struct PendingCompile {
     pub compile_flags: u32,
     pub ret_dst: usize,
     pub override_proto: Option<GcRef>,
+    pub caller_realm_id: u16,
+    pub target_realm_id: u16,
     pub staging_code: Vec<i32>,
     pub staging_neg_zero: Vec<bool>,
 }
@@ -554,6 +556,7 @@ pub(crate) struct CallFrame {
     pub invoke_type: u8,
     pub strict: bool,
     pub try_base: usize,
+    pub realm_id: u16,
 }
 
 /// Non-reentrant continuation state for callback-taking array builtins
@@ -618,6 +621,8 @@ pub struct Vm {
     pub wk: WellKnownStrings,
     pub heap: Heap,
     pub realm: Realm,
+    pub realms: Vec<Realm>,
+    pub cur_realm_id: u16,
 
     // Explicit VM execution roots
     pub(crate) stack: Vec<JsValue>,
@@ -696,6 +701,8 @@ impl Vm {
             wk,
             heap,
             realm,
+            realms: vec![realm],
+            cur_realm_id: 0,
             stack: vec![JsValue::UNDEFINED; INITIAL_STACK_CAP],
             sp: 0,
             frames: Vec::with_capacity(64),
@@ -798,6 +805,120 @@ impl Vm {
         self.is_top_level = true;
         let _ = self.step(2_000_000);
         self.reset_execution();
+    }
+
+    pub fn switch_realm(&mut self, target_realm_id: u16) -> u16 {
+        let prev = self.cur_realm_id;
+        if target_realm_id == prev || (target_realm_id as usize) >= self.realms.len() {
+            return prev;
+        }
+        self.realms[prev as usize] = self.realm;
+        let next = self.realms[target_realm_id as usize];
+        self.realm = next;
+        self.root_env = next.root_env;
+        self.cur_realm_id = target_realm_id;
+        self.heap.alloc_realm_id = target_realm_id;
+        prev
+    }
+
+    /// Create an isolated JS Realm (ES262 `InitializeHostDefinedRealm` / `$262.createRealm()`),
+    /// boot precompiled JS builtins inside it (OUTSIDE `vm_step`), and return its `globalThis`.
+    pub fn create_realm(&mut self) -> JsValue {
+        let saved_realm = self.cur_realm_id;
+        let saved_prog_id = self.prog_id;
+        let saved_pc = self.pc;
+        let saved_scope = self.scope;
+        let saved_sp = self.sp;
+        let saved_arg_base = self.arg_base;
+        let saved_arg_count = self.arg_count;
+        let saved_is_top_level = self.is_top_level;
+        let saved_is_eval = self.is_eval;
+        let saved_eval_result = self.eval_result;
+        let saved_this_val = self.this_val;
+        let saved_callee = self.callee;
+        let saved_invoke_type = self.invoke_type;
+        let saved_strict = self.strict;
+        let saved_try_base = self.try_base;
+        let saved_new_target = self.new_target;
+        let saved_pending_nt = self.pending_new_target;
+        let saved_frames = core::mem::take(&mut self.frames);
+        let saved_try_frames = core::mem::take(&mut self.try_frames);
+        let saved_conts = core::mem::take(&mut self.continuations);
+        let saved_gen_callers = core::mem::take(&mut self.gen_callers);
+        let saved_microtasks = core::mem::take(&mut self.microtasks);
+        let saved_pending_host = self.pending_host_call.take();
+
+        let new_realm_id = self.realms.len() as u16;
+        self.realms[saved_realm as usize] = self.realm;
+        self.heap.alloc_realm_id = new_realm_id;
+        let mut new_root_env_obj = JsEnv::new(None, &[]);
+        new_root_env_obj.env_kind = ENV_GLOBAL;
+        let new_root_env = self.heap.alloc(HeapObj::Env(new_root_env_obj));
+        let new_realm = init_realm(&mut self.heap, &mut self.strings, &self.wk, new_root_env);
+        self.realms.push(new_realm);
+        self.realm = new_realm;
+        self.root_env = new_root_env;
+        self.cur_realm_id = new_realm_id;
+
+        if self.stdlib_prog_count > 0 {
+            let internals = crate::builtins::make_stdlib_internals(
+                &mut self.heap,
+                &mut self.strings,
+                self.realm.function_proto,
+                self.realm.object_proto,
+            );
+            let vm_key = self.strings.intern_str("__vm__");
+            let mut boot_env_obj = JsEnv::new(Some(self.root_env), &[vm_key]);
+            boot_env_obj.set_slot(0, JsValue::from_obj(internals));
+            let boot_env = self.heap.alloc(HeapObj::Env(boot_env_obj));
+            self.prog_id = 1;
+            self.pc = 0;
+            self.scope = boot_env;
+            self.is_top_level = true;
+            self.is_eval = false;
+            self.strict = false;
+            self.try_base = 0;
+            self.this_val = JsValue::from_obj(self.realm.global_obj);
+            self.callee = JsValue::UNDEFINED;
+            self.invoke_type = INVOKE_APPLY;
+            self.ensure_stack(saved_sp + 64);
+            self.sp = saved_sp + 4;
+            let _ = self.step(2_000_000);
+        }
+
+        let new_global = JsValue::from_obj(self.realm.global_obj);
+        self.realms[new_realm_id as usize] = self.realm;
+
+        // Restore caller VM state
+        let orig_realm = self.realms[saved_realm as usize];
+        self.realm = orig_realm;
+        self.root_env = orig_realm.root_env;
+        self.cur_realm_id = saved_realm;
+        self.heap.alloc_realm_id = saved_realm;
+        self.prog_id = saved_prog_id;
+        self.pc = saved_pc;
+        self.scope = saved_scope;
+        self.sp = saved_sp;
+        self.arg_base = saved_arg_base;
+        self.arg_count = saved_arg_count;
+        self.is_top_level = saved_is_top_level;
+        self.is_eval = saved_is_eval;
+        self.eval_result = saved_eval_result;
+        self.this_val = saved_this_val;
+        self.callee = saved_callee;
+        self.invoke_type = saved_invoke_type;
+        self.strict = saved_strict;
+        self.try_base = saved_try_base;
+        self.new_target = saved_new_target;
+        self.pending_new_target = saved_pending_nt;
+        self.frames = saved_frames;
+        self.try_frames = saved_try_frames;
+        self.continuations = saved_conts;
+        self.gen_callers = saved_gen_callers;
+        self.microtasks = saved_microtasks;
+        self.pending_host_call = saved_pending_host;
+
+        new_global
     }
 
     /// Define a global variable (including host capabilities via `JsValue::from_host(id)`).
@@ -1055,6 +1176,7 @@ impl Vm {
             };
             let trigger_ref = self.heap.alloc(HeapObj::NativeFn(crate::heap::JsNativeFn {
                 id: B_VM_EVAL_DEFERRED_MOD,
+                realm_id: 0,
                 name: self.wk.empty,
                 length: target_mod_id,
                 proto: Some(self.realm.function_proto),
@@ -1415,7 +1537,9 @@ impl Vm {
             invoke_type: self.invoke_type,
             strict: self.strict,
             try_base: self.try_base,
+            realm_id: pending.caller_realm_id,
         });
+        self.switch_realm(pending.target_realm_id);
         self.prog_id = new_prog_id;
         self.pc = 0;
         if !pending.direct {
@@ -1434,7 +1558,7 @@ impl Vm {
     }
 
     pub fn compile_fail(&mut self, msg: &str) -> StepResult {
-        self.pending_compile = None;
+        let caller_realm = self.pending_compile.take().map_or(self.cur_realm_id, |p| p.caller_realm_id);
         let err = make_error_obj(
             &mut self.heap,
             &mut self.strings,
@@ -1443,6 +1567,7 @@ impl Vm {
             "SyntaxError",
             msg,
         );
+        self.switch_realm(caller_realm);
         if self.throw_value(err) {
             StepResult::Yielded
         } else {
@@ -1520,6 +1645,10 @@ impl Vm {
     pub fn collect_garbage(&mut self) {
         self.root_refs_scratch.clear();
         self.realm.push_roots(&mut self.root_refs_scratch);
+        for r in &self.realms {
+            r.push_roots(&mut self.root_refs_scratch);
+            self.root_refs_scratch.push(r.root_env);
+        }
         self.root_refs_scratch.push(self.root_env);
         self.root_refs_scratch.push(self.scope);
         for f in &self.frames {
@@ -3471,6 +3600,7 @@ impl Vm {
                 self.invoke_type = caller.invoke_type;
                 self.strict = caller.strict;
                 self.try_base = caller.try_base;
+                self.switch_realm(caller.realm_id);
                 self.sp = caller.ret_dst;
                 continue;
             }
@@ -3685,6 +3815,7 @@ impl Vm {
             self.invoke_type = caller.invoke_type;
             self.strict = caller.strict;
             self.try_base = caller.try_base;
+            self.switch_realm(caller.realm_id);
             return Some(effective);
         }
         if caller.restore_sp > 0 {
@@ -3712,6 +3843,7 @@ impl Vm {
         self.invoke_type = caller.invoke_type;
         self.strict = caller.strict;
         self.try_base = caller.try_base;
+        self.switch_realm(caller.realm_id);
         if derived_bind_this {
             if let Some((er, slot)) = self.heap.env_resolve_opt(self.scope, self.wk.special_this) {
                 if !self.heap.get_env(er).get_slot(slot).is_empty() {
@@ -5806,8 +5938,8 @@ impl Vm {
         };
 
         enum Dispatch {
-            Js { prog_id: usize, entry: usize, body_offset: usize, capture: GcRef, fn_type: u8 },
-            Native(u16),
+            Js { prog_id: usize, entry: usize, body_offset: usize, capture: GcRef, fn_type: u8, realm_id: u16 },
+            Native { id: u16, realm_id: u16 },
             Bound { target: GcRef, bound_this: JsValue, bound_args: Vec<JsValue> },
             PromiseResolver { promise: GcRef, is_reject: bool },
             Proxy { target: GcRef, handler: Option<GcRef> },
@@ -5822,8 +5954,9 @@ impl Vm {
                 body_offset: f.body_offset,
                 capture: f.capture,
                 fn_type: f.fn_type,
+                realm_id: f.realm_id,
             },
-            HeapObj::NativeFn(nf) => Dispatch::Native(nf.id),
+            HeapObj::NativeFn(nf) => Dispatch::Native { id: nf.id, realm_id: nf.realm_id },
             HeapObj::BoundFn(bf) => Dispatch::Bound {
                 target: bf.target,
                 bound_this: bf.bound_this,
@@ -6047,7 +6180,7 @@ impl Vm {
                     false,
                 )
             }
-            Dispatch::Js { prog_id, entry, body_offset, capture, fn_type } => {
+            Dispatch::Js { prog_id, entry, body_offset, capture, fn_type, realm_id } => {
                 if invoke_type == INVOKE_CONSTRUCT && !matches!(fn_type, 3 | 4 | 9 | FN_TYPE_DERIVED_CTOR) {
                     return CallOutcome::Throw(make_error_obj(
                         &mut self.heap,
@@ -6195,6 +6328,7 @@ impl Vm {
                     this_val
                 };
 
+                let prev_realm = self.cur_realm_id;
                 self.frames.push(CallFrame {
                     kind: FrameType::Normal,
                     prog_id: self.prog_id,
@@ -6212,7 +6346,9 @@ impl Vm {
                     invoke_type: self.invoke_type,
                     strict: self.strict,
                     try_base: self.try_base,
+                    realm_id: prev_realm,
                 });
+                self.switch_realm(realm_id);
                 self.prog_id = prog_id;
                 self.pc = entry;
                 self.scope = capture;
@@ -6255,7 +6391,52 @@ impl Vm {
                 }
                 CallOutcome::EnteredFrame
             }
-            Dispatch::Native(id) => {
+            Dispatch::Native { id, realm_id } => {
+                let prev_realm = self.switch_realm(realm_id);
+                let saved_flen = self.frames.len();
+                let outcome = self.invoke_native_dispatch(
+                    id, cr, this_val, arg_start, arg_count, ret_dst, invoke_type, direct_eval, prev_realm, realm_id,
+                );
+                match outcome {
+                    CallOutcome::Returned | CallOutcome::Throw(_) => {
+                        self.switch_realm(prev_realm);
+                    }
+                    CallOutcome::EnteredFrame => {
+                        if self.frames.len() > saved_flen {
+                            self.frames[saved_flen].realm_id = prev_realm;
+                        }
+                    }
+                    CallOutcome::CompileRequest | CallOutcome::HostCall(_) => {}
+                }
+                outcome
+            }
+            Dispatch::NotCallable => {
+                let err = make_error_obj(
+                    &mut self.heap,
+                    &mut self.strings,
+                    &self.wk,
+                    self.realm.type_error_proto,
+                    "TypeError",
+                    "Value is not a function",
+                );
+                CallOutcome::Throw(err)
+            }
+        }
+    }
+
+    fn invoke_native_dispatch(
+        &mut self,
+        id: u16,
+        cr: GcRef,
+        this_val: JsValue,
+        arg_start: usize,
+        arg_count: usize,
+        ret_dst: usize,
+        invoke_type: u8,
+        direct_eval: bool,
+        prev_realm: u16,
+        target_realm: u16,
+    ) -> CallOutcome {
                 if invoke_type == INVOKE_CONSTRUCT && (!is_native_constructor(id) || matches!(id, B_SYMBOL_CTOR | B_BIGINT_CTOR)) {
                     return CallOutcome::Throw(make_error_obj(
                         &mut self.heap,
@@ -6309,6 +6490,8 @@ impl Vm {
                         compile_flags,
                         ret_dst,
                         override_proto: None,
+                        caller_realm_id: prev_realm,
+                        target_realm_id: target_realm,
                         staging_code: Vec::new(),
                         staging_neg_zero: Vec::new(),
                     });
@@ -6360,6 +6543,8 @@ impl Vm {
                         compile_flags: 0,
                         ret_dst,
                         override_proto,
+                        caller_realm_id: prev_realm,
+                        target_realm_id: target_realm,
                         staging_code: Vec::new(),
                         staging_neg_zero: Vec::new(),
                     });
@@ -6792,6 +6977,7 @@ impl Vm {
                         invoke_type: orig_invoke,
                         strict: orig_strict,
                         try_base: orig_try_base,
+                        realm_id: self.cur_realm_id,
                     });
                     for i in (0..order.len() - 1).rev() {
                         let cur_mid = order[i];
@@ -6815,6 +7001,7 @@ impl Vm {
                             invoke_type: INVOKE_APPLY,
                             strict: true,
                             try_base: self.try_frames.len(),
+                            realm_id: self.cur_realm_id,
                         });
                     }
                     for &mid in &order {
@@ -6951,19 +7138,6 @@ impl Vm {
                     }
                     Err(err) => CallOutcome::Throw(err),
                 }
-            }
-            Dispatch::NotCallable => {
-                let err = make_error_obj(
-                    &mut self.heap,
-                    &mut self.strings,
-                    &self.wk,
-                    self.realm.type_error_proto,
-                    "TypeError",
-                    "Value is not a function",
-                );
-                CallOutcome::Throw(err)
-            }
-        }
     }
 
     fn alloc_promise(&mut self, state: u8, result: JsValue) -> GcRef {
@@ -8494,6 +8668,7 @@ impl Vm {
             );
             let cr = self.heap.alloc(HeapObj::NativeFn(crate::heap::JsNativeFn {
                 id: B_DEFAULT_CLASS_CTOR,
+                realm_id: 0,
                 name: cname,
                 length: 0,
                 proto: ctor_parent,
@@ -10219,6 +10394,7 @@ impl Vm {
                         fn_type,
                         is_builtin,
                         in_class_init: false,
+                        realm_id: 0,
                         name,
                         length,
                         proto: Some(fn_obj_proto),

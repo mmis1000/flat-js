@@ -570,6 +570,7 @@ impl Vm {
                     fn_type: r.u8()?,
                     is_builtin: r.u8()? != 0,
                     in_class_init: r.u8()? != 0,
+                    realm_id: 0,
                     name: StrRef(r.u32()?),
                     length: r.u32()?,
                     proto: r.opt_ref()?,
@@ -578,6 +579,7 @@ impl Vm {
                 })),
                 5 => Some(HeapObj::NativeFn(JsNativeFn {
                     id: r.u16()?,
+                    realm_id: 0,
                     name: StrRef(r.u32()?),
                     length: r.u32()?,
                     proto: r.opt_ref()?,
@@ -776,6 +778,7 @@ impl Vm {
                 invoke_type: r.u8()?,
                 strict: r.bool()?,
                 try_base: r.u32()? as usize,
+                realm_id: 0,
             });
         }
 

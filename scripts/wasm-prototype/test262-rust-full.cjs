@@ -42,7 +42,7 @@ if (parentPort) {
         return harnessCache.get(name)
     }
 
-    const $262Prelude = `var $262 = { global: globalThis, evalScript: function(s) { __t262_mark_script(); return (0, eval)(s); }, createRealm: function() { return $262; }, gc: function() {}, detachArrayBuffer: function(ab) { if (ab && typeof ab.transfer === 'function') ab.transfer(); } };
+    const $262Prelude = `var $262 = { global: globalThis, evalScript: function(s) { __t262_mark_script(); return (0, eval)(s); }, createRealm: function() { var g = typeof __t262_create_realm === 'function' ? __t262_create_realm() : globalThis; return { global: g, evalScript: function(s) { __t262_mark_script(); return g.eval(s); }, createRealm: $262.createRealm, gc: $262.gc, detachArrayBuffer: $262.detachArrayBuffer }; }, gc: function() {}, detachArrayBuffer: function(ab) { if (ab && typeof ab.transfer === 'function') ab.transfer(); } };
 var __t262_mod_cache = Object.create(null);
 function __t262_import(spec, kind) {
     var payload = __t262_load_mod(String(spec), String(kind || 'eval'));
@@ -392,6 +392,10 @@ function __t262_import(spec, kind) {
                     const lPtr = exp.vm_io_buf_alloc(h, lBytes.length)
                     new Uint8Array(exp.memory.buffer, lPtr, lBytes.length).set(lBytes)
                     exp.vm_define_host_global(h, lBytes.length, 3)
+                    const rBytes = enc.encode('__t262_create_realm')
+                    const rPtr = exp.vm_io_buf_alloc(h, rBytes.length)
+                    new Uint8Array(exp.memory.buffer, rPtr, rBytes.length).set(rBytes)
+                    exp.vm_define_host_global(h, rBytes.length, 4)
                 }
             }
             if (preludeWords) {
@@ -699,6 +703,9 @@ function __t262_import(spec, kind) {
                         const pPtr = exp.vm_io_buf_alloc(h, pBytes.length)
                         new Uint8Array(exp.memory.buffer, pPtr, pBytes.length).set(pBytes)
                         exp.vm_host_return_string(h, pBytes.length)
+                        continue
+                    } else if (hostId === 4 && typeof exp.vm_host_return_new_realm_global === 'function') {
+                        exp.vm_host_return_new_realm_global(h)
                         continue
                     }
                     exp.vm_host_return_bits(h, 0xfff8_0000_0000_0000n)

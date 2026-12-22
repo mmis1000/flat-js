@@ -463,6 +463,18 @@ pub extern "C" fn vm_host_return_f64(handle: u32, v: f64) -> i32 {
     vm_host_return_bits(handle, JsValue::from_number(v).0)
 }
 
+#[no_mangle]
+pub extern "C" fn vm_host_return_new_realm_global(handle: u32) -> i32 {
+    unsafe {
+        let Some(slot) = get_slot_mut(handle) else { return -1; };
+        let global_val = slot.vm.create_realm();
+        match slot.vm.resume_host_return(global_val) {
+            Ok(()) => 0,
+            Err(_) => -1,
+        }
+    }
+}
+
 /// Capture a binary snapshot of `handle` into its `snap_buf` and return the byte length.
 #[no_mangle]
 pub extern "C" fn vm_snapshot(handle: u32) -> u32 {

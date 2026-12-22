@@ -634,6 +634,7 @@ pub struct JsFn {
     pub fn_type: u8,
     pub is_builtin: bool,
     pub in_class_init: bool,
+    pub realm_id: u16,
     pub name: StrRef,
     pub length: u32,
     pub proto: Option<GcRef>,
@@ -645,6 +646,7 @@ pub struct JsFn {
 #[derive(Clone)]
 pub struct JsNativeFn {
     pub id: u16,
+    pub realm_id: u16,
     pub name: StrRef,
     pub length: u32,
     pub proto: Option<GcRef>,
@@ -1121,6 +1123,7 @@ pub struct Heap {
     total_collections: usize,
     mark_stack: Vec<GcRef>,
     weak_maps: Vec<GcRef>,
+    pub alloc_realm_id: u16,
 }
 
 impl Heap {
@@ -1133,6 +1136,7 @@ impl Heap {
             total_collections: 0,
             mark_stack: Vec::with_capacity(128),
             weak_maps: Vec::new(),
+            alloc_realm_id: 0,
         }
     }
 
@@ -1170,7 +1174,12 @@ impl Heap {
     }
 
     #[inline(always)]
-    pub fn alloc(&mut self, obj: HeapObj) -> GcRef {
+    pub fn alloc(&mut self, mut obj: HeapObj) -> GcRef {
+        match &mut obj {
+            HeapObj::Fn(f) => f.realm_id = self.alloc_realm_id,
+            HeapObj::NativeFn(nf) => nf.realm_id = self.alloc_realm_id,
+            _ => {}
+        }
         self.live_count += 1;
         if let Some(idx) = self.free_list.pop() {
             let slot = &mut self.slots[idx as usize];
