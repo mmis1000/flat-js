@@ -2559,14 +2559,43 @@ pub fn call_leaf_builtin(
         B_OBJECT_FREEZE => {
             let target = arg(0);
             if let Some(r) = target.as_obj() {
-                if let HeapObj::Object(o) = heap.get_mut(r) {
-                    o.extensible = false;
-                    for (_, d) in &mut o.props {
-                        d.configurable = false;
-                        if let PropKind::Data { writable, .. } = &mut d.kind {
-                            *writable = false;
+                match heap.get_mut(r) {
+                    HeapObj::Object(o) => {
+                        o.extensible = false;
+                        for (_, d) in &mut o.props {
+                            d.configurable = false;
+                            if let PropKind::Data { writable, .. } = &mut d.kind {
+                                *writable = false;
+                            }
                         }
                     }
+                    HeapObj::Array(a) => {
+                        a.extensible = false;
+                        let elems: Vec<(usize, JsValue)> = a.elements.iter().enumerate()
+                            .filter(|(_, v)| !v.is_empty())
+                            .map(|(i, &v)| (i, v))
+                            .collect();
+                        let len = a.elements.len();
+                        let props = a.props.get_or_insert_with(|| Box::new(Vec::new()));
+                        for (_, d) in props.iter_mut() {
+                            d.configurable = false;
+                            if let PropKind::Data { writable, .. } = &mut d.kind {
+                                *writable = false;
+                            }
+                        }
+                        for (i, v) in elems {
+                            let k = PropKey::Str(strings.intern_str(&i.to_string()));
+                            if prop_list_get(props, k).is_none() {
+                                prop_list_define(props, k, PropDesc::readonly(v, true, false));
+                            }
+                        }
+                        prop_list_define(
+                            props,
+                            PropKey::Str(wk.length),
+                            PropDesc::readonly(JsValue::from_number(len as f64), false, false),
+                        );
+                    }
+                    _ => {}
                 }
             }
             Ok(target)
@@ -3031,8 +3060,10 @@ pub fn call_leaf_builtin(
         B_OBJECT_PREVENT_EXT => {
             let target = arg(0);
             if let Some(r) = target.as_obj() {
-                if let HeapObj::Object(o) = heap.get_mut(r) {
-                    o.extensible = false;
+                match heap.get_mut(r) {
+                    HeapObj::Object(o) => o.extensible = false,
+                    HeapObj::Array(a) => a.extensible = false,
+                    _ => {}
                 }
             }
             Ok(target)
@@ -3044,6 +3075,7 @@ pub fn call_leaf_builtin(
                 }
                 match heap.get(r) {
                     HeapObj::Object(o) => o.extensible,
+                    HeapObj::Array(a) => a.extensible,
                     _ => true,
                 }
             });
@@ -3061,6 +3093,23 @@ pub fn call_leaf_builtin(
                             PropKind::Accessor { .. } => true,
                         }
                     }),
+                    HeapObj::Array(a) => {
+                        if a.extensible {
+                            return false;
+                        }
+                        let len_frozen = a.props.as_deref()
+                            .and_then(|p| prop_list_get(p, PropKey::Str(wk.length)))
+                            .map_or(false, |d| matches!(d.kind, PropKind::Data { writable: false, .. }));
+                        if !len_frozen {
+                            return false;
+                        }
+                        a.props.as_deref().map_or(true, |p| p.iter().all(|(_, d)| {
+                            !d.configurable && match d.kind {
+                                PropKind::Data { writable, .. } => !writable,
+                                PropKind::Accessor { .. } => true,
+                            }
+                        }))
+                    }
                     _ => false,
                 }
             });
@@ -3069,11 +3118,35 @@ pub fn call_leaf_builtin(
         B_OBJECT_SEAL => {
             let target = arg(0);
             if let Some(r) = target.as_obj() {
-                if let HeapObj::Object(o) = heap.get_mut(r) {
-                    o.extensible = false;
-                    for (_, d) in o.props.iter_mut() {
-                        d.configurable = false;
+                match heap.get_mut(r) {
+                    HeapObj::Object(o) => {
+                        o.extensible = false;
+                        for (_, d) in o.props.iter_mut() {
+                            d.configurable = false;
+                        }
                     }
+                    HeapObj::Array(a) => {
+                        a.extensible = false;
+                        let elems: Vec<(usize, JsValue)> = a.elements.iter().enumerate()
+                            .filter(|(_, v)| !v.is_empty())
+                            .map(|(i, &v)| (i, v))
+                            .collect();
+                        let props = a.props.get_or_insert_with(|| Box::new(Vec::new()));
+                        for (_, d) in props.iter_mut() {
+                            d.configurable = false;
+                        }
+                        for (i, v) in elems {
+                            let k = PropKey::Str(strings.intern_str(&i.to_string()));
+                            if prop_list_get(props, k).is_none() {
+                                prop_list_define(props, k, PropDesc {
+                                    kind: PropKind::Data { value: v, writable: true },
+                                    enumerable: true,
+                                    configurable: false,
+                                });
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
             Ok(target)
@@ -3081,6 +3154,7 @@ pub fn call_leaf_builtin(
         B_OBJECT_IS_SEALED => {
             let sealed = arg(0).as_obj().map_or(true, |r| match heap.get(r) {
                 HeapObj::Object(o) => !o.extensible && o.props.iter().all(|(_, d)| !d.configurable),
+                HeapObj::Array(a) => !a.extensible && a.props.as_deref().map_or(true, |p| p.iter().all(|(_, d)| !d.configurable)),
                 _ => false,
             });
             Ok(JsValue::from_bool(sealed))

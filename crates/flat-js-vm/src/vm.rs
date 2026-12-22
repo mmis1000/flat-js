@@ -602,6 +602,7 @@ pub struct Vm {
     pub(crate) main_source_utf16: Vec<u16>,
     pub(crate) main_fn_spans: Vec<(usize, u32, u32)>,
     pub(crate) default_ctor_sites: Vec<(GcRef, usize, usize)>,
+    pub(crate) template_cache: Vec<(u16, usize, usize, GcRef)>,
     pub(crate) modules: Vec<VmModuleRecord>,
     pub(crate) stop_at_pc: usize,
     pub(crate) extra_programs: Vec<CompiledProgram>,
@@ -682,6 +683,7 @@ impl Vm {
             main_source_utf16: Vec::new(),
             main_fn_spans: Vec::new(),
             default_ctor_sites: Vec::new(),
+            template_cache: Vec::new(),
             modules: Vec::new(),
             stop_at_pc: usize::MAX,
             extra_programs: Vec::new(),
@@ -1898,6 +1900,9 @@ impl Vm {
         if let Some(nt) = self.pending_new_target {
             if let Some(r) = nt.as_gc_ref() { self.root_refs_scratch.push(r); }
         }
+        for &(_, _, _, tr) in &self.template_cache {
+            self.root_refs_scratch.push(tr);
+        }
         for &v in &self.temp_roots {
             if let Some(r) = v.as_obj() { self.root_refs_scratch.push(r); }
         }
@@ -2992,12 +2997,41 @@ impl Vm {
                         }
                     }
                     if let HeapObj::Array(arr) = self.heap.get_mut(r) {
+                        if !arr.extensible && (idx >= arr.elements.len() || arr.elements[idx].is_empty()) {
+                            if self.strict {
+                                return Err(make_error_obj(
+                                    &mut self.heap,
+                                    &mut self.strings,
+                                    &self.wk,
+                                    self.realm.type_error_proto,
+                                    "TypeError",
+                                    "Cannot add property, object is not extensible",
+                                ));
+                            }
+                            return Ok(PropSet::Done);
+                        }
                         arr.set(idx, val);
                     }
                     return Ok(PropSet::Done);
                 }
                 let k = self.to_property_key(key);
                 if k == PropKey::Str(self.wk.length) {
+                    let len_readonly = self.heap.own_props(r)
+                        .and_then(|p| prop_list_get(p, k))
+                        .map_or(false, |d| matches!(d.kind, PropKind::Data { writable: false, .. }));
+                    if len_readonly {
+                        if self.strict {
+                            return Err(make_error_obj(
+                                &mut self.heap,
+                                &mut self.strings,
+                                &self.wk,
+                                self.realm.type_error_proto,
+                                "TypeError",
+                                "Cannot assign to read only property 'length'",
+                            ));
+                        }
+                        return Ok(PropSet::Done);
+                    }
                     let f = value_to_f64(val, &self.strings);
                     if !f.is_finite() || f < 0.0 || f > 4294967295.0 || f.trunc() != f {
                         return Err(make_error_obj(
@@ -3014,6 +3048,34 @@ impl Vm {
                         if let HeapObj::Array(arr) = self.heap.get_mut(r) {
                             arr.elements.resize(new_len, JsValue::EMPTY);
                         }
+                    }
+                    return Ok(PropSet::Done);
+                }
+                if let Some(desc) = self.lookup_proto_prop(Some(r), k) {
+                    match desc.kind {
+                        PropKind::Accessor { set, .. } => {
+                            if let Some(s) = set {
+                                return Ok(PropSet::Setter(s, target, val));
+                            }
+                            if self.strict {
+                                return Err(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Cannot set property which has only a getter"));
+                            }
+                            return Ok(PropSet::Done);
+                        }
+                        PropKind::Data { writable: false, .. } => {
+                            if self.strict {
+                                return Err(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Cannot assign to read only property"));
+                            }
+                            return Ok(PropSet::Done);
+                        }
+                        PropKind::Data { writable: true, .. } => {}
+                    }
+                }
+                let arr_not_ext = matches!(self.heap.get(r), HeapObj::Array(a) if !a.extensible);
+                let has_own = self.heap.own_props(r).map_or(false, |p| prop_list_get(p, k).is_some());
+                if arr_not_ext && !has_own {
+                    if self.strict {
+                        return Err(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Cannot add property, object is not extensible"));
                     }
                     return Ok(PropSet::Done);
                 }
@@ -14030,26 +14092,47 @@ impl Vm {
                         }
                     }
                 }
-                // 143: TemplateObject
+                // 143: TemplateObject (ES262 GetTemplateObject: per-realm cached, deeply frozen!)
                 143 => {
                     sp -= 1;
                     let count = self.stack[sp].to_i32_fast() as usize;
                     let cooked_start = sp - count;
                     let raw_start = cooked_start - count;
+                    if let Some(&(_, _, _, cached_ref)) = self
+                        .template_cache
+                        .iter()
+                        .find(|&&(rid, pid, opc, _)| rid == self.cur_realm_id && pid == self.prog_id && opc == op_pc)
+                    {
+                        sp = raw_start;
+                        self.stack[sp] = JsValue::from_obj(cached_ref);
+                        sp += 1;
+                        continue;
+                    }
                     let mut cooked = JsArray::new(Some(self.realm.array_proto));
                     let mut raw = JsArray::new(Some(self.realm.array_proto));
+                    cooked.extensible = false;
+                    raw.extensible = false;
+                    let mut cooked_props = Vec::with_capacity(count + 2);
+                    let mut raw_props = Vec::with_capacity(count + 1);
                     for i in 0..count {
-                        cooked.elements.push(self.stack[cooked_start + i]);
-                        raw.elements.push(self.stack[raw_start + i]);
+                        let cv = self.stack[cooked_start + i];
+                        let rv = self.stack[raw_start + i];
+                        cooked.elements.push(cv);
+                        raw.elements.push(rv);
+                        let ik = PropKey::Str(self.strings.intern_str(&i.to_string()));
+                        prop_list_define(&mut cooked_props, ik, PropDesc::readonly(cv, true, false));
+                        prop_list_define(&mut raw_props, ik, PropDesc::readonly(rv, true, false));
                     }
+                    let len_val = JsValue::from_i32(count as i32);
+                    prop_list_define(&mut cooked_props, PropKey::Str(self.wk.length), PropDesc::readonly(len_val, false, false));
+                    prop_list_define(&mut raw_props, PropKey::Str(self.wk.length), PropDesc::readonly(len_val, false, false));
+                    raw.props = Some(Box::new(raw_props));
                     let raw_ref = self.heap.alloc(HeapObj::Array(raw));
-                    let cooked_ref = self.heap.alloc(HeapObj::Array(cooked));
                     let raw_key = self.strings.intern_str("raw");
-                    self.heap.define_own_str_prop(
-                        cooked_ref,
-                        raw_key,
-                        PropDesc::readonly(JsValue::from_obj(raw_ref), false, false),
-                    );
+                    prop_list_define(&mut cooked_props, PropKey::Str(raw_key), PropDesc::readonly(JsValue::from_obj(raw_ref), false, false));
+                    cooked.props = Some(Box::new(cooked_props));
+                    let cooked_ref = self.heap.alloc(HeapObj::Array(cooked));
+                    self.template_cache.push((self.cur_realm_id, self.prog_id, op_pc, cooked_ref));
                     sp = raw_start;
                     self.stack[sp] = JsValue::from_obj(cooked_ref);
                     sp += 1;

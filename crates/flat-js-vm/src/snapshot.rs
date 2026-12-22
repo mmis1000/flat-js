@@ -561,7 +561,7 @@ impl Vm {
                     let mut elements = Vec::with_capacity(len);
                     for _ in 0..len { elements.push(r.val()?); }
                     let props = r.opt_props()?;
-                    Some(HeapObj::Array(JsArray { elements, proto, props }))
+                    Some(HeapObj::Array(JsArray { elements, proto, props, extensible: true }))
                 }
                 4 => Some(HeapObj::Fn(JsFn {
                     prog_id: r.u32()? as usize,

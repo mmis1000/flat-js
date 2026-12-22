@@ -577,6 +577,7 @@ pub struct JsArray {
     pub elements: Vec<JsValue>,
     pub proto: Option<GcRef>,
     pub props: Option<Box<PropList>>,
+    pub extensible: bool,
 }
 
 impl JsArray {
@@ -586,6 +587,7 @@ impl JsArray {
             elements: Vec::with_capacity(8),
             proto,
             props: None,
+            extensible: true,
         }
     }
 
@@ -595,6 +597,7 @@ impl JsArray {
             elements,
             proto,
             props: None,
+            extensible: true,
         }
     }
 
