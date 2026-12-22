@@ -664,6 +664,8 @@ pub const B_VM_IS_ERROR: u16 = 442;
 pub const B_VM_MARK_ERROR: u16 = 443;
 pub const B_VM_NEXT_PRESENT_INDEX: u16 = 444;
 pub const B_VM_PREV_PRESENT_INDEX: u16 = 445;
+pub const B_FUNCTION_PROTO: u16 = 446;
+pub const B_VM_BOUND_TARGET: u16 = 447;
 
 pub fn is_native_constructor(id: u16) -> bool {
     matches!(
@@ -813,7 +815,7 @@ pub fn init_realm(
     root_env: GcRef,
 ) -> Realm {
     let object_proto = heap.alloc(HeapObj::Object(JsObject::new(None)));
-    let function_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
+    let function_proto = make_native_fn(heap, strings, object_proto, B_FUNCTION_PROTO, "", 0);
     let array_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
     heap.define_own_str_prop(
         array_proto,
@@ -984,8 +986,7 @@ pub fn init_realm(
     def_method(heap, strings, function_proto, function_proto, "apply", B_FN_APPLY, 2);
     def_method(heap, strings, function_proto, function_proto, "bind", B_FN_BIND, 1);
     def_method(heap, strings, function_proto, function_proto, "toString", B_FN_PROTO_TO_STRING, 0);
-    let fn_has_instance = make_native_fn(heap, strings, function_proto, B_FN_HAS_INSTANCE, "[Symbol.hasInstance]", 1);
-    heap.define_own_prop(function_proto, PropKey::Sym(SYM_HAS_INSTANCE), PropDesc::readonly(JsValue::from_obj(fn_has_instance), false, false));
+    // Function.prototype[Symbol.hasInstance] is defined non-writable/non-configurable in stdlib.js
 
     // %GeneratorFunction%, %AsyncFunction%, %AsyncGeneratorFunction% & prototypes
     let gen_fn_ctor = make_native_fn(heap, strings, function_ctor, B_GENERATOR_FUNCTION_CTOR, "GeneratorFunction", 1);
@@ -5749,6 +5750,15 @@ pub fn call_leaf_builtin(
             });
             Ok(JsValue::from_bool(is_err))
         }
+        B_FUNCTION_PROTO => Ok(JsValue::UNDEFINED),
+        B_VM_BOUND_TARGET => {
+            if let Some(r) = arg(0).as_obj() {
+                if let HeapObj::BoundFn(bf) = heap.get(r) {
+                    return Ok(JsValue::from_obj(bf.target));
+                }
+            }
+            Ok(JsValue::UNDEFINED)
+        }
         B_VM_MARK_ERROR => {
             if let Some(r) = arg(0).as_obj() {
                 if let HeapObj::Object(o) = heap.get_mut(r) {
@@ -7210,45 +7220,78 @@ fn regexp_exec_impl(
     wk: &WellKnownStrings,
     realm: &Realm,
 ) -> Result<JsValue, JsValue> {
-    let (global, sticky, last_idx, has_indices) = match heap.get(re_ref) {
+    let (global, sticky, last_idx, has_indices, unicode) = match heap.get(re_ref) {
         HeapObj::RegExp(re) => {
             let fs = strings.get(re.flags).to_rust_string();
-            (re.global, re.sticky, re.last_index, fs.contains('d'))
+            (re.global, re.sticky, re.last_index, fs.contains('d'), re.unicode || fs.contains('v'))
         }
         _ => return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Expected RegExp")),
     };
     let start_pos = if global || sticky { last_idx } else { 0 };
-    if start_pos > hay.len() {
-        if let HeapObj::RegExp(re) = heap.get_mut(re_ref) {
-            if global || sticky { re.last_index = 0; }
-        }
-        return Ok(JsValue::NULL);
-    }
-    let byte_to_u16 = |b: usize| -> usize {
-        if hay.is_ascii() { b } else { hay[..b].encode_utf16().count() }
-    };
     type FoundMatch = (usize, usize, Vec<Option<(String, usize, usize)>>, Vec<(String, Option<(String, usize, usize)>)>);
-    let found: Option<FoundMatch> = match heap.get(re_ref) {
-        HeapObj::RegExp(re) => re.regex.find_from(hay, start_pos).next().and_then(|m| {
-            let r = m.range();
-            if sticky && r.start != start_pos {
-                return None;
+    let found: Option<FoundMatch> = if !unicode && !hay.is_ascii() {
+        let u16_units: Vec<u16> = hay.encode_utf16().collect();
+        if start_pos > u16_units.len() {
+            if let HeapObj::RegExp(re) = heap.get_mut(re_ref) {
+                if global || sticky { re.last_index = 0; }
             }
-            let mut groups = Vec::with_capacity(1 + m.captures.len());
-            groups.push(Some((hay[r.clone()].to_string(), byte_to_u16(r.start), byte_to_u16(r.end))));
-            for g in &m.captures {
-                groups.push(g.as_ref().map(|gr| (hay[gr.clone()].to_string(), byte_to_u16(gr.start), byte_to_u16(gr.end))));
+            return Ok(JsValue::NULL);
+        }
+        let slice_to_str = |r: core::ops::Range<usize>| String::from_utf16_lossy(&u16_units[r]);
+        match heap.get(re_ref) {
+            HeapObj::RegExp(re) => re.regex.find_from_ucs2(&u16_units, start_pos).next().and_then(|m| {
+                let r = m.range();
+                if sticky && r.start != start_pos {
+                    return None;
+                }
+                let mut groups = Vec::with_capacity(1 + m.captures.len());
+                groups.push(Some((slice_to_str(r.clone()), r.start, r.end)));
+                for g in &m.captures {
+                    groups.push(g.as_ref().map(|gr| (slice_to_str(gr.clone()), gr.start, gr.end)));
+                }
+                let mut named = Vec::new();
+                for (n, gr_opt) in m.named_groups() {
+                    named.push((
+                        n.to_string(),
+                        gr_opt.map(|gr| (slice_to_str(gr.clone()), gr.start, gr.end)),
+                    ));
+                }
+                Some((r.start, r.end, groups, named))
+            }),
+            _ => None,
+        }
+    } else {
+        if start_pos > hay.len() {
+            if let HeapObj::RegExp(re) = heap.get_mut(re_ref) {
+                if global || sticky { re.last_index = 0; }
             }
-            let mut named = Vec::new();
-            for (n, gr_opt) in m.named_groups() {
-                named.push((
-                    n.to_string(),
-                    gr_opt.map(|gr| (hay[gr.clone()].to_string(), byte_to_u16(gr.start), byte_to_u16(gr.end))),
-                ));
-            }
-            Some((r.start, r.end, groups, named))
-        }),
-        _ => None,
+            return Ok(JsValue::NULL);
+        }
+        let byte_to_u16 = |b: usize| -> usize {
+            if hay.is_ascii() { b } else { hay[..b].encode_utf16().count() }
+        };
+        match heap.get(re_ref) {
+            HeapObj::RegExp(re) => re.regex.find_from(hay, start_pos).next().and_then(|m| {
+                let r = m.range();
+                if sticky && r.start != start_pos {
+                    return None;
+                }
+                let mut groups = Vec::with_capacity(1 + m.captures.len());
+                groups.push(Some((hay[r.clone()].to_string(), byte_to_u16(r.start), byte_to_u16(r.end))));
+                for g in &m.captures {
+                    groups.push(g.as_ref().map(|gr| (hay[gr.clone()].to_string(), byte_to_u16(gr.start), byte_to_u16(gr.end))));
+                }
+                let mut named = Vec::new();
+                for (n, gr_opt) in m.named_groups() {
+                    named.push((
+                        n.to_string(),
+                        gr_opt.map(|gr| (hay[gr.clone()].to_string(), byte_to_u16(gr.start), byte_to_u16(gr.end))),
+                    ));
+                }
+                Some((byte_to_u16(r.start), byte_to_u16(r.end), groups, named))
+            }),
+            _ => None,
+        }
     };
     match found {
         Some((start, end, groups, named)) => {
@@ -7284,8 +7327,7 @@ fn regexp_exec_impl(
             let k_inp = strings.intern_str("input");
             let k_groups = strings.intern_str("groups");
             let inp_sr = strings.intern_str(hay);
-            let start_u16 = byte_to_u16(start);
-            heap.define_own_str_prop(arr_ref, k_idx, PropDesc::data(JsValue::from_i32(start_u16 as i32)));
+            heap.define_own_str_prop(arr_ref, k_idx, PropDesc::data(JsValue::from_i32(start as i32)));
             heap.define_own_str_prop(arr_ref, k_inp, PropDesc::data(JsValue::from_str(inp_sr)));
             if !named.is_empty() {
                 let mut gobj = JsObject::new(None);
@@ -8018,5 +8060,6 @@ pub fn make_stdlib_internals(
     def_method(heap, strings, function_proto, obj, "markError", B_VM_MARK_ERROR, 1);
     def_method(heap, strings, function_proto, obj, "nextPresentIndex", B_VM_NEXT_PRESENT_INDEX, 3);
     def_method(heap, strings, function_proto, obj, "prevPresentIndex", B_VM_PREV_PRESENT_INDEX, 2);
+    def_method(heap, strings, function_proto, obj, "boundTarget", B_VM_BOUND_TARGET, 1);
     obj
 }

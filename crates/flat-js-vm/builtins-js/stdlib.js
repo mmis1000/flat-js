@@ -2803,19 +2803,89 @@
         return out;
     }
 
+    // --- Function.prototype[Symbol.hasInstance] (ES262 20.2.3.6) ---
+    if (typeof Symbol.hasInstance !== "undefined") {
+        const vmBoundTarget = __vm__.boundTarget;
+        const hasInstFn = __vm__.setMeta(function (V) {
+            let F = this;
+            if (typeof F !== "function") return false;
+            while (true) {
+                const bt = vmBoundTarget(F);
+                if (bt === undefined) break;
+                F = bt;
+            }
+            if (!isObjVal(V)) return false;
+            const P = F.prototype;
+            if (!isObjVal(P)) {
+                throw new TypeErrorCtor("Function has non-object prototype in instanceof check");
+            }
+            let O = V;
+            while (true) {
+                O = Object.getPrototypeOf(O);
+                if (O === null) return false;
+                if (P === O) return true;
+            }
+        }, "[Symbol.hasInstance]", 1, false);
+        defineProperty(Function.prototype, Symbol.hasInstance, {
+            value: hasInstFn,
+            writable: false,
+            enumerable: false,
+            configurable: false,
+        });
+    }
+
+    // --- RegExp.prototype.exec & test (JS ToString coercion + ES262 22.2.5.15) ---
+    const nativeRegExpExec = RegExp.prototype.exec;
+    def(RegExp.prototype, "exec", function exec(string) {
+        if (!isObjVal(this)) throw new TypeErrorCtor("RegExp.prototype.exec requires a RegExp");
+        const S = "" + string;
+        return fnCall.call(nativeRegExpExec, this, S);
+    }, 1);
+    def(RegExp.prototype, "test", function test(S) {
+        if (!isObjVal(this)) throw new TypeErrorCtor("RegExp.prototype.test requires an object");
+        const str = "" + S;
+        const execFn = this.exec;
+        if (typeof execFn === "function") {
+            const res = fnCall.call(execFn, this, str);
+            if (res !== null && !isObjVal(res)) {
+                throw new TypeErrorCtor("RegExp exec method returned something other than an Object or null");
+            }
+            return res !== null;
+        }
+        return fnCall.call(nativeRegExpExec, this, str) !== null;
+    }, 1);
+
     if (typeof symSplit !== "undefined") {
         def(RegExp.prototype, symSplit, function splitSym(string, limit) {
-            if (this === null || typeof this !== "object") throw new TypeErrorCtor("RegExp.prototype[@@split] requires an object");
+            if (!isObjVal(this)) throw new TypeErrorCtor("RegExp.prototype[@@split] requires an object");
             const S = "" + string;
-            const lim = limit === undefined ? 4294967295 : (limit >>> 0);
+            let C = this.constructor;
+            if (C === undefined) {
+                C = RegExp;
+            } else if (!isObjVal(C)) {
+                throw new TypeErrorCtor("Invalid constructor");
+            } else {
+                C = C[symSpecies];
+                if (C === undefined || C === null) C = RegExp;
+                else if (typeof C !== "function") throw new TypeErrorCtor("Species is not a constructor");
+            }
+            const rawFlags = this.flags;
+            if (rawFlags === undefined || rawFlags === null) {
+                throw new TypeErrorCtor("RegExp.prototype[@@split] flags is null or undefined");
+            }
+            const flags = "" + rawFlags;
+            const unicodeMatching = flags.indexOf("u") >= 0 || flags.indexOf("v") >= 0;
+            const newFlags = flags.indexOf("y") >= 0 ? flags : flags + "y";
+            const splitter = new C(this, newFlags);
             const A = [];
+            let lengthA = 0;
+            const lim = limit === undefined ? 4294967295 : (limit >>> 0);
             if (lim === 0) return A;
-            const flags = String(this.flags);
-            const splitter = new RegExp(this.source, flags.indexOf("g") >= 0 ? flags : flags + "g");
             const size = S.length;
             if (size === 0) {
-                if (splitter.exec(S) !== null) return A;
-                A.push(S);
+                const z = splitter.exec(S);
+                if (z !== null) return A;
+                defineProperty(A, 0, { value: S, writable: true, enumerable: true, configurable: true });
                 return A;
             }
             let p = 0;
@@ -2823,22 +2893,28 @@
             while (q < size) {
                 splitter.lastIndex = q;
                 const z = splitter.exec(S);
-                if (z === null) break;
-                const e = splitter.lastIndex;
-                if (e === p) {
-                    q = q + 1;
+                if (z === null) {
+                    q = unicodeMatching && q + 1 < size && S.charCodeAt(q) >= 0xD800 && S.charCodeAt(q) <= 0xDBFF && S.charCodeAt(q + 1) >= 0xDC00 && S.charCodeAt(q + 1) <= 0xDFFF ? q + 2 : q + 1;
                 } else {
-                    A.push(S.slice(p, z.index));
-                    if (A.length === lim) return A;
-                    for (let i = 1; i < z.length; i++) {
-                        A.push(z[i]);
-                        if (A.length === lim) return A;
+                    const e = Math.min(toLength(splitter.lastIndex), size);
+                    if (e === p) {
+                        q = unicodeMatching && q + 1 < size && S.charCodeAt(q) >= 0xD800 && S.charCodeAt(q) <= 0xDBFF && S.charCodeAt(q + 1) >= 0xDC00 && S.charCodeAt(q + 1) <= 0xDFFF ? q + 2 : q + 1;
+                    } else {
+                        defineProperty(A, lengthA, { value: S.slice(p, q), writable: true, enumerable: true, configurable: true });
+                        lengthA++;
+                        if (lengthA === lim) return A;
+                        p = e;
+                        const numCaps = Math.max(toLength(z.length) - 1, 0);
+                        for (let i = 1; i <= numCaps; i++) {
+                            defineProperty(A, lengthA, { value: z[i], writable: true, enumerable: true, configurable: true });
+                            lengthA++;
+                            if (lengthA === lim) return A;
+                        }
+                        q = p;
                     }
-                    p = e;
-                    q = e;
                 }
             }
-            A.push(S.slice(p));
+            defineProperty(A, lengthA, { value: S.slice(p, size), writable: true, enumerable: true, configurable: true });
             return A;
         }, 2);
     }
@@ -3992,6 +4068,111 @@
         const reSpeciesDesc = objGetOwnPropDesc(NativeRegExp, symSpecies);
         if (reSpeciesDesc) defineProperty(RegExpWrapper, symSpecies, reSpeciesDesc);
         defineProperty(globalThis, "RegExp", { value: RegExpWrapper, writable: true, enumerable: false, configurable: true });
+    }
+
+    // --- DisposableStack (ES2025 Explicit Resource Management, private WeakMap state) ---
+    if (typeof DisposableStack === "function") {
+        const dsState = new WeakMap();
+        const dsProto = DisposableStack.prototype;
+        const DisposableStackCtor = function DisposableStack() {
+            if (!new.target) throw new TypeErrorCtor("Constructor DisposableStack requires 'new'");
+            const proto =
+                new.target !== DisposableStackCtor && new.target.prototype && typeof new.target.prototype === "object"
+                    ? new.target.prototype
+                    : dsProto;
+            const obj = Object.create(proto);
+            dsState.set(obj, { disposed: false, stack: [] });
+            return obj;
+        };
+        __vm__.setMeta(DisposableStackCtor, "DisposableStack", 0, true);
+        defineProperty(DisposableStackCtor, "prototype", { value: dsProto, writable: false, enumerable: false, configurable: false });
+        defineProperty(dsProto, "constructor", { value: DisposableStackCtor, writable: true, enumerable: false, configurable: true });
+        defineProperty(dsProto, Symbol.toStringTag, { value: "DisposableStack", writable: false, enumerable: false, configurable: true });
+
+        function getDsState(self, name) {
+            const st = isObjVal(self) ? dsState.get(self) : undefined;
+            if (!st) throw new TypeErrorCtor("DisposableStack.prototype." + name + " called on incompatible receiver");
+            return st;
+        }
+
+        __vm__.defineAccessor(dsProto, "disposed", function disposed() {
+            return getDsState(this, "disposed").disposed;
+        }, undefined);
+
+        def(dsProto, "use", function use(value) {
+            const st = getDsState(this, "use");
+            if (st.disposed) throw new ReferenceError("DisposableStack has already been disposed");
+            if (value === null || value === undefined) return value;
+            if (!isObjVal(value)) throw new TypeErrorCtor("DisposableStack.prototype.use requires an object or null/undefined");
+            const method = value[Symbol.dispose];
+            if (typeof method !== "function") throw new TypeErrorCtor("Object is not disposable");
+            st.stack.push({ value: value, method: method });
+            return value;
+        }, 1);
+
+        def(dsProto, "adopt", function adopt(value, onDispose) {
+            const st = getDsState(this, "adopt");
+            if (st.disposed) throw new ReferenceError("DisposableStack has already been disposed");
+            if (typeof onDispose !== "function") throw new TypeErrorCtor("onDispose is not a function");
+            st.stack.push({ value: undefined, method: function () { return onDispose(value); } });
+            return value;
+        }, 2);
+
+        def(dsProto, "defer", function defer(onDispose) {
+            const st = getDsState(this, "defer");
+            if (st.disposed) throw new ReferenceError("DisposableStack has already been disposed");
+            if (typeof onDispose !== "function") throw new TypeErrorCtor("onDispose is not a function");
+            st.stack.push({ value: undefined, method: onDispose });
+        }, 1);
+
+        def(dsProto, "move", function move() {
+            const st = getDsState(this, "move");
+            if (st.disposed) throw new ReferenceError("DisposableStack has already been disposed");
+            const next = new DisposableStackCtor();
+            const nextSt = dsState.get(next);
+            nextSt.stack = st.stack;
+            st.stack = [];
+            st.disposed = true;
+            return next;
+        }, 0);
+
+        def(dsProto, "dispose", function dispose() {
+            const st = getDsState(this, "dispose");
+            if (st.disposed) return undefined;
+            st.disposed = true;
+            const resources = st.stack;
+            st.stack = [];
+            let hasError = false;
+            let err;
+            for (let i = resources.length - 1; i >= 0; i--) {
+                const res = resources[i];
+                try {
+                    fnCall.call(res.method, res.value);
+                } catch (e) {
+                    if (hasError) {
+                        err = new SuppressedError(e, err, "An error was suppressed during disposal.");
+                    } else {
+                        hasError = true;
+                        err = e;
+                    }
+                }
+            }
+            if (hasError) throw err;
+            return undefined;
+        }, 0);
+
+        defineProperty(dsProto, Symbol.dispose, {
+            value: dsProto.dispose,
+            writable: true,
+            enumerable: false,
+            configurable: true,
+        });
+        defineProperty(globalThis, "DisposableStack", {
+            value: DisposableStackCtor,
+            writable: true,
+            enumerable: false,
+            configurable: true,
+        });
     }
 
     // --- AsyncDisposableStack (ES2025 Explicit Resource Management, private WeakMap state) ---

@@ -15,7 +15,7 @@ use crate::builtins::{
     B_PROMISE_ALL, B_PROMISE_ALL_SETTLED, B_PROMISE_ANY, B_PROMISE_CATCH, B_PROMISE_CTOR,
     B_PROMISE_FINALLY, B_PROMISE_RACE, B_PROMISE_REJECT, B_PROMISE_RESOLVE, B_PROMISE_THEN,
     B_PROMISE_WITH_RESOLVERS, B_PROXY_CTOR, B_PROXY_REVOCABLE, B_REFLECT_APPLY,
-    B_REFLECT_CONSTRUCT, B_REFLECT_GET, B_REFLECT_SET, B_STRING_CTOR, B_SYMBOL_CTOR, B_SYMBOL_FOR,
+    B_REFLECT_CONSTRUCT, B_REFLECT_GET, B_REFLECT_SET, B_REGEXP_CTOR, B_STRING_CTOR, B_SYMBOL_CTOR, B_SYMBOL_FOR,
     B_VM_EVAL_DEFERRED_MOD,
 };
 use crate::heap::{
@@ -2523,23 +2523,11 @@ impl Vm {
                 ))
             }
             HeapObj::RegExp(re) => {
-                let (src, flg, li, g, ic, ml, da, u) = (
-                    re.source, re.flags, re.last_index, re.global, re.ignore_case,
-                    re.multiline, re.dot_all, re.unicode,
-                );
+                let li = re.last_index;
                 let k = self.to_property_key(key);
                 if let PropKey::Str(sr) = k {
-                    let s = self.strings.get(sr).to_rust_string();
-                    match s.as_str() {
-                        "source" => return Ok(PropGet::Value(JsValue::from_str(src))),
-                        "flags" => return Ok(PropGet::Value(JsValue::from_str(flg))),
-                        "lastIndex" => return Ok(PropGet::Value(JsValue::from_i32(li as i32))),
-                        "global" => return Ok(PropGet::Value(JsValue::from_bool(g))),
-                        "ignoreCase" => return Ok(PropGet::Value(JsValue::from_bool(ic))),
-                        "multiline" => return Ok(PropGet::Value(JsValue::from_bool(ml))),
-                        "dotAll" => return Ok(PropGet::Value(JsValue::from_bool(da))),
-                        "unicode" => return Ok(PropGet::Value(JsValue::from_bool(u))),
-                        _ => {}
+                    if self.strings.get(sr).to_rust_string() == "lastIndex" {
+                        return Ok(PropGet::Value(JsValue::from_i32(li as i32)));
                     }
                 }
                 if let Some(d) = self.lookup_proto_prop(Some(r), k) {
@@ -3168,6 +3156,9 @@ impl Vm {
                         }
                         return Ok(PropSet::Done);
                     }
+                }
+                if let Some(props) = self.heap.own_props_mut(r) {
+                    prop_list_set_data(props, k, val);
                 }
                 Ok(PropSet::Done)
             }
@@ -7352,6 +7343,28 @@ impl Vm {
                     }
                 }
 
+                // ES262 22.2.3.1 RegExp(pattern, flags): when called without `new`, if pattern
+                // is a RegExp and flags is undefined and pattern.constructor === RegExp, return pattern.
+                if id == B_REGEXP_CTOR && invoke_type != INVOKE_CONSTRUCT && arg_count >= 1 {
+                    let pat = self.stack[arg_start];
+                    let flags_undef = arg_count < 2 || self.stack[arg_start + 1].is_undefined();
+                    if flags_undef {
+                        if let Some(pr) = pat.as_obj() {
+                            if matches!(self.heap.get(pr), HeapObj::RegExp(_)) {
+                                if let Ok(PropGet::Value(ctor)) = self.get_property_or_env(pat, JsValue::from_str(self.wk.constructor)) {
+                                    if ctor == JsValue::from_obj(cr) {
+                                        self.sp = ret_dst;
+                                        self.ensure_stack(self.sp + 1);
+                                        self.stack[self.sp] = pat;
+                                        self.sp += 1;
+                                        return CallOutcome::Returned;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 // Handle B_ITER_NEXT with slow-path getter/Proxy support for Array iterators
                 if id == B_ITER_NEXT {
                     return self.invoke_builtin_iter_next(this_val, ret_dst);
@@ -9909,10 +9922,27 @@ impl Vm {
 
                     // Bind `[this]`, `[newTarget]`, `[super]` (for derived ctors), and `arguments`
                     if fn_type != FN_TYPE_ARROW && fn_type != FN_TYPE_ASYNC_ARROW {
-                        let effective_this = if strict || !self.this_val.is_nullish() {
+                        let effective_this = if strict {
+                            self.this_val
+                        } else if self.this_val.is_nullish() {
+                            JsValue::from_obj(self.realm.global_obj)
+                        } else if self.this_val.is_obj() {
                             self.this_val
                         } else {
-                            JsValue::from_obj(self.realm.global_obj)
+                            let proto = if self.this_val.is_str() {
+                                self.realm.string_proto
+                            } else if self.this_val.is_number() {
+                                self.realm.number_proto
+                            } else if self.this_val.is_bool() {
+                                self.realm.boolean_proto
+                            } else if self.this_val.is_sym() {
+                                self.realm.symbol_proto
+                            } else if self.this_val.is_bigint() {
+                                self.realm.bigint_proto
+                            } else {
+                                self.realm.object_proto
+                            };
+                            JsValue::from_obj(self.heap.alloc(HeapObj::Object(JsObject::new_boxed(Some(proto), self.this_val))))
                         };
                         let this_key = self.wk.special_this;
                         let nt_key = self.wk.special_new_target;

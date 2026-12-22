@@ -1040,6 +1040,7 @@ pub struct JsRegExp {
     pub dot_all: bool,
     pub unicode: bool,
     pub proto: Option<GcRef>,
+    pub props: Option<Box<PropList>>,
 }
 
 impl JsRegExp {
@@ -1050,25 +1051,38 @@ impl JsRegExp {
         proto: Option<GcRef>,
     ) -> Result<Self, String> {
         let mut flags = regress::Flags::default();
-        let (mut global, mut sticky, mut icase, mut multiline, mut dot_all, mut unicode) =
-            (false, false, false, false, false, false);
+        let (mut global, mut sticky, mut icase, mut multiline, mut dot_all, mut unicode, mut has_indices, mut unicode_sets) =
+            (false, false, false, false, false, false, false, false);
         for ch in flags_str.chars() {
             match ch {
+                'd' if !has_indices => has_indices = true,
                 'g' if !global => global = true,
-                'y' if !sticky => sticky = true,
                 'i' if !icase => { icase = true; flags.icase = true; }
                 'm' if !multiline => { multiline = true; flags.multiline = true; }
                 's' if !dot_all => { dot_all = true; flags.dot_all = true; }
                 'u' if !unicode => { unicode = true; flags.unicode = true; }
-                'd' | 'v' => {}
+                'v' if !unicode_sets => { unicode_sets = true; flags.unicode_sets = true; }
+                'y' if !sticky => sticky = true,
                 _ => return Err(format!("Invalid regular expression flags: '{flags_str}'")),
             }
+        }
+        if unicode && unicode_sets {
+            return Err(format!("Invalid regular expression flags: '{flags_str}'"));
         }
         let pattern = if source_str.is_empty() { "(?:)" } else { source_str };
         let regex = regress::Regex::with_flags(pattern, flags)
             .map_err(|e| format!("Invalid regular expression: {e}"))?;
         let src_ref = strings.intern_str(if source_str.is_empty() { "(?:)" } else { source_str });
-        let flg_ref = strings.intern_str(flags_str);
+        let mut canon_flags = String::with_capacity(8);
+        if has_indices { canon_flags.push('d'); }
+        if global { canon_flags.push('g'); }
+        if icase { canon_flags.push('i'); }
+        if multiline { canon_flags.push('m'); }
+        if dot_all { canon_flags.push('s'); }
+        if unicode { canon_flags.push('u'); }
+        if unicode_sets { canon_flags.push('v'); }
+        if sticky { canon_flags.push('y'); }
+        let flg_ref = strings.intern_str(&canon_flags);
         Ok(Self {
             regex,
             source: src_ref,
@@ -1081,6 +1095,7 @@ impl JsRegExp {
             dot_all,
             unicode,
             proto,
+            props: None,
         })
     }
 }
@@ -1339,6 +1354,7 @@ impl Heap {
             HeapObj::Fn(f) => f.props.as_deref(),
             HeapObj::NativeFn(f) => f.props.as_deref(),
             HeapObj::BoundFn(f) => f.props.as_deref(),
+            HeapObj::RegExp(re) => re.props.as_deref(),
             _ => None,
         }
     }
@@ -1352,6 +1368,7 @@ impl Heap {
             HeapObj::Fn(f) => Some(f.props.get_or_insert_with(|| Box::new(Vec::new()))),
             HeapObj::NativeFn(f) => Some(f.props.get_or_insert_with(|| Box::new(Vec::new()))),
             HeapObj::BoundFn(f) => Some(f.props.get_or_insert_with(|| Box::new(Vec::new()))),
+            HeapObj::RegExp(re) => Some(re.props.get_or_insert_with(|| Box::new(Vec::new()))),
             _ => None,
         }
     }
@@ -1727,6 +1744,19 @@ impl Heap {
                 }
                 Some(HeapObj::RegExp(re)) => {
                     if let Some(p) = re.proto { child_refs.push(p); }
+                    if let Some(props) = &re.props {
+                        for (_, d) in props.iter() {
+                            match d.kind {
+                                PropKind::Data { value, .. } => {
+                                    if let Some(cr) = value.as_gc_ref() { child_refs.push(cr); }
+                                }
+                                PropKind::Accessor { get, set } => {
+                                    if let Some(gr) = get { child_refs.push(gr); }
+                                    if let Some(sr) = set { child_refs.push(sr); }
+                                }
+                            }
+                        }
+                    }
                 }
                 Some(HeapObj::Native(_)) | Some(HeapObj::BigInt(_)) | None => {}
             }
