@@ -225,6 +225,7 @@ const YS_STAGE_GET_DONE_GETTER: u8 = 5;
 const YS_STAGE_GET_VALUE_GETTER: u8 = 6;
 const YS_STAGE_CLOSE_GET_RETURN: u8 = 7;
 const YS_STAGE_CLOSE_CALL_RETURN: u8 = 8;
+const YS_STAGE_AWAITED: u8 = 9;
 
 #[derive(Clone, Debug)]
 pub(crate) struct YieldStarCont {
@@ -498,6 +499,25 @@ pub(crate) struct CallAfterGetCont {
 }
 
 #[derive(Clone, Debug)]
+pub(crate) struct SettleThenGetterCont {
+    pub promise_ref: GcRef,
+    pub thenable: GcRef,
+    pub saved_sp: usize,
+    pub caller_prog_id: usize,
+    pub caller_pc: usize,
+    pub caller_scope: GcRef,
+    pub caller_arg_base: usize,
+    pub caller_arg_count: usize,
+    pub caller_is_top_level: bool,
+    pub caller_is_eval: bool,
+    pub caller_this_val: JsValue,
+    pub caller_callee: JsValue,
+    pub caller_invoke_type: u8,
+    pub caller_strict: bool,
+    pub caller_try_base: usize,
+}
+
+#[derive(Clone, Debug)]
 pub(crate) enum NativeContinuation {
     ArrayCallback(ArrayCallbackFrame),
     ClassInit(ClassInitFrame),
@@ -513,6 +533,7 @@ pub(crate) enum NativeContinuation {
     ProxyCallTrap(ProxyCallTrapCont),
     CreateClassProto(CreateClassProtoCont),
     CallAfterGet(CallAfterGetCont),
+    SettleThenGetter(SettleThenGetterCont),
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -1641,6 +1662,13 @@ impl Vm {
                     self.root_refs_scratch.push(cag.caller_scope);
                     if let Some(r) = cag.caller_this_val.as_gc_ref() { self.root_refs_scratch.push(r); }
                     if let Some(r) = cag.caller_callee.as_gc_ref() { self.root_refs_scratch.push(r); }
+                }
+                NativeContinuation::SettleThenGetter(stg) => {
+                    self.root_refs_scratch.push(stg.promise_ref);
+                    self.root_refs_scratch.push(stg.thenable);
+                    self.root_refs_scratch.push(stg.caller_scope);
+                    if let Some(r) = stg.caller_this_val.as_gc_ref() { self.root_refs_scratch.push(r); }
+                    if let Some(r) = stg.caller_callee.as_gc_ref() { self.root_refs_scratch.push(r); }
                 }
                 NativeContinuation::ApplyDecorators(dc) => {
                     self.root_refs_scratch.push(dc.ctor_ref);
@@ -3409,6 +3437,23 @@ impl Vm {
                                 self.try_base = cag.caller_try_base;
                                 self.sp = cag.ret_dst;
                             }
+                            NativeContinuation::SettleThenGetter(stg) => {
+                                self.prog_id = stg.caller_prog_id;
+                                self.pc = stg.caller_pc;
+                                self.scope = stg.caller_scope;
+                                self.arg_base = stg.caller_arg_base;
+                                self.arg_count = stg.caller_arg_count;
+                                self.is_top_level = stg.caller_is_top_level;
+                                self.is_eval = stg.caller_is_eval;
+                                self.this_val = stg.caller_this_val;
+                                self.callee = stg.caller_callee;
+                                self.invoke_type = stg.caller_invoke_type;
+                                self.strict = stg.caller_strict;
+                                self.try_base = stg.caller_try_base;
+                                self.sp = stg.saved_sp;
+                                self.settle_promise_direct(stg.promise_ref, true, value);
+                                return true;
+                            }
                         }
                     }
                     continue;
@@ -3904,6 +3949,36 @@ impl Vm {
             NativeContinuation::CallAfterGet(cag) => {
                 self.resume_call_after_get(cag, ret_val);
             }
+            NativeContinuation::SettleThenGetter(stg) => {
+                self.prog_id = stg.caller_prog_id;
+                self.pc = stg.caller_pc;
+                self.scope = stg.caller_scope;
+                self.arg_base = stg.caller_arg_base;
+                self.arg_count = stg.caller_arg_count;
+                self.is_top_level = stg.caller_is_top_level;
+                self.is_eval = stg.caller_is_eval;
+                self.this_val = stg.caller_this_val;
+                self.callee = stg.caller_callee;
+                self.invoke_type = stg.caller_invoke_type;
+                self.strict = stg.caller_strict;
+                self.try_base = stg.caller_try_base;
+                self.sp = stg.saved_sp;
+                if let Some(then_fn) = ret_val.as_obj() {
+                    if self.is_callable_ref(then_fn) {
+                        self.microtasks.push_back(Microtask {
+                            reaction: PromiseReaction::ResolveThenable {
+                                target_promise: stg.promise_ref,
+                                thenable: stg.thenable,
+                                then_fn,
+                            },
+                            is_rejected: false,
+                            value: JsValue::UNDEFINED,
+                        });
+                        return;
+                    }
+                }
+                self.settle_promise_direct(stg.promise_ref, false, JsValue::from_obj(stg.thenable));
+            }
         }
     }
 
@@ -4038,7 +4113,7 @@ impl Vm {
         }
     }
 
-    fn finish_yield_star_step(&mut self, mut ys: YieldStarCont, mut iter_res: JsValue) {
+    fn finish_yield_star_step(&mut self, mut ys: YieldStarCont, iter_res: JsValue) {
         self.prog_id = ys.caller_prog_id;
         self.scope = ys.caller_scope;
         self.arg_base = ys.caller_arg_base;
@@ -4217,24 +4292,64 @@ impl Vm {
             return;
         }
 
-        // Stage 0: result of calling `next()`/`throw()`/`return()`
-        let done = if ys.stage == YS_STAGE_STEP {
+        // Stage 0: result of calling `next()`/`throw()`/`return()` (or Stage 9: after awaiting in async gen)
+        let done = if ys.stage == YS_STAGE_STEP || ys.stage == YS_STAGE_AWAITED {
             let is_ag = matches!(self.heap.get(ys.gen_ref), HeapObj::Generator(g) if g.is_async_gen);
-            if is_ag {
-                if let Some(pr) = iter_res.as_obj() {
-                    if let HeapObj::Promise(p) = self.heap.get(pr) {
-                        if p.state == PROMISE_REJECTED {
-                            let reason = p.result;
-                            if let HeapObj::Generator(g) = self.heap.get_mut(ys.gen_ref) {
-                                g.delegate = None;
-                            }
-                            self.pc = ys.next_pc;
-                            if !self.throw_value(reason) { self.last_error = reason; }
-                            return;
-                        } else if p.state == PROMISE_FULFILLED {
-                            iter_res = p.result;
-                        }
+            if is_ag && ys.stage == YS_STAGE_STEP {
+                // ES262 AsyncGenerator yield*: await `innerResult` via PromiseResolve + ResumeAsync!
+                let awaited_p = if let Some(pr) = iter_res.as_obj() {
+                    if matches!(self.heap.get(pr), HeapObj::Promise(_)) {
+                        pr
+                    } else {
+                        self.alloc_promise(PROMISE_PENDING, JsValue::UNDEFINED)
                     }
+                } else {
+                    self.alloc_promise(PROMISE_FULFILLED, iter_res)
+                };
+                let needs_settle = iter_res.as_obj().map_or(false, |pr| !matches!(self.heap.get(pr), HeapObj::Promise(_)));
+                if let Some(gc) = self.gen_callers.pop() {
+                    let saved_stack = self.stack[gc.gen_sp_base..ys.slot].to_vec();
+                    let saved_try_frames: Vec<TryFrame> = self.try_frames.drain(gc.gen_try_base..).map(|mut tf| {
+                        tf.saved_sp = tf.saved_sp.saturating_sub(gc.gen_sp_base);
+                        tf
+                    }).collect();
+                    let async_p = match self.heap.get_mut(gc.gen_ref) {
+                        HeapObj::Generator(g) => {
+                            g.state = GEN_SUSPENDED_YIELD;
+                            g.prog_id = self.prog_id;
+                            g.pc = ys.op_pc;
+                            g.scope = self.scope;
+                            g.strict = self.strict;
+                            g.saved_stack = saved_stack;
+                            g.saved_try_frames = saved_try_frames;
+                            g.awaiting_ys_result = true;
+                            g.async_promise.unwrap_or(awaited_p)
+                        }
+                        _ => awaited_p,
+                    };
+                    self.attach_promise_reaction(awaited_p, PromiseReaction::ResumeAsync { gen_ref: gc.gen_ref });
+                    self.prog_id = gc.caller_prog_id;
+                    self.pc = gc.caller_pc;
+                    self.scope = gc.caller_scope;
+                    self.arg_base = gc.caller_arg_base;
+                    self.arg_count = gc.caller_arg_count;
+                    self.is_top_level = gc.caller_is_top_level;
+                    self.is_eval = gc.caller_is_eval;
+                    self.this_val = gc.caller_this_val;
+                    self.callee = gc.caller_callee;
+                    self.invoke_type = gc.caller_invoke_type;
+                    self.strict = gc.caller_strict;
+                    self.try_base = gc.caller_try_base;
+                    if gc.caller_pc != usize::MAX {
+                        self.sp = gc.ret_dst;
+                        self.ensure_stack(self.sp + 1);
+                        self.stack[self.sp] = JsValue::from_obj(async_p);
+                        self.sp += 1;
+                    }
+                    if needs_settle {
+                        self.settle_promise(awaited_p, false, iter_res);
+                    }
+                    return;
                 }
             }
             if !iter_res.is_obj() {
@@ -5987,6 +6102,7 @@ impl Vm {
                         async_promise: None,
                         delegate: None,
                         is_async_gen,
+                        awaiting_ys_result: false,
                         proto: Some(gen_proto),
                     }));
                     if body_offset > entry {
@@ -6060,6 +6176,7 @@ impl Vm {
                         async_promise: Some(result_promise),
                         delegate: None,
                         is_async_gen: false,
+                        awaiting_ys_result: false,
                         proto: Some(self.realm.generator_proto),
                     }));
                     return self.resume_generator(JsValue::from_obj(gen_ref), GEN_RESUME_NEXT, JsValue::UNDEFINED, ret_dst);
@@ -6878,15 +6995,12 @@ impl Vm {
                     );
                     return;
                 }
-                // Check for custom thenable (`typeof value.then === 'function'`)
+                // Check for custom thenable (`typeof value.then === 'function'`, including getters & Proxies!)
                 let k_then = self.strings.intern_str("then");
-                if let Some(desc) = self.lookup_proto_prop(Some(vr), PropKey::Str(k_then)) {
-                    if let PropKind::Data { value: then_val, .. } = desc.kind {
+                match self.get_property_or_env(value, JsValue::from_str(k_then)) {
+                    Ok(PropGet::Value(then_val)) => {
                         if let Some(then_fn) = then_val.as_obj() {
-                            if matches!(
-                                self.heap.get(then_fn),
-                                HeapObj::Fn(_) | HeapObj::NativeFn(_) | HeapObj::BoundFn(_) | HeapObj::PromiseResolver(_)
-                            ) {
+                            if self.is_callable_ref(then_fn) {
                                 self.microtasks.push_back(Microtask {
                                     reaction: PromiseReaction::ResolveThenable {
                                         target_promise: promise_ref,
@@ -6900,9 +7014,132 @@ impl Vm {
                             }
                         }
                     }
+                    Ok(PropGet::Getter(getter, recv)) => {
+                        let saved_sp = self.sp;
+                        let stg = SettleThenGetterCont {
+                            promise_ref,
+                            thenable: vr,
+                            saved_sp,
+                            caller_prog_id: self.prog_id,
+                            caller_pc: self.pc,
+                            caller_scope: self.scope,
+                            caller_arg_base: self.arg_base,
+                            caller_arg_count: self.arg_count,
+                            caller_is_top_level: self.is_top_level,
+                            caller_is_eval: self.is_eval,
+                            caller_this_val: self.this_val,
+                            caller_callee: self.callee,
+                            caller_invoke_type: self.invoke_type,
+                            caller_strict: self.strict,
+                            caller_try_base: self.try_base,
+                        };
+                        self.ensure_stack(saved_sp + 2);
+                        let saved_flen = self.frames.len();
+                        let saved_glen = self.gen_callers.len();
+                        match self.invoke_callable(JsValue::from_obj(getter), recv, saved_sp, 0, saved_sp, INVOKE_APPLY, false) {
+                            CallOutcome::EnteredFrame => {
+                                let cidx = self.continuations.len();
+                                self.continuations.push(NativeContinuation::SettleThenGetter(stg));
+                                self.attach_continuation(saved_flen, saved_glen, cidx);
+                                return;
+                            }
+                            CallOutcome::Returned => {
+                                let then_val = self.stack[saved_sp];
+                                self.sp = saved_sp;
+                                if let Some(then_fn) = then_val.as_obj() {
+                                    if self.is_callable_ref(then_fn) {
+                                        self.microtasks.push_back(Microtask {
+                                            reaction: PromiseReaction::ResolveThenable {
+                                                target_promise: promise_ref,
+                                                thenable: vr,
+                                                then_fn,
+                                            },
+                                            is_rejected: false,
+                                            value: JsValue::UNDEFINED,
+                                        });
+                                        return;
+                                    }
+                                }
+                            }
+                            CallOutcome::Throw(err) => {
+                                self.sp = saved_sp;
+                                self.settle_promise_direct(promise_ref, true, err);
+                                return;
+                            }
+                            _ => {}
+                        }
+                    }
+                    Ok(PropGet::ProxyTrap { trap, handler, target, key, receiver }) => {
+                        let saved_sp = self.sp;
+                        let stg = SettleThenGetterCont {
+                            promise_ref,
+                            thenable: vr,
+                            saved_sp,
+                            caller_prog_id: self.prog_id,
+                            caller_pc: self.pc,
+                            caller_scope: self.scope,
+                            caller_arg_base: self.arg_base,
+                            caller_arg_count: self.arg_count,
+                            caller_is_top_level: self.is_top_level,
+                            caller_is_eval: self.is_eval,
+                            caller_this_val: self.this_val,
+                            caller_callee: self.callee,
+                            caller_invoke_type: self.invoke_type,
+                            caller_strict: self.strict,
+                            caller_try_base: self.try_base,
+                        };
+                        self.ensure_stack(saved_sp + 4);
+                        self.stack[saved_sp] = JsValue::from_obj(target);
+                        self.stack[saved_sp + 1] = key;
+                        self.stack[saved_sp + 2] = receiver;
+                        self.sp = saved_sp + 3;
+                        let saved_flen = self.frames.len();
+                        let saved_glen = self.gen_callers.len();
+                        match self.invoke_callable(JsValue::from_obj(trap), JsValue::from_obj(handler), saved_sp, 3, saved_sp, INVOKE_APPLY, false) {
+                            CallOutcome::EnteredFrame => {
+                                let cidx = self.continuations.len();
+                                self.continuations.push(NativeContinuation::SettleThenGetter(stg));
+                                self.attach_continuation(saved_flen, saved_glen, cidx);
+                                return;
+                            }
+                            CallOutcome::Returned => {
+                                let then_val = self.stack[saved_sp];
+                                self.sp = saved_sp;
+                                if let Some(then_fn) = then_val.as_obj() {
+                                    if self.is_callable_ref(then_fn) {
+                                        self.microtasks.push_back(Microtask {
+                                            reaction: PromiseReaction::ResolveThenable {
+                                                target_promise: promise_ref,
+                                                thenable: vr,
+                                                then_fn,
+                                            },
+                                            is_rejected: false,
+                                            value: JsValue::UNDEFINED,
+                                        });
+                                        return;
+                                    }
+                                }
+                            }
+                            CallOutcome::Throw(err) => {
+                                self.sp = saved_sp;
+                                self.settle_promise_direct(promise_ref, true, err);
+                                return;
+                            }
+                            _ => {}
+                        }
+                    }
+                    Err(err) => {
+                        self.settle_promise_direct(promise_ref, true, err);
+                        return;
+                    }
+                    _ => {}
                 }
             }
         }
+        self.settle_promise_direct(promise_ref, is_reject, value);
+    }
+
+    fn settle_promise_direct(&mut self, promise_ref: GcRef, is_reject: bool, value: JsValue) {
         let reactions = match self.heap.get_mut(promise_ref) {
             HeapObj::Promise(p) => {
                 if p.state != PROMISE_PENDING {
@@ -12439,10 +12676,65 @@ impl Vm {
                 // 139: YieldStar (`yield* iterable`)
                 139 => {
                     let gc = *self.gen_callers.last().expect("yield* outside generator");
-                    let existing_del = match self.heap.get(gc.gen_ref) {
-                        HeapObj::Generator(g) => g.delegate,
-                        _ => None,
+                    let (existing_del, was_awaiting_ys) = match self.heap.get_mut(gc.gen_ref) {
+                        HeapObj::Generator(g) => {
+                            let aw = g.awaiting_ys_result;
+                            g.awaiting_ys_result = false;
+                            (g.delegate, aw)
+                        }
+                        _ => (None, false),
                     };
+                    if was_awaiting_ys {
+                        let (r_kind, r_val) = match self.heap.get_mut(gc.gen_ref) {
+                            HeapObj::Generator(g) => {
+                                let k = g.pending_resume_kind;
+                                let v = g.pending_resume_val;
+                                g.pending_resume_kind = GEN_RESUME_NEXT;
+                                g.pending_resume_val = JsValue::UNDEFINED;
+                                (k, v)
+                            }
+                            _ => (GEN_RESUME_NEXT, JsValue::UNDEFINED),
+                        };
+                        let mut awaited_val = JsValue::UNDEFINED;
+                        if sp > gc.gen_sp_base {
+                            sp -= 1;
+                            awaited_val = self.stack[sp];
+                        }
+                        if r_kind == GEN_RESUME_THROW {
+                            if let HeapObj::Generator(g) = self.heap.get_mut(gc.gen_ref) {
+                                g.delegate = None;
+                            }
+                            handle_throw!(r_val);
+                        }
+                        let slot = sp;
+                        let ys = YieldStarCont {
+                            gen_ref: gc.gen_ref,
+                            stage: YS_STAGE_AWAITED,
+                            target: awaited_val,
+                            resume_kind: GEN_RESUME_NEXT,
+                            resume_val: JsValue::UNDEFINED,
+                            has_arg: false,
+                            done_flag: false,
+                            op_pc,
+                            next_pc: pc,
+                            slot,
+                            caller_prog_id: self.prog_id,
+                            caller_scope: scope,
+                            caller_arg_base: self.arg_base,
+                            caller_arg_count: self.arg_count,
+                            caller_is_top_level: self.is_top_level,
+                            caller_is_eval: self.is_eval,
+                            caller_this_val: self.this_val,
+                            caller_callee: self.callee,
+                            caller_invoke_type: self.invoke_type,
+                            caller_strict: self.strict,
+                            caller_try_base: self.try_base,
+                        };
+                        sync_to_self!();
+                        self.finish_yield_star_step(ys, awaited_val);
+                        sync_from_self!();
+                        continue;
+                    }
                     let mut sent_val = JsValue::UNDEFINED;
                     let del_ref = if let Some(dr) = existing_del {
                         // Pop sent value pushed on resume (if any)
@@ -12942,6 +13234,7 @@ impl Vm {
                             async_promise: Some(tla_p),
                             delegate: None,
                             is_async_gen: false,
+                            awaiting_ys_result: false,
                             proto: Some(self.realm.generator_proto),
                         }));
                         self.attach_promise_reaction(awaited_p, PromiseReaction::ResumeAsync { gen_ref });

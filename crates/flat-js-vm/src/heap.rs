@@ -987,6 +987,7 @@ pub struct JsGenerator {
     pub async_promise: Option<GcRef>,
     pub delegate: Option<GcRef>,
     pub is_async_gen: bool,
+    pub awaiting_ys_result: bool,
     pub proto: Option<GcRef>,
 }
 
