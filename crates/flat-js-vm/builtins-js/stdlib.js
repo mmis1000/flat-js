@@ -1021,18 +1021,24 @@
             for (let i = 0; i < len; i++) this[i] = items[i];
             return this;
         }, 1);
+        function taDefaultCtor(exemplar) {
+            const tag = exemplar[Symbol.toStringTag];
+            return (tag && taCtorByTag[tag]) ? taCtorByTag[tag] : Uint8Array;
+        }
         def(taProto, "toSorted", function toSorted(comparefn) {
             if (comparefn !== undefined && typeof comparefn !== "function") {
                 throw new TypeErrorCtor("The comparison function must be either a function or undefined");
             }
             const len = validateTypedArray(this);
-            const copy = new this.constructor(len);
+            const C = taDefaultCtor(this);
+            const copy = new C(len);
             for (let i = 0; i < len; i++) copy[i] = this[i];
             return copy.sort(comparefn);
         }, 1);
         def(taProto, "toReversed", function toReversed() {
             const len = validateTypedArray(this);
-            const copy = new this.constructor(len);
+            const C = taDefaultCtor(this);
+            const copy = new C(len);
             for (let i = 0; i < len; i++) copy[i] = this[len - 1 - i];
             return copy;
         }, 0);
@@ -1052,7 +1058,8 @@
             const val = isBI ? BigInt(value) : +value;
             const curLen = validateTypedArray(this);
             if (k < 0 || k >= curLen) throw new RangeErrorCtor("Invalid typed array index");
-            const out = new this.constructor(len);
+            const C = taDefaultCtor(this);
+            const out = new C(len);
             for (let i = 0; i < len; i++) out[i] = i === k ? val : this[i];
             return out;
         }, 2);
@@ -1213,42 +1220,20 @@
             }
             return out;
         }, 0);
+        const arrKeysFn = arrProto.keys;
+        const arrValuesFn = arrProto.values;
+        const arrEntriesFn = arrProto.entries;
         def(taProto, "keys", function keys() {
             validateTypedArray(this);
-            const self = this;
-            return (function* () {
-                let i = 0;
-                while (true) {
-                    const len = validateTypedArray(self);
-                    if (i >= len) return;
-                    yield i++;
-                }
-            })();
+            return fnCall.call(arrKeysFn, this);
         }, 0);
         def(taProto, "values", function values() {
             validateTypedArray(this);
-            const self = this;
-            return (function* () {
-                let i = 0;
-                while (true) {
-                    const len = validateTypedArray(self);
-                    if (i >= len) return;
-                    yield self[i++];
-                }
-            })();
+            return fnCall.call(arrValuesFn, this);
         }, 0);
         def(taProto, "entries", function entries() {
             validateTypedArray(this);
-            const self = this;
-            return (function* () {
-                let i = 0;
-                while (true) {
-                    const len = validateTypedArray(self);
-                    if (i >= len) return;
-                    yield [i, self[i]];
-                    i++;
-                }
-            })();
+            return fnCall.call(arrEntriesFn, this);
         }, 0);
         defineProperty(taProto, symIterator, { value: taProto.values, writable: true, enumerable: false, configurable: true });
         defineProperty(taProto, "toString", { value: arrProto.toString, writable: true, enumerable: false, configurable: true });
@@ -1959,18 +1944,10 @@
             const nextSource = arguments[i];
             if (nextSource === null || nextSource === undefined) continue;
             const from = Object(nextSource);
-            const names = nativeGetOwnPropNames(from);
-            for (let j = 0; j < names.length; j++) {
-                const k = names[j];
-                const d = nativeGetOwnPropDesc(from, k);
-                if (d !== undefined && d.enumerable) {
-                    to[k] = from[k];
-                }
-            }
-            const syms = nativeGetOwnPropSyms(from);
-            for (let j = 0; j < syms.length; j++) {
-                const k = syms[j];
-                const d = nativeGetOwnPropDesc(from, k);
+            const keys = Reflect.ownKeys(from);
+            for (let j = 0; j < keys.length; j++) {
+                const k = keys[j];
+                const d = Object.getOwnPropertyDescriptor(from, k);
                 if (d !== undefined && d.enumerable) {
                     to[k] = from[k];
                 }
@@ -4863,10 +4840,34 @@
 
         function objGetOwnPropDesc(O, P) {
             if (O === null || O === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
-            const pi = proxyInfo(O);
-            if (pi !== undefined) return reflGetOwnPropDesc(O, P);
-            return origGetOwnDesc(O, P);
+            const obj = Object(O);
+            const key = toPropKey(P);
+            const pi = proxyInfo(obj);
+            if (pi !== undefined) return reflGetOwnPropDesc(obj, key);
+            return origGetOwnDesc(obj, key);
         }
+
+        def(Object, "hasOwn", function hasOwn(O, P) {
+            if (O === null || O === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
+            const obj = Object(O);
+            const key = toPropKey(P);
+            return reflGetOwnPropDesc(obj, key) !== undefined;
+        }, 2);
+
+        def(Object.prototype, "hasOwnProperty", function hasOwnProperty(V) {
+            const key = toPropKey(V);
+            if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
+            const obj = Object(this);
+            return reflGetOwnPropDesc(obj, key) !== undefined;
+        }, 1);
+
+        def(Object.prototype, "propertyIsEnumerable", function propertyIsEnumerable(V) {
+            const key = toPropKey(V);
+            if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
+            const obj = Object(this);
+            const d = reflGetOwnPropDesc(obj, key);
+            return d !== undefined && !!d.enumerable;
+        }, 1);
 
         function reflOwnKeys(O) {
             if (!isObjLike(O)) throw new TypeErrorCtor("Reflect.ownKeys called on non-object");

@@ -666,6 +666,9 @@ pub const B_VM_NEXT_PRESENT_INDEX: u16 = 444;
 pub const B_VM_PREV_PRESENT_INDEX: u16 = 445;
 pub const B_FUNCTION_PROTO: u16 = 446;
 pub const B_VM_BOUND_TARGET: u16 = 447;
+pub const B_SAB_BYTE_LENGTH_GET: u16 = 448;
+pub const B_SAB_SLICE: u16 = 449;
+pub const B_SAB_GROW: u16 = 450;
 
 pub fn is_native_constructor(id: u16) -> bool {
     matches!(
@@ -1397,11 +1400,11 @@ pub fn init_realm(
     let sab_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
     let sab_ctor = make_native_fn(heap, strings, function_proto, B_SAB_CTOR, "SharedArrayBuffer", 1);
     wire_ctor(heap, wk, sab_ctor, sab_proto);
-    def_getter(heap, strings, function_proto, sab_proto, "byteLength", B_AB_BYTE_LENGTH_GET);
+    def_getter(heap, strings, function_proto, sab_proto, "byteLength", B_SAB_BYTE_LENGTH_GET);
     def_getter(heap, strings, function_proto, sab_proto, "growable", B_AB_RESIZABLE_GET);
     def_getter(heap, strings, function_proto, sab_proto, "maxByteLength", B_AB_MAX_BYTE_LENGTH_GET);
-    def_method(heap, strings, function_proto, sab_proto, "grow", B_AB_RESIZE, 1);
-    def_method(heap, strings, function_proto, sab_proto, "slice", B_AB_SLICE, 2);
+    def_method(heap, strings, function_proto, sab_proto, "grow", B_SAB_GROW, 1);
+    def_method(heap, strings, function_proto, sab_proto, "slice", B_SAB_SLICE, 2);
     let s_sab_tag = strings.intern_str("SharedArrayBuffer");
     heap.define_own_prop(sab_proto, PropKey::Sym(SYM_TO_STRING_TAG), PropDesc::readonly(JsValue::from_str(s_sab_tag), false, true));
 
@@ -5565,12 +5568,13 @@ pub fn call_leaf_builtin(
             }
             Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "ArrayBuffer.prototype.maxByteLength called on incompatible receiver"))
         }
-        B_AB_RESIZE => {
+        B_AB_RESIZE | B_SAB_GROW => {
+            let is_sab_method = id == B_SAB_GROW;
             let Some(r) = this_val.as_obj() else {
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "ArrayBuffer.prototype.resize called on incompatible receiver"));
             };
             let (detached, max_opt) = match heap.get(r) {
-                HeapObj::ArrayBuffer(ab) => (ab.detached, ab.max_byte_length),
+                HeapObj::ArrayBuffer(ab) if (ab.proto == Some(realm.sab_proto)) == is_sab_method => (ab.detached, ab.max_byte_length),
                 _ => return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "ArrayBuffer.prototype.resize called on incompatible receiver")),
             };
             let Some(max_len) = max_opt else {
@@ -5635,28 +5639,36 @@ pub fn call_leaf_builtin(
             });
             Ok(JsValue::from_bool(ok))
         }
-        B_AB_BYTE_LENGTH_GET => {
+        B_AB_BYTE_LENGTH_GET | B_SAB_BYTE_LENGTH_GET => {
+            let is_sab = id == B_SAB_BYTE_LENGTH_GET;
             if let Some(r) = this_val.as_obj() {
                 if let HeapObj::ArrayBuffer(ab) = heap.get(r) {
-                    return Ok(JsValue::from_i32(ab.data.len() as i32));
+                    if (ab.proto == Some(realm.sab_proto)) == is_sab {
+                        return Ok(JsValue::from_i32(ab.data.len() as i32));
+                    }
                 }
             }
-            Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "get ArrayBuffer.prototype.byteLength called on incompatible receiver"))
+            Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "get byteLength called on incompatible receiver"))
         }
-        B_AB_SLICE => {
+        B_AB_SLICE | B_SAB_SLICE => {
+            let is_sab = id == B_SAB_SLICE;
             let Some(r) = this_val.as_obj() else {
-                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "ArrayBuffer.prototype.slice called on incompatible receiver"));
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "slice called on incompatible receiver"));
             };
             let HeapObj::ArrayBuffer(ab) = heap.get(r) else {
-                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "ArrayBuffer.prototype.slice called on incompatible receiver"));
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "slice called on incompatible receiver"));
             };
+            if (ab.proto == Some(realm.sab_proto)) != is_sab {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "slice called on incompatible receiver"));
+            }
             let len = ab.data.len() as i64;
             let s_raw = value_to_f64(arg(0), strings).trunc() as i64;
             let start = (if s_raw < 0 { (len + s_raw).max(0) } else { s_raw.min(len) }) as usize;
             let e_raw = if args.len() < 2 || arg(1).is_undefined() { len } else { value_to_f64(arg(1), strings).trunc() as i64 };
             let end = (if e_raw < 0 { (len + e_raw).max(0) } else { e_raw.min(len) }) as usize;
             let data = if end > start { ab.data[start..end].to_vec() } else { Vec::new() };
-            Ok(JsValue::from_obj(heap.alloc(HeapObj::ArrayBuffer(JsArrayBuffer { data, max_byte_length: None, detached: false, proto: Some(realm.array_buffer_proto) }))))
+            let out_proto = if is_sab { realm.sab_proto } else { realm.array_buffer_proto };
+            Ok(JsValue::from_obj(heap.alloc(HeapObj::ArrayBuffer(JsArrayBuffer { data, max_byte_length: None, detached: false, proto: Some(out_proto) }))))
         }
         B_MAP_SIZE_GET => {
             if let Some(r) = this_val.as_obj() {
