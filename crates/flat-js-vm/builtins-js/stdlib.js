@@ -21,6 +21,12 @@
     const iterProto = typeof Iterator !== "undefined" ? Iterator.prototype : null;
 
     const vmDefineBuiltin = __vm__.defineBuiltin;
+    const vmNextPresentIndex = __vm__.nextPresentIndex;
+    const vmPrevPresentIndex = __vm__.prevPresentIndex;
+
+    function isObjVal(v) {
+        return v !== null && (typeof v === "object" || typeof v === "function");
+    }
 
     function def(obj, name, fn, len) {
         vmDefineBuiltin(obj, name, fn, len, false);
@@ -132,6 +138,8 @@
         } else {
             let found = false;
             while (k >= 0) {
+                k = vmPrevPresentIndex(obj, k);
+                if (k < 0) break;
                 if (k in obj) {
                     acc = obj[k];
                     found = true;
@@ -143,6 +151,8 @@
             if (!found) throw new TypeErrorCtor("Reduce of empty array with no initial value");
         }
         while (k >= 0) {
+            k = vmPrevPresentIndex(obj, k);
+            if (k < 0) break;
             if (k in obj) {
                 acc = callbackfn(acc, obj[k], k, obj);
             }
@@ -2387,6 +2397,8 @@
         if (typeof callbackfn !== "function") throw new TypeErrorCtor("Callback is not a function");
         const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
         for (let k = 0; k < len; k++) {
+            k = vmNextPresentIndex(O, k, len);
+            if (k >= len) break;
             if (k in O) fnCall.call(callbackfn, thisArg, O[k], k, O);
         }
     }, 1);
@@ -2412,6 +2424,8 @@
         const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
         const A = arraySpeciesCreate(O, len);
         for (let k = 0; k < len; k++) {
+            k = vmNextPresentIndex(O, k, len);
+            if (k >= len) break;
             if (k in O) {
                 const v = fnCall.call(callbackfn, thisArg, O[k], k, O);
                 defineProperty(A, k, { value: v, writable: true, enumerable: true, configurable: true });
@@ -2429,6 +2443,8 @@
         const A = arraySpeciesCreate(O, 0);
         let to = 0;
         for (let k = 0; k < len; k++) {
+            k = vmNextPresentIndex(O, k, len);
+            if (k >= len) break;
             if (k in O) {
                 const v = O[k];
                 if (fnCall.call(callbackfn, thisArg, v, k, O)) {
@@ -2447,6 +2463,8 @@
         if (typeof callbackfn !== "function") throw new TypeErrorCtor("Callback is not a function");
         const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
         for (let k = 0; k < len; k++) {
+            k = vmNextPresentIndex(O, k, len);
+            if (k >= len) break;
             if (k in O && !fnCall.call(callbackfn, thisArg, O[k], k, O)) return false;
         }
         return true;
@@ -2459,6 +2477,8 @@
         if (typeof callbackfn !== "function") throw new TypeErrorCtor("Callback is not a function");
         const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
         for (let k = 0; k < len; k++) {
+            k = vmNextPresentIndex(O, k, len);
+            if (k >= len) break;
             if (k in O && fnCall.call(callbackfn, thisArg, O[k], k, O)) return true;
         }
         return false;
@@ -2501,12 +2521,16 @@
         } else {
             let found = false;
             while (k < len && !found) {
+                k = vmNextPresentIndex(O, k, len);
+                if (k >= len) break;
                 if (k in O) { acc = O[k]; found = true; }
                 k++;
             }
             if (!found) throw new TypeErrorCtor("Reduce of empty array with no initial value");
         }
         for (; k < len; k++) {
+            k = vmNextPresentIndex(O, k, len);
+            if (k >= len) break;
             if (k in O) acc = callbackfn(acc, O[k], k, O);
         }
         return acc;
@@ -2546,6 +2570,12 @@
         const A = arraySpeciesCreate(O, count);
         let n = 0;
         while (k < fin) {
+            const nk = vmNextPresentIndex(O, k, fin);
+            if (nk > k) {
+                n += nk - k;
+                k = nk;
+                if (k >= fin) break;
+            }
             if (k in O) {
                 defineProperty(A, n, { value: O[k], writable: true, enumerable: true, configurable: true });
             }
@@ -2555,6 +2585,83 @@
         A.length = n;
         return A;
     }, 2);
+
+    def(arrProto, "splice", function splice(start, deleteCount) {
+        if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
+        const O = Object(this);
+        const len = toLength(O.length);
+        const relStart = toIntOrInf(start);
+        const actualStart = relStart === -Infinity ? 0 : relStart < 0 ? Math.max(len + relStart, 0) : Math.min(relStart, len);
+        const argCount = arguments.length;
+        let insertCount, actualDeleteCount;
+        if (argCount === 0) {
+            insertCount = 0;
+            actualDeleteCount = 0;
+        } else if (argCount === 1) {
+            insertCount = 0;
+            actualDeleteCount = len - actualStart;
+        } else {
+            insertCount = argCount - 2;
+            const dc = toIntOrInf(deleteCount);
+            actualDeleteCount = Math.min(Math.max(dc, 0), len - actualStart);
+        }
+        if (len + insertCount - actualDeleteCount > 9007199254740991) {
+            throw new TypeErrorCtor("Invalid array length");
+        }
+        const A = arraySpeciesCreate(O, actualDeleteCount);
+        for (let k = 0; k < actualDeleteCount; k++) {
+            const from = actualStart + k;
+            if (from in O) {
+                defineProperty(A, k, { value: O[from], writable: true, enumerable: true, configurable: true });
+            }
+        }
+        A.length = actualDeleteCount;
+        if (insertCount < actualDeleteCount) {
+            for (let k = actualStart; k < len - actualDeleteCount; k++) {
+                const from = k + actualDeleteCount;
+                const to = k + insertCount;
+                if (from in O) {
+                    O[to] = O[from];
+                } else {
+                    delete O[to];
+                }
+            }
+            for (let k = len; k > len - actualDeleteCount + insertCount; k--) {
+                delete O[k - 1];
+            }
+        } else if (insertCount > actualDeleteCount) {
+            for (let k = len - actualDeleteCount; k > actualStart; k--) {
+                const from = k + actualDeleteCount - 1;
+                const to = k + insertCount - 1;
+                if (from in O) {
+                    O[to] = O[from];
+                } else {
+                    delete O[to];
+                }
+            }
+        }
+        for (let i = 0; i < insertCount; i++) {
+            O[actualStart + i] = arguments[2 + i];
+        }
+        O.length = len - actualDeleteCount + insertCount;
+        return A;
+    }, 2);
+
+    def(ArrayCtor, "of", function of() {
+        const len = arguments.length;
+        const C = this;
+        let A;
+        if (typeof C === "function") {
+            A = new C(len);
+        } else {
+            A = new ArrayCtor(len);
+        }
+        for (let k = 0; k < len; k++) {
+            defineProperty(A, k, { value: arguments[k], writable: true, enumerable: true, configurable: true });
+        }
+        A.length = len;
+        return A;
+    }, 0);
 
     def(ArrayCtor, "from", function from(items, mapfn, thisArg) {
         const C = this;
@@ -2794,8 +2901,9 @@
             if (this === null || this === undefined) {
                 throw new TypeErrorCtor("String.prototype.matchAll called on null or undefined");
             }
-            if (regexp !== undefined && regexp !== null) {
-                if (regexp instanceof RegExp || regexp[Symbol.match]) {
+            if (isObjVal(regexp)) {
+                const isRe = regexp[symMatch];
+                if (isRe !== undefined ? !!isRe : (regexp instanceof RegExp)) {
                     const flags = regexp.flags;
                     if (flags === undefined || flags === null) {
                         throw new TypeErrorCtor("String.prototype.matchAll called with a non-global RegExp argument");
@@ -2870,7 +2978,7 @@
 
     def(strProto, "split", function split(separator, limit) {
         if (this === null || this === undefined) throw new TypeErrorCtor("String.prototype.split called on null or undefined");
-        if (separator !== undefined && separator !== null) {
+        if (isObjVal(separator)) {
             const splitter = separator[symSplit];
             if (splitter !== undefined && splitter !== null) {
                 return fnCall.call(splitter, separator, this, limit);
@@ -2888,7 +2996,7 @@
 
     def(strProto, "replace", function replace(searchValue, replaceValue) {
         if (this === null || this === undefined) throw new TypeErrorCtor("String.prototype.replace called on null or undefined");
-        if (searchValue !== undefined && searchValue !== null) {
+        if (isObjVal(searchValue)) {
             const replacer = searchValue[symReplace];
             if (replacer !== undefined && replacer !== null) {
                 return fnCall.call(replacer, searchValue, this, replaceValue);
@@ -2906,9 +3014,55 @@
         return S.slice(0, pos) + replacement + S.slice(pos + searchStr.length);
     }, 2);
 
+    def(strProto, "replaceAll", function replaceAll(searchValue, replaceValue) {
+        if (this === null || this === undefined) throw new TypeErrorCtor("String.prototype.replaceAll called on null or undefined");
+        if (isObjVal(searchValue)) {
+            const isRe = searchValue[symMatch];
+            if (isRe !== undefined ? !!isRe : (searchValue instanceof RegExp)) {
+                const flags = searchValue.flags;
+                if (flags === undefined || flags === null) {
+                    throw new TypeErrorCtor("String.prototype.replaceAll called with a non-global RegExp argument");
+                }
+                if (("" + flags).indexOf("g") === -1) {
+                    throw new TypeErrorCtor("String.prototype.replaceAll called with a non-global RegExp argument");
+                }
+            }
+            const replacer = searchValue[symReplace];
+            if (replacer !== undefined && replacer !== null) {
+                return fnCall.call(replacer, searchValue, this, replaceValue);
+            }
+        }
+        const S = "" + this;
+        const searchStr = "" + searchValue;
+        const functional = typeof replaceValue === "function";
+        const replStr = functional ? "" : "" + replaceValue;
+        const searchLen = searchStr.length;
+        const advanceBy = searchLen > 0 ? searchLen : 1;
+        const matchPositions = [];
+        let pos = S.indexOf(searchStr, 0);
+        while (pos !== -1) {
+            matchPositions.push(pos);
+            if (pos + advanceBy > S.length) break;
+            pos = S.indexOf(searchStr, pos + advanceBy);
+        }
+        let endOfLastMatch = 0;
+        let result = "";
+        for (let i = 0; i < matchPositions.length; i++) {
+            const p = matchPositions[i];
+            const preserved = S.slice(endOfLastMatch, p);
+            const replacement = functional
+                ? "" + replaceValue(searchStr, p, S)
+                : getSubstitution(searchStr, S, p, [], replStr);
+            result += preserved + replacement;
+            endOfLastMatch = p + searchLen;
+        }
+        if (endOfLastMatch < S.length) result += S.slice(endOfLastMatch);
+        return result;
+    }, 2);
+
     def(strProto, "match", function match(regexp) {
         if (this === null || this === undefined) throw new TypeErrorCtor("String.prototype.match called on null or undefined");
-        if (regexp !== undefined && regexp !== null) {
+        if (isObjVal(regexp)) {
             const matcher = regexp[symMatch];
             if (matcher !== undefined && matcher !== null) {
                 return fnCall.call(matcher, regexp, this);
@@ -2921,7 +3075,7 @@
 
     def(strProto, "search", function search(regexp) {
         if (this === null || this === undefined) throw new TypeErrorCtor("String.prototype.search called on null or undefined");
-        if (regexp !== undefined && regexp !== null) {
+        if (isObjVal(regexp)) {
             const searcher = regexp[symSearch];
             if (searcher !== undefined && searcher !== null) {
                 return fnCall.call(searcher, regexp, this);

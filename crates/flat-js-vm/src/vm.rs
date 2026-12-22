@@ -12179,6 +12179,29 @@ impl Vm {
                                 k == PropKey::Str(self.wk.length) || self.lookup_proto_prop(Some(rr), k).is_some()
                             }
                         }
+                        HeapObj::TypedArray(t) => {
+                            if let Some(idx) = self.parse_array_index(left) {
+                                // ES262 10.4.5.2 IntegerIndexedExoticObject.[[HasProperty]]
+                                t.effective_length(&self.heap).map_or(false, |len| idx < len)
+                            } else {
+                                let k = self.to_property_key(left);
+                                self.lookup_proto_prop(Some(rr), k).is_some()
+                            }
+                        }
+                        HeapObj::Object(o) if o.primitive.and_then(|pv| pv.as_str()).is_some() => {
+                            let sr = o.primitive.unwrap().as_str().unwrap();
+                            if let Some(idx) = self.parse_array_index(left) {
+                                if idx < self.strings.get(sr).len() {
+                                    true
+                                } else {
+                                    let k = self.to_property_key(left);
+                                    self.lookup_proto_prop(Some(rr), k).is_some()
+                                }
+                            } else {
+                                let k = self.to_property_key(left);
+                                k == PropKey::Str(self.wk.length) || self.lookup_proto_prop(Some(rr), k).is_some()
+                            }
+                        }
                         _ => {
                             let k = self.to_property_key(left);
                             self.lookup_proto_prop(Some(rr), k).is_some()

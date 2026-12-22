@@ -662,6 +662,8 @@ pub const B_VM_EVAL_DEFERRED_MOD: u16 = 440;
 pub const B_VM_PROXY_INFO: u16 = 441;
 pub const B_VM_IS_ERROR: u16 = 442;
 pub const B_VM_MARK_ERROR: u16 = 443;
+pub const B_VM_NEXT_PRESENT_INDEX: u16 = 444;
+pub const B_VM_PREV_PRESENT_INDEX: u16 = 445;
 
 pub fn is_native_constructor(id: u16) -> bool {
     matches!(
@@ -5755,6 +5757,96 @@ pub fn call_leaf_builtin(
             }
             Ok(arg(0))
         }
+        B_VM_NEXT_PRESENT_INDEX => {
+            let start = value_to_f64(arg(1), strings);
+            let len_f = value_to_f64(arg(2), strings);
+            if let Some(r) = arg(0).as_obj() {
+                if let HeapObj::Array(arr) = heap.get(r) {
+                    if arr.props.is_none() && start >= 0.0 {
+                        // Verify prototype chain has no Proxy and no digit-prefixed properties
+                        let mut safe = true;
+                        let mut cur = arr.proto;
+                        let mut depth = 0;
+                        while let Some(pr) = cur {
+                            depth += 1;
+                            if depth > 64 { safe = false; break; }
+                            match heap.get(pr) {
+                                HeapObj::Object(po) => {
+                                    if po.props.iter().any(|(k, _)| matches!(k, PropKey::Str(sr) if match strings.get(*sr) {
+                                        crate::heap::JsString::Latin1(b) => b.first().map_or(false, |c| c.is_ascii_digit()),
+                                        crate::heap::JsString::Utf16(u) => u.first().map_or(false, |&c| c >= b'0' as u16 && c <= b'9' as u16),
+                                    })) {
+                                        safe = false;
+                                        break;
+                                    }
+                                    cur = po.proto;
+                                }
+                                _ => { safe = false; break; }
+                            }
+                        }
+                        if safe {
+                            let start_u = start as usize;
+                            let end_u = (len_f as usize).min(arr.elements.len());
+                            if start_u >= end_u {
+                                return Ok(JsValue::from_f64(len_f));
+                            }
+                            for i in start_u..end_u {
+                                if !arr.elements[i].is_empty() {
+                                    return Ok(JsValue::from_f64(i as f64));
+                                }
+                            }
+                            return Ok(JsValue::from_f64(len_f));
+                        }
+                    }
+                }
+            }
+            Ok(arg(1))
+        }
+        B_VM_PREV_PRESENT_INDEX => {
+            let start = value_to_f64(arg(1), strings);
+            if let Some(r) = arg(0).as_obj() {
+                if let HeapObj::Array(arr) = heap.get(r) {
+                    if arr.props.is_none() && start >= 0.0 {
+                        let mut safe = true;
+                        let mut cur = arr.proto;
+                        let mut depth = 0;
+                        while let Some(pr) = cur {
+                            depth += 1;
+                            if depth > 64 { safe = false; break; }
+                            match heap.get(pr) {
+                                HeapObj::Object(po) => {
+                                    if po.props.iter().any(|(k, _)| matches!(k, PropKey::Str(sr) if match strings.get(*sr) {
+                                        crate::heap::JsString::Latin1(b) => b.first().map_or(false, |c| c.is_ascii_digit()),
+                                        crate::heap::JsString::Utf16(u) => u.first().map_or(false, |&c| c >= b'0' as u16 && c <= b'9' as u16),
+                                    })) {
+                                        safe = false;
+                                        break;
+                                    }
+                                    cur = po.proto;
+                                }
+                                _ => { safe = false; break; }
+                            }
+                        }
+                        if safe {
+                            if arr.elements.is_empty() {
+                                return Ok(JsValue::from_i32(-1));
+                            }
+                            let mut i = (start as usize).min(arr.elements.len() - 1);
+                            loop {
+                                if !arr.elements[i].is_empty() {
+                                    return Ok(JsValue::from_f64(i as f64));
+                                }
+                                if i == 0 {
+                                    return Ok(JsValue::from_i32(-1));
+                                }
+                                i -= 1;
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(arg(1))
+        }
         B_TA_SUBARRAY | B_TA_SLICE => {
             let Some(r) = this_val.as_obj() else {
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "TypedArray method called on incompatible receiver"));
@@ -7924,5 +8016,7 @@ pub fn make_stdlib_internals(
     def_method(heap, strings, function_proto, obj, "proxyInfo", B_VM_PROXY_INFO, 1);
     def_method(heap, strings, function_proto, obj, "isError", B_VM_IS_ERROR, 1);
     def_method(heap, strings, function_proto, obj, "markError", B_VM_MARK_ERROR, 1);
+    def_method(heap, strings, function_proto, obj, "nextPresentIndex", B_VM_NEXT_PRESENT_INDEX, 3);
+    def_method(heap, strings, function_proto, obj, "prevPresentIndex", B_VM_PREV_PRESENT_INDEX, 2);
     obj
 }
