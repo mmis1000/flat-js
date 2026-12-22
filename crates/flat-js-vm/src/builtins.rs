@@ -2417,16 +2417,44 @@ pub fn call_leaf_builtin(
                         .filter(|(_, d)| d.enumerable)
                         .filter_map(|(k, d)| match (k, d.kind) {
                             (PropKey::Str(sr), PropKind::Data { value, .. }) => Some((*sr, value)),
+                            (PropKey::Str(sr), PropKind::Accessor { .. }) if id == B_OBJECT_KEYS => Some((*sr, JsValue::UNDEFINED)),
                             _ => None,
                         })
                         .collect(),
-                    HeapObj::Array(a) => a
-                        .elements
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, v)| !v.is_empty())
-                        .map(|(i, &v)| (strings.intern_str(&i.to_string()), v))
-                        .collect(),
+                    HeapObj::Array(a) => {
+                        let mut v: Vec<(StrRef, JsValue)> = a
+                            .elements
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, val)| !val.is_empty())
+                            .map(|(i, &val)| (strings.intern_str(&i.to_string()), val))
+                            .collect();
+                        if let Some(props) = &a.props {
+                            for (k, d) in props.iter().filter(|(_, d)| d.enumerable) {
+                                match (k, d.kind) {
+                                    (PropKey::Str(sr), PropKind::Data { value, .. }) => v.push((*sr, value)),
+                                    (PropKey::Str(sr), PropKind::Accessor { .. }) if id == B_OBJECT_KEYS => v.push((*sr, JsValue::UNDEFINED)),
+                                    _ => {}
+                                }
+                            }
+                        }
+                        v
+                    }
+                    HeapObj::Fn(f) => f
+                        .props
+                        .as_ref()
+                        .map(|props| {
+                            props
+                                .iter()
+                                .filter(|(_, d)| d.enumerable)
+                                .filter_map(|(k, d)| match (k, d.kind) {
+                                    (PropKey::Str(sr), PropKind::Data { value, .. }) => Some((*sr, value)),
+                                    (PropKey::Str(sr), PropKind::Accessor { .. }) if id == B_OBJECT_KEYS => Some((*sr, JsValue::UNDEFINED)),
+                                    _ => None,
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default(),
                     _ => Vec::new(),
                 };
                 sort_ordinary_str_keys(&mut items, strings);

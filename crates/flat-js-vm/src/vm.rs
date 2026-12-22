@@ -258,10 +258,34 @@ pub(crate) struct YieldStarCont {
 #[derive(Clone, Debug)]
 pub(crate) struct ArraySpreadCont {
     pub dst_arr: GcRef,
+    pub iterable: JsValue,
     pub iter_obj: JsValue,
     pub step_res: JsValue,
-    /// 0 = waiting for @@iterator(), 1 = waiting for next(), 2 = waiting for done getter, 3 = waiting for value getter
+    /// 0 = waiting for @@iterator(), 1 = waiting for next(), 2 = waiting for done getter, 3 = waiting for value getter, 4 = waiting for @@iterator getter/proxy trap
     pub stage: u8,
+    pub slot: usize,
+    pub next_pc: usize,
+    pub saved_sp: usize,
+    pub caller_prog_id: usize,
+    pub caller_scope: GcRef,
+    pub caller_arg_base: usize,
+    pub caller_arg_count: usize,
+    pub caller_is_top_level: bool,
+    pub caller_is_eval: bool,
+    pub caller_this_val: JsValue,
+    pub caller_callee: JsValue,
+    pub caller_invoke_type: u8,
+    pub caller_strict: bool,
+    pub caller_try_base: usize,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct DisposableMethodCont {
+    pub val: JsValue,
+    pub is_async: bool,
+    /// 0 = waiting for @@asyncDispose getter/proxy, 1 = waiting for @@dispose getter/proxy
+    pub stage: u8,
+    pub tf_idx: usize,
     pub slot: usize,
     pub next_pc: usize,
     pub saved_sp: usize,
@@ -539,6 +563,7 @@ pub(crate) enum NativeContinuation {
     CreateClassProto(CreateClassProtoCont),
     CallAfterGet(CallAfterGetCont),
     SettleThenGetter(SettleThenGetterCont),
+    DisposableMethod(DisposableMethodCont),
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -1729,10 +1754,17 @@ impl Vm {
                 NativeContinuation::ArraySpread(sc) => {
                     self.root_refs_scratch.push(sc.dst_arr);
                     self.root_refs_scratch.push(sc.caller_scope);
+                    if let Some(r) = sc.iterable.as_gc_ref() { self.root_refs_scratch.push(r); }
                     if let Some(r) = sc.iter_obj.as_gc_ref() { self.root_refs_scratch.push(r); }
                     if let Some(r) = sc.step_res.as_gc_ref() { self.root_refs_scratch.push(r); }
                     if let Some(r) = sc.caller_this_val.as_gc_ref() { self.root_refs_scratch.push(r); }
                     if let Some(r) = sc.caller_callee.as_gc_ref() { self.root_refs_scratch.push(r); }
+                }
+                NativeContinuation::DisposableMethod(dm) => {
+                    self.root_refs_scratch.push(dm.caller_scope);
+                    if let Some(r) = dm.val.as_gc_ref() { self.root_refs_scratch.push(r); }
+                    if let Some(r) = dm.caller_this_val.as_gc_ref() { self.root_refs_scratch.push(r); }
+                    if let Some(r) = dm.caller_callee.as_gc_ref() { self.root_refs_scratch.push(r); }
                 }
                 NativeContinuation::ObjectRest(orc) => {
                     self.root_refs_scratch.push(orc.out);
@@ -2486,7 +2518,18 @@ impl Vm {
                                 &format!("Cannot access '{nstr}' before initialization"),
                             ));
                         }
-                        return Ok(PropGet::Value(env.get_slot(slot)));
+                        let slot_val = env.get_slot(slot);
+                        if slot_val.is_empty() {
+                            return Err(make_error_obj(
+                                &mut self.heap,
+                                &mut self.strings,
+                                &self.wk,
+                                self.realm.reference_error_proto,
+                                "ReferenceError",
+                                "Must call super constructor in derived class before accessing 'this' or returning from derived constructor",
+                            ));
+                        }
+                        return Ok(PropGet::Value(slot_val));
                     }
                     if let Some(ind) = &env.indirect {
                         if let Some(&(_, tenv, tname)) = ind.iter().find(|(ln, _, _)| *ln == name) {
@@ -3561,6 +3604,21 @@ impl Vm {
                                 self.try_base = sc.caller_try_base;
                                 self.sp = sc.saved_sp;
                             }
+                            NativeContinuation::DisposableMethod(dm) => {
+                                self.prog_id = dm.caller_prog_id;
+                                self.pc = dm.next_pc;
+                                self.scope = dm.caller_scope;
+                                self.arg_base = dm.caller_arg_base;
+                                self.arg_count = dm.caller_arg_count;
+                                self.is_top_level = dm.caller_is_top_level;
+                                self.is_eval = dm.caller_is_eval;
+                                self.this_val = dm.caller_this_val;
+                                self.callee = dm.caller_callee;
+                                self.invoke_type = dm.caller_invoke_type;
+                                self.strict = dm.caller_strict;
+                                self.try_base = dm.caller_try_base;
+                                self.sp = dm.saved_sp;
+                            }
                             NativeContinuation::ObjectRest(orc) => {
                                 self.prog_id = orc.caller_prog_id;
                                 self.pc = orc.next_pc;
@@ -4066,6 +4124,9 @@ impl Vm {
             NativeContinuation::YieldStarNext(ys) => self.finish_yield_star_step(ys, ret_val),
             NativeContinuation::ArraySpread(mut sc) => {
                 match sc.stage {
+                    4 => {
+                        self.start_array_spread_with_method(sc, ret_val);
+                    }
                     0 => {
                         sc.iter_obj = ret_val;
                         sc.stage = 1;
@@ -4089,6 +4150,9 @@ impl Vm {
                         self.drive_array_spread(sc);
                     }
                 }
+            }
+            NativeContinuation::DisposableMethod(dm) => {
+                self.advance_disposable_method(dm, ret_val);
             }
             NativeContinuation::ObjectRest(mut orc) => {
                 let (k, _) = orc.pending[orc.index];
@@ -5280,6 +5344,147 @@ impl Vm {
         self.strict = sc.caller_strict;
         self.try_base = sc.caller_try_base;
         self.sp = sc.saved_sp;
+    }
+
+    fn start_array_spread_with_method(&mut self, mut sc: ArraySpreadCont, im: JsValue) {
+        if !im.is_obj() {
+            self.restore_array_spread_caller(&sc);
+            let err = make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Value is not iterable");
+            if !self.throw_value(err) { self.last_error = err; }
+            return;
+        }
+        let slot = sc.slot;
+        let iterable = sc.iterable;
+        sc.stage = 0;
+        self.ensure_stack(slot + 2);
+        self.sp = slot;
+        let saved_flen = self.frames.len();
+        let saved_glen = self.gen_callers.len();
+        match self.invoke_callable(im, iterable, slot, 0, slot, INVOKE_APPLY, false) {
+            CallOutcome::EnteredFrame => {
+                let cidx = self.continuations.len();
+                self.continuations.push(NativeContinuation::ArraySpread(sc));
+                self.attach_continuation(saved_flen, saved_glen, cidx);
+            }
+            CallOutcome::Returned => {
+                sc.iter_obj = self.stack[slot];
+                sc.stage = 1;
+                self.drive_array_spread(sc);
+            }
+            CallOutcome::Throw(err) => {
+                self.restore_array_spread_caller(&sc);
+                if !self.throw_value(err) { self.last_error = err; }
+            }
+            _ => {}
+        }
+    }
+
+    fn restore_disposable_caller(&mut self, dm: &DisposableMethodCont) {
+        self.prog_id = dm.caller_prog_id;
+        self.pc = dm.next_pc;
+        self.scope = dm.caller_scope;
+        self.arg_base = dm.caller_arg_base;
+        self.arg_count = dm.caller_arg_count;
+        self.is_top_level = dm.caller_is_top_level;
+        self.is_eval = dm.caller_is_eval;
+        self.this_val = dm.caller_this_val;
+        self.callee = dm.caller_callee;
+        self.invoke_type = dm.caller_invoke_type;
+        self.strict = dm.caller_strict;
+        self.try_base = dm.caller_try_base;
+        self.sp = dm.saved_sp;
+    }
+
+    fn finish_disposable_method(&mut self, dm: DisposableMethodCont, method: JsValue) {
+        let is_callable = method.as_obj().map_or(false, |r| {
+            matches!(self.heap.get(r), HeapObj::Fn(_) | HeapObj::NativeFn(_) | HeapObj::BoundFn(_) | HeapObj::AutoAccessorFn(_) | HeapObj::Proxy(_))
+        });
+        if !is_callable {
+            self.restore_disposable_caller(&dm);
+            let err = make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Invalid disposal method");
+            if !self.throw_value(err) { self.last_error = err; }
+            return;
+        }
+        let m_ref = method.as_obj().unwrap();
+        if let Some((_, list)) = self.disposables.iter_mut().find(|(i, _)| *i == dm.tf_idx) {
+            list.push((dm.val, Some(m_ref), dm.is_async));
+        } else {
+            self.disposables.push((dm.tf_idx, vec![(dm.val, Some(m_ref), dm.is_async)]));
+        }
+        self.restore_disposable_caller(&dm);
+    }
+
+    fn lookup_disposable_sym(&mut self, mut dm: DisposableMethodCont, sym_id: u32, stage: u8) {
+        dm.stage = stage;
+        match self.get_property_or_env(dm.val, JsValue::from_sym(sym_id)) {
+            Ok(PropGet::Value(v)) => {
+                self.advance_disposable_method(dm, v);
+            }
+            Ok(PropGet::Getter(getter, recv)) => {
+                let slot = dm.slot;
+                self.ensure_stack(slot + 2);
+                self.sp = slot;
+                let saved_flen = self.frames.len();
+                let saved_glen = self.gen_callers.len();
+                match self.invoke_callable(JsValue::from_obj(getter), recv, slot, 0, slot, INVOKE_APPLY, false) {
+                    CallOutcome::EnteredFrame => {
+                        let cidx = self.continuations.len();
+                        self.continuations.push(NativeContinuation::DisposableMethod(dm));
+                        self.attach_continuation(saved_flen, saved_glen, cidx);
+                    }
+                    CallOutcome::Returned => {
+                        let v = self.stack[slot];
+                        self.advance_disposable_method(dm, v);
+                    }
+                    CallOutcome::Throw(err) => {
+                        self.restore_disposable_caller(&dm);
+                        if !self.throw_value(err) { self.last_error = err; }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(PropGet::ProxyTrap { handler, trap, target: pt, key, receiver }) => {
+                let slot = dm.slot;
+                self.ensure_stack(slot + 5);
+                self.stack[slot] = JsValue::from_obj(pt);
+                self.stack[slot + 1] = key;
+                self.stack[slot + 2] = receiver;
+                self.sp = slot + 3;
+                let saved_flen = self.frames.len();
+                let saved_glen = self.gen_callers.len();
+                match self.invoke_callable(JsValue::from_obj(trap), JsValue::from_obj(handler), slot, 3, slot, INVOKE_APPLY, false) {
+                    CallOutcome::EnteredFrame => {
+                        let cidx = self.continuations.len();
+                        self.continuations.push(NativeContinuation::DisposableMethod(dm));
+                        self.attach_continuation(saved_flen, saved_glen, cidx);
+                    }
+                    CallOutcome::Returned => {
+                        let v = self.stack[slot];
+                        self.advance_disposable_method(dm, v);
+                    }
+                    CallOutcome::Throw(err) => {
+                        self.restore_disposable_caller(&dm);
+                        if !self.throw_value(err) { self.last_error = err; }
+                    }
+                    _ => {}
+                }
+            }
+            Err(err) => {
+                self.restore_disposable_caller(&dm);
+                if !self.throw_value(err) { self.last_error = err; }
+            }
+            _ => {
+                self.advance_disposable_method(dm, JsValue::UNDEFINED);
+            }
+        }
+    }
+
+    fn advance_disposable_method(&mut self, dm: DisposableMethodCont, ret_val: JsValue) {
+        if dm.stage == 0 && ret_val.is_nullish() {
+            self.lookup_disposable_sym(dm, SYM_DISPOSE, 1);
+        } else {
+            self.finish_disposable_method(dm, ret_val);
+        }
     }
 
     fn advance_array_spread_step(&mut self, mut sc: ArraySpreadCont, step_res: JsValue) {
@@ -10254,6 +10459,17 @@ impl Vm {
                         handle_throw!(err);
                     }
                     let val = env.get_slot(idx);
+                    if (op == 22 || op == 23) && val.is_empty() {
+                        let err = make_error_obj(
+                            &mut self.heap,
+                            &mut self.strings,
+                            &self.wk,
+                            self.realm.reference_error_proto,
+                            "ReferenceError",
+                            "Must call super constructor in derived class before accessing 'this' or returning from derived constructor",
+                        );
+                        handle_throw!(err);
+                    }
                     if op == 22 || op == 24 {
                         sp -= 2;
                     }
@@ -14314,18 +14530,10 @@ impl Vm {
                                 }
                             } else {
                                 // Custom `[Symbol.iterator]()` protocol
-                                let im = match self.get_property_or_env(iterable, JsValue::from_sym(SYM_ITERATOR)) {
-                                    Ok(PropGet::Value(v)) => v,
-                                    Err(err) => handle_throw!(err),
-                                    _ => JsValue::UNDEFINED,
-                                };
-                                if !im.is_obj() {
-                                    let err = make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Value is not iterable");
-                                    handle_throw!(err);
-                                }
                                 let slot = sp;
                                 let sc = ArraySpreadCont {
                                     dst_arr: ar,
+                                    iterable,
                                     iter_obj: JsValue::UNDEFINED,
                                     step_res: JsValue::UNDEFINED,
                                     stage: 0,
@@ -14344,29 +14552,78 @@ impl Vm {
                                     caller_strict: self.strict,
                                     caller_try_base: self.try_base,
                                 };
-                                sync_to_self!();
-                                self.ensure_stack(slot + 2);
-                                let saved_flen = self.frames.len();
-                                let saved_glen = self.gen_callers.len();
-                                match self.invoke_callable(im, iterable, slot, 0, slot, INVOKE_APPLY, false) {
-                                    CallOutcome::EnteredFrame => {
-                                        let cidx = self.continuations.len();
-                                        self.continuations.push(NativeContinuation::ArraySpread(sc));
-                                        self.attach_continuation(saved_flen, saved_glen, cidx);
+                                match self.get_property_or_env(iterable, JsValue::from_sym(SYM_ITERATOR)) {
+                                    Ok(PropGet::Value(im)) => {
+                                        sync_to_self!();
+                                        self.start_array_spread_with_method(sc, im);
                                         sync_from_self!();
+                                        if !self.last_error.is_undefined() {
+                                            let err = self.last_error;
+                                            self.last_error = JsValue::UNDEFINED;
+                                            handle_throw!(err);
+                                        }
                                         continue;
                                     }
-                                    CallOutcome::Returned => {
+                                    Ok(PropGet::Getter(getter, recv)) => {
                                         let mut sc = sc;
-                                        sc.iter_obj = self.stack[slot];
-                                        sc.stage = 1;
-                                        self.drive_array_spread(sc);
-                                        sync_from_self!();
-                                        continue;
+                                        sc.stage = 4;
+                                        sync_to_self!();
+                                        self.ensure_stack(slot + 2);
+                                        let saved_flen = self.frames.len();
+                                        let saved_glen = self.gen_callers.len();
+                                        match self.invoke_callable(JsValue::from_obj(getter), recv, slot, 0, slot, INVOKE_APPLY, false) {
+                                            CallOutcome::EnteredFrame => {
+                                                let cidx = self.continuations.len();
+                                                self.continuations.push(NativeContinuation::ArraySpread(sc));
+                                                self.attach_continuation(saved_flen, saved_glen, cidx);
+                                                sync_from_self!();
+                                                continue;
+                                            }
+                                            CallOutcome::Returned => {
+                                                let im = self.stack[slot];
+                                                self.start_array_spread_with_method(sc, im);
+                                                sync_from_self!();
+                                                continue;
+                                            }
+                                            CallOutcome::Throw(err) => handle_throw!(err),
+                                            CallOutcome::HostCall(id) => return StepResult::HostCall(id),
+                                            CallOutcome::CompileRequest => return StepResult::CompileRequest,
+                                        }
                                     }
-                                    CallOutcome::Throw(err) => handle_throw!(err),
-                                    CallOutcome::HostCall(id) => return StepResult::HostCall(id),
-                                    CallOutcome::CompileRequest => return StepResult::CompileRequest,
+                                    Ok(PropGet::ProxyTrap { handler, trap, target: pt, key, receiver }) => {
+                                        let mut sc = sc;
+                                        sc.stage = 4;
+                                        sync_to_self!();
+                                        self.ensure_stack(slot + 5);
+                                        self.stack[slot] = JsValue::from_obj(pt);
+                                        self.stack[slot + 1] = key;
+                                        self.stack[slot + 2] = receiver;
+                                        let saved_flen = self.frames.len();
+                                        let saved_glen = self.gen_callers.len();
+                                        match self.invoke_callable(JsValue::from_obj(trap), JsValue::from_obj(handler), slot, 3, slot, INVOKE_APPLY, false) {
+                                            CallOutcome::EnteredFrame => {
+                                                let cidx = self.continuations.len();
+                                                self.continuations.push(NativeContinuation::ArraySpread(sc));
+                                                self.attach_continuation(saved_flen, saved_glen, cidx);
+                                                sync_from_self!();
+                                                continue;
+                                            }
+                                            CallOutcome::Returned => {
+                                                let im = self.stack[slot];
+                                                self.start_array_spread_with_method(sc, im);
+                                                sync_from_self!();
+                                                continue;
+                                            }
+                                            CallOutcome::Throw(err) => handle_throw!(err),
+                                            CallOutcome::HostCall(id) => return StepResult::HostCall(id),
+                                            CallOutcome::CompileRequest => return StepResult::CompileRequest,
+                                        }
+                                    }
+                                    Err(err) => handle_throw!(err),
+                                    _ => {
+                                        let err = make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Value is not iterable");
+                                        handle_throw!(err);
+                                    }
                                 }
                             }
                         } else {
@@ -14711,32 +14968,40 @@ impl Vm {
                         let err = make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Invalid disposable resource");
                         handle_throw!(err);
                     }
-                    let mut method = if is_async {
-                        match self.get_property_or_env(val, JsValue::from_sym(SYM_ASYNC_DISPOSE)) {
-                            Ok(PropGet::Value(v)) if !v.is_nullish() => v,
-                            Err(err) => handle_throw!(err),
-                            _ => JsValue::UNDEFINED,
-                        }
-                    } else {
-                        JsValue::UNDEFINED
-                    };
-                    if method.is_nullish() {
-                        method = match self.get_property_or_env(val, JsValue::from_sym(SYM_DISPOSE)) {
-                            Ok(PropGet::Value(v)) => v,
-                            Err(err) => handle_throw!(err),
-                            _ => JsValue::UNDEFINED,
-                        };
-                    }
-                    let Some(m_ref) = method.as_obj() else {
-                        let err = make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Invalid disposal method");
-                        handle_throw!(err);
-                    };
                     let tf_idx = self.try_frames.len();
-                    if let Some((_, list)) = self.disposables.iter_mut().find(|(i, _)| *i == tf_idx) {
-                        list.push((val, Some(m_ref), is_async));
+                    let dm = DisposableMethodCont {
+                        val,
+                        is_async,
+                        stage: if is_async { 0 } else { 1 },
+                        tf_idx,
+                        slot: sp,
+                        next_pc: pc,
+                        saved_sp: sp,
+                        caller_prog_id: self.prog_id,
+                        caller_scope: scope,
+                        caller_arg_base: self.arg_base,
+                        caller_arg_count: self.arg_count,
+                        caller_is_top_level: self.is_top_level,
+                        caller_is_eval: self.is_eval,
+                        caller_this_val: self.this_val,
+                        caller_callee: self.callee,
+                        caller_invoke_type: self.invoke_type,
+                        caller_strict: self.strict,
+                        caller_try_base: self.try_base,
+                    };
+                    sync_to_self!();
+                    if is_async {
+                        self.lookup_disposable_sym(dm, SYM_ASYNC_DISPOSE, 0);
                     } else {
-                        self.disposables.push((tf_idx, vec![(val, Some(m_ref), is_async)]));
+                        self.lookup_disposable_sym(dm, SYM_DISPOSE, 1);
                     }
+                    sync_from_self!();
+                    if !self.last_error.is_undefined() {
+                        let err = self.last_error;
+                        self.last_error = JsValue::UNDEFINED;
+                        handle_throw!(err);
+                    }
+                    continue;
                 }
                 // 151: DisposeResources
                 151 => {
