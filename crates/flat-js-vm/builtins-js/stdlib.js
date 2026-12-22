@@ -4289,37 +4289,118 @@
         function toPropKey(p) {
             return typeof p === "symbol" ? p : `${p}`;
         }
+        function isDataDesc(d) {
+            return d !== undefined && ("value" in d || "writable" in d);
+        }
+        function isAccessorDesc(d) {
+            return d !== undefined && ("get" in d || "set" in d);
+        }
+        function toPropDesc(Obj) {
+            if (!isObjLike(Obj)) throw new TypeErrorCtor("Property description must be an object");
+            const desc = {};
+            if ("enumerable" in Obj) desc.enumerable = Boolean(Obj.enumerable);
+            if ("configurable" in Obj) desc.configurable = Boolean(Obj.configurable);
+            if ("value" in Obj) desc.value = Obj.value;
+            if ("writable" in Obj) desc.writable = Boolean(Obj.writable);
+            if ("get" in Obj) {
+                const g = Obj.get;
+                if (g !== undefined && typeof g !== "function") throw new TypeErrorCtor("Getter must be a function");
+                desc.get = g;
+            }
+            if ("set" in Obj) {
+                const s = Obj.set;
+                if (s !== undefined && typeof s !== "function") throw new TypeErrorCtor("Setter must be a function");
+                desc.set = s;
+            }
+            if (("get" in desc || "set" in desc) && ("value" in desc || "writable" in desc)) {
+                throw new TypeErrorCtor("Invalid property descriptor. Cannot both specify accessors and a value or writable attribute");
+            }
+            return desc;
+        }
+        function completePropDesc(desc) {
+            if (isAccessorDesc(desc)) {
+                if (!("get" in desc)) desc.get = undefined;
+                if (!("set" in desc)) desc.set = undefined;
+            } else {
+                if (!("value" in desc)) desc.value = undefined;
+                if (!("writable" in desc)) desc.writable = false;
+            }
+            if (!("enumerable" in desc)) desc.enumerable = false;
+            if (!("configurable" in desc)) desc.configurable = false;
+            return desc;
+        }
+        function fromPropDesc(desc) {
+            if (desc === undefined) return undefined;
+            const obj = {};
+            if ("value" in desc) obj.value = desc.value;
+            if ("writable" in desc) obj.writable = desc.writable;
+            if ("get" in desc) obj.get = desc.get;
+            if ("set" in desc) obj.set = desc.set;
+            if ("enumerable" in desc) obj.enumerable = desc.enumerable;
+            if ("configurable" in desc) obj.configurable = desc.configurable;
+            return obj;
+        }
+        function isCompatiblePropDesc(extensible, desc, current) {
+            if (current === undefined) return extensible;
+            if (!("value" in desc) && !("writable" in desc) && !("get" in desc) && !("set" in desc) && !("enumerable" in desc) && !("configurable" in desc)) {
+                return true;
+            }
+            if (!current.configurable) {
+                if ("configurable" in desc && desc.configurable) return false;
+                if ("enumerable" in desc && Boolean(desc.enumerable) !== Boolean(current.enumerable)) return false;
+                if (isDataDesc(desc) || isAccessorDesc(desc)) {
+                    if (isDataDesc(current) !== isDataDesc(desc)) return false;
+                    if (isDataDesc(current)) {
+                        if (!current.writable) {
+                            if ("writable" in desc && desc.writable) return false;
+                            if ("value" in desc && !Object.is(desc.value, current.value)) return false;
+                        }
+                    } else {
+                        if ("set" in desc && !Object.is(desc.set, current.set)) return false;
+                        if ("get" in desc && !Object.is(desc.get, current.get)) return false;
+                    }
+                }
+            }
+            return true;
+        }
 
         function reflDefineProperty(O, P, Attributes) {
             if (!isObjLike(O)) throw new TypeErrorCtor("Reflect.defineProperty called on non-object");
             const key = toPropKey(P);
+            const desc = toPropDesc(Attributes);
             const pi = proxyInfo(O);
             if (pi === null) throw new TypeErrorCtor("Cannot perform 'defineProperty' on a proxy that has been revoked");
             if (pi !== undefined) {
                 const target = pi[0], handler = pi[1];
                 const trap = getTrap(handler, "defineProperty");
-                if (trap === undefined) return reflDefineProperty(target, key, Attributes);
-                const ok = Boolean(trap.call(handler, target, key, Attributes));
+                if (trap === undefined) return reflDefineProperty(target, key, desc);
+                const descObj = fromPropDesc(desc);
+                const ok = Boolean(trap.call(handler, target, key, descObj));
                 if (!ok) return false;
                 const targetDesc = reflGetOwnPropDesc(target, key);
                 const ext = reflIsExtensible(target);
-                const settingNonCfg = Attributes && "configurable" in Attributes && !Attributes.configurable;
+                const settingConfigFalse = ("configurable" in desc) && !desc.configurable;
                 if (targetDesc === undefined) {
-                    if (!ext || settingNonCfg) {
+                    if (!ext || settingConfigFalse) {
                         throw new TypeErrorCtor("'defineProperty' on proxy: trap returned truish for defining non-configurable or non-extensible property");
                     }
                 } else {
-                    if (!targetDesc.configurable && !settingNonCfg && Attributes && "configurable" in Attributes && Attributes.configurable) {
-                        throw new TypeErrorCtor("'defineProperty' on proxy: trap returned truish for redefining non-configurable property");
+                    if (!isCompatiblePropDesc(ext, desc, targetDesc)) {
+                        throw new TypeErrorCtor("'defineProperty' on proxy: trap returned truish for incompatible descriptor");
+                    }
+                    if (settingConfigFalse && targetDesc.configurable) {
+                        throw new TypeErrorCtor("'defineProperty' on proxy: trap returned truish for defining non-configurable property that is configurable on target");
+                    }
+                    if (isDataDesc(targetDesc) && !targetDesc.configurable && targetDesc.writable && ("writable" in desc) && !desc.writable) {
+                        throw new TypeErrorCtor("'defineProperty' on proxy: trap returned truish for defining non-writable property that is writable on target");
                     }
                 }
                 return true;
             }
             try {
-                origDefProp(O, key, Attributes);
+                origDefProp(O, key, desc);
                 return true;
             } catch (e) {
-                if (!isObjLike(Attributes)) throw e;
                 return false;
             }
         }
@@ -4355,7 +4436,20 @@
                     }
                     return undefined;
                 }
-                return res;
+                const ext = reflIsExtensible(target);
+                const resultDesc = completePropDesc(toPropDesc(res));
+                if (!isCompatiblePropDesc(ext, resultDesc, targetDesc)) {
+                    throw new TypeErrorCtor("'getOwnPropertyDescriptor' on proxy: trap returned incompatible descriptor");
+                }
+                if (!resultDesc.configurable) {
+                    if (targetDesc === undefined || targetDesc.configurable) {
+                        throw new TypeErrorCtor("'getOwnPropertyDescriptor' on proxy: trap reported non-configurability for configurable or non-existent property");
+                    }
+                    if ("writable" in resultDesc && !resultDesc.writable && targetDesc.writable) {
+                        throw new TypeErrorCtor("'getOwnPropertyDescriptor' on proxy: trap reported non-writable for writable property");
+                    }
+                }
+                return fromPropDesc(resultDesc);
             }
             return origGetOwnDesc(O, key);
         }
@@ -4390,6 +4484,34 @@
                     }
                     seen.add(k);
                     keys.push(k);
+                }
+                const ext = reflIsExtensible(target);
+                const targetKeys = reflOwnKeys(target);
+                const targetNonCfg = [];
+                const targetCfg = [];
+                for (let i = 0; i < targetKeys.length; i++) {
+                    const tk = targetKeys[i];
+                    const td = reflGetOwnPropDesc(target, tk);
+                    if (td !== undefined && !td.configurable) targetNonCfg.push(tk);
+                    else if (td !== undefined) targetCfg.push(tk);
+                }
+                if (ext && targetNonCfg.length === 0) return keys;
+                const unchecked = new Set(keys);
+                for (let i = 0; i < targetNonCfg.length; i++) {
+                    if (!unchecked.has(targetNonCfg[i])) {
+                        throw new TypeErrorCtor("'ownKeys' on proxy: trap result did not include non-configurable property");
+                    }
+                    unchecked.delete(targetNonCfg[i]);
+                }
+                if (ext) return keys;
+                for (let i = 0; i < targetCfg.length; i++) {
+                    if (!unchecked.has(targetCfg[i])) {
+                        throw new TypeErrorCtor("'ownKeys' on proxy: trap result did not include property of non-extensible target");
+                    }
+                    unchecked.delete(targetCfg[i]);
+                }
+                if (unchecked.size > 0) {
+                    throw new TypeErrorCtor("'ownKeys' on proxy: trap returned extra keys for non-extensible target");
                 }
                 return keys;
             }
@@ -4591,9 +4713,75 @@
             return origPrevExt(O);
         }
 
+        const origReflGet = Reflect.get;
+        const origReflSet = Reflect.set;
+
+        function reflGet(O, P, Receiver) {
+            if (!isObjLike(O)) throw new TypeErrorCtor("Reflect.get called on non-object");
+            const key = toPropKey(P);
+            const recv = arguments.length >= 3 ? Receiver : O;
+            const pi = proxyInfo(O);
+            if (pi === null) throw new TypeErrorCtor("Cannot perform 'get' on a proxy that has been revoked");
+            if (pi !== undefined) {
+                const target = pi[0], handler = pi[1];
+                const trap = getTrap(handler, "get");
+                if (trap === undefined) return reflGet(target, key, recv);
+                const res = trap.call(handler, target, key, recv);
+                const td = reflGetOwnPropDesc(target, key);
+                if (td !== undefined && !td.configurable) {
+                    if (isDataDesc(td) && !td.writable && !Object.is(res, td.value)) {
+                        throw new TypeErrorCtor("'get' on proxy: property is read-only and non-configurable but trap did not return its actual value");
+                    }
+                    if (isAccessorDesc(td) && td.get === undefined && res !== undefined) {
+                        throw new TypeErrorCtor("'get' on proxy: property is non-configurable getter-less accessor but trap did not return undefined");
+                    }
+                }
+                return res;
+            }
+            return origReflGet(O, key, recv);
+        }
+
+        function reflSet(O, P, V, Receiver) {
+            if (!isObjLike(O)) throw new TypeErrorCtor("Reflect.set called on non-object");
+            const key = toPropKey(P);
+            const recv = arguments.length >= 4 ? Receiver : O;
+            const pi = proxyInfo(O);
+            if (pi === null) throw new TypeErrorCtor("Cannot perform 'set' on a proxy that has been revoked");
+            if (pi !== undefined) {
+                const target = pi[0], handler = pi[1];
+                const trap = getTrap(handler, "set");
+                if (trap === undefined) return reflSet(target, key, V, recv);
+                const ok = Boolean(trap.call(handler, target, key, V, recv));
+                if (!ok) return false;
+                const td = reflGetOwnPropDesc(target, key);
+                if (td !== undefined && !td.configurable) {
+                    if (isDataDesc(td) && !td.writable && !Object.is(V, td.value)) {
+                        throw new TypeErrorCtor("'set' on proxy: trap returned truish for read-only non-configurable property with different value");
+                    }
+                    if (isAccessorDesc(td) && td.set === undefined) {
+                        throw new TypeErrorCtor("'set' on proxy: trap returned truish for setter-less non-configurable property");
+                    }
+                }
+                return true;
+            }
+            return Boolean(origReflSet(O, key, V, recv));
+        }
+
         __vm__.defineRootHook("[proxyHas]", reflHas);
 
+        const origProxyRevocable = Proxy.revocable;
+        function proxyRevocable(target, handler) {
+            const r = origProxyRevocable(target, handler);
+            const nativeRevoke = r.revoke;
+            const revoke = () => { nativeRevoke(); };
+            __vm__.setMeta(revoke, "", 0, false);
+            return { proxy: r.proxy, revoke };
+        }
+
         const wrapMeta = [
+            [Proxy, "revocable", proxyRevocable, 2],
+            [Reflect, "get", reflGet, 2],
+            [Reflect, "set", reflSet, 3],
             [Object, "defineProperty", objDefineProperty, 3],
             [Reflect, "defineProperty", reflDefineProperty, 3],
             [Object, "getOwnPropertyDescriptor", objGetOwnPropDesc, 2],
