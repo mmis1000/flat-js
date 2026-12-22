@@ -405,6 +405,57 @@ pub(crate) struct IterCloseCont {
     pub caller_try_base: usize,
 }
 
+const TP_STAGE_GET_EXOTIC: u8 = 0;
+const TP_STAGE_CALL_EXOTIC: u8 = 1;
+const TP_STAGE_GET_FIRST: u8 = 2;
+const TP_STAGE_CALL_FIRST: u8 = 3;
+const TP_STAGE_GET_SECOND: u8 = 4;
+const TP_STAGE_CALL_SECOND: u8 = 5;
+
+#[derive(Clone, Debug)]
+pub(crate) struct ToPrimitiveCont {
+    pub orig: JsValue,
+    pub hint_kind: u8, // 0 = "default", 1 = "number", 2 = "string"
+    pub stage: u8,
+    pub slot: usize,
+    pub op_pc: usize,
+    pub saved_sp: usize,
+    pub caller_prog_id: usize,
+    pub caller_scope: GcRef,
+    pub caller_arg_base: usize,
+    pub caller_arg_count: usize,
+    pub caller_is_top_level: bool,
+    pub caller_is_eval: bool,
+    pub caller_this_val: JsValue,
+    pub caller_callee: JsValue,
+    pub caller_invoke_type: u8,
+    pub caller_strict: bool,
+    pub caller_try_base: usize,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ProxyCallTrapCont {
+    pub p_target: GcRef,
+    pub handler: GcRef,
+    pub invoke_type: u8,
+    pub this_val: JsValue,
+    pub args: Vec<JsValue>,
+    pub new_target: JsValue,
+    pub ret_dst: usize,
+    pub caller_prog_id: usize,
+    pub caller_pc: usize,
+    pub caller_scope: GcRef,
+    pub caller_arg_base: usize,
+    pub caller_arg_count: usize,
+    pub caller_is_top_level: bool,
+    pub caller_is_eval: bool,
+    pub caller_this_val: JsValue,
+    pub caller_callee: JsValue,
+    pub caller_invoke_type: u8,
+    pub caller_strict: bool,
+    pub caller_try_base: usize,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum NativeContinuation {
     ArrayCallback(ArrayCallbackFrame),
@@ -417,6 +468,8 @@ pub(crate) enum NativeContinuation {
     WithUnscopables(WithUnscopablesCont),
     IterWrapResult(IterWrapCont),
     IterClose(IterCloseCont),
+    ToPrimitive(ToPrimitiveCont),
+    ProxyCallTrap(ProxyCallTrapCont),
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -494,8 +547,8 @@ pub struct Vm {
     pub(crate) global_var_names: Vec<StrRef>,
     pub(crate) pending_compile: Option<PendingCompile>,
     pub(crate) last_vm_error: Option<VmError>,
-    coerce_stage: (usize, usize, usize, u8), // (prog_id, op_pc, slot, stage)
-    coerce_orig: JsValue,
+    pub(crate) pending_new_target: Option<JsValue>,
+    pub(crate) new_target: JsValue,
     pub strings: StringPool,
     pub symbols: SymbolTable,
     pub wk: WellKnownStrings,
@@ -572,8 +625,8 @@ impl Vm {
             global_var_names: Vec::new(),
             pending_compile: None,
             last_vm_error: None,
-            coerce_stage: (usize::MAX, usize::MAX, usize::MAX, 0),
-            coerce_orig: JsValue::UNDEFINED,
+            pending_new_target: None,
+            new_target: JsValue::UNDEFINED,
             strings,
             symbols,
             wk,
@@ -1202,8 +1255,8 @@ impl Vm {
         self.pending_host_call = None;
         self.pending_compile = None;
         self.last_vm_error = None;
-        self.coerce_stage = (usize::MAX, usize::MAX, usize::MAX, 0);
-        self.coerce_orig = JsValue::UNDEFINED;
+        self.pending_new_target = None;
+        self.new_target = JsValue::UNDEFINED;
         Ok(())
     }
 
@@ -1365,8 +1418,8 @@ impl Vm {
         self.pending_host_call = None;
         self.pending_compile = None;
         self.last_vm_error = None;
-        self.coerce_stage = (usize::MAX, usize::MAX, usize::MAX, 0);
-        self.coerce_orig = JsValue::UNDEFINED;
+        self.pending_new_target = None;
+        self.new_target = JsValue::UNDEFINED;
     }
 
     pub fn run_once(&mut self) -> Result<JsValue, VmError> {
@@ -1514,6 +1567,22 @@ impl Vm {
                     if let Some(r) = ic.caller_this_val.as_gc_ref() { self.root_refs_scratch.push(r); }
                     if let Some(r) = ic.caller_callee.as_gc_ref() { self.root_refs_scratch.push(r); }
                 }
+                NativeContinuation::ToPrimitive(tp) => {
+                    if let Some(r) = tp.orig.as_gc_ref() { self.root_refs_scratch.push(r); }
+                    self.root_refs_scratch.push(tp.caller_scope);
+                    if let Some(r) = tp.caller_this_val.as_gc_ref() { self.root_refs_scratch.push(r); }
+                    if let Some(r) = tp.caller_callee.as_gc_ref() { self.root_refs_scratch.push(r); }
+                }
+                NativeContinuation::ProxyCallTrap(pc) => {
+                    self.root_refs_scratch.push(pc.p_target);
+                    self.root_refs_scratch.push(pc.handler);
+                    self.root_refs_scratch.push(pc.caller_scope);
+                    if let Some(r) = pc.this_val.as_gc_ref() { self.root_refs_scratch.push(r); }
+                    if let Some(r) = pc.new_target.as_gc_ref() { self.root_refs_scratch.push(r); }
+                    for a in &pc.args { if let Some(r) = a.as_gc_ref() { self.root_refs_scratch.push(r); } }
+                    if let Some(r) = pc.caller_this_val.as_gc_ref() { self.root_refs_scratch.push(r); }
+                    if let Some(r) = pc.caller_callee.as_gc_ref() { self.root_refs_scratch.push(r); }
+                }
                 NativeContinuation::ApplyDecorators(dc) => {
                     self.root_refs_scratch.push(dc.ctor_ref);
                     self.root_refs_scratch.push(dc.result_ctor);
@@ -1605,8 +1674,11 @@ impl Vm {
                 }
             }
         }
-        for v in [self.eval_result, self.this_val, self.callee, self.last_result, self.last_error] {
-            if let Some(r) = v.as_obj() { self.root_refs_scratch.push(r); }
+        for v in [self.eval_result, self.this_val, self.callee, self.last_result, self.last_error, self.new_target] {
+            if let Some(r) = v.as_gc_ref() { self.root_refs_scratch.push(r); }
+        }
+        if let Some(nt) = self.pending_new_target {
+            if let Some(r) = nt.as_gc_ref() { self.root_refs_scratch.push(r); }
         }
         for &v in &self.temp_roots {
             if let Some(r) = v.as_obj() { self.root_refs_scratch.push(r); }
@@ -2946,7 +3018,7 @@ impl Vm {
     /// Unwind the VM frames to handle a thrown JS exception.
     /// Returns `true` if caught/intercepted by a `TryFrame`, `false` if uncaught.
     pub(crate) fn throw_value(&mut self, value: JsValue) -> bool {
-        self.coerce_stage = (usize::MAX, usize::MAX, usize::MAX, 0);
+        self.pending_new_target = None;
         loop {
             // Check if the current function frame has an active TryFrame
             while self.try_frames.len() > self.try_base {
@@ -3217,6 +3289,36 @@ impl Vm {
                                     // Abrupt completion suppresses errors thrown during IteratorClose
                                     return true;
                                 }
+                            }
+                            NativeContinuation::ToPrimitive(tp) => {
+                                self.prog_id = tp.caller_prog_id;
+                                self.pc = tp.op_pc;
+                                self.scope = tp.caller_scope;
+                                self.arg_base = tp.caller_arg_base;
+                                self.arg_count = tp.caller_arg_count;
+                                self.is_top_level = tp.caller_is_top_level;
+                                self.is_eval = tp.caller_is_eval;
+                                self.this_val = tp.caller_this_val;
+                                self.callee = tp.caller_callee;
+                                self.invoke_type = tp.caller_invoke_type;
+                                self.strict = tp.caller_strict;
+                                self.try_base = tp.caller_try_base;
+                                self.sp = tp.saved_sp;
+                            }
+                            NativeContinuation::ProxyCallTrap(pc) => {
+                                self.prog_id = pc.caller_prog_id;
+                                self.pc = pc.caller_pc;
+                                self.scope = pc.caller_scope;
+                                self.arg_base = pc.caller_arg_base;
+                                self.arg_count = pc.caller_arg_count;
+                                self.is_top_level = pc.caller_is_top_level;
+                                self.is_eval = pc.caller_is_eval;
+                                self.this_val = pc.caller_this_val;
+                                self.callee = pc.caller_callee;
+                                self.invoke_type = pc.caller_invoke_type;
+                                self.strict = pc.caller_strict;
+                                self.try_base = pc.caller_try_base;
+                                self.sp = pc.ret_dst;
                             }
                         }
                     }
@@ -3601,6 +3703,12 @@ impl Vm {
                         if !self.throw_value(err) { self.last_error = err; }
                     }
                 }
+            }
+            NativeContinuation::ToPrimitive(tp) => {
+                self.resume_to_primitive(tp, ret_val);
+            }
+            NativeContinuation::ProxyCallTrap(pc) => {
+                self.resume_proxy_call_trap(pc, ret_val);
             }
         }
     }
@@ -5366,6 +5474,12 @@ impl Vm {
             return CallOutcome::HostCall(host_id);
         }
 
+        let eff_new_target = if invoke_type == INVOKE_CONSTRUCT {
+            self.pending_new_target.take().unwrap_or(callee_val)
+        } else {
+            self.pending_new_target = None;
+            JsValue::UNDEFINED
+        };
         let Some(cr) = callee_val.as_obj() else {
             let err = make_error_obj(
                 &mut self.heap,
@@ -5472,75 +5586,98 @@ impl Vm {
                 };
                 let trap_name = if invoke_type == INVOKE_CONSTRUCT { "construct" } else { "apply" };
                 let k_trap = self.strings.intern_str(trap_name);
-                if let Some(PropDesc { kind: PropKind::Data { value: tv, .. }, .. }) =
-                    self.lookup_proto_prop(Some(h), PropKey::Str(k_trap))
-                {
-                    if !tv.is_nullish() {
-                        let Some(trap_ref) = tv.as_obj().filter(|&r| self.is_callable_ref(r)) else {
-                            return CallOutcome::Throw(make_error_obj(
-                                &mut self.heap, &mut self.strings, &self.wk,
-                                self.realm.type_error_proto, "TypeError",
-                                "Proxy trap is not a function",
-                            ));
-                        };
-                        let args_vec = self.stack[arg_start..arg_start + arg_count].to_vec();
-                        let args_arr = self.heap.alloc(HeapObj::Array(JsArray::from_vec(
-                            args_vec,
-                            Some(self.realm.array_proto),
-                        )));
-                        self.ensure_stack(ret_dst + 4);
-                        self.stack[ret_dst] = JsValue::from_obj(p_target);
-                        if invoke_type == INVOKE_CONSTRUCT {
-                            self.stack[ret_dst + 1] = JsValue::from_obj(args_arr);
-                            self.stack[ret_dst + 2] = callee_val;
-                        } else {
-                            self.stack[ret_dst + 1] = this_val;
-                            self.stack[ret_dst + 2] = JsValue::from_obj(args_arr);
-                        }
-                        self.sp = ret_dst + 3;
-                        let before_flen = self.frames.len();
-                        let outcome = self.invoke_callable(
-                            JsValue::from_obj(trap_ref),
-                            JsValue::from_obj(h),
-                            ret_dst,
-                            3,
-                            ret_dst,
-                            INVOKE_APPLY,
-                            false,
-                        );
-                        if invoke_type == INVOKE_CONSTRUCT {
-                            match outcome {
-                                CallOutcome::EnteredFrame => {
-                                    if let Some(f) = self.frames.get_mut(before_flen) {
-                                        if matches!(f.kind, FrameType::Normal) {
-                                            f.kind = FrameType::ProxyConstructCheck;
-                                        }
-                                    }
-                                }
-                                CallOutcome::Returned => {
-                                    if !self.stack[ret_dst].is_obj() {
-                                        return CallOutcome::Throw(make_error_obj(
-                                            &mut self.heap, &mut self.strings, &self.wk,
-                                            self.realm.type_error_proto, "TypeError",
-                                            "'construct' on proxy: trap returned non-object",
-                                        ));
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                        return outcome;
+                let args_vec = self.stack[arg_start..arg_start + arg_count].to_vec();
+                match self.get_property_or_env(JsValue::from_obj(h), JsValue::from_str(k_trap)) {
+                    Ok(PropGet::Value(tv)) => {
+                        self.finish_proxy_call_trap(p_target, h, invoke_type, this_val, args_vec, eff_new_target, ret_dst, tv)
                     }
+                    Ok(PropGet::Getter(getter, recv)) => {
+                        let pc_cont = ProxyCallTrapCont {
+                            p_target,
+                            handler: h,
+                            invoke_type,
+                            this_val,
+                            args: args_vec,
+                            new_target: eff_new_target,
+                            ret_dst,
+                            caller_prog_id: self.prog_id,
+                            caller_pc: self.pc,
+                            caller_scope: self.scope,
+                            caller_arg_base: self.arg_base,
+                            caller_arg_count: self.arg_count,
+                            caller_is_top_level: self.is_top_level,
+                            caller_is_eval: self.is_eval,
+                            caller_this_val: self.this_val,
+                            caller_callee: self.callee,
+                            caller_invoke_type: self.invoke_type,
+                            caller_strict: self.strict,
+                            caller_try_base: self.try_base,
+                        };
+                        let slot = self.sp;
+                        self.ensure_stack(slot + 2);
+                        let saved_flen = self.frames.len();
+                        let saved_glen = self.gen_callers.len();
+                        match self.invoke_callable(JsValue::from_obj(getter), recv, slot, 0, slot, INVOKE_APPLY, false) {
+                            CallOutcome::EnteredFrame => {
+                                let cidx = self.continuations.len();
+                                self.continuations.push(NativeContinuation::ProxyCallTrap(pc_cont));
+                                self.attach_continuation(saved_flen, saved_glen, cidx);
+                                CallOutcome::EnteredFrame
+                            }
+                            CallOutcome::Returned => {
+                                let tv = self.stack[slot];
+                                self.finish_proxy_call_trap(pc_cont.p_target, pc_cont.handler, pc_cont.invoke_type, pc_cont.this_val, pc_cont.args, pc_cont.new_target, pc_cont.ret_dst, tv)
+                            }
+                            other => other,
+                        }
+                    }
+                    Ok(PropGet::ProxyTrap { trap, target, handler: h2, key, receiver }) => {
+                        let pc_cont = ProxyCallTrapCont {
+                            p_target,
+                            handler: h,
+                            invoke_type,
+                            this_val,
+                            args: args_vec,
+                            new_target: eff_new_target,
+                            ret_dst,
+                            caller_prog_id: self.prog_id,
+                            caller_pc: self.pc,
+                            caller_scope: self.scope,
+                            caller_arg_base: self.arg_base,
+                            caller_arg_count: self.arg_count,
+                            caller_is_top_level: self.is_top_level,
+                            caller_is_eval: self.is_eval,
+                            caller_this_val: self.this_val,
+                            caller_callee: self.callee,
+                            caller_invoke_type: self.invoke_type,
+                            caller_strict: self.strict,
+                            caller_try_base: self.try_base,
+                        };
+                        let slot = self.sp;
+                        self.ensure_stack(slot + 4);
+                        self.stack[slot] = JsValue::from_obj(target);
+                        self.stack[slot + 1] = key;
+                        self.stack[slot + 2] = receiver;
+                        self.sp = slot + 3;
+                        let saved_flen = self.frames.len();
+                        let saved_glen = self.gen_callers.len();
+                        match self.invoke_callable(JsValue::from_obj(trap), JsValue::from_obj(h2), slot, 3, slot, INVOKE_APPLY, false) {
+                            CallOutcome::EnteredFrame => {
+                                let cidx = self.continuations.len();
+                                self.continuations.push(NativeContinuation::ProxyCallTrap(pc_cont));
+                                self.attach_continuation(saved_flen, saved_glen, cidx);
+                                CallOutcome::EnteredFrame
+                            }
+                            CallOutcome::Returned => {
+                                let tv = self.stack[slot];
+                                self.finish_proxy_call_trap(pc_cont.p_target, pc_cont.handler, pc_cont.invoke_type, pc_cont.this_val, pc_cont.args, pc_cont.new_target, pc_cont.ret_dst, tv)
+                            }
+                            other => other,
+                        }
+                    }
+                    Err(err) => CallOutcome::Throw(err),
+                    _ => self.finish_proxy_call_trap(p_target, h, invoke_type, this_val, args_vec, eff_new_target, ret_dst, JsValue::UNDEFINED),
                 }
-                self.invoke_callable(
-                    JsValue::from_obj(p_target),
-                    this_val,
-                    arg_start,
-                    arg_count,
-                    ret_dst,
-                    invoke_type,
-                    false,
-                )
             }
             Dispatch::PromiseResolver { promise, is_reject } => {
                 if invoke_type == INVOKE_CONSTRUCT {
@@ -5710,8 +5847,9 @@ impl Vm {
                     return self.resume_generator(JsValue::from_obj(gen_ref), GEN_RESUME_NEXT, JsValue::UNDEFINED, ret_dst);
                 }
                 let effective_this = if invoke_type == INVOKE_CONSTRUCT {
+                    let nt_ref = eff_new_target.as_obj().unwrap_or(cr);
                     let proto = self
-                        .lookup_proto_prop(Some(cr), PropKey::Str(self.wk.prototype))
+                        .lookup_proto_prop(Some(nt_ref), PropKey::Str(self.wk.prototype))
                         .and_then(|d| match d.kind {
                             PropKind::Data { value, .. } => value.as_obj(),
                             _ => None,
@@ -5749,6 +5887,7 @@ impl Vm {
                 self.is_eval = false;
                 self.this_val = effective_this;
                 self.callee = callee_val;
+                self.new_target = eff_new_target;
                 self.invoke_type = invoke_type;
                 self.try_base = self.try_frames.len();
                 if invoke_type == INVOKE_CONSTRUCT && fn_type != FN_TYPE_DERIVED_CTOR {
@@ -6153,12 +6292,15 @@ impl Vm {
                     } else {
                         return CallOutcome::Throw(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "CreateListFromArrayLike called on non-object"));
                     };
-                    let new_start = ret_dst;
+                    let new_start = self.sp;
                     self.ensure_stack(new_start + call_args.len() + 2);
                     for (i, &v) in call_args.iter().enumerate() {
                         self.stack[new_start + i] = v;
                     }
                     self.sp = new_start + call_args.len();
+                    if is_ctor && arg_count >= 3 {
+                        self.pending_new_target = Some(self.stack[arg_start + 2]);
+                    }
                     return self.invoke_callable(
                         target_fn,
                         call_this,
@@ -7471,178 +7613,376 @@ impl Vm {
         false
     }
 
-    /// Non-reentrant ES262 `ToPrimitive` for an object at `self.stack[slot]`.
-    /// Either resolves synchronously (writing primitive into `self.stack[slot]` and returning `CoerceOutcome::Ready`),
-    /// or pushes a JS call frame that writes its return value to `self.stack[slot]`, restores `sp`, and re-executes `op_pc`.
-    fn coerce_object_at(&mut self, slot: usize, hint_str: &str, op_pc: usize) -> CoerceOutcome {
-        let same_site = self.coerce_stage.0 == self.prog_id
-            && self.coerce_stage.1 == op_pc
-            && self.coerce_stage.2 == slot;
-        let (stage, val) = if same_site {
-            (self.coerce_stage.3, self.coerce_orig)
-        } else {
-            self.coerce_orig = self.stack[slot];
-            (0, self.stack[slot])
-        };
-        let Some(mut obj_ref) = val.as_obj() else {
-            return CoerceOutcome::Ready;
-        };
-        for _ in 0..64 {
-            match self.heap.get(obj_ref) {
-                HeapObj::Proxy(px) => obj_ref = px.target,
-                _ => break,
+    fn finish_proxy_call_trap(
+        &mut self,
+        p_target: GcRef,
+        h: GcRef,
+        invoke_type: u8,
+        this_val: JsValue,
+        args_vec: Vec<JsValue>,
+        eff_new_target: JsValue,
+        ret_dst: usize,
+        tv: JsValue,
+    ) -> CallOutcome {
+        if !tv.is_nullish() {
+            let Some(trap_ref) = tv.as_obj().filter(|&r| self.is_callable_ref(r)) else {
+                return CallOutcome::Throw(make_error_obj(
+                    &mut self.heap, &mut self.strings, &self.wk,
+                    self.realm.type_error_proto, "TypeError",
+                    "Proxy trap is not a function",
+                ));
+            };
+            let args_arr = self.heap.alloc(HeapObj::Array(JsArray::from_vec(
+                args_vec,
+                Some(self.realm.array_proto),
+            )));
+            // Stage trap args at `self.sp` (NOT `ret_dst`) so live operands above `ret_dst` are never clobbered!
+            let stage_base = self.sp.max(ret_dst + 1);
+            self.ensure_stack(stage_base + 4);
+            self.stack[stage_base] = JsValue::from_obj(p_target);
+            if invoke_type == INVOKE_CONSTRUCT {
+                self.stack[stage_base + 1] = JsValue::from_obj(args_arr);
+                self.stack[stage_base + 2] = eff_new_target;
+            } else {
+                self.stack[stage_base + 1] = this_val;
+                self.stack[stage_base + 2] = JsValue::from_obj(args_arr);
+            }
+            self.sp = stage_base + 3;
+            let before_flen = self.frames.len();
+            let outcome = self.invoke_callable(
+                JsValue::from_obj(trap_ref),
+                JsValue::from_obj(h),
+                stage_base,
+                3,
+                ret_dst,
+                INVOKE_APPLY,
+                false,
+            );
+            if invoke_type == INVOKE_CONSTRUCT {
+                match outcome {
+                    CallOutcome::EnteredFrame => {
+                        if let Some(f) = self.frames.get_mut(before_flen) {
+                            if matches!(f.kind, FrameType::Normal) {
+                                f.kind = FrameType::ProxyConstructCheck;
+                            }
+                        }
+                    }
+                    CallOutcome::Returned => {
+                        if !self.stack[ret_dst].is_obj() {
+                            return CallOutcome::Throw(make_error_obj(
+                                &mut self.heap, &mut self.strings, &self.wk,
+                                self.realm.type_error_proto, "TypeError",
+                                "'construct' on proxy: trap returned non-object",
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            return outcome;
+        }
+        // Trap is null/undefined -> forward directly to `p_target` with staged args
+        let stage_base = self.sp.max(ret_dst + 1);
+        self.ensure_stack(stage_base + args_vec.len() + 2);
+        for (i, &a) in args_vec.iter().enumerate() {
+            self.stack[stage_base + i] = a;
+        }
+        self.sp = stage_base + args_vec.len();
+        if invoke_type == INVOKE_CONSTRUCT {
+            self.pending_new_target = Some(eff_new_target);
+        }
+        self.invoke_callable(
+            JsValue::from_obj(p_target),
+            this_val,
+            stage_base,
+            args_vec.len(),
+            ret_dst,
+            invoke_type,
+            false,
+        )
+    }
+
+    fn resume_proxy_call_trap(&mut self, pc: ProxyCallTrapCont, tv: JsValue) {
+        self.prog_id = pc.caller_prog_id;
+        self.pc = pc.caller_pc;
+        self.scope = pc.caller_scope;
+        self.arg_base = pc.caller_arg_base;
+        self.arg_count = pc.caller_arg_count;
+        self.is_top_level = pc.caller_is_top_level;
+        self.is_eval = pc.caller_is_eval;
+        self.this_val = pc.caller_this_val;
+        self.callee = pc.caller_callee;
+        self.invoke_type = pc.caller_invoke_type;
+        self.strict = pc.caller_strict;
+        self.try_base = pc.caller_try_base;
+        let outcome = self.finish_proxy_call_trap(
+            pc.p_target, pc.handler, pc.invoke_type, pc.this_val, pc.args, pc.new_target, pc.ret_dst, tv,
+        );
+        if let CallOutcome::Throw(err) = outcome {
+            if !self.throw_value(err) {
+                self.last_error = err;
             }
         }
+    }
 
-        // Stage 4 means a `[Symbol.toPrimitive]` getter just returned the method into `self.stack[slot]`
-        if stage == 4 {
-            let f = self.stack[slot];
-            self.stack[slot] = val;
-            if !f.is_nullish() {
-                if !f.as_obj().map_or(false, |r| self.is_callable_ref(r)) {
-                    self.coerce_stage = (usize::MAX, usize::MAX, usize::MAX, 0);
-                    let err = make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Symbol.toPrimitive is not a function");
-                    return CoerceOutcome::Throw(err);
+    /// Non-reentrant ES262 `ToPrimitive` for an object at `self.stack[slot]` using
+    /// `FrameType::NativeContinuation(ToPrimitiveCont)` (100% composable under nesting & Proxy traps).
+    fn coerce_object_at(&mut self, slot: usize, hint_str: &str, op_pc: usize) -> CoerceOutcome {
+        let orig = self.stack[slot];
+        if !orig.is_obj() {
+            return CoerceOutcome::Ready;
+        }
+        let hint_kind: u8 = if hint_str == "string" {
+            2
+        } else if hint_str == "number" {
+            1
+        } else {
+            0
+        };
+        let tp = ToPrimitiveCont {
+            orig,
+            hint_kind,
+            stage: TP_STAGE_GET_EXOTIC,
+            slot,
+            op_pc,
+            saved_sp: self.sp,
+            caller_prog_id: self.prog_id,
+            caller_scope: self.scope,
+            caller_arg_base: self.arg_base,
+            caller_arg_count: self.arg_count,
+            caller_is_top_level: self.is_top_level,
+            caller_is_eval: self.is_eval,
+            caller_this_val: self.this_val,
+            caller_callee: self.callee,
+            caller_invoke_type: self.invoke_type,
+            caller_strict: self.strict,
+            caller_try_base: self.try_base,
+        };
+        self.drive_to_primitive_from_step(tp, TP_STAGE_GET_EXOTIC, None)
+    }
+
+    fn restore_to_primitive_caller(&mut self, tp: &ToPrimitiveCont) {
+        self.prog_id = tp.caller_prog_id;
+        self.pc = tp.op_pc;
+        self.scope = tp.caller_scope;
+        self.arg_base = tp.caller_arg_base;
+        self.arg_count = tp.caller_arg_count;
+        self.is_top_level = tp.caller_is_top_level;
+        self.is_eval = tp.caller_is_eval;
+        self.this_val = tp.caller_this_val;
+        self.callee = tp.caller_callee;
+        self.invoke_type = tp.caller_invoke_type;
+        self.strict = tp.caller_strict;
+        self.try_base = tp.caller_try_base;
+        self.sp = tp.saved_sp;
+    }
+
+    fn resume_to_primitive(&mut self, tp: ToPrimitiveCont, ret_val: JsValue) {
+        self.restore_to_primitive_caller(&tp);
+        let stage = tp.stage;
+        match self.drive_to_primitive_from_step(tp, stage, Some(ret_val)) {
+            CoerceOutcome::Ready | CoerceOutcome::Called => {}
+            CoerceOutcome::Throw(err) => {
+                if !self.throw_value(err) {
+                    self.last_error = err;
                 }
-                let hs = JsValue::from_str(self.strings.intern_str(hint_str));
-                return self.push_coerce_call(f, val, &[hs], slot, op_pc, 3);
             }
-            // Getter returned null/undefined -> fall through to OrdinaryToPrimitive (valueOf/toString)
-        } else if stage == 0 {
-            if let Some(desc) = self.lookup_proto_prop(Some(obj_ref), PropKey::Sym(SYM_TO_PRIMITIVE)) {
-                let exotic = match desc.kind {
-                    PropKind::Data { value, .. } => Some(value),
-                    PropKind::Accessor { get, .. } => {
-                        if let Some(g) = get {
-                            return self.push_coerce_call(JsValue::from_obj(g), val, &[], slot, op_pc, 4);
+            _ => {}
+        }
+    }
+
+    fn drive_to_primitive_from_step(
+        &mut self,
+        mut tp: ToPrimitiveCont,
+        mut stage: u8,
+        mut pending_ret: Option<JsValue>,
+    ) -> CoerceOutcome {
+        let hint_str = match tp.hint_kind {
+            2 => "string",
+            1 => "number",
+            _ => "default",
+        };
+        let prefer_string = tp.hint_kind == 2;
+        let first_key = if prefer_string { self.wk.to_string } else { self.wk.value_of };
+        let second_key = if prefer_string { self.wk.value_of } else { self.wk.to_string };
+
+        loop {
+            match stage {
+                TP_STAGE_GET_EXOTIC => {
+                    let exotic_val = if let Some(v) = pending_ret.take() {
+                        v
+                    } else {
+                        match self.get_property_or_env(tp.orig, JsValue::from_sym(SYM_TO_PRIMITIVE)) {
+                            Ok(PropGet::Value(v)) => v,
+                            Ok(PropGet::Getter(g, recv)) => {
+                                tp.stage = TP_STAGE_GET_EXOTIC;
+                                match self.call_to_primitive_helper(tp.clone(), JsValue::from_obj(g), recv, &[]) {
+                                    Ok(Some(v)) => v,
+                                    Ok(None) => return CoerceOutcome::Called,
+                                    Err(o) => return o,
+                                }
+                            }
+                            Ok(PropGet::ProxyTrap { trap, target, handler, key, receiver }) => {
+                                tp.stage = TP_STAGE_GET_EXOTIC;
+                                match self.call_to_primitive_helper(
+                                    tp.clone(),
+                                    JsValue::from_obj(trap),
+                                    JsValue::from_obj(handler),
+                                    &[JsValue::from_obj(target), key, receiver],
+                                ) {
+                                    Ok(Some(v)) => v,
+                                    Ok(None) => return CoerceOutcome::Called,
+                                    Err(o) => return o,
+                                }
+                            }
+                            Err(err) => return CoerceOutcome::Throw(err),
+                            _ => JsValue::UNDEFINED,
                         }
-                        None
-                    }
-                };
-                if let Some(f) = exotic {
-                    if !f.is_nullish() {
-                        if !f.as_obj().map_or(false, |r| self.is_callable_ref(r)) {
+                    };
+                    if !exotic_val.is_nullish() {
+                        if !exotic_val.as_obj().map_or(false, |r| self.is_callable_ref(r)) {
                             let err = make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Symbol.toPrimitive is not a function");
                             return CoerceOutcome::Throw(err);
                         }
                         let hs = JsValue::from_str(self.strings.intern_str(hint_str));
-                        return self.push_coerce_call(f, val, &[hs], slot, op_pc, 3);
-                    }
-                }
-            }
-        }
-        // Stage 3 means `[Symbol.toPrimitive]` returned an object -> TypeError per ES262!
-        if stage == 3 {
-            self.coerce_stage = (usize::MAX, usize::MAX, usize::MAX, 0);
-            let err = make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Cannot convert object to primitive value");
-            return CoerceOutcome::Throw(err);
-        }
-
-        // Stage 5 / 6: getter for `first_key` / `second_key` returned the method into `self.stack[slot]`
-        if stage == 5 || stage == 6 {
-            let method = self.stack[slot];
-            self.stack[slot] = val;
-            let next_stage = if stage == 5 { 1 } else { 2 };
-            if let Some(mr) = method.as_obj() {
-                let is_default_vo = matches!(self.heap.get(mr), HeapObj::NativeFn(nf) if nf.id == B_OBJECT_PROTO_VALUE_OF);
-                if self.is_callable_ref(mr) && !is_default_vo {
-                    return self.push_coerce_call(method, val, &[], slot, op_pc, next_stage);
-                }
-            }
-            if stage == 6 {
-                self.coerce_stage = (usize::MAX, usize::MAX, usize::MAX, 0);
-                let err = make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Cannot convert object to primitive value");
-                return CoerceOutcome::Throw(err);
-            }
-        }
-
-        let effective_stage = if stage == 4 { 0 } else if stage == 5 { 1 } else { stage };
-        let prefer_string = hint_str == "string";
-        let first_key = if prefer_string { self.wk.to_string } else { self.wk.value_of };
-        let second_key = if prefer_string { self.wk.value_of } else { self.wk.to_string };
-
-        let try_keys: [(u8, StrRef); 2] = [(0, first_key), (1, second_key)];
-        for (req_stage, key) in try_keys {
-            if effective_stage > req_stage {
-                continue;
-            }
-            let next_stage = req_stage + 1;
-            if let Some(desc) = self.lookup_proto_prop(Some(obj_ref), PropKey::Str(key)) {
-                let method = match desc.kind {
-                    PropKind::Data { value, .. } => value,
-                    PropKind::Accessor { get, .. } => {
-                        if let Some(g) = get {
-                            let getter_stage = if req_stage == 0 { 5 } else { 6 };
-                            return self.push_coerce_call(JsValue::from_obj(g), val, &[], slot, op_pc, getter_stage);
-                        }
-                        JsValue::UNDEFINED
-                    }
-                };
-                if let Some(mr) = method.as_obj() {
-                    if !self.is_callable_ref(mr) {
-                        continue;
-                    }
-                    // Skip default `Object.prototype.valueOf` when object has no boxed primitive (it just returns `this`)
-                    if let HeapObj::NativeFn(nf) = self.heap.get(mr) {
-                        if nf.id == B_OBJECT_PROTO_VALUE_OF {
-                            continue;
+                        tp.stage = TP_STAGE_CALL_EXOTIC;
+                        match self.call_to_primitive_helper(tp.clone(), exotic_val, tp.orig, &[hs]) {
+                            Ok(Some(res)) => {
+                                stage = TP_STAGE_CALL_EXOTIC;
+                                pending_ret = Some(res);
+                                continue;
+                            }
+                            Ok(None) => return CoerceOutcome::Called,
+                            Err(o) => return o,
                         }
                     }
-                    return self.push_coerce_call(method, val, &[], slot, op_pc, next_stage);
+                    stage = TP_STAGE_GET_FIRST;
+                }
+                TP_STAGE_CALL_EXOTIC => {
+                    let res = pending_ret.take().unwrap_or(JsValue::UNDEFINED);
+                    if !res.is_obj() {
+                        self.stack[tp.slot] = res;
+                        self.sp = tp.saved_sp;
+                        return CoerceOutcome::Ready;
+                    }
+                    let err = make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Cannot convert object to primitive value");
+                    return CoerceOutcome::Throw(err);
+                }
+                TP_STAGE_GET_FIRST | TP_STAGE_GET_SECOND => {
+                    let is_first = stage == TP_STAGE_GET_FIRST;
+                    let key_sr = if is_first { first_key } else { second_key };
+                    let method_val = if let Some(v) = pending_ret.take() {
+                        v
+                    } else {
+                        match self.get_property_or_env(tp.orig, JsValue::from_str(key_sr)) {
+                            Ok(PropGet::Value(v)) => v,
+                            Ok(PropGet::Getter(g, recv)) => {
+                                tp.stage = stage;
+                                match self.call_to_primitive_helper(tp.clone(), JsValue::from_obj(g), recv, &[]) {
+                                    Ok(Some(v)) => v,
+                                    Ok(None) => return CoerceOutcome::Called,
+                                    Err(o) => return o,
+                                }
+                            }
+                            Ok(PropGet::ProxyTrap { trap, target, handler, key, receiver }) => {
+                                tp.stage = stage;
+                                match self.call_to_primitive_helper(
+                                    tp.clone(),
+                                    JsValue::from_obj(trap),
+                                    JsValue::from_obj(handler),
+                                    &[JsValue::from_obj(target), key, receiver],
+                                ) {
+                                    Ok(Some(v)) => v,
+                                    Ok(None) => return CoerceOutcome::Called,
+                                    Err(o) => return o,
+                                }
+                            }
+                            Err(err) => return CoerceOutcome::Throw(err),
+                            _ => JsValue::UNDEFINED,
+                        }
+                    };
+                    let call_stage = if is_first { TP_STAGE_CALL_FIRST } else { TP_STAGE_CALL_SECOND };
+                    if let Some(mr) = method_val.as_obj() {
+                        let is_default_vo = matches!(self.heap.get(mr), HeapObj::NativeFn(nf) if nf.id == B_OBJECT_PROTO_VALUE_OF);
+                        if self.is_callable_ref(mr) && !is_default_vo {
+                            tp.stage = call_stage;
+                            match self.call_to_primitive_helper(tp.clone(), method_val, tp.orig, &[]) {
+                                Ok(Some(res)) => {
+                                    stage = call_stage;
+                                    pending_ret = Some(res);
+                                    continue;
+                                }
+                                Ok(None) => return CoerceOutcome::Called,
+                                Err(o) => return o,
+                            }
+                        }
+                    }
+                    if is_first {
+                        stage = TP_STAGE_GET_SECOND;
+                    } else {
+                        let err = make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Cannot convert object to primitive value");
+                        return CoerceOutcome::Throw(err);
+                    }
+                }
+                TP_STAGE_CALL_FIRST | TP_STAGE_CALL_SECOND => {
+                    let res = pending_ret.take().unwrap_or(JsValue::UNDEFINED);
+                    if !res.is_obj() {
+                        self.stack[tp.slot] = res;
+                        self.sp = tp.saved_sp;
+                        return CoerceOutcome::Ready;
+                    }
+                    if stage == TP_STAGE_CALL_FIRST {
+                        stage = TP_STAGE_GET_SECOND;
+                    } else {
+                        let err = make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Cannot convert object to primitive value");
+                        return CoerceOutcome::Throw(err);
+                    }
+                }
+                _ => {
+                    let err = make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Cannot convert object to primitive value");
+                    return CoerceOutcome::Throw(err);
                 }
             }
         }
-
-        // Neither method produced a primitive -> TypeError
-        self.coerce_stage = (usize::MAX, usize::MAX, usize::MAX, 0);
-        let err = make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Cannot convert object to primitive value");
-        CoerceOutcome::Throw(err)
     }
 
-    fn push_coerce_call(
+    /// Invokes a JS helper for `ToPrimitiveCont` with arguments staged cleanly at `tp.saved_sp`.
+    /// Returns `Ok(Some(val))` if synchronous, `Ok(None)` if a JS frame was entered (continuation attached),
+    /// or `Err(CoerceOutcome)` on Throw/HostCall/CompileRequest.
+    fn call_to_primitive_helper(
         &mut self,
+        tp: ToPrimitiveCont,
         callee: JsValue,
         this_val: JsValue,
         args: &[JsValue],
-        slot: usize,
-        op_pc: usize,
-        next_stage: u8,
-    ) -> CoerceOutcome {
-        let saved_sp = self.sp;
-        let arg_start = saved_sp;
+    ) -> Result<Option<JsValue>, CoerceOutcome> {
+        let arg_start = tp.saved_sp;
+        let ret_tmp = tp.saved_sp;
         self.ensure_stack(arg_start + args.len() + 2);
         for (i, &a) in args.iter().enumerate() {
             self.stack[arg_start + i] = a;
         }
         self.sp = arg_start + args.len();
-        self.pc = op_pc; // re-execute the operator after method returns
-        self.coerce_stage = (self.prog_id, op_pc, slot, next_stage);
-
-        let before_frames = self.frames.len();
-        match self.invoke_callable(callee, this_val, arg_start, args.len(), slot, INVOKE_APPLY, false) {
+        self.pc = tp.op_pc;
+        let saved_flen = self.frames.len();
+        let saved_glen = self.gen_callers.len();
+        match self.invoke_callable(callee, this_val, arg_start, args.len(), ret_tmp, INVOKE_APPLY, false) {
             CallOutcome::EnteredFrame => {
-                // Patch the newly pushed CallFrame to preserve `saved_sp` on return!
-                if let Some(f) = self.frames.get_mut(before_frames) {
-                    f.restore_sp = saved_sp;
-                }
-                CoerceOutcome::Called
+                let cidx = self.continuations.len();
+                self.continuations.push(NativeContinuation::ToPrimitive(tp));
+                self.attach_continuation(saved_flen, saved_glen, cidx);
+                Ok(None)
             }
             CallOutcome::Returned => {
-                // Native method returned synchronously into `self.stack[slot]`
-                self.sp = saved_sp;
-                if self.stack[slot].is_obj() {
-                    // Still an object — recurse to next stage!
-                    self.coerce_object_at(slot, if next_stage == 3 { "default" } else { "number" }, op_pc)
-                } else {
-                    self.coerce_stage = (usize::MAX, usize::MAX, usize::MAX, 0);
-                    CoerceOutcome::Ready
-                }
+                let v = self.stack[ret_tmp];
+                self.sp = tp.saved_sp;
+                Ok(Some(v))
             }
-            CallOutcome::HostCall(id) => CoerceOutcome::HostCall(id),
-            CallOutcome::CompileRequest => CoerceOutcome::CompileRequest,
+            CallOutcome::HostCall(id) => Err(CoerceOutcome::HostCall(id)),
+            CallOutcome::CompileRequest => Err(CoerceOutcome::CompileRequest),
             CallOutcome::Throw(err) => {
-                self.coerce_stage = (usize::MAX, usize::MAX, usize::MAX, 0);
-                CoerceOutcome::Throw(err)
+                self.sp = tp.saved_sp;
+                Err(CoerceOutcome::Throw(err))
             }
         }
     }
@@ -8420,7 +8760,7 @@ impl Vm {
                         let this_key = self.wk.special_this;
                         let nt_key = self.wk.special_new_target;
                         let nt_val = if self.invoke_type == INVOKE_CONSTRUCT {
-                            self.callee
+                            if self.new_target.is_obj() { self.new_target } else { self.callee }
                         } else {
                             JsValue::UNDEFINED
                         };

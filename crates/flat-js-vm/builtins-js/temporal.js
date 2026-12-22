@@ -1346,5 +1346,51 @@
         for (const k of ["from", "compare"]) defineProperty(PlainDateCtor, k, Object.getOwnPropertyDescriptor(OrigPD, k));
         __vm__.setMeta(PlainDateCtor, "PlainDate", 3, true);
         defineProperty(Temporal, "PlainDate", { value: PlainDateCtor, writable: true, enumerable: false, configurable: true });
+
+        const OrigPT = PT;
+        function PlainTimeCtor() {
+            if (new.target === undefined) throw new TypeErrorCtor("Temporal.PlainTime requires 'new'");
+            const h = arguments.length >= 1 && arguments[0] !== undefined ? toIntFinite(arguments[0], "hour") : 0;
+            const mi = arguments.length >= 2 && arguments[1] !== undefined ? toIntFinite(arguments[1], "minute") : 0;
+            const s = arguments.length >= 3 && arguments[2] !== undefined ? toIntFinite(arguments[2], "second") : 0;
+            const ms = arguments.length >= 4 && arguments[3] !== undefined ? toIntFinite(arguments[3], "millisecond") : 0;
+            const us = arguments.length >= 5 && arguments[4] !== undefined ? toIntFinite(arguments[4], "microsecond") : 0;
+            const ns = arguments.length >= 6 && arguments[5] !== undefined ? toIntFinite(arguments[5], "nanosecond") : 0;
+            const inst = new OrigPT(h, mi, s, ms, us, ns);
+            if (new.target !== PlainTimeCtor && new.target.prototype && typeof new.target.prototype === "object") {
+                Object.setPrototypeOf(inst, new.target.prototype);
+            }
+            return inst;
+        }
+        defineProperty(PlainTimeCtor, "prototype", { value: OrigPT.prototype, writable: false, enumerable: false, configurable: false });
+        defineProperty(OrigPT.prototype, "constructor", { value: PlainTimeCtor, writable: true, enumerable: false, configurable: true });
+        for (const k of ["from", "compare"]) defineProperty(PlainTimeCtor, k, Object.getOwnPropertyDescriptor(OrigPT, k));
+        __vm__.setMeta(PlainTimeCtor, "PlainTime", 0, true);
+        defineProperty(Temporal, "PlainTime", { value: PlainTimeCtor, writable: true, enumerable: false, configurable: true });
+
+        const OrigPDT = PDT;
+        function PlainDateTimeCtor(isoYear, isoMonth, isoDay) {
+            if (new.target === undefined) throw new TypeErrorCtor("Temporal.PlainDateTime requires 'new'");
+            const y = toIntFinite(isoYear, "year");
+            const mo = toIntFinite(isoMonth, "month");
+            const d = toIntFinite(isoDay, "day");
+            const h = arguments.length >= 4 && arguments[3] !== undefined ? toIntFinite(arguments[3], "hour") : 0;
+            const mi = arguments.length >= 5 && arguments[4] !== undefined ? toIntFinite(arguments[4], "minute") : 0;
+            const s = arguments.length >= 6 && arguments[5] !== undefined ? toIntFinite(arguments[5], "second") : 0;
+            const ms = arguments.length >= 7 && arguments[6] !== undefined ? toIntFinite(arguments[6], "millisecond") : 0;
+            const us = arguments.length >= 8 && arguments[7] !== undefined ? toIntFinite(arguments[7], "microsecond") : 0;
+            const ns = arguments.length >= 9 && arguments[8] !== undefined ? toIntFinite(arguments[8], "nanosecond") : 0;
+            const cal = arguments.length >= 10 && arguments[9] !== undefined ? `${arguments[9]}` : "iso8601";
+            const inst = new OrigPDT(y, mo, d, h, mi, s, ms, us, ns, cal);
+            if (new.target !== PlainDateTimeCtor && new.target.prototype && typeof new.target.prototype === "object") {
+                Object.setPrototypeOf(inst, new.target.prototype);
+            }
+            return inst;
+        }
+        defineProperty(PlainDateTimeCtor, "prototype", { value: OrigPDT.prototype, writable: false, enumerable: false, configurable: false });
+        defineProperty(OrigPDT.prototype, "constructor", { value: PlainDateTimeCtor, writable: true, enumerable: false, configurable: true });
+        for (const k of ["from", "compare"]) defineProperty(PlainDateTimeCtor, k, Object.getOwnPropertyDescriptor(OrigPDT, k));
+        __vm__.setMeta(PlainDateTimeCtor, "PlainDateTime", 3, true);
+        defineProperty(Temporal, "PlainDateTime", { value: PlainDateTimeCtor, writable: true, enumerable: false, configurable: true });
     }
 })();
