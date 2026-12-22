@@ -4671,7 +4671,26 @@
             return v !== null && (typeof v === "object" || typeof v === "function");
         }
         function toPropKey(p) {
-            return typeof p === "symbol" ? p : `${p}`;
+            if (typeof p === "string" || typeof p === "symbol") return p;
+            if (!isObjLike(p)) return "" + p;
+            const toPrim = p[Symbol.toPrimitive];
+            if (toPrim !== undefined && toPrim !== null) {
+                if (typeof toPrim !== "function") throw new TypeErrorCtor("@@toPrimitive is not a function");
+                const res = fnCall.call(toPrim, p, "string");
+                if (isObjLike(res)) throw new TypeErrorCtor("Cannot convert object to primitive value");
+                return typeof res === "symbol" ? res : "" + res;
+            }
+            const ts = p.toString;
+            if (typeof ts === "function") {
+                const res = fnCall.call(ts, p);
+                if (!isObjLike(res)) return typeof res === "symbol" ? res : "" + res;
+            }
+            const vo = p.valueOf;
+            if (typeof vo === "function") {
+                const res = fnCall.call(vo, p);
+                if (!isObjLike(res)) return typeof res === "symbol" ? res : "" + res;
+            }
+            throw new TypeErrorCtor("Cannot convert object to primitive value");
         }
         function isDataDesc(d) {
             return d !== undefined && ("value" in d || "writable" in d);

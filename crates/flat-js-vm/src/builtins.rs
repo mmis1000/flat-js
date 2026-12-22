@@ -2514,10 +2514,41 @@ pub fn call_leaf_builtin(
         }
         B_OBJECT_SET_PROTO => {
             let target = arg(0);
+            if target.is_nullish() {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot convert undefined or null to object"));
+            }
             let p = arg(1);
+            let new_proto = if p.is_null() {
+                None
+            } else if let Some(pr) = p.as_obj() {
+                Some(pr)
+            } else {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Object prototype may only be an Object or null"));
+            };
             if let Some(r) = target.as_obj() {
-                let proto = if p.is_null() { None } else { p.as_obj() };
-                heap.set_proto(r, proto);
+                let cur_proto = heap.proto_of(r);
+                if cur_proto == new_proto {
+                    return Ok(target);
+                }
+                let blocked = match heap.get(r) {
+                    HeapObj::Object(o) => !o.extensible,
+                    HeapObj::Array(a) => !a.extensible,
+                    _ => false,
+                };
+                if blocked {
+                    return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Object is not extensible"));
+                }
+                // Cycle check
+                let mut walk = new_proto;
+                let mut steps = 0;
+                while let Some(w) = walk {
+                    if w == r || steps > 256 {
+                        return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cyclic __proto__ value"));
+                    }
+                    walk = heap.proto_of(w);
+                    steps += 1;
+                }
+                heap.set_proto(r, new_proto);
             }
             Ok(target)
         }
@@ -3304,10 +3335,26 @@ pub fn call_leaf_builtin(
             } else {
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Object prototype may only be an Object or null"));
             };
-            if let HeapObj::Object(o) = heap.get(tr) {
-                if !o.extensible && o.proto != new_proto {
+            let cur_proto = heap.proto_of(tr);
+            if cur_proto == new_proto {
+                return Ok(JsValue::TRUE);
+            }
+            let blocked = match heap.get(tr) {
+                HeapObj::Object(o) => !o.extensible,
+                HeapObj::Array(a) => !a.extensible,
+                _ => false,
+            };
+            if blocked {
+                return Ok(JsValue::FALSE);
+            }
+            let mut walk = new_proto;
+            let mut steps = 0;
+            while let Some(w) = walk {
+                if w == tr || steps > 256 {
                     return Ok(JsValue::FALSE);
                 }
+                walk = heap.proto_of(w);
+                steps += 1;
             }
             heap.set_proto(tr, new_proto);
             Ok(JsValue::TRUE)
