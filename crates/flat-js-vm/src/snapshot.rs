@@ -352,6 +352,7 @@ impl Vm {
                     w.u32(bf.bound_args.len() as u32);
                     for &a in &bf.bound_args { w.val(a); }
                     w.opt_ref(bf.proto);
+                    w.opt_props(&bf.props);
                 }
                 Some(HeapObj::Native(_)) => w.u8(0),
             }
@@ -716,7 +717,8 @@ impl Vm {
                     let mut bound_args = Vec::with_capacity(len);
                     for _ in 0..len { bound_args.push(r.val()?); }
                     let proto = r.opt_ref()?;
-                    Some(HeapObj::BoundFn(JsBoundFn { target, bound_this, bound_args, proto }))
+                    let props = r.opt_props()?;
+                    Some(HeapObj::BoundFn(JsBoundFn { target, bound_this, bound_args, proto, props }))
                 }
                 _ => return Err(VmError::SnapshotError),
             };

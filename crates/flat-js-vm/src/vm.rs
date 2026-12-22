@@ -2438,6 +2438,10 @@ impl Vm {
                         continue;
                     }
                     if let Some(slot) = env.resolve_index(name) {
+                        if er == self.root_env && (env.get_flag(slot) & SLOT_VAR) != 0 {
+                            // Unify global `var` bindings with `globalThis` (Section 12 #3)
+                            break;
+                        }
                         if (env.get_flag(slot) & SLOT_TDZ) != 0 {
                             let nstr = self.strings.get(name).to_rust_string();
                             return Err(make_error_obj(
@@ -2648,8 +2652,18 @@ impl Vm {
             HeapObj::SuperRef(sr) => {
                 let receiver = sr.receiver;
                 let proto = sr.proto;
+                let Some(proto_ref) = proto else {
+                    return Err(make_error_obj(
+                        &mut self.heap,
+                        &mut self.strings,
+                        &self.wk,
+                        self.realm.type_error_proto,
+                        "TypeError",
+                        "Cannot read properties of null",
+                    ));
+                };
                 let k = self.to_property_key(key);
-                if let Some(d) = self.lookup_proto_prop(proto, k) {
+                if let Some(d) = self.lookup_proto_prop(Some(proto_ref), k) {
                     return Ok(self.desc_to_prop_get(d, receiver));
                 }
                 Ok(PropGet::Value(JsValue::UNDEFINED))
@@ -2869,12 +2883,16 @@ impl Vm {
                             }
                             return Ok(PropSet::Done);
                         }
-                        env.set_slot(slot, val);
                         if er == self.root_env && (flag & SLOT_VAR) != 0 {
-                            if let Some(props) = self.heap.own_props_mut(self.realm.global_obj) {
-                                prop_list_set_data(props, PropKey::Str(name), val);
-                            }
+                            // Unify global `var` assignments with `globalThis` (Section 12 #3)
+                            return self.set_property_or_env(
+                                JsValue::from_obj(self.realm.global_obj),
+                                key,
+                                val,
+                                false,
+                            );
                         }
+                        env.set_slot(slot, val);
                         return Ok(PropSet::Done);
                     }
                     cur = self.heap.get_env(er).parent;
@@ -3079,6 +3097,73 @@ impl Vm {
                         return Ok(PropSet::Done);
                     }
                 }
+                Ok(PropSet::Done)
+            }
+            HeapObj::SuperRef(sr) => {
+                let receiver = sr.receiver;
+                let proto = sr.proto;
+                let Some(proto_ref) = proto else {
+                    return Err(make_error_obj(
+                        &mut self.heap,
+                        &mut self.strings,
+                        &self.wk,
+                        self.realm.type_error_proto,
+                        "TypeError",
+                        "Cannot set properties of null",
+                    ));
+                };
+                let k = self.to_property_key(key);
+                if let Some(d) = self.lookup_proto_prop(Some(proto_ref), k) {
+                    match d.kind {
+                        PropKind::Accessor { set: Some(setter), .. } => {
+                            return Ok(PropSet::Setter(setter, receiver, val));
+                        }
+                        PropKind::Accessor { set: None, .. } => {
+                            if self.strict {
+                                return Err(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Cannot set property which has only a getter"));
+                            }
+                            return Ok(PropSet::Done);
+                        }
+                        PropKind::Data { writable: false, .. } => {
+                            if self.strict {
+                                return Err(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Cannot assign to read only property"));
+                            }
+                            return Ok(PropSet::Done);
+                        }
+                        PropKind::Data { writable: true, .. } => {}
+                    }
+                }
+                let Some(recv_ref) = receiver.as_obj() else {
+                    if self.strict {
+                        return Err(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Cannot create property on primitive"));
+                    }
+                    return Ok(PropSet::Done);
+                };
+                if let Some(existing) = self.heap.own_props(recv_ref).and_then(|p| prop_list_get(p, k)) {
+                    match existing.kind {
+                        PropKind::Accessor { .. } | PropKind::Data { writable: false, .. } => {
+                            if self.strict {
+                                return Err(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Cannot assign to read only or accessor property"));
+                            }
+                            return Ok(PropSet::Done);
+                        }
+                        PropKind::Data { writable: true, .. } => {
+                            self.heap.define_own_prop(recv_ref, k, PropDesc {
+                                kind: PropKind::Data { value: val, writable: true },
+                                enumerable: existing.enumerable,
+                                configurable: existing.configurable,
+                            });
+                            return Ok(PropSet::Done);
+                        }
+                    }
+                }
+                if matches!(self.heap.get(recv_ref), HeapObj::Object(o) if !o.extensible) {
+                    if self.strict {
+                        return Err(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Cannot add property, object is not extensible"));
+                    }
+                    return Ok(PropSet::Done);
+                }
+                self.heap.define_own_prop(recv_ref, k, PropDesc::data(val));
                 Ok(PropSet::Done)
             }
             HeapObj::Proxy(px) => {
@@ -11600,7 +11685,30 @@ impl Vm {
                             }
                         }
                     } else if let Some(sr) = src.as_obj() {
-                        if let Some(props) = self.heap.own_props(sr).cloned() {
+                        if let Some(mut props) = self.heap.own_props(sr).cloned() {
+                            // ES262 OrdinaryOwnPropertyKeys: ascending canonical array indices -> string keys -> symbol keys
+                            let mut idx_props: Vec<(u32, PropKey, PropDesc)> = Vec::new();
+                            let mut str_props: Vec<(PropKey, PropDesc)> = Vec::new();
+                            let mut sym_props: Vec<(PropKey, PropDesc)> = Vec::new();
+                            for (k, d) in props.drain(..) {
+                                match k {
+                                    PropKey::Str(ksr) => {
+                                        let s = self.strings.get(ksr).to_rust_string();
+                                        if let Ok(n) = s.parse::<u32>() {
+                                            if n < u32::MAX && n.to_string() == s {
+                                                idx_props.push((n, k, d));
+                                                continue;
+                                            }
+                                        }
+                                        str_props.push((k, d));
+                                    }
+                                    PropKey::Sym(_) => sym_props.push((k, d)),
+                                }
+                            }
+                            idx_props.sort_by_key(|(n, _, _)| *n);
+                            for (_, k, d) in idx_props { props.push((k, d)); }
+                            props.extend(str_props);
+                            props.extend(sym_props);
                             for (k, d) in props {
                                 if d.enumerable && !excluded.contains(&k) {
                                     match d.kind {
@@ -12233,6 +12341,14 @@ impl Vm {
                     let key = self.stack[sp + 1];
                     let mut ok = true;
                     if let Some(mut r) = target.as_obj() {
+                        if matches!(self.heap.get(r), HeapObj::SuperRef(_)) {
+                            let err = make_error_obj(
+                                &mut self.heap, &mut self.strings, &self.wk,
+                                self.realm.reference_error_proto, "ReferenceError",
+                                "Unsupported reference to 'super'",
+                            );
+                            handle_throw!(err);
+                        }
                         if let HeapObj::Proxy(px) = self.heap.get(r) {
                             let (pt, ph_opt) = (px.target, px.handler);
                             let Some(ph) = ph_opt else {

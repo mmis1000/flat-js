@@ -2246,11 +2246,33 @@ pub fn call_leaf_builtin(
             };
             let bound_this = arg(0);
             let bound_args = if args.len() > 1 { args[1..].to_vec() } else { Vec::new() };
+            let target_proto = heap.proto_of(tr).or(Some(realm.function_proto));
+            let target_len = match heap.get(tr) {
+                HeapObj::Fn(f) => f.length as i64,
+                HeapObj::NativeFn(nf) => nf.length as i64,
+                _ => lookup_data_prop_chain(heap, tr, PropKey::Str(wk.length))
+                    .map(|v| value_to_f64(v, strings) as i64)
+                    .unwrap_or(0),
+            };
+            let bound_len = (target_len - bound_args.len() as i64).max(0) as i32;
+            let target_name = match heap.get(tr) {
+                HeapObj::Fn(f) => strings.get(f.name).to_rust_string(),
+                HeapObj::NativeFn(nf) => strings.get(nf.name).to_rust_string(),
+                _ => lookup_data_prop_chain(heap, tr, PropKey::Str(wk.name))
+                    .and_then(|v| v.as_str())
+                    .map(|sr| strings.get(sr).to_rust_string())
+                    .unwrap_or_default(),
+            };
+            let bound_name = strings.intern_str(&format!("bound {target_name}"));
+            let mut bprops = Vec::with_capacity(2);
+            prop_list_define(&mut bprops, PropKey::Str(wk.length), PropDesc::readonly(JsValue::from_i32(bound_len), false, true));
+            prop_list_define(&mut bprops, PropKey::Str(wk.name), PropDesc::readonly(JsValue::from_str(bound_name), false, true));
             let bf = heap.alloc(HeapObj::BoundFn(JsBoundFn {
                 target: tr,
                 bound_this,
                 bound_args,
-                proto: Some(realm.function_proto),
+                proto: target_proto,
+                props: Some(Box::new(bprops)),
             }));
             Ok(JsValue::from_obj(bf))
         }
@@ -4094,13 +4116,60 @@ pub fn call_leaf_builtin(
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Reflect.ownKeys called on non-object"));
             };
             let mut out = JsArray::new(Some(realm.array_proto));
+            let mut str_keys: Vec<(StrRef, ())> = Vec::new();
+            let mut sym_keys: Vec<u32> = Vec::new();
+            match heap.get(r) {
+                HeapObj::Array(a) => {
+                    let len = a.elements.len();
+                    for i in 0..len {
+                        if !a.elements[i].is_empty() {
+                            str_keys.push((strings.intern_str(&i.to_string()), ()));
+                        }
+                    }
+                    str_keys.push((wk.length, ()));
+                }
+                HeapObj::TypedArray(t) => {
+                    if let Some(len) = t.effective_length(heap) {
+                        for i in 0..len {
+                            str_keys.push((strings.intern_str(&i.to_string()), ()));
+                        }
+                    }
+                }
+                HeapObj::Object(o) => {
+                    if let Some(bp) = o.primitive {
+                        if let Some(sr) = bp.as_str() {
+                            let len = strings.get(sr).len();
+                            for i in 0..len {
+                                str_keys.push((strings.intern_str(&i.to_string()), ()));
+                            }
+                            str_keys.push((wk.length, ()));
+                        }
+                    }
+                }
+                _ => {}
+            }
             if let Some(props) = heap.own_props(r).cloned() {
                 for (k, _) in props {
                     match k {
-                        PropKey::Str(sr) => out.elements.push(JsValue::from_str(sr)),
-                        PropKey::Sym(id) => out.elements.push(JsValue::from_sym(id)),
+                        PropKey::Str(sr) => {
+                            if !str_keys.iter().any(|(existing, _)| *existing == sr) {
+                                str_keys.push((sr, ()));
+                            }
+                        }
+                        PropKey::Sym(id) => {
+                            if !sym_keys.contains(&id) {
+                                sym_keys.push(id);
+                            }
+                        }
                     }
                 }
+            }
+            sort_ordinary_str_keys(&mut str_keys, strings);
+            for (sr, _) in str_keys {
+                out.elements.push(JsValue::from_str(sr));
+            }
+            for id in sym_keys {
+                out.elements.push(JsValue::from_sym(id));
             }
             Ok(JsValue::from_obj(heap.alloc(HeapObj::Array(out))))
         }

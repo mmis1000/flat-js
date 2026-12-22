@@ -1020,6 +1020,7 @@ pub struct JsBoundFn {
     pub bound_this: JsValue,
     pub bound_args: Vec<JsValue>,
     pub proto: Option<GcRef>,
+    pub props: Option<Box<PropList>>,
 }
 
 /// ECMAScript `RegExp` backed by pure-Rust `regress::Regex` (freed automatically by GC sweep Drop).
@@ -1333,6 +1334,7 @@ impl Heap {
             HeapObj::DataView(dv) => dv.props.as_deref(),
             HeapObj::Fn(f) => f.props.as_deref(),
             HeapObj::NativeFn(f) => f.props.as_deref(),
+            HeapObj::BoundFn(f) => f.props.as_deref(),
             _ => None,
         }
     }
@@ -1345,6 +1347,7 @@ impl Heap {
             HeapObj::DataView(dv) => Some(dv.props.get_or_insert_with(|| Box::new(Vec::new()))),
             HeapObj::Fn(f) => Some(f.props.get_or_insert_with(|| Box::new(Vec::new()))),
             HeapObj::NativeFn(f) => Some(f.props.get_or_insert_with(|| Box::new(Vec::new()))),
+            HeapObj::BoundFn(f) => Some(f.props.get_or_insert_with(|| Box::new(Vec::new()))),
             _ => None,
         }
     }
@@ -1520,6 +1523,19 @@ impl Heap {
                     if let Some(cr) = bf.bound_this.as_gc_ref() { child_refs.push(cr); }
                     for &a in &bf.bound_args {
                         if let Some(cr) = a.as_gc_ref() { child_refs.push(cr); }
+                    }
+                    if let Some(props) = &bf.props {
+                        for (_, d) in props.iter() {
+                            match d.kind {
+                                PropKind::Data { value, .. } => {
+                                    if let Some(cr) = value.as_gc_ref() { child_refs.push(cr); }
+                                }
+                                PropKind::Accessor { get, set } => {
+                                    if let Some(g) = get { child_refs.push(g); }
+                                    if let Some(s) = set { child_refs.push(s); }
+                                }
+                            }
+                        }
                     }
                 }
                 Some(HeapObj::Map(m)) => {
