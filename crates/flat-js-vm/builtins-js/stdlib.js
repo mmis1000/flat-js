@@ -4643,6 +4643,16 @@
                 }
                 return true;
             }
+            const cur = origGetProto(O);
+            if (cur === proto) return true;
+            if (!origIsExt(O)) return false;
+            // Cycle check
+            let p = proto;
+            while (p !== null) {
+                if (p === O) return false;
+                if (proxyInfo(p) !== undefined) break;
+                p = origGetProto(p);
+            }
             try {
                 origSetProto(O, proto);
                 return true;
@@ -4741,6 +4751,31 @@
             return origReflGet(O, key, recv);
         }
 
+        function ordinarySetWithOwnDesc(O, P, V, Receiver, ownDesc) {
+            if (ownDesc === undefined) {
+                const parent = reflGetProto(O);
+                if (parent !== null) {
+                    return reflSet(parent, P, V, Receiver);
+                }
+                ownDesc = { value: undefined, writable: true, enumerable: true, configurable: true };
+            }
+            if (isDataDesc(ownDesc)) {
+                if (!ownDesc.writable) return false;
+                if (!isObjLike(Receiver)) return false;
+                const existing = reflGetOwnPropDesc(Receiver, P);
+                if (existing !== undefined) {
+                    if (isAccessorDesc(existing)) return false;
+                    if (!existing.writable) return false;
+                    return reflDefineProperty(Receiver, P, { value: V });
+                }
+                return reflDefineProperty(Receiver, P, { value: V, writable: true, enumerable: true, configurable: true });
+            }
+            const setter = ownDesc.set;
+            if (setter === undefined) return false;
+            setter.call(Receiver, V);
+            return true;
+        }
+
         function reflSet(O, P, V, Receiver) {
             if (!isObjLike(O)) throw new TypeErrorCtor("Reflect.set called on non-object");
             const key = toPropKey(P);
@@ -4764,10 +4799,18 @@
                 }
                 return true;
             }
-            return Boolean(origReflSet(O, key, V, recv));
+            const ownDesc = origGetOwnDesc(O, key);
+            return ordinarySetWithOwnDesc(O, key, V, recv, ownDesc);
+        }
+
+        function proxySetStrict(O, P, V, strict) {
+            const ok = reflSet(O, P, V, O);
+            if (!ok && strict) throw new TypeErrorCtor("'set' on proxy: trap returned falsish");
+            return V;
         }
 
         __vm__.defineRootHook("[proxyHas]", reflHas);
+        __vm__.defineRootHook("[proxySet]", proxySetStrict);
 
         const origProxyRevocable = Proxy.revocable;
         function proxyRevocable(target, handler) {

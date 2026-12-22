@@ -9997,6 +9997,31 @@ impl Vm {
                     let target = self.stack[sp];
                     let key = self.stack[sp + 1];
                     let val = self.stack[sp + 2];
+                    if op == 28 && target.as_obj().map_or(false, |r| matches!(self.heap.get(r), HeapObj::Proxy(_))) {
+                        let hook_name = self.strings.intern_str("[proxySet]");
+                        let hook_fn = self
+                            .heap
+                            .env_resolve_opt(self.root_env, hook_name)
+                            .map(|(er, slot)| self.heap.get_env(er).get_slot(slot))
+                            .unwrap_or(JsValue::UNDEFINED);
+                        if hook_fn.is_obj() {
+                            let arg_start = sp;
+                            self.ensure_stack(arg_start + 5);
+                            self.stack[arg_start] = target;
+                            self.stack[arg_start + 1] = key;
+                            self.stack[arg_start + 2] = val;
+                            self.stack[arg_start + 3] = JsValue::from_bool(self.strict);
+                            sp = arg_start + 4;
+                            sync_to_self!();
+                            match self.invoke_callable(hook_fn, JsValue::UNDEFINED, arg_start, 4, arg_start, INVOKE_APPLY, false) {
+                                CallOutcome::EnteredFrame | CallOutcome::Returned => sync_from_self!(),
+                                CallOutcome::HostCall(id) => return StepResult::HostCall(id),
+                                CallOutcome::CompileRequest => return StepResult::CompileRequest,
+                                CallOutcome::Throw(err) => handle_throw!(err),
+                            }
+                            continue;
+                        }
+                    }
                     match self.set_property_or_env(target, key, val, false) {
                         Ok(PropSet::Done) => {
                             self.stack[sp] = if op == 28 { val } else { target };

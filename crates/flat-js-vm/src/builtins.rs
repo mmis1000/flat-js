@@ -813,6 +813,15 @@ pub fn init_realm(
     let object_proto = heap.alloc(HeapObj::Object(JsObject::new(None)));
     let function_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
     let array_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
+    heap.define_own_str_prop(
+        array_proto,
+        wk.length,
+        PropDesc {
+            kind: PropKind::Data { value: JsValue::from_i32(0), writable: true },
+            enumerable: false,
+            configurable: false,
+        },
+    );
     let string_proto = heap.alloc(HeapObj::Object(JsObject::new_boxed(Some(object_proto), JsValue::from_str(wk.empty))));
     let number_proto = heap.alloc(HeapObj::Object(JsObject::new_boxed(Some(object_proto), JsValue::ZERO)));
     let boolean_proto = heap.alloc(HeapObj::Object(JsObject::new_boxed(Some(object_proto), JsValue::FALSE)));
@@ -2821,8 +2830,18 @@ pub fn call_leaf_builtin(
             } else {
                 PropKey::Str(value_to_string(key_v, heap, strings, wk))
             };
-            if target.is_str() {
-                let sr = target.as_str_unchecked();
+            let str_prim = if target.is_str() {
+                Some(target.as_str_unchecked())
+            } else if let Some(r) = target.as_obj() {
+                if let HeapObj::Object(o) = heap.get(r) {
+                    o.primitive.and_then(|p| p.as_str())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(sr) = str_prim {
                 let units = strings.get(sr).to_utf16();
                 let desc_opt = if key == PropKey::Str(wk.length) {
                     Some(PropDesc {
@@ -2855,7 +2874,9 @@ pub fn call_leaf_builtin(
                     heap.define_own_str_prop(obj, k_c, PropDesc::data(JsValue::from_bool(d.configurable)));
                     return Ok(JsValue::from_obj(obj));
                 }
-                return Ok(JsValue::UNDEFINED);
+                if target.is_str() {
+                    return Ok(JsValue::UNDEFINED);
+                }
             }
             let Some(mut tr) = target.as_obj() else { return Ok(JsValue::UNDEFINED); };
             if let HeapObj::Proxy(px) = heap.get(tr) {
