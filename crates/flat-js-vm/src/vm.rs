@@ -461,6 +461,32 @@ pub(crate) struct ToPrimitiveCont {
     pub caller_invoke_type: u8,
     pub caller_strict: bool,
     pub caller_try_base: usize,
+    pub then_update: Option<Box<UpdateOpCont>>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct UpdateOpCont {
+    pub is_static: bool,
+    pub is_inc: bool,
+    pub is_post: bool,
+    pub checked: bool,
+    pub stage: u8,
+    pub target: JsValue,
+    pub key: JsValue,
+    pub result_val: JsValue,
+    pub ret_dst: usize,
+    pub next_pc: usize,
+    pub caller_prog_id: usize,
+    pub caller_scope: GcRef,
+    pub caller_arg_base: usize,
+    pub caller_arg_count: usize,
+    pub caller_is_top_level: bool,
+    pub caller_is_eval: bool,
+    pub caller_this_val: JsValue,
+    pub caller_callee: JsValue,
+    pub caller_invoke_type: u8,
+    pub caller_strict: bool,
+    pub caller_try_base: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -564,6 +590,7 @@ pub(crate) enum NativeContinuation {
     CallAfterGet(CallAfterGetCont),
     SettleThenGetter(SettleThenGetterCont),
     DisposableMethod(DisposableMethodCont),
+    UpdateOp(UpdateOpCont),
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -1804,6 +1831,22 @@ impl Vm {
                     self.root_refs_scratch.push(tp.caller_scope);
                     if let Some(r) = tp.caller_this_val.as_gc_ref() { self.root_refs_scratch.push(r); }
                     if let Some(r) = tp.caller_callee.as_gc_ref() { self.root_refs_scratch.push(r); }
+                    if let Some(uc) = &tp.then_update {
+                        if let Some(r) = uc.target.as_gc_ref() { self.root_refs_scratch.push(r); }
+                        if let Some(r) = uc.key.as_gc_ref() { self.root_refs_scratch.push(r); }
+                        if let Some(r) = uc.result_val.as_gc_ref() { self.root_refs_scratch.push(r); }
+                        self.root_refs_scratch.push(uc.caller_scope);
+                        if let Some(r) = uc.caller_this_val.as_gc_ref() { self.root_refs_scratch.push(r); }
+                        if let Some(r) = uc.caller_callee.as_gc_ref() { self.root_refs_scratch.push(r); }
+                    }
+                }
+                NativeContinuation::UpdateOp(uc) => {
+                    if let Some(r) = uc.target.as_gc_ref() { self.root_refs_scratch.push(r); }
+                    if let Some(r) = uc.key.as_gc_ref() { self.root_refs_scratch.push(r); }
+                    if let Some(r) = uc.result_val.as_gc_ref() { self.root_refs_scratch.push(r); }
+                    self.root_refs_scratch.push(uc.caller_scope);
+                    if let Some(r) = uc.caller_this_val.as_gc_ref() { self.root_refs_scratch.push(r); }
+                    if let Some(r) = uc.caller_callee.as_gc_ref() { self.root_refs_scratch.push(r); }
                 }
                 NativeContinuation::ProxyCallTrap(pc) => {
                     self.root_refs_scratch.push(pc.p_target);
@@ -2856,7 +2899,29 @@ impl Vm {
                 let mut cur = Some(r);
                 while let Some(er) = cur {
                     let env_with = self.heap.get_env(er).with_obj;
+                    let env_parent = self.heap.get_env(er).parent;
                     if let Some(wo) = env_with {
+                        if env_parent.is_none() {
+                            // Bound Object Environment Record from ResolveScope/ResolveScopeGetValue:
+                            // ES262 SetMutableBinding(N, V, S): if strict and binding was deleted, throw ReferenceError.
+                            if self.strict && self.lookup_proto_prop(Some(wo), PropKey::Str(name)).is_none() {
+                                let nstr = self.strings.get(name).to_rust_string();
+                                return Err(make_error_obj(
+                                    &mut self.heap,
+                                    &mut self.strings,
+                                    &self.wk,
+                                    self.realm.reference_error_proto,
+                                    "ReferenceError",
+                                    &format!("{nstr} is not defined"),
+                                ));
+                            }
+                            return self.set_property_or_env(
+                                JsValue::from_obj(wo),
+                                key,
+                                val,
+                                false,
+                            );
+                        }
                         if self.lookup_proto_prop(Some(wo), PropKey::Str(name)).is_some()
                             && !self.is_unscopable(wo, name)
                         {
@@ -2867,7 +2932,7 @@ impl Vm {
                                 false,
                             );
                         }
-                        cur = self.heap.get_env(er).parent;
+                        cur = env_parent;
                         continue;
                     }
                     if let Some(ind) = &self.heap.get_env(er).indirect {
@@ -3619,6 +3684,9 @@ impl Vm {
                                 self.try_base = dm.caller_try_base;
                                 self.sp = dm.saved_sp;
                             }
+                            NativeContinuation::UpdateOp(uc) => {
+                                self.restore_update_op_caller(&uc);
+                            }
                             NativeContinuation::ObjectRest(orc) => {
                                 self.prog_id = orc.caller_prog_id;
                                 self.pc = orc.next_pc;
@@ -4154,6 +4222,9 @@ impl Vm {
             NativeContinuation::DisposableMethod(dm) => {
                 self.advance_disposable_method(dm, ret_val);
             }
+            NativeContinuation::UpdateOp(uc) => {
+                self.resume_update_op(uc, ret_val);
+            }
             NativeContinuation::ObjectRest(mut orc) => {
                 let (k, _) = orc.pending[orc.index];
                 self.heap.define_own_prop(orc.out, k, PropDesc::data(ret_val));
@@ -4502,25 +4573,35 @@ impl Vm {
         };
 
         if wu.update_op != 0 {
-            let old = match self.get_property_or_env(target, JsValue::from_str(wu.name)) {
-                Ok(PropGet::Value(v)) => v,
-                Err(err) => {
-                    if !self.throw_value(err) { self.last_error = err; }
-                    return;
-                }
-                _ => JsValue::UNDEFINED,
+            let uc = UpdateOpCont {
+                is_static: false,
+                is_inc: wu.update_op == 119 || wu.update_op == 126,
+                is_post: wu.update_op == 116 || wu.update_op == 119,
+                checked: false,
+                stage: 0,
+                target,
+                key: JsValue::from_str(wu.name),
+                result_val: JsValue::UNDEFINED,
+                ret_dst: wu.ret_dst,
+                next_pc: wu.next_pc,
+                caller_prog_id: wu.caller_prog_id,
+                caller_scope: wu.caller_scope,
+                caller_arg_base: wu.caller_arg_base,
+                caller_arg_count: wu.caller_arg_count,
+                caller_is_top_level: wu.caller_is_top_level,
+                caller_is_eval: wu.caller_is_eval,
+                caller_this_val: wu.caller_this_val,
+                caller_callee: wu.caller_callee,
+                caller_invoke_type: wu.caller_invoke_type,
+                caller_strict: wu.caller_strict,
+                caller_try_base: wu.caller_try_base,
             };
-            let delta = if wu.update_op == 119 || wu.update_op == 126 { 1.0 } else { -1.0 };
-            let old_num = JsValue::from_number(value_to_f64(old, &self.strings));
-            let next = JsValue::from_number(old_num.to_f64() + delta);
-            if let Err(err) = self.set_property_or_env(target, JsValue::from_str(wu.name), next, false) {
-                if !self.throw_value(err) { self.last_error = err; }
-                return;
+            match self.start_dynamic_update_op(uc) {
+                CoerceOutcome::Throw(err) => {
+                    if !self.throw_value(err) { self.last_error = err; }
+                }
+                _ => {}
             }
-            self.sp = wu.ret_dst;
-            self.ensure_stack(self.sp + 1);
-            self.stack[self.sp] = if wu.update_op == 116 || wu.update_op == 119 { old_num } else { next };
-            self.sp += 1;
             return;
         }
 
@@ -5484,6 +5565,355 @@ impl Vm {
             self.lookup_disposable_sym(dm, SYM_DISPOSE, 1);
         } else {
             self.finish_disposable_method(dm, ret_val);
+        }
+    }
+
+    fn restore_update_op_caller(&mut self, uc: &UpdateOpCont) {
+        self.prog_id = uc.caller_prog_id;
+        self.pc = uc.next_pc;
+        self.scope = uc.caller_scope;
+        self.arg_base = uc.caller_arg_base;
+        self.arg_count = uc.caller_arg_count;
+        self.is_top_level = uc.caller_is_top_level;
+        self.is_eval = uc.caller_is_eval;
+        self.this_val = uc.caller_this_val;
+        self.callee = uc.caller_callee;
+        self.invoke_type = uc.caller_invoke_type;
+        self.strict = uc.caller_strict;
+        self.try_base = uc.caller_try_base;
+        self.sp = uc.ret_dst;
+    }
+
+    fn start_dynamic_update_op(&mut self, mut uc: UpdateOpCont) -> CoerceOutcome {
+        match self.get_property_or_env(uc.target, uc.key) {
+            Ok(PropGet::Value(v)) => self.drive_update_op_with_old(uc, v),
+            Ok(PropGet::Getter(getter, recv)) => {
+                uc.stage = 0;
+                let slot = uc.ret_dst;
+                self.ensure_stack(slot + 1);
+                self.sp = slot;
+                let saved_flen = self.frames.len();
+                let saved_glen = self.gen_callers.len();
+                match self.invoke_callable(JsValue::from_obj(getter), recv, slot, 0, slot, INVOKE_APPLY, false) {
+                    CallOutcome::EnteredFrame => {
+                        let cidx = self.continuations.len();
+                        self.continuations.push(NativeContinuation::UpdateOp(uc));
+                        self.attach_continuation(saved_flen, saved_glen, cidx);
+                        CoerceOutcome::Called
+                    }
+                    CallOutcome::Returned => {
+                        let v = self.stack[slot];
+                        self.drive_update_op_with_old(uc, v)
+                    }
+                    CallOutcome::HostCall(id) => CoerceOutcome::HostCall(id),
+                    CallOutcome::CompileRequest => CoerceOutcome::CompileRequest,
+                    CallOutcome::Throw(err) => {
+                        self.restore_update_op_caller(&uc);
+                        CoerceOutcome::Throw(err)
+                    }
+                }
+            }
+            Ok(PropGet::ProxyTrap { trap, handler, target, key, receiver }) => {
+                uc.stage = 0;
+                let slot = uc.ret_dst;
+                self.ensure_stack(slot + 4);
+                self.stack[slot] = JsValue::from_obj(target);
+                self.stack[slot + 1] = key;
+                self.stack[slot + 2] = receiver;
+                self.sp = slot + 3;
+                let saved_flen = self.frames.len();
+                let saved_glen = self.gen_callers.len();
+                match self.invoke_callable(JsValue::from_obj(trap), JsValue::from_obj(handler), slot, 3, slot, INVOKE_APPLY, false) {
+                    CallOutcome::EnteredFrame => {
+                        let cidx = self.continuations.len();
+                        self.continuations.push(NativeContinuation::UpdateOp(uc));
+                        self.attach_continuation(saved_flen, saved_glen, cidx);
+                        CoerceOutcome::Called
+                    }
+                    CallOutcome::Returned => {
+                        let v = self.stack[slot];
+                        self.drive_update_op_with_old(uc, v)
+                    }
+                    CallOutcome::HostCall(id) => CoerceOutcome::HostCall(id),
+                    CallOutcome::CompileRequest => CoerceOutcome::CompileRequest,
+                    CallOutcome::Throw(err) => {
+                        self.restore_update_op_caller(&uc);
+                        CoerceOutcome::Throw(err)
+                    }
+                }
+            }
+            Ok(PropGet::WithUnscopables { wo, name, env_parent, getter, recv, stage }) => {
+                let update_op = match (uc.is_post, uc.is_inc) {
+                    (true, false) => 116,
+                    (true, true) => 119,
+                    (false, true) => 126,
+                    (false, false) => 129,
+                };
+                let wu = WithUnscopablesCont {
+                    wo,
+                    name,
+                    env_parent,
+                    stage,
+                    update_op,
+                    ret_dst: uc.ret_dst,
+                    next_pc: uc.next_pc,
+                    caller_prog_id: uc.caller_prog_id,
+                    caller_scope: uc.caller_scope,
+                    caller_arg_base: uc.caller_arg_base,
+                    caller_arg_count: uc.caller_arg_count,
+                    caller_is_top_level: uc.caller_is_top_level,
+                    caller_is_eval: uc.caller_is_eval,
+                    caller_this_val: uc.caller_this_val,
+                    caller_callee: uc.caller_callee,
+                    caller_invoke_type: uc.caller_invoke_type,
+                    caller_strict: uc.caller_strict,
+                    caller_try_base: uc.caller_try_base,
+                };
+                let arg_start = uc.ret_dst;
+                let argc = if stage == 2 {
+                    self.ensure_stack(arg_start + 3);
+                    self.stack[arg_start] = JsValue::from_obj(wo);
+                    self.stack[arg_start + 1] = JsValue::from_str(name);
+                    self.sp = arg_start + 2;
+                    2
+                } else {
+                    self.sp = arg_start;
+                    0
+                };
+                let saved_flen = self.frames.len();
+                let saved_glen = self.gen_callers.len();
+                match self.invoke_callable(JsValue::from_obj(getter), recv, arg_start, argc, uc.ret_dst, INVOKE_APPLY, false) {
+                    CallOutcome::EnteredFrame => {
+                        let cidx = self.continuations.len();
+                        self.continuations.push(NativeContinuation::WithUnscopables(wu));
+                        self.attach_continuation(saved_flen, saved_glen, cidx);
+                        CoerceOutcome::Called
+                    }
+                    CallOutcome::Returned => {
+                        let v = self.stack[uc.ret_dst];
+                        self.resume_with_unscopables_cont(wu, v);
+                        CoerceOutcome::Called
+                    }
+                    CallOutcome::HostCall(id) => CoerceOutcome::HostCall(id),
+                    CallOutcome::CompileRequest => CoerceOutcome::CompileRequest,
+                    CallOutcome::Throw(err) => {
+                        self.restore_update_op_caller(&uc);
+                        CoerceOutcome::Throw(err)
+                    }
+                }
+            }
+            Err(err) => {
+                self.restore_update_op_caller(&uc);
+                CoerceOutcome::Throw(err)
+            }
+        }
+    }
+
+    fn drive_update_op_with_old(&mut self, uc: UpdateOpCont, old: JsValue) -> CoerceOutcome {
+        if old.is_obj() {
+            let tp = ToPrimitiveCont {
+                orig: old,
+                hint_kind: 1,
+                stage: TP_STAGE_GET_EXOTIC,
+                slot: uc.ret_dst,
+                op_pc: uc.next_pc,
+                saved_sp: uc.ret_dst,
+                caller_prog_id: uc.caller_prog_id,
+                caller_scope: uc.caller_scope,
+                caller_arg_base: uc.caller_arg_base,
+                caller_arg_count: uc.caller_arg_count,
+                caller_is_top_level: uc.caller_is_top_level,
+                caller_is_eval: uc.caller_is_eval,
+                caller_this_val: uc.caller_this_val,
+                caller_callee: uc.caller_callee,
+                caller_invoke_type: uc.caller_invoke_type,
+                caller_strict: uc.caller_strict,
+                caller_try_base: uc.caller_try_base,
+                then_update: Some(Box::new(uc)),
+            };
+            self.drive_to_primitive_from_step(tp, TP_STAGE_GET_EXOTIC, None)
+        } else {
+            self.finish_update_op_with_prim(uc, old)
+        }
+    }
+
+    fn finish_update_op_with_prim(&mut self, mut uc: UpdateOpCont, prim: JsValue) -> CoerceOutcome {
+        self.restore_update_op_caller(&uc);
+        let (old_num, next) = if prim.is_sym() {
+            let err = make_error_obj(
+                &mut self.heap,
+                &mut self.strings,
+                &self.wk,
+                self.realm.type_error_proto,
+                "TypeError",
+                "Cannot convert a Symbol value to a number",
+            );
+            return CoerceOutcome::Throw(err);
+        } else if let Some(br) = prim.as_bigint() {
+            let one = JsBigInt::from_i64(1);
+            let res_bi = if let HeapObj::BigInt(bi) = self.heap.get(br) {
+                if uc.is_inc { bi.add(&one) } else { bi.sub(&one) }
+            } else {
+                JsBigInt::zero()
+            };
+            let next_val = JsValue::from_bigint(self.heap.alloc(HeapObj::BigInt(res_bi)));
+            (prim, next_val)
+        } else if prim.is_int32() {
+            let oi = prim.as_i32_unchecked();
+            let n = if uc.is_inc {
+                oi.checked_add(1).map_or_else(|| JsValue::from_f64(oi as f64 + 1.0), JsValue::from_i32)
+            } else {
+                oi.checked_sub(1).map_or_else(|| JsValue::from_f64(oi as f64 - 1.0), JsValue::from_i32)
+            };
+            (prim, n)
+        } else {
+            let of = value_to_f64(prim, &self.strings);
+            let delta = if uc.is_inc { 1.0 } else { -1.0 };
+            (JsValue::from_number(of), JsValue::from_number(of + delta))
+        };
+        uc.result_val = if uc.is_post { old_num } else { next };
+        if uc.is_static {
+            let env_ref = uc.target.as_obj().unwrap();
+            let idx = uc.key.to_i32_fast() as usize;
+            let is_frozen = uc.checked && (self.heap.get_env(env_ref).get_flag(idx) & SLOT_FROZEN) != 0;
+            if is_frozen {
+                let err = make_error_obj(
+                    &mut self.heap,
+                    &mut self.strings,
+                    &self.wk,
+                    self.realm.type_error_proto,
+                    "TypeError",
+                    "Assignment to constant variable.",
+                );
+                return CoerceOutcome::Throw(err);
+            }
+            self.heap.get_env_mut(env_ref).set_slot(idx, next);
+            self.ensure_stack(uc.ret_dst + 1);
+            self.stack[uc.ret_dst] = uc.result_val;
+            self.sp = uc.ret_dst + 1;
+            return CoerceOutcome::Called;
+        }
+        match self.set_property_or_env(uc.target, uc.key, next, false) {
+            Ok(PropSet::Done) => {
+                self.ensure_stack(uc.ret_dst + 1);
+                self.stack[uc.ret_dst] = uc.result_val;
+                self.sp = uc.ret_dst + 1;
+                CoerceOutcome::Called
+            }
+            Ok(PropSet::Setter(setter, recv, val)) => {
+                uc.stage = 1;
+                let slot = uc.ret_dst;
+                self.ensure_stack(slot + 2);
+                self.stack[slot] = val;
+                self.sp = slot + 1;
+                let saved_flen = self.frames.len();
+                let saved_glen = self.gen_callers.len();
+                match self.invoke_callable(JsValue::from_obj(setter), recv, slot, 1, slot, INVOKE_APPLY, false) {
+                    CallOutcome::EnteredFrame => {
+                        let cidx = self.continuations.len();
+                        self.continuations.push(NativeContinuation::UpdateOp(uc));
+                        self.attach_continuation(saved_flen, saved_glen, cidx);
+                        CoerceOutcome::Called
+                    }
+                    CallOutcome::Returned => {
+                        self.restore_update_op_caller(&uc);
+                        self.ensure_stack(uc.ret_dst + 1);
+                        self.stack[uc.ret_dst] = uc.result_val;
+                        self.sp = uc.ret_dst + 1;
+                        CoerceOutcome::Called
+                    }
+                    CallOutcome::HostCall(id) => CoerceOutcome::HostCall(id),
+                    CallOutcome::CompileRequest => CoerceOutcome::CompileRequest,
+                    CallOutcome::Throw(err) => {
+                        self.restore_update_op_caller(&uc);
+                        CoerceOutcome::Throw(err)
+                    }
+                }
+            }
+            Ok(PropSet::ProxyTrap { trap, handler, target, key, val, receiver }) => {
+                uc.stage = 2;
+                let slot = uc.ret_dst;
+                self.ensure_stack(slot + 5);
+                self.stack[slot] = JsValue::from_obj(target);
+                self.stack[slot + 1] = key;
+                self.stack[slot + 2] = val;
+                self.stack[slot + 3] = receiver;
+                self.sp = slot + 4;
+                let saved_flen = self.frames.len();
+                let saved_glen = self.gen_callers.len();
+                match self.invoke_callable(JsValue::from_obj(trap), JsValue::from_obj(handler), slot, 4, slot, INVOKE_APPLY, false) {
+                    CallOutcome::EnteredFrame => {
+                        let cidx = self.continuations.len();
+                        self.continuations.push(NativeContinuation::UpdateOp(uc));
+                        self.attach_continuation(saved_flen, saved_glen, cidx);
+                        CoerceOutcome::Called
+                    }
+                    CallOutcome::Returned => {
+                        let trap_ret = self.stack[slot];
+                        self.restore_update_op_caller(&uc);
+                        if !self.is_truthy(trap_ret) && uc.caller_strict {
+                            let err = make_error_obj(
+                                &mut self.heap,
+                                &mut self.strings,
+                                &self.wk,
+                                self.realm.type_error_proto,
+                                "TypeError",
+                                "'set' on proxy: trap returned falsy",
+                            );
+                            return CoerceOutcome::Throw(err);
+                        }
+                        self.ensure_stack(uc.ret_dst + 1);
+                        self.stack[uc.ret_dst] = uc.result_val;
+                        self.sp = uc.ret_dst + 1;
+                        CoerceOutcome::Called
+                    }
+                    CallOutcome::HostCall(id) => CoerceOutcome::HostCall(id),
+                    CallOutcome::CompileRequest => CoerceOutcome::CompileRequest,
+                    CallOutcome::Throw(err) => {
+                        self.restore_update_op_caller(&uc);
+                        CoerceOutcome::Throw(err)
+                    }
+                }
+            }
+            Err(err) => CoerceOutcome::Throw(err),
+        }
+    }
+
+    fn resume_update_op(&mut self, uc: UpdateOpCont, ret_val: JsValue) {
+        match uc.stage {
+            0 => {
+                if let CoerceOutcome::Throw(err) = self.drive_update_op_with_old(uc, ret_val) {
+                    if !self.throw_value(err) {
+                        self.last_error = err;
+                    }
+                }
+            }
+            1 => {
+                self.restore_update_op_caller(&uc);
+                self.ensure_stack(uc.ret_dst + 1);
+                self.stack[uc.ret_dst] = uc.result_val;
+                self.sp = uc.ret_dst + 1;
+            }
+            _ => {
+                self.restore_update_op_caller(&uc);
+                if !self.is_truthy(ret_val) && uc.caller_strict {
+                    let err = make_error_obj(
+                        &mut self.heap,
+                        &mut self.strings,
+                        &self.wk,
+                        self.realm.type_error_proto,
+                        "TypeError",
+                        "'set' on proxy: trap returned falsy",
+                    );
+                    if !self.throw_value(err) {
+                        self.last_error = err;
+                    }
+                    return;
+                }
+                self.ensure_stack(uc.ret_dst + 1);
+                self.stack[uc.ret_dst] = uc.result_val;
+                self.sp = uc.ret_dst + 1;
+            }
         }
     }
 
@@ -9044,6 +9474,7 @@ impl Vm {
             caller_invoke_type: self.invoke_type,
             caller_strict: self.strict,
             caller_try_base: self.try_base,
+            then_update: None,
         };
         self.drive_to_primitive_from_step(tp, TP_STAGE_GET_EXOTIC, None)
     }
@@ -9148,6 +9579,9 @@ impl Vm {
                 TP_STAGE_CALL_EXOTIC => {
                     let res = pending_ret.take().unwrap_or(JsValue::UNDEFINED);
                     if !res.is_obj() {
+                        if let Some(uc) = tp.then_update.take() {
+                            return self.finish_update_op_with_prim(*uc, res);
+                        }
                         self.stack[tp.slot] = res;
                         self.sp = tp.saved_sp;
                         return CoerceOutcome::Ready;
@@ -9214,6 +9648,9 @@ impl Vm {
                 TP_STAGE_CALL_FIRST | TP_STAGE_CALL_SECOND => {
                     let res = pending_ret.take().unwrap_or(JsValue::UNDEFINED);
                     if !res.is_obj() {
+                        if let Some(uc) = tp.then_update.take() {
+                            return self.finish_update_op_with_prim(*uc, res);
+                        }
                         self.stack[tp.slot] = res;
                         self.sp = tp.saved_sp;
                         return CoerceOutcome::Ready;
@@ -9241,28 +9678,42 @@ impl Vm {
         name_val: JsValue,
         op_pc: usize,
     ) -> GcRef {
+        let resolved_cname = if let Some(sr) = name_val.as_str() {
+            sr
+        } else if name_val.is_sym() {
+            let sid = name_val.as_sym_unchecked();
+            match self.symbols.description(sid) {
+                Some(dsr) => {
+                    let d = self.strings.get(dsr).to_rust_string();
+                    self.strings.intern_str(&format!("[{d}]"))
+                }
+                None => self.wk.empty,
+            }
+        } else if !name_val.is_undefined() && !name_val.is_null() {
+            self.to_str_key(name_val)
+        } else {
+            self.wk.empty
+        };
         let class_ref = if let Some(cr) = ctor_val.as_obj() {
-            if let Some(cname) = name_val.as_str() {
-                if cname != self.wk.empty {
-                    let should_set = match self.heap.get(cr) {
-                        HeapObj::Fn(f) => f.name == self.wk.empty,
-                        _ => false,
-                    };
-                    if should_set {
-                        if let HeapObj::Fn(f) = self.heap.get_mut(cr) {
-                            f.name = cname;
-                        }
-                        self.heap.define_own_str_prop(
-                            cr,
-                            self.wk.name,
-                            PropDesc::readonly(JsValue::from_str(cname), false, true),
-                        );
+            if resolved_cname != self.wk.empty {
+                let should_set = match self.heap.get(cr) {
+                    HeapObj::Fn(f) => f.name == self.wk.empty,
+                    _ => false,
+                };
+                if should_set {
+                    if let HeapObj::Fn(f) = self.heap.get_mut(cr) {
+                        f.name = resolved_cname;
                     }
+                    self.heap.define_own_str_prop(
+                        cr,
+                        self.wk.name,
+                        PropDesc::readonly(JsValue::from_str(resolved_cname), false, true),
+                    );
                 }
             }
             cr
         } else {
-            let cname = name_val.as_str().unwrap_or(self.wk.empty);
+            let cname = resolved_cname;
             let mut props = Vec::with_capacity(3);
             prop_list_define(
                 &mut props,
@@ -9276,7 +9727,7 @@ impl Vm {
             );
             let cr = self.heap.alloc(HeapObj::NativeFn(crate::heap::JsNativeFn {
                 id: B_DEFAULT_CLASS_CTOR,
-                realm_id: 0,
+                realm_id: self.cur_realm_id,
                 name: cname,
                 length: 0,
                 proto: ctor_parent,
@@ -10887,16 +11338,28 @@ impl Vm {
                             let name = self.to_str_key(key);
                             let mut cur = Some(r);
                             while let Some(er) = cur {
-                                let env = self.heap.get_env(er);
-                                if env.with_obj.is_some() {
+                                let env_with = self.heap.get_env(er).with_obj;
+                                let env_parent = self.heap.get_env(er).parent;
+                                if let Some(wo) = env_with {
+                                    if self.lookup_proto_prop(Some(wo), PropKey::Str(name)).is_some()
+                                        && !self.is_unscopable(wo, name)
+                                    {
+                                        if self.strict {
+                                            let bound_env = self.heap.alloc(HeapObj::Env(JsEnv::new_with_obj(None, wo)));
+                                            resolved = JsValue::from_obj(bound_env);
+                                        } else {
+                                            resolved = JsValue::from_obj(wo);
+                                        }
+                                        break;
+                                    }
+                                    cur = env_parent;
+                                    continue;
+                                }
+                                if self.heap.get_env(er).resolve_index(name).is_some() {
                                     resolved = JsValue::from_obj(er);
                                     break;
                                 }
-                                if env.resolve_index(name).is_some() {
-                                    resolved = JsValue::from_obj(er);
-                                    break;
-                                }
-                                cur = env.parent;
+                                cur = env_parent;
                             }
                         }
                     }
@@ -13205,73 +13668,42 @@ impl Vm {
                     sp -= 2;
                     let target = self.stack[sp];
                     let key = self.stack[sp + 1];
-                    let old = match self.get_property_or_env(target, key) {
-                        Ok(PropGet::Value(v)) => v,
-                        Ok(PropGet::WithUnscopables { wo, name, env_parent, getter, recv, stage }) => {
-                            let ret_dst = sp;
-                            let wu = WithUnscopablesCont {
-                                wo,
-                                name,
-                                env_parent,
-                                stage,
-                                update_op: op as u8,
-                                ret_dst,
-                                next_pc: pc,
-                                caller_prog_id: self.prog_id,
-                                caller_scope: scope,
-                                caller_arg_base: self.arg_base,
-                                caller_arg_count: self.arg_count,
-                                caller_is_top_level: self.is_top_level,
-                                caller_is_eval: self.is_eval,
-                                caller_this_val: self.this_val,
-                                caller_callee: self.callee,
-                                caller_invoke_type: self.invoke_type,
-                                caller_strict: self.strict,
-                                caller_try_base: self.try_base,
-                            };
-                            let arg_start = sp;
-                            let argc = if stage == 2 {
-                                self.ensure_stack(arg_start + 3);
-                                self.stack[arg_start] = JsValue::from_obj(wo);
-                                self.stack[arg_start + 1] = JsValue::from_str(name);
-                                sp = arg_start + 2;
-                                2
-                            } else {
-                                0
-                            };
-                            sync_to_self!();
-                            let saved_flen = self.frames.len();
-                            let saved_glen = self.gen_callers.len();
-                            match self.invoke_callable(JsValue::from_obj(getter), recv, arg_start, argc, ret_dst, INVOKE_APPLY, false) {
-                                CallOutcome::EnteredFrame => {
-                                    let cidx = self.continuations.len();
-                                    self.continuations.push(NativeContinuation::WithUnscopables(wu));
-                                    self.attach_continuation(saved_flen, saved_glen, cidx);
-                                    sync_from_self!();
-                                    continue;
-                                }
-                                CallOutcome::Returned => {
-                                    let v = self.stack[ret_dst];
-                                    self.resume_with_unscopables_cont(wu, v);
-                                    sync_from_self!();
-                                    continue;
-                                }
-                                CallOutcome::HostCall(id) => return StepResult::HostCall(id),
-                                CallOutcome::CompileRequest => return StepResult::CompileRequest,
-                                CallOutcome::Throw(err) => handle_throw!(err),
-                            }
-                        }
-                        Err(err) => handle_throw!(err),
-                        _ => JsValue::UNDEFINED,
+                    let uc = UpdateOpCont {
+                        is_static: false,
+                        is_inc: op == 119 || op == 126,
+                        is_post: op == 116 || op == 119,
+                        checked: false,
+                        stage: 0,
+                        target,
+                        key,
+                        result_val: JsValue::UNDEFINED,
+                        ret_dst: sp,
+                        next_pc: pc,
+                        caller_prog_id: self.prog_id,
+                        caller_scope: scope,
+                        caller_arg_base: self.arg_base,
+                        caller_arg_count: self.arg_count,
+                        caller_is_top_level: self.is_top_level,
+                        caller_is_eval: self.is_eval,
+                        caller_this_val: self.this_val,
+                        caller_callee: self.callee,
+                        caller_invoke_type: self.invoke_type,
+                        caller_strict: self.strict,
+                        caller_try_base: self.try_base,
                     };
-                    let delta = if op == 119 || op == 126 { 1.0 } else { -1.0 };
-                    let old_num = JsValue::from_number(value_to_f64(old, &self.strings));
-                    let next = JsValue::from_number(old_num.to_f64() + delta);
-                    if let Err(err) = self.set_property_or_env(target, key, next, false) {
-                        handle_throw!(err);
+                    sync_to_self!();
+                    match self.start_dynamic_update_op(uc) {
+                        CoerceOutcome::Ready | CoerceOutcome::Called => {
+                            sync_from_self!();
+                            continue;
+                        }
+                        CoerceOutcome::HostCall(id) => return StepResult::HostCall(id),
+                        CoerceOutcome::CompileRequest => return StepResult::CompileRequest,
+                        CoerceOutcome::Throw(err) => {
+                            sync_from_self!();
+                            handle_throw!(err);
+                        }
                     }
-                    self.stack[sp] = if op == 116 || op == 119 { old_num } else { next };
-                    sp += 1;
                 }
                 // 117, 118, 120, 121, 127, 128, 130, 131: Static ++ / -- (postfix & prefix)
                 117 | 118 | 120 | 121 | 127 | 128 | 130 | 131 => {
@@ -13283,35 +13715,78 @@ impl Vm {
                     let is_inc = matches!(op, 120 | 121 | 127 | 128);
                     let is_post = matches!(op, 117 | 118 | 120 | 121);
 
-                    let env = self.heap.get_env_mut(env_ref);
-                    if checked && (env.get_flag(idx) & SLOT_FROZEN) != 0 {
+                    let old = self.heap.get_env(env_ref).get_slot(idx);
+                    if old.is_empty() {
                         let err = make_error_obj(
                             &mut self.heap,
                             &mut self.strings,
                             &self.wk,
-                            self.realm.type_error_proto,
-                            "TypeError",
-                            "Assignment to constant variable.",
+                            self.realm.reference_error_proto,
+                            "ReferenceError",
+                            "Cannot access variable before initialization",
                         );
                         handle_throw!(err);
                     }
-                    let old = env.get_slot(idx);
-                    let (old_num, next) = if old.is_int32() {
+                    if old.is_int32() {
+                        let env = self.heap.get_env_mut(env_ref);
+                        if checked && (env.get_flag(idx) & SLOT_FROZEN) != 0 {
+                            let err = make_error_obj(
+                                &mut self.heap,
+                                &mut self.strings,
+                                &self.wk,
+                                self.realm.type_error_proto,
+                                "TypeError",
+                                "Assignment to constant variable.",
+                            );
+                            handle_throw!(err);
+                        }
                         let oi = old.as_i32_unchecked();
-                        let n = if is_inc {
+                        let next = if is_inc {
                             oi.checked_add(1).map_or_else(|| JsValue::from_f64(oi as f64 + 1.0), JsValue::from_i32)
                         } else {
                             oi.checked_sub(1).map_or_else(|| JsValue::from_f64(oi as f64 - 1.0), JsValue::from_i32)
                         };
-                        (old, n)
+                        env.set_slot(idx, next);
+                        self.stack[sp] = if is_post { old } else { next };
+                        sp += 1;
                     } else {
-                        let of = value_to_f64(old, &self.strings);
-                        let delta = if is_inc { 1.0 } else { -1.0 };
-                        (JsValue::from_f64(of), JsValue::from_f64(of + delta))
-                    };
-                    env.set_slot(idx, next);
-                    self.stack[sp] = if is_post { old_num } else { next };
-                    sp += 1;
+                        let uc = UpdateOpCont {
+                            is_static: true,
+                            is_inc,
+                            is_post,
+                            checked,
+                            stage: 0,
+                            target: JsValue::from_obj(env_ref),
+                            key: JsValue::from_i32(idx as i32),
+                            result_val: JsValue::UNDEFINED,
+                            ret_dst: sp,
+                            next_pc: pc,
+                            caller_prog_id: self.prog_id,
+                            caller_scope: scope,
+                            caller_arg_base: self.arg_base,
+                            caller_arg_count: self.arg_count,
+                            caller_is_top_level: self.is_top_level,
+                            caller_is_eval: self.is_eval,
+                            caller_this_val: self.this_val,
+                            caller_callee: self.callee,
+                            caller_invoke_type: self.invoke_type,
+                            caller_strict: self.strict,
+                            caller_try_base: self.try_base,
+                        };
+                        sync_to_self!();
+                        match self.drive_update_op_with_old(uc, old) {
+                            CoerceOutcome::Ready | CoerceOutcome::Called => {
+                                sync_from_self!();
+                                continue;
+                            }
+                            CoerceOutcome::HostCall(id) => return StepResult::HostCall(id),
+                            CoerceOutcome::CompileRequest => return StepResult::CompileRequest,
+                            CoerceOutcome::Throw(err) => {
+                                sync_from_self!();
+                                handle_throw!(err);
+                            }
+                        }
+                    }
                 }
                 // 122: PrefixUnaryPlus (+)
                 122 => {
