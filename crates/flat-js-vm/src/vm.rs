@@ -285,9 +285,28 @@ pub(crate) struct DisposableMethodCont {
     pub is_async: bool,
     /// 0 = waiting for @@asyncDispose getter/proxy, 1 = waiting for @@dispose getter/proxy
     pub stage: u8,
-    pub tf_idx: usize,
+    pub disposables_id: u32,
     pub slot: usize,
     pub next_pc: usize,
+    pub saved_sp: usize,
+    pub caller_prog_id: usize,
+    pub caller_scope: GcRef,
+    pub caller_arg_base: usize,
+    pub caller_arg_count: usize,
+    pub caller_is_top_level: bool,
+    pub caller_is_eval: bool,
+    pub caller_this_val: JsValue,
+    pub caller_callee: JsValue,
+    pub caller_invoke_type: u8,
+    pub caller_strict: bool,
+    pub caller_try_base: usize,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct DisposeResourceCont {
+    pub is_async: bool,
+    pub is_fallback: bool,
+    pub op_pc: usize,
     pub saved_sp: usize,
     pub caller_prog_id: usize,
     pub caller_scope: GcRef,
@@ -590,6 +609,7 @@ pub(crate) enum NativeContinuation {
     CallAfterGet(CallAfterGetCont),
     SettleThenGetter(SettleThenGetterCont),
     DisposableMethod(DisposableMethodCont),
+    DisposeResource(DisposeResourceCont),
     UpdateOp(UpdateOpCont),
 }
 
@@ -692,7 +712,8 @@ pub struct Vm {
     active_microtask_running: bool,
     class_static_inits: Vec<(GcRef, Vec<ClassInitItem>)>,
     class_instance_inits: Vec<(GcRef, Vec<ClassInitItem>)>,
-    disposables: Vec<(usize, Vec<(JsValue, Option<GcRef>, bool)>)>,
+    disposables: Vec<(u32, Vec<(JsValue, Option<GcRef>, bool, bool)>)>,
+    next_disposables_id: u32,
     decorations: Vec<(GcRef, DecorationState)>,
     pub(crate) root_env: GcRef,
     pub(crate) scope: GcRef,
@@ -772,6 +793,7 @@ impl Vm {
             class_static_inits: Vec::new(),
             class_instance_inits: Vec::new(),
             disposables: Vec::new(),
+            next_disposables_id: 1,
             decorations: Vec::new(),
             root_env,
             scope: root_env,
@@ -1793,6 +1815,11 @@ impl Vm {
                     if let Some(r) = dm.caller_this_val.as_gc_ref() { self.root_refs_scratch.push(r); }
                     if let Some(r) = dm.caller_callee.as_gc_ref() { self.root_refs_scratch.push(r); }
                 }
+                NativeContinuation::DisposeResource(dc) => {
+                    self.root_refs_scratch.push(dc.caller_scope);
+                    if let Some(r) = dc.caller_this_val.as_gc_ref() { self.root_refs_scratch.push(r); }
+                    if let Some(r) = dc.caller_callee.as_gc_ref() { self.root_refs_scratch.push(r); }
+                }
                 NativeContinuation::ObjectRest(orc) => {
                     self.root_refs_scratch.push(orc.out);
                     self.root_refs_scratch.push(orc.caller_scope);
@@ -1944,7 +1971,7 @@ impl Vm {
             }
         }
         for (_, list) in &self.disposables {
-            for &(v, m, _) in list {
+            for &(v, m, _, _) in list {
                 if let Some(r) = v.as_gc_ref() { self.root_refs_scratch.push(r); }
                 if let Some(mr) = m { self.root_refs_scratch.push(mr); }
             }
@@ -3586,6 +3613,10 @@ impl Vm {
                     if let Some(ap) = async_p {
                         // Async function rejects its returned promise instead of throwing synchronously!
                         self.settle_promise(ap, true, value);
+                        if let Some(cidx) = gc.cont_idx {
+                            self.resume_native_continuation(cidx, JsValue::from_obj(ap));
+                            return true;
+                        }
                         if gc.caller_pc != usize::MAX {
                             self.ensure_stack(self.sp + 1);
                             self.stack[self.sp] = JsValue::from_obj(ap);
@@ -3683,6 +3714,16 @@ impl Vm {
                                 self.strict = dm.caller_strict;
                                 self.try_base = dm.caller_try_base;
                                 self.sp = dm.saved_sp;
+                            }
+                            NativeContinuation::DisposeResource(dc) => {
+                                self.restore_dispose_resource_caller(&dc);
+                                if dc.is_async && dc.is_fallback {
+                                    let rej_p = self.alloc_promise(PROMISE_REJECTED, value);
+                                    let _ = self.suspend_for_disposal_await(JsValue::from_obj(rej_p), dc.op_pc);
+                                } else {
+                                    self.record_disposal_error(value);
+                                }
+                                return true;
                             }
                             NativeContinuation::UpdateOp(uc) => {
                                 self.restore_update_op_caller(&uc);
@@ -4221,6 +4262,13 @@ impl Vm {
             }
             NativeContinuation::DisposableMethod(dm) => {
                 self.advance_disposable_method(dm, ret_val);
+            }
+            NativeContinuation::DisposeResource(dc) => {
+                self.restore_dispose_resource_caller(&dc);
+                if dc.is_async {
+                    let await_val = if dc.is_fallback { JsValue::UNDEFINED } else { ret_val };
+                    let _ = self.suspend_for_disposal_await(await_val, dc.op_pc);
+                }
             }
             NativeContinuation::UpdateOp(uc) => {
                 self.resume_update_op(uc, ret_val);
@@ -5476,6 +5524,143 @@ impl Vm {
         self.sp = dm.saved_sp;
     }
 
+    fn ensure_try_frame_disposables_id(&mut self) -> u32 {
+        if let Some(tf) = self.try_frames.last_mut() {
+            if tf.disposables_id == 0 {
+                let id = self.next_disposables_id;
+                self.next_disposables_id = self.next_disposables_id.wrapping_add(1).max(1);
+                tf.disposables_id = id;
+            }
+            tf.disposables_id
+        } else {
+            0
+        }
+    }
+
+    fn restore_dispose_resource_caller(&mut self, dc: &DisposeResourceCont) {
+        self.prog_id = dc.caller_prog_id;
+        self.pc = dc.op_pc;
+        self.scope = dc.caller_scope;
+        self.arg_base = dc.caller_arg_base;
+        self.arg_count = dc.caller_arg_count;
+        self.is_top_level = dc.caller_is_top_level;
+        self.is_eval = dc.caller_is_eval;
+        self.this_val = dc.caller_this_val;
+        self.callee = dc.caller_callee;
+        self.invoke_type = dc.caller_invoke_type;
+        self.strict = dc.caller_strict;
+        self.try_base = dc.caller_try_base;
+        self.sp = dc.saved_sp;
+    }
+
+    fn record_disposal_error(&mut self, err: JsValue) {
+        if let Some(tf) = self.try_frames.last_mut() {
+            if tf.resolve_kind == ResolveKind::Throw {
+                let prev = tf.value;
+                let mut sup = JsObject::new(Some(self.realm.suppressed_error_proto));
+                let ke = PropKey::Str(self.strings.intern_str("error"));
+                let ks = PropKey::Str(self.strings.intern_str("suppressed"));
+                let km = PropKey::Str(self.wk.message);
+                let msg = JsValue::from_str(self.strings.intern_str("An error was suppressed during disposal."));
+                prop_list_define(&mut sup.props, ke, PropDesc::data(err));
+                prop_list_define(&mut sup.props, ks, PropDesc::data(prev));
+                prop_list_define(&mut sup.props, km, PropDesc::method(msg, false));
+                tf.value = JsValue::from_obj(self.heap.alloc(HeapObj::Object(sup)));
+            } else {
+                tf.resolve_kind = ResolveKind::Throw;
+                tf.value = err;
+            }
+        }
+    }
+
+    fn suspend_for_disposal_await(&mut self, awaited: JsValue, op_pc: usize) -> Option<JsValue> {
+        let awaited_p = if let Some(r) = awaited.as_obj() {
+            if matches!(self.heap.get(r), HeapObj::Promise(_)) {
+                r
+            } else {
+                let p = self.alloc_promise(PROMISE_PENDING, JsValue::UNDEFINED);
+                self.settle_promise(p, false, awaited);
+                p
+            }
+        } else {
+            self.alloc_promise(PROMISE_FULFILLED, awaited)
+        };
+        if let Some(tf) = self.try_frames.last_mut() {
+            tf.awaiting_disposal = true;
+        }
+        if let Some(gc) = self.gen_callers.pop() {
+            let saved_stack = self.stack[gc.gen_sp_base..self.sp].to_vec();
+            let saved_try_frames: Vec<TryFrame> = self.try_frames.drain(gc.gen_try_base..).map(|mut tf| {
+                tf.saved_sp = tf.saved_sp.saturating_sub(gc.gen_sp_base);
+                tf
+            }).collect();
+            let async_p = match self.heap.get_mut(gc.gen_ref) {
+                HeapObj::Generator(g) => {
+                    g.state = GEN_SUSPENDED_YIELD;
+                    g.prog_id = self.prog_id;
+                    g.pc = op_pc;
+                    g.scope = self.scope;
+                    g.strict = self.strict;
+                    g.saved_stack = saved_stack;
+                    g.saved_try_frames = saved_try_frames;
+                    g.async_promise.unwrap_or(awaited_p)
+                }
+                _ => awaited_p,
+            };
+            self.attach_promise_reaction(awaited_p, PromiseReaction::ResumeAsync { gen_ref: gc.gen_ref });
+            self.prog_id = gc.caller_prog_id;
+            self.pc = gc.caller_pc;
+            self.scope = gc.caller_scope;
+            self.arg_base = gc.caller_arg_base;
+            self.arg_count = gc.caller_arg_count;
+            self.is_top_level = gc.caller_is_top_level;
+            self.is_eval = gc.caller_is_eval;
+            self.this_val = gc.caller_this_val;
+            self.callee = gc.caller_callee;
+            self.invoke_type = gc.caller_invoke_type;
+            self.strict = gc.caller_strict;
+            self.try_base = gc.caller_try_base;
+            if let Some(cidx) = gc.cont_idx {
+                self.resume_native_continuation(cidx, JsValue::from_obj(async_p));
+                return None;
+            }
+            if self.pc == usize::MAX {
+                return Some(JsValue::UNDEFINED);
+            }
+            self.sp = gc.ret_dst;
+            self.ensure_stack(self.sp + 1);
+            self.stack[self.sp] = JsValue::from_obj(async_p);
+            self.sp += 1;
+            None
+        } else {
+            let saved_stack = self.stack[0..self.sp].to_vec();
+            let saved_try_frames: Vec<TryFrame> = self.try_frames.drain(..).collect();
+            let tla_p = self.alloc_promise(PROMISE_PENDING, JsValue::UNDEFINED);
+            let gen_ref = self.heap.alloc(HeapObj::Generator(JsGenerator {
+                state: GEN_SUSPENDED_YIELD,
+                prog_id: self.prog_id,
+                pc: op_pc,
+                scope: self.scope,
+                this_val: self.this_val,
+                callee: self.callee,
+                strict: self.strict,
+                saved_args: Vec::new(),
+                saved_stack,
+                saved_try_frames,
+                pending_resume_kind: GEN_RESUME_NEXT,
+                pending_resume_val: JsValue::UNDEFINED,
+                async_promise: Some(tla_p),
+                delegate: None,
+                delegate_next: None,
+                is_async_gen: false,
+                awaiting_ys_kind: 0,
+                proto: Some(self.realm.generator_proto),
+            }));
+            self.attach_promise_reaction(awaited_p, PromiseReaction::ResumeAsync { gen_ref });
+            Some(JsValue::from_obj(tla_p))
+        }
+    }
+
     fn finish_disposable_method(&mut self, dm: DisposableMethodCont, method: JsValue) {
         let is_callable = method.as_obj().map_or(false, |r| {
             matches!(self.heap.get(r), HeapObj::Fn(_) | HeapObj::NativeFn(_) | HeapObj::BoundFn(_) | HeapObj::AutoAccessorFn(_) | HeapObj::Proxy(_))
@@ -5487,10 +5672,11 @@ impl Vm {
             return;
         }
         let m_ref = method.as_obj().unwrap();
-        if let Some((_, list)) = self.disposables.iter_mut().find(|(i, _)| *i == dm.tf_idx) {
-            list.push((dm.val, Some(m_ref), dm.is_async));
+        let is_fallback = dm.is_async && dm.stage == 1;
+        if let Some((_, list)) = self.disposables.iter_mut().find(|(i, _)| *i == dm.disposables_id) {
+            list.push((dm.val, Some(m_ref), dm.is_async, is_fallback));
         } else {
-            self.disposables.push((dm.tf_idx, vec![(dm.val, Some(m_ref), dm.is_async)]));
+            self.disposables.push((dm.disposables_id, vec![(dm.val, Some(m_ref), dm.is_async, is_fallback)]));
         }
         self.restore_disposable_caller(&dm);
     }
@@ -8833,8 +9019,18 @@ impl Vm {
                         CallOutcome::EnteredFrame => {
                             if mt.is_rejected {
                                 self.sp -= 1;
-                                if !self.throw_value(mt.value) || self.pc == usize::MAX {
+                                if self.try_frames.last().map_or(false, |tf| tf.awaiting_disposal) {
+                                    if let Some(tf) = self.try_frames.last_mut() {
+                                        tf.awaiting_disposal = false;
+                                    }
+                                    self.record_disposal_error(mt.value);
+                                } else if !self.throw_value(mt.value) || self.pc == usize::MAX {
                                     continue;
+                                }
+                            } else if self.try_frames.last().map_or(false, |tf| tf.awaiting_disposal) {
+                                self.sp -= 1;
+                                if let Some(tf) = self.try_frames.last_mut() {
+                                    tf.awaiting_disposal = false;
                                 }
                             }
                             self.active_microtask_running = true;
@@ -11732,6 +11928,8 @@ impl Vm {
                         break_addr: 0,
                         break_depth: 0,
                         saved_eval_result: JsValue::UNDEFINED,
+                        disposables_id: 0,
+                        awaiting_disposal: false,
                     });
                 }
                 // 51: Call | 53: CallAsEval
@@ -14806,6 +15004,12 @@ impl Vm {
                         self.invoke_type = gc.caller_invoke_type;
                         self.strict = gc.caller_strict;
                         self.try_base = gc.caller_try_base;
+                        if let Some(cidx) = gc.cont_idx {
+                            sync_to_self!();
+                            self.resume_native_continuation(cidx, JsValue::from_obj(async_p));
+                            sync_from_self!();
+                            continue;
+                        }
                         if pc == usize::MAX {
                             sync_to_self!();
                             return StepResult::Done(JsValue::UNDEFINED);
@@ -15431,11 +15635,11 @@ impl Vm {
                     let val = self.stack[sp - 1]; // peek, leave on stack
                     if val.is_nullish() {
                         if !is_async { continue; }
-                        let tf_idx = self.try_frames.len();
-                        if let Some((_, list)) = self.disposables.iter_mut().find(|(i, _)| *i == tf_idx) {
-                            list.push((val, None, true));
+                        let disp_id = self.ensure_try_frame_disposables_id();
+                        if let Some((_, list)) = self.disposables.iter_mut().find(|(i, _)| *i == disp_id) {
+                            list.push((val, None, true, false));
                         } else {
-                            self.disposables.push((tf_idx, vec![(val, None, true)]));
+                            self.disposables.push((disp_id, vec![(val, None, true, false)]));
                         }
                         continue;
                     }
@@ -15443,12 +15647,12 @@ impl Vm {
                         let err = make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Invalid disposable resource");
                         handle_throw!(err);
                     }
-                    let tf_idx = self.try_frames.len();
+                    let disposables_id = self.ensure_try_frame_disposables_id();
                     let dm = DisposableMethodCont {
                         val,
                         is_async,
                         stage: if is_async { 0 } else { 1 },
-                        tf_idx,
+                        disposables_id,
                         slot: sp,
                         next_pc: pc,
                         saved_sp: sp,
@@ -15480,56 +15684,88 @@ impl Vm {
                 }
                 // 151: DisposeResources
                 151 => {
-                    let tf_idx = self.try_frames.len();
-                    let next_res = self.disposables
-                        .iter_mut()
-                        .find(|(i, _)| *i == tf_idx)
-                        .and_then(|(_, list)| list.pop());
-                    if let Some((val, method_opt, _is_async)) = next_res {
+                    let disp_id = self.try_frames.last().map_or(0, |tf| tf.disposables_id);
+                    let next_res = if disp_id != 0 {
+                        self.disposables
+                            .iter_mut()
+                            .find(|(i, _)| *i == disp_id)
+                            .and_then(|(_, list)| list.pop())
+                    } else {
+                        None
+                    };
+                    if let Some((val, method_opt, is_async, is_fallback)) = next_res {
                         if let Some(m_ref) = method_opt {
-                            // Re-enter op_pc after this disposer finishes so all LIFO disposers run!
                             pc = op_pc;
                             let slot = sp;
                             self.ensure_stack(slot + 1);
+                            let dc = DisposeResourceCont {
+                                is_async,
+                                is_fallback,
+                                op_pc,
+                                saved_sp: slot,
+                                caller_prog_id: self.prog_id,
+                                caller_scope: scope,
+                                caller_arg_base: self.arg_base,
+                                caller_arg_count: self.arg_count,
+                                caller_is_top_level: self.is_top_level,
+                                caller_is_eval: self.is_eval,
+                                caller_this_val: self.this_val,
+                                caller_callee: self.callee,
+                                caller_invoke_type: self.invoke_type,
+                                caller_strict: self.strict,
+                                caller_try_base: self.try_base,
+                            };
                             sync_to_self!();
-                            let before_f = self.frames.len();
+                            let saved_flen = self.frames.len();
+                            let saved_glen = self.gen_callers.len();
                             match self.invoke_callable(JsValue::from_obj(m_ref), val, slot, 0, slot, INVOKE_APPLY, false) {
                                 CallOutcome::EnteredFrame => {
-                                    if let Some(f) = self.frames.get_mut(before_f) {
-                                        f.restore_sp = slot;
-                                    }
+                                    let cidx = self.continuations.len();
+                                    self.continuations.push(NativeContinuation::DisposeResource(dc));
+                                    self.attach_continuation(saved_flen, saved_glen, cidx);
                                     sync_from_self!();
                                 }
                                 CallOutcome::Returned => {
+                                    let ret_v = self.stack[slot];
                                     self.sp = slot;
+                                    if is_async {
+                                        let await_val = if is_fallback { JsValue::UNDEFINED } else { ret_v };
+                                        if let Some(done_v) = self.suspend_for_disposal_await(await_val, op_pc) {
+                                            return StepResult::Done(done_v);
+                                        }
+                                    }
                                     sync_from_self!();
                                 }
                                 CallOutcome::HostCall(id) => return StepResult::HostCall(id),
                                 CallOutcome::CompileRequest => return StepResult::CompileRequest,
                                 CallOutcome::Throw(err) => {
-                                    // Record/suppress error on active TryFrame and continue disposing remaining resources
-                                    if let Some(tf) = self.try_frames.last_mut() {
-                                        if tf.resolve_kind == ResolveKind::Throw {
-                                            let prev = tf.value;
-                                            let mut sup = JsObject::new(Some(self.realm.suppressed_error_proto));
-                                            let ke = PropKey::Str(self.strings.intern_str("error"));
-                                            let ks = PropKey::Str(self.strings.intern_str("suppressed"));
-                                            prop_list_define(&mut sup.props, ke, PropDesc::data(err));
-                                            prop_list_define(&mut sup.props, ks, PropDesc::data(prev));
-                                            tf.value = JsValue::from_obj(self.heap.alloc(HeapObj::Object(sup)));
-                                        } else {
-                                            tf.resolve_kind = ResolveKind::Throw;
-                                            tf.value = err;
+                                    self.sp = slot;
+                                    if is_async && is_fallback {
+                                        let rej_p = self.alloc_promise(PROMISE_REJECTED, err);
+                                        if let Some(done_v) = self.suspend_for_disposal_await(JsValue::from_obj(rej_p), op_pc) {
+                                            return StepResult::Done(done_v);
                                         }
+                                    } else {
+                                        self.record_disposal_error(err);
                                     }
                                     sync_from_self!();
                                 }
                             }
+                        } else if is_async {
+                            pc = op_pc;
+                            sync_to_self!();
+                            if let Some(done_v) = self.suspend_for_disposal_await(JsValue::UNDEFINED, op_pc) {
+                                return StepResult::Done(done_v);
+                            }
+                            sync_from_self!();
                         } else {
                             pc = op_pc;
                         }
-                    } else {
-                        self.disposables.retain(|(i, _)| *i != tf_idx);
+                    } else if disp_id != 0 {
+                        self.disposables.retain(|(i, _)| *i != disp_id);
+                        if let Some(tf) = self.try_frames.last_mut() {
+                            tf.disposables_id = 0;
+                        }
                     }
                 }
                 // 152: CloseResourceIterator

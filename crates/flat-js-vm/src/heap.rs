@@ -897,6 +897,8 @@ pub struct TryFrame {
     pub break_addr: usize,
     pub break_depth: i32,
     pub saved_eval_result: JsValue,
+    pub disposables_id: u32,
+    pub awaiting_disposal: bool,
 }
 
 pub const PROMISE_PENDING: u8 = 0;

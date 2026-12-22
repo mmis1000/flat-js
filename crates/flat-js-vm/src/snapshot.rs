@@ -815,6 +815,8 @@ impl Vm {
                 break_addr: r.u32()? as usize,
                 break_depth: r.i32()?,
                 saved_eval_result: r.val()?,
+                disposables_id: 0,
+                awaiting_disposal: false,
             });
         }
 
