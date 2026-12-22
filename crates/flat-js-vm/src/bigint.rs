@@ -37,6 +37,29 @@ impl JsBigInt {
         Self { neg: false, limbs }
     }
 
+    /// Exact conversion of a finite integer `f64` (i.e. `f.is_finite() && f.fract() == 0.0`) to `JsBigInt`.
+    pub fn from_finite_integer_f64(f: f64) -> Self {
+        if f == 0.0 {
+            return Self::zero();
+        }
+        let bits = f.to_bits();
+        let neg = (bits >> 63) != 0;
+        let exp = ((bits >> 52) & 0x7FF) as i32 - 1023;
+        let mantissa = (bits & 0x000F_FFFF_FFFF_FFFF) | 0x0010_0000_0000_0000;
+        let shift = exp - 52;
+        let mut out = if shift >= 0 {
+            Self::from_u64(mantissa).shl_bits(shift as usize)
+        } else if shift > -53 {
+            Self::from_u64(mantissa >> ((-shift) as u32))
+        } else {
+            Self::zero()
+        };
+        if !out.limbs.is_empty() {
+            out.neg = neg;
+        }
+        out
+    }
+
     #[inline]
     pub fn is_zero(&self) -> bool {
         self.limbs.is_empty()
@@ -344,6 +367,53 @@ impl JsBigInt {
         }
         let mut res = Self { neg: self.neg, limbs: out };
         res.normalize();
+        res
+    }
+
+    /// Arithmetic right shift (floor division by `2^bits`, matching ES BigInt `>>`).
+    pub fn shr_arith(&self, bits: usize) -> Self {
+        if self.is_zero() || bits == 0 {
+            return self.clone();
+        }
+        let word_shift = bits / 32;
+        let bit_shift = bits % 32;
+        if word_shift >= self.limbs.len() {
+            return if self.neg { Self::from_i64(-1) } else { Self::zero() };
+        }
+        let mut has_rem = false;
+        if self.neg {
+            for &w in &self.limbs[..word_shift] {
+                if w != 0 {
+                    has_rem = true;
+                    break;
+                }
+            }
+            if !has_rem && bit_shift > 0 && (self.limbs[word_shift] & ((1u32 << bit_shift) - 1)) != 0 {
+                has_rem = true;
+            }
+        }
+        let rem_len = self.limbs.len() - word_shift;
+        let mut out = vec![0u32; rem_len];
+        if bit_shift == 0 {
+            for i in 0..rem_len {
+                out[i] = self.limbs[i + word_shift];
+            }
+        } else {
+            for i in 0..rem_len {
+                let lo = self.limbs[i + word_shift] >> bit_shift;
+                let hi = if i + word_shift + 1 < self.limbs.len() {
+                    self.limbs[i + word_shift + 1] << (32 - bit_shift)
+                } else {
+                    0
+                };
+                out[i] = lo | hi;
+            }
+        }
+        let mut res = Self { neg: self.neg, limbs: out };
+        res.normalize();
+        if self.neg && has_rem {
+            res = res.sub(&Self::from_i64(1));
+        }
         res
     }
 

@@ -1974,14 +1974,14 @@ impl Vm {
                 let bf = b.to_f64();
                 if !bf.is_finite() || bf.fract() != 0.0 { return false; }
                 if let HeapObj::BigInt(ab) = self.heap.get(ar) {
-                    return ab.to_f64() == bf;
+                    return *ab == JsBigInt::from_finite_integer_f64(bf);
                 }
             }
             if let (true, Some(br)) = (a.is_number(), b.as_bigint()) {
                 let af = a.to_f64();
                 if !af.is_finite() || af.fract() != 0.0 { return false; }
                 if let HeapObj::BigInt(bb) = self.heap.get(br) {
-                    return af == bb.to_f64();
+                    return JsBigInt::from_finite_integer_f64(af) == *bb;
                 }
             }
             if let (Some(ar), true) = (a.as_bigint(), b.is_str()) {
@@ -6850,7 +6850,7 @@ impl Vm {
                         compile_flags |= 2; // withStrict
                     }
                     if direct_eval {
-                        if self.heap.env_resolve_opt(self.scope, self.wk.special_new_target).is_some() {
+                        if self.heap.env_resolve_opt(self.scope, self.wk.special_new_target).map_or(false, |(er, _)| er != self.root_env) {
                             compile_flags |= 4; // allowDirectEvalNewTarget
                         }
                         if self.heap.env_resolve_opt(self.scope, self.wk.special_super_home).is_some() {
@@ -9303,22 +9303,20 @@ impl Vm {
         if f.is_nan() { return None; }
         if f == f64::INFINITY { return Some(Ordering::Less); }
         if f == f64::NEG_INFINITY { return Some(Ordering::Greater); }
-        let bf = bi.to_f64();
-        if bf.is_infinite() {
-            return Some(if bi.neg { Ordering::Less } else { Ordering::Greater });
-        }
-        if bf < f {
-            Some(Ordering::Less)
-        } else if bf > f {
-            Some(Ordering::Greater)
-        } else {
-            // Exact equality check when magnitude fits in i64
-            let trunc = f.trunc();
-            let frac = f - trunc;
-            if frac != 0.0 {
-                return Some(if frac > 0.0 { Ordering::Less } else { Ordering::Greater });
+        let trunc = f.trunc();
+        let frac = f - trunc;
+        let fi = JsBigInt::from_finite_integer_f64(trunc);
+        match bi.cmp(&fi) {
+            Ordering::Equal => {
+                if frac > 0.0 {
+                    Some(Ordering::Less)
+                } else if frac < 0.0 {
+                    Some(Ordering::Greater)
+                } else {
+                    Some(Ordering::Equal)
+                }
             }
-            Some(Ordering::Equal)
+            ord => Some(ord),
         }
     }
 
@@ -9397,12 +9395,27 @@ impl Vm {
                 Some(p) => p,
                 None => return Err(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.range_error_proto, "RangeError", "Exponent must be positive")),
             },
-            89 => {
-                if bb.neg {
-                    return Err(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.range_error_proto, "RangeError", "Negative shift"));
+            89 | 85 => {
+                // `89` = `<<`, `85` = `>>`. Negative shift reverses direction.
+                let is_right = (op == 85) ^ bb.neg;
+                let shift = if bb.limbs.len() > 1 {
+                    if is_right {
+                        return Ok(JsValue::from_bigint(self.heap.alloc(HeapObj::BigInt(
+                            if ab.neg { JsBigInt::from_i64(-1) } else { JsBigInt::zero() }
+                        ))));
+                    }
+                    return Err(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.range_error_proto, "RangeError", "Maximum BigInt size exceeded"));
+                } else {
+                    bb.limbs.first().copied().unwrap_or(0) as usize
+                };
+                if is_right {
+                    ab.shr_arith(shift)
+                } else {
+                    if !ab.is_zero() && shift > 1_000_000 {
+                        return Err(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.range_error_proto, "RangeError", "Maximum BigInt size exceeded"));
+                    }
+                    ab.shl_bits(shift)
                 }
-                let shift = bb.limbs.first().copied().unwrap_or(0) as usize;
-                ab.shl_bits(shift)
             }
             86 => return Err(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "BigInts have no unsigned right shift, use >> instead")),
             _ => JsBigInt::zero(),
@@ -9473,6 +9486,22 @@ impl Vm {
                         CoerceOutcome::CompileRequest => return StepResult::CompileRequest,
                         CoerceOutcome::Throw(err) => handle_throw!(err),
                     }
+                }
+            }};
+        }
+        macro_rules! ensure_numeric {
+            ($slot:expr, $op_pc:expr) => {{
+                ensure_primitive!($slot, "number", $op_pc);
+                if self.stack[$slot].is_sym() {
+                    let err = make_error_obj(
+                        &mut self.heap,
+                        &mut self.strings,
+                        &self.wk,
+                        self.realm.type_error_proto,
+                        "TypeError",
+                        "Cannot convert a Symbol value to a number",
+                    );
+                    handle_throw!(err);
                 }
             }};
         }
@@ -12338,8 +12367,8 @@ impl Vm {
                 }
                 // 80: BMinus
                 80 => {
-                    ensure_primitive!(sp - 2, "number", op_pc);
-                    ensure_primitive!(sp - 1, "number", op_pc);
+                    ensure_numeric!(sp - 2, op_pc);
+                    ensure_numeric!(sp - 1, op_pc);
                     sp -= 1;
                     let b = self.stack[sp];
                     let a = self.stack[sp - 1];
@@ -12361,8 +12390,8 @@ impl Vm {
                 }
                 // 81: BCaret (^)
                 81 => {
-                    ensure_primitive!(sp - 2, "number", op_pc);
-                    ensure_primitive!(sp - 1, "number", op_pc);
+                    ensure_numeric!(sp - 2, op_pc);
+                    ensure_numeric!(sp - 1, op_pc);
                     sp -= 1;
                     let b = self.stack[sp];
                     let a = self.stack[sp - 1];
@@ -12381,8 +12410,8 @@ impl Vm {
                 }
                 // 82: BAmpersand (&)
                 82 => {
-                    ensure_primitive!(sp - 2, "number", op_pc);
-                    ensure_primitive!(sp - 1, "number", op_pc);
+                    ensure_numeric!(sp - 2, op_pc);
+                    ensure_numeric!(sp - 1, op_pc);
                     sp -= 1;
                     let b = self.stack[sp];
                     let a = self.stack[sp - 1];
@@ -12401,8 +12430,8 @@ impl Vm {
                 }
                 // 83: BBar (|)
                 83 => {
-                    ensure_primitive!(sp - 2, "number", op_pc);
-                    ensure_primitive!(sp - 1, "number", op_pc);
+                    ensure_numeric!(sp - 2, op_pc);
+                    ensure_numeric!(sp - 1, op_pc);
                     sp -= 1;
                     let b = self.stack[sp];
                     let a = self.stack[sp - 1];
@@ -12438,25 +12467,39 @@ impl Vm {
                 }
                 // 85: BGreaterThanGreaterThan (>>)
                 85 => {
-                    ensure_primitive!(sp - 2, "number", op_pc);
-                    ensure_primitive!(sp - 1, "number", op_pc);
+                    ensure_numeric!(sp - 2, op_pc);
+                    ensure_numeric!(sp - 1, op_pc);
                     sp -= 1;
                     let b = self.stack[sp];
                     let a = self.stack[sp - 1];
-                    let ai = if a.is_int32() { a.as_i32_unchecked() } else { to_int32_f64(value_to_f64(a, &self.strings)) };
-                    let bi = (if b.is_int32() { b.as_i32_unchecked() } else { to_int32_f64(value_to_f64(b, &self.strings)) } as u32) & 0x1F;
-                    self.stack[sp - 1] = JsValue::from_i32(ai >> bi);
+                    if a.is_bigint() || b.is_bigint() {
+                        match self.bigint_binop(a, b, 85) {
+                            Ok(v) => self.stack[sp - 1] = v,
+                            Err(err) => handle_throw!(err),
+                        }
+                    } else {
+                        let ai = if a.is_int32() { a.as_i32_unchecked() } else { to_int32_f64(value_to_f64(a, &self.strings)) };
+                        let bi = (if b.is_int32() { b.as_i32_unchecked() } else { to_int32_f64(value_to_f64(b, &self.strings)) } as u32) & 0x1F;
+                        self.stack[sp - 1] = JsValue::from_i32(ai >> bi);
+                    }
                 }
                 // 86: BGreaterThanGreaterThanGreaterThan (>>>)
                 86 => {
-                    ensure_primitive!(sp - 2, "number", op_pc);
-                    ensure_primitive!(sp - 1, "number", op_pc);
+                    ensure_numeric!(sp - 2, op_pc);
+                    ensure_numeric!(sp - 1, op_pc);
                     sp -= 1;
                     let b = self.stack[sp];
                     let a = self.stack[sp - 1];
-                    let au = (if a.is_int32() { a.as_i32_unchecked() } else { to_int32_f64(value_to_f64(a, &self.strings)) }) as u32;
-                    let bi = (if b.is_int32() { b.as_i32_unchecked() } else { to_int32_f64(value_to_f64(b, &self.strings)) } as u32) & 0x1F;
-                    self.stack[sp - 1] = JsValue::from_number((au >> bi) as f64);
+                    if a.is_bigint() || b.is_bigint() {
+                        match self.bigint_binop(a, b, 86) {
+                            Ok(v) => self.stack[sp - 1] = v,
+                            Err(err) => handle_throw!(err),
+                        }
+                    } else {
+                        let au = (if a.is_int32() { a.as_i32_unchecked() } else { to_int32_f64(value_to_f64(a, &self.strings)) }) as u32;
+                        let bi = (if b.is_int32() { b.as_i32_unchecked() } else { to_int32_f64(value_to_f64(b, &self.strings)) } as u32) & 0x1F;
+                        self.stack[sp - 1] = JsValue::from_number((au >> bi) as f64);
+                    }
                 }
                 // 87: BGreaterThanEquals (>=)
                 87 => {
@@ -12494,14 +12537,21 @@ impl Vm {
                 }
                 // 89: BLessThanLessThan (<<)
                 89 => {
-                    ensure_primitive!(sp - 2, "number", op_pc);
-                    ensure_primitive!(sp - 1, "number", op_pc);
+                    ensure_numeric!(sp - 2, op_pc);
+                    ensure_numeric!(sp - 1, op_pc);
                     sp -= 1;
                     let b = self.stack[sp];
                     let a = self.stack[sp - 1];
-                    let ai = if a.is_int32() { a.as_i32_unchecked() } else { to_int32_f64(value_to_f64(a, &self.strings)) };
-                    let bi = (if b.is_int32() { b.as_i32_unchecked() } else { to_int32_f64(value_to_f64(b, &self.strings)) } as u32) & 0x1F;
-                    self.stack[sp - 1] = JsValue::from_i32(ai << bi);
+                    if a.is_bigint() || b.is_bigint() {
+                        match self.bigint_binop(a, b, 89) {
+                            Ok(v) => self.stack[sp - 1] = v,
+                            Err(err) => handle_throw!(err),
+                        }
+                    } else {
+                        let ai = if a.is_int32() { a.as_i32_unchecked() } else { to_int32_f64(value_to_f64(a, &self.strings)) };
+                        let bi = (if b.is_int32() { b.as_i32_unchecked() } else { to_int32_f64(value_to_f64(b, &self.strings)) } as u32) & 0x1F;
+                        self.stack[sp - 1] = JsValue::from_i32(ai << bi);
+                    }
                 }
                 // 90: BLessThanEquals (<=)
                 90 => {
@@ -12545,8 +12595,8 @@ impl Vm {
                 }
                 // 95: BAsterisk (*)
                 95 => {
-                    ensure_primitive!(sp - 2, "number", op_pc);
-                    ensure_primitive!(sp - 1, "number", op_pc);
+                    ensure_numeric!(sp - 2, op_pc);
+                    ensure_numeric!(sp - 1, op_pc);
                     sp -= 1;
                     let b = self.stack[sp];
                     let a = self.stack[sp - 1];
@@ -12574,8 +12624,8 @@ impl Vm {
                 }
                 // 96: BSlash (/)
                 96 => {
-                    ensure_primitive!(sp - 2, "number", op_pc);
-                    ensure_primitive!(sp - 1, "number", op_pc);
+                    ensure_numeric!(sp - 2, op_pc);
+                    ensure_numeric!(sp - 1, op_pc);
                     sp -= 1;
                     let b = self.stack[sp];
                     let a = self.stack[sp - 1];
@@ -12590,8 +12640,8 @@ impl Vm {
                 }
                 // 97: BPercent (%)
                 97 => {
-                    ensure_primitive!(sp - 2, "number", op_pc);
-                    ensure_primitive!(sp - 1, "number", op_pc);
+                    ensure_numeric!(sp - 2, op_pc);
+                    ensure_numeric!(sp - 1, op_pc);
                     sp -= 1;
                     let b = self.stack[sp];
                     let a = self.stack[sp - 1];
@@ -12616,8 +12666,8 @@ impl Vm {
                 }
                 // 98: BAsteriskAsterisk (**)
                 98 => {
-                    ensure_primitive!(sp - 2, "number", op_pc);
-                    ensure_primitive!(sp - 1, "number", op_pc);
+                    ensure_numeric!(sp - 2, op_pc);
+                    ensure_numeric!(sp - 1, op_pc);
                     sp -= 1;
                     let b = self.stack[sp];
                     let a = self.stack[sp - 1];
@@ -12727,6 +12777,15 @@ impl Vm {
                             &mut self.heap, &mut self.strings, &self.wk,
                             self.realm.type_error_proto, "TypeError",
                             "Cannot convert undefined or null to object",
+                        );
+                        handle_throw!(err);
+                    }
+                    if target_peek.as_obj().map_or(false, |r| matches!(self.heap.get(r), HeapObj::SuperRef(_))) {
+                        sp -= 2;
+                        let err = make_error_obj(
+                            &mut self.heap, &mut self.strings, &self.wk,
+                            self.realm.reference_error_proto, "ReferenceError",
+                            "Unsupported reference to 'super'",
                         );
                         handle_throw!(err);
                     }
