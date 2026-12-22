@@ -352,8 +352,10 @@ pub(crate) struct WithUnscopablesCont {
     pub wo: GcRef,
     pub name: StrRef,
     pub env_parent: Option<GcRef>,
-    /// 0 = waiting for `get [Symbol.unscopables]()`, 1 = waiting for `get unscopables[name]()`
+    /// 0 = waiting for `get [Symbol.unscopables]()`, 1 = waiting for `get unscopables[name]()`, 2 = waiting for `Proxy.has(wo, name)`
     pub stage: u8,
+    /// 0 = normal Get, or 116/119/126/129 for dynamic ++/--
+    pub update_op: u8,
     pub ret_dst: usize,
     pub next_pc: usize,
     pub caller_prog_id: usize,
@@ -2390,8 +2392,33 @@ impl Vm {
                 while let Some(er) = cur {
                     let env = self.heap.get_env(er);
                     if let Some(wo) = env.with_obj {
+                        let env_parent = env.parent;
+                        if let HeapObj::Proxy(px) = self.heap.get(wo) {
+                            if px.handler.is_none() {
+                                return Err(make_error_obj(
+                                    &mut self.heap,
+                                    &mut self.strings,
+                                    &self.wk,
+                                    self.realm.type_error_proto,
+                                    "TypeError",
+                                    "Cannot perform 'has' on a proxy that has been revoked",
+                                ));
+                            }
+                            let hook_name = self.strings.intern_str("[proxyHas]");
+                            if let Some((er_h, slot_h)) = self.heap.env_resolve_opt(self.root_env, hook_name) {
+                                if let Some(has_hook) = self.heap.get_env(er_h).get_slot(slot_h).as_obj() {
+                                    return Ok(PropGet::WithUnscopables {
+                                        wo,
+                                        name,
+                                        env_parent,
+                                        getter: has_hook,
+                                        recv: JsValue::UNDEFINED,
+                                        stage: 2,
+                                    });
+                                }
+                            }
+                        }
                         if let Some(d) = self.lookup_proto_prop(Some(wo), PropKey::Str(name)) {
-                            let env_parent = env.parent;
                             if let Some(ud) = self.lookup_proto_prop(Some(wo), PropKey::Sym(SYM_UNSCOPABLES)) {
                                 match ud.kind {
                                     PropKind::Accessor { get: Some(getter), .. } => {
@@ -2809,8 +2836,7 @@ impl Vm {
                 while let Some(er) = cur {
                     let env_with = self.heap.get_env(er).with_obj;
                     if let Some(wo) = env_with {
-                        if !init_mode
-                            && self.lookup_proto_prop(Some(wo), PropKey::Str(name)).is_some()
+                        if self.lookup_proto_prop(Some(wo), PropKey::Str(name)).is_some()
                             && !self.is_unscopable(wo, name)
                         {
                             return self.set_property_or_env(
@@ -4213,7 +4239,108 @@ impl Vm {
         self.strict = wu.caller_strict;
         self.try_base = wu.caller_try_base;
 
-        let is_unscopable = if wu.stage == 0 {
+        let is_unscopable = if wu.stage == 2 {
+            // Result of `Proxy.has(wo, name)`
+            if !self.is_truthy(ret_val) {
+                true
+            } else {
+                // Has returned true -> check `wo[Symbol.unscopables]` (data/getter/Proxy)
+                match self.get_property_or_env(JsValue::from_obj(wu.wo), JsValue::from_sym(SYM_UNSCOPABLES)) {
+                    Ok(PropGet::Value(v)) => {
+                        if let Some(ur) = v.as_obj() {
+                            match self.get_property_or_env(JsValue::from_obj(ur), JsValue::from_str(wu.name)) {
+                                Ok(PropGet::Value(nv)) => self.is_truthy(nv),
+                                Ok(PropGet::Getter(g2, r2)) => {
+                                    wu.stage = 1;
+                                    let slot = wu.ret_dst;
+                                    self.ensure_stack(slot + 1);
+                                    let saved_flen = self.frames.len();
+                                    let saved_glen = self.gen_callers.len();
+                                    match self.invoke_callable(JsValue::from_obj(g2), r2, slot, 0, slot, INVOKE_APPLY, false) {
+                                        CallOutcome::EnteredFrame => {
+                                            let cidx = self.continuations.len();
+                                            self.continuations.push(NativeContinuation::WithUnscopables(wu));
+                                            self.attach_continuation(saved_flen, saved_glen, cidx);
+                                        }
+                                        CallOutcome::Returned => {
+                                            let vv = self.stack[slot];
+                                            self.resume_with_unscopables_cont(wu, vv);
+                                        }
+                                        CallOutcome::Throw(err) => {
+                                            if !self.throw_value(err) { self.last_error = err; }
+                                        }
+                                        _ => {}
+                                    }
+                                    return;
+                                }
+                                Err(err) => {
+                                    if !self.throw_value(err) { self.last_error = err; }
+                                    return;
+                                }
+                                _ => false,
+                            }
+                        } else {
+                            false
+                        }
+                    }
+                    Ok(PropGet::Getter(g, recv)) => {
+                        wu.stage = 0;
+                        let slot = wu.ret_dst;
+                        self.ensure_stack(slot + 1);
+                        let saved_flen = self.frames.len();
+                        let saved_glen = self.gen_callers.len();
+                        match self.invoke_callable(JsValue::from_obj(g), recv, slot, 0, slot, INVOKE_APPLY, false) {
+                            CallOutcome::EnteredFrame => {
+                                let cidx = self.continuations.len();
+                                self.continuations.push(NativeContinuation::WithUnscopables(wu));
+                                self.attach_continuation(saved_flen, saved_glen, cidx);
+                            }
+                            CallOutcome::Returned => {
+                                let vv = self.stack[slot];
+                                self.resume_with_unscopables_cont(wu, vv);
+                            }
+                            CallOutcome::Throw(err) => {
+                                if !self.throw_value(err) { self.last_error = err; }
+                            }
+                            _ => {}
+                        }
+                        return;
+                    }
+                    Ok(PropGet::ProxyTrap { trap, handler, target: pt, key: pk, receiver }) => {
+                        wu.stage = 0;
+                        let slot = wu.ret_dst;
+                        self.ensure_stack(slot + 4);
+                        self.stack[slot] = JsValue::from_obj(pt);
+                        self.stack[slot + 1] = pk;
+                        self.stack[slot + 2] = receiver;
+                        self.sp = slot + 3;
+                        let saved_flen = self.frames.len();
+                        let saved_glen = self.gen_callers.len();
+                        match self.invoke_callable(JsValue::from_obj(trap), JsValue::from_obj(handler), slot, 3, slot, INVOKE_APPLY, false) {
+                            CallOutcome::EnteredFrame => {
+                                let cidx = self.continuations.len();
+                                self.continuations.push(NativeContinuation::WithUnscopables(wu));
+                                self.attach_continuation(saved_flen, saved_glen, cidx);
+                            }
+                            CallOutcome::Returned => {
+                                let vv = self.stack[slot];
+                                self.resume_with_unscopables_cont(wu, vv);
+                            }
+                            CallOutcome::Throw(err) => {
+                                if !self.throw_value(err) { self.last_error = err; }
+                            }
+                            _ => {}
+                        }
+                        return;
+                    }
+                    Err(err) => {
+                        if !self.throw_value(err) { self.last_error = err; }
+                        return;
+                    }
+                    _ => false,
+                }
+            }
+        } else if wu.stage == 0 {
             if let Some(ur) = ret_val.as_obj() {
                 match self.get_property_or_env(JsValue::from_obj(ur), JsValue::from_str(wu.name)) {
                     Ok(PropGet::Value(v)) => self.is_truthy(v),
@@ -4270,6 +4397,29 @@ impl Vm {
         } else {
             JsValue::from_obj(wu.wo)
         };
+
+        if wu.update_op != 0 {
+            let old = match self.get_property_or_env(target, JsValue::from_str(wu.name)) {
+                Ok(PropGet::Value(v)) => v,
+                Err(err) => {
+                    if !self.throw_value(err) { self.last_error = err; }
+                    return;
+                }
+                _ => JsValue::UNDEFINED,
+            };
+            let delta = if wu.update_op == 119 || wu.update_op == 126 { 1.0 } else { -1.0 };
+            let old_num = JsValue::from_number(value_to_f64(old, &self.strings));
+            let next = JsValue::from_number(old_num.to_f64() + delta);
+            if let Err(err) = self.set_property_or_env(target, JsValue::from_str(wu.name), next, false) {
+                if !self.throw_value(err) { self.last_error = err; }
+                return;
+            }
+            self.sp = wu.ret_dst;
+            self.ensure_stack(self.sp + 1);
+            self.stack[self.sp] = if wu.update_op == 116 || wu.update_op == 119 { old_num } else { next };
+            self.sp += 1;
+            return;
+        }
 
         match self.get_property_or_env(target, JsValue::from_str(wu.name)) {
             Ok(PropGet::Value(val)) => {
@@ -10249,6 +10399,7 @@ impl Vm {
                                 name,
                                 env_parent,
                                 stage,
+                                update_op: 0,
                                 ret_dst,
                                 next_pc: pc,
                                 caller_prog_id: self.prog_id,
@@ -10263,10 +10414,20 @@ impl Vm {
                                 caller_strict: self.strict,
                                 caller_try_base: self.try_base,
                             };
+                            let arg_start = sp;
+                            let argc = if stage == 2 {
+                                self.ensure_stack(arg_start + 3);
+                                self.stack[arg_start] = JsValue::from_obj(wo);
+                                self.stack[arg_start + 1] = JsValue::from_str(name);
+                                sp = arg_start + 2;
+                                2
+                            } else {
+                                0
+                            };
                             sync_to_self!();
                             let saved_flen = self.frames.len();
                             let saved_glen = self.gen_callers.len();
-                            match self.invoke_callable(JsValue::from_obj(getter), recv, ret_dst, 0, ret_dst, INVOKE_APPLY, false) {
+                            match self.invoke_callable(JsValue::from_obj(getter), recv, arg_start, argc, ret_dst, INVOKE_APPLY, false) {
                                 CallOutcome::EnteredFrame => {
                                     let cidx = self.continuations.len();
                                     self.continuations.push(NativeContinuation::WithUnscopables(wu));
@@ -10364,6 +10525,7 @@ impl Vm {
                                     name,
                                     env_parent,
                                     stage,
+                                    update_op: 0,
                                     ret_dst,
                                     next_pc: pc,
                                     caller_prog_id: self.prog_id,
@@ -10378,10 +10540,20 @@ impl Vm {
                                     caller_strict: self.strict,
                                     caller_try_base: self.try_base,
                                 };
+                                let arg_start = sp;
+                                let argc = if stage == 2 {
+                                    self.ensure_stack(arg_start + 3);
+                                    self.stack[arg_start] = JsValue::from_obj(wo);
+                                    self.stack[arg_start + 1] = JsValue::from_str(name);
+                                    sp = arg_start + 2;
+                                    2
+                                } else {
+                                    0
+                                };
                                 sync_to_self!();
                                 let saved_flen = self.frames.len();
                                 let saved_glen = self.gen_callers.len();
-                                match self.invoke_callable(JsValue::from_obj(getter), recv, ret_dst, 0, ret_dst, INVOKE_APPLY, false) {
+                                match self.invoke_callable(JsValue::from_obj(getter), recv, arg_start, argc, ret_dst, INVOKE_APPLY, false) {
                                     CallOutcome::EnteredFrame => {
                                         let cidx = self.continuations.len();
                                         self.continuations.push(NativeContinuation::WithUnscopables(wu));
@@ -12374,6 +12546,30 @@ impl Vm {
                             );
                             handle_throw!(err);
                         }
+                        if matches!(self.heap.get(r), HeapObj::Proxy(_)) {
+                            let hook_name = self.strings.intern_str("[proxyDelete]");
+                            let hook_fn = self
+                                .heap
+                                .env_resolve_opt(self.root_env, hook_name)
+                                .map(|(er, slot)| self.heap.get_env(er).get_slot(slot))
+                                .unwrap_or(JsValue::UNDEFINED);
+                            if hook_fn.is_obj() {
+                                let arg_start = sp;
+                                self.ensure_stack(arg_start + 4);
+                                self.stack[arg_start] = target;
+                                self.stack[arg_start + 1] = key;
+                                self.stack[arg_start + 2] = JsValue::from_bool(self.strict);
+                                sp = arg_start + 3;
+                                sync_to_self!();
+                                match self.invoke_callable(hook_fn, JsValue::UNDEFINED, arg_start, 3, arg_start, INVOKE_APPLY, false) {
+                                    CallOutcome::EnteredFrame | CallOutcome::Returned => sync_from_self!(),
+                                    CallOutcome::HostCall(id) => return StepResult::HostCall(id),
+                                    CallOutcome::CompileRequest => return StepResult::CompileRequest,
+                                    CallOutcome::Throw(err) => handle_throw!(err),
+                                }
+                                continue;
+                            }
+                        }
                         if let HeapObj::Proxy(px) = self.heap.get(r) {
                             let (pt, ph_opt) = (px.target, px.handler);
                             let Some(ph) = ph_opt else {
@@ -12528,6 +12724,60 @@ impl Vm {
                     let key = self.stack[sp + 1];
                     let old = match self.get_property_or_env(target, key) {
                         Ok(PropGet::Value(v)) => v,
+                        Ok(PropGet::WithUnscopables { wo, name, env_parent, getter, recv, stage }) => {
+                            let ret_dst = sp;
+                            let wu = WithUnscopablesCont {
+                                wo,
+                                name,
+                                env_parent,
+                                stage,
+                                update_op: op as u8,
+                                ret_dst,
+                                next_pc: pc,
+                                caller_prog_id: self.prog_id,
+                                caller_scope: scope,
+                                caller_arg_base: self.arg_base,
+                                caller_arg_count: self.arg_count,
+                                caller_is_top_level: self.is_top_level,
+                                caller_is_eval: self.is_eval,
+                                caller_this_val: self.this_val,
+                                caller_callee: self.callee,
+                                caller_invoke_type: self.invoke_type,
+                                caller_strict: self.strict,
+                                caller_try_base: self.try_base,
+                            };
+                            let arg_start = sp;
+                            let argc = if stage == 2 {
+                                self.ensure_stack(arg_start + 3);
+                                self.stack[arg_start] = JsValue::from_obj(wo);
+                                self.stack[arg_start + 1] = JsValue::from_str(name);
+                                sp = arg_start + 2;
+                                2
+                            } else {
+                                0
+                            };
+                            sync_to_self!();
+                            let saved_flen = self.frames.len();
+                            let saved_glen = self.gen_callers.len();
+                            match self.invoke_callable(JsValue::from_obj(getter), recv, arg_start, argc, ret_dst, INVOKE_APPLY, false) {
+                                CallOutcome::EnteredFrame => {
+                                    let cidx = self.continuations.len();
+                                    self.continuations.push(NativeContinuation::WithUnscopables(wu));
+                                    self.attach_continuation(saved_flen, saved_glen, cidx);
+                                    sync_from_self!();
+                                    continue;
+                                }
+                                CallOutcome::Returned => {
+                                    let v = self.stack[ret_dst];
+                                    self.resume_with_unscopables_cont(wu, v);
+                                    sync_from_self!();
+                                    continue;
+                                }
+                                CallOutcome::HostCall(id) => return StepResult::HostCall(id),
+                                CallOutcome::CompileRequest => return StepResult::CompileRequest,
+                                CallOutcome::Throw(err) => handle_throw!(err),
+                            }
+                        }
                         Err(err) => handle_throw!(err),
                         _ => JsValue::UNDEFINED,
                     };

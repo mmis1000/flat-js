@@ -4809,8 +4809,15 @@
             return V;
         }
 
+        function proxyDeleteStrict(O, P, strict) {
+            const ok = reflDeleteProperty(O, P);
+            if (!ok && strict) throw new TypeErrorCtor("'deleteProperty' on proxy: trap returned falsish");
+            return ok;
+        }
+
         __vm__.defineRootHook("[proxyHas]", reflHas);
         __vm__.defineRootHook("[proxySet]", proxySetStrict);
+        __vm__.defineRootHook("[proxyDelete]", proxyDeleteStrict);
 
         const origProxyRevocable = Proxy.revocable;
         function proxyRevocable(target, handler) {
