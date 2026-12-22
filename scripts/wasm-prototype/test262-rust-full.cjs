@@ -418,6 +418,13 @@ function __t262_import(spec, kind) {
                                 withStrict: (cflags & 2) !== 0,
                                 allowDirectEvalNewTarget: (cflags & 4) !== 0,
                                 allowDirectEvalSuperProperty: (cflags & 8) !== 0,
+                                inClassInitializer: (cflags & 16) !== 0,
+                                hasPrivateName: (name) => {
+                                    if (typeof exp.vm_has_private_name !== 'function') return false
+                                    const b = enc.encode(name)
+                                    new Uint8Array(exp.memory.buffer, exp.vm_io_buf_ptr(h), b.length).set(b)
+                                    return exp.vm_has_private_name(h, b.length) !== 0
+                                },
                             })
                             for (let i = 0; i < evalWords.length; i++) exp.vm_compile_put_word(h, i, evalWords[i])
                             if (exp.vm_compile_finish(h, evalWords.length) !== 0) {
@@ -579,6 +586,13 @@ function __t262_import(spec, kind) {
                                         withStrict: (cflags & 2) !== 0,
                                         allowDirectEvalNewTarget: (cflags & 4) !== 0,
                                         allowDirectEvalSuperProperty: (cflags & 8) !== 0,
+                                        inClassInitializer: (cflags & 16) !== 0,
+                                        hasPrivateName: (name) => {
+                                            if (typeof exp.vm_has_private_name !== 'function') return false
+                                            const b = enc.encode(name)
+                                            new Uint8Array(exp.memory.buffer, exp.vm_io_buf_ptr(h), b.length).set(b)
+                                            return exp.vm_has_private_name(h, b.length) !== 0
+                                        },
                                     })
                                     for (let i = 0; i < evalWords.length; i++) exp.vm_compile_put_word(h, i, evalWords[i])
                                     if (exp.vm_compile_finish(h, evalWords.length) !== 0) {
@@ -703,6 +717,13 @@ function __t262_import(spec, kind) {
                             withStrict: (cflags & 2) !== 0,
                             allowDirectEvalNewTarget: (cflags & 4) !== 0,
                             allowDirectEvalSuperProperty: (cflags & 8) !== 0,
+                            inClassInitializer: (cflags & 16) !== 0,
+                            hasPrivateName: (name) => {
+                                if (typeof exp.vm_has_private_name !== 'function') return false
+                                const b = enc.encode(name)
+                                new Uint8Array(exp.memory.buffer, exp.vm_io_buf_ptr(h), b.length).set(b)
+                                return exp.vm_has_private_name(h, b.length) !== 0
+                            },
                         })
                         for (let i = 0; i < evalWords.length; i++) exp.vm_compile_put_word(h, i, evalWords[i])
                         if (exp.vm_compile_finish(h, evalWords.length) !== 0) {

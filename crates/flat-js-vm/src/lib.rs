@@ -296,6 +296,21 @@ pub extern "C" fn vm_compile_flags(handle: u32) -> u32 {
 }
 
 #[no_mangle]
+pub extern "C" fn vm_has_private_name(handle: u32, len: u32) -> i32 {
+    unsafe {
+        let Some(slot) = get_slot_mut(handle) else { return 0; };
+        let l = (len as usize).min(slot.io_buf.len());
+        let name = match core::str::from_utf8(&slot.io_buf[..l]) {
+            Ok(s) => s,
+            Err(_) => return 0,
+        };
+        let key_str = format!("[{name}]");
+        let k = slot.vm.strings.intern_str(&key_str);
+        if slot.vm.heap.env_resolve_opt(slot.vm.scope, k).is_some() { 1 } else { 0 }
+    }
+}
+
+#[no_mangle]
 pub extern "C" fn vm_compile_put_word(handle: u32, idx: u32, word: f64) {
     unsafe {
         if let Some(slot) = get_slot_mut(handle) {

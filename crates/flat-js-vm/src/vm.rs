@@ -211,7 +211,7 @@ pub(crate) enum FrameType {
     TopLevel,
     NativeContinuation(usize),
     CompileSetProto(GcRef),
-    DerivedClassInit { proto: Option<GcRef>, ctor: GcRef },
+    DerivedClassInit { proto: Option<GcRef>, ctor: Option<GcRef>, bind_this: bool },
     ModuleEval(u32),
     ProxyConstructCheck,
 }
@@ -1462,11 +1462,13 @@ impl Vm {
             self.root_refs_scratch.push(f.scope);
             if let FrameType::CompileSetProto(p) = f.kind {
                 self.root_refs_scratch.push(p);
-            } else if let FrameType::DerivedClassInit { proto, ctor } = f.kind {
+            } else if let FrameType::DerivedClassInit { proto, ctor, .. } = f.kind {
                 if let Some(p) = proto {
                     self.root_refs_scratch.push(p);
                 }
-                self.root_refs_scratch.push(ctor);
+                if let Some(c) = ctor {
+                    self.root_refs_scratch.push(c);
+                }
             }
             if let Some(r) = f.this_val.as_obj() { self.root_refs_scratch.push(r); }
             if let Some(r) = f.callee.as_obj() { self.root_refs_scratch.push(r); }
@@ -3375,8 +3377,49 @@ impl Vm {
             return Some(self.eval_result);
         }
 
+        let is_derived_ctor = self.invoke_type == INVOKE_CONSTRUCT
+            && self.callee.as_obj().map_or(false, |r| {
+                matches!(self.heap.get(r), HeapObj::Fn(f) if f.fn_type == FN_TYPE_DERIVED_CTOR)
+            });
         let effective = if self.is_eval {
             self.eval_result
+        } else if is_derived_ctor && !value.is_obj() {
+            if !value.is_undefined() {
+                let err = make_error_obj(
+                    &mut self.heap,
+                    &mut self.strings,
+                    &self.wk,
+                    self.realm.type_error_proto,
+                    "TypeError",
+                    "Derived constructors may only return object or undefined",
+                );
+                if !self.throw_value(err) {
+                    self.last_error = err;
+                    return Some(JsValue::UNDEFINED);
+                }
+                return None;
+            }
+            let bound_this = self
+                .heap
+                .env_resolve_opt(self.scope, self.wk.special_this)
+                .map(|(er, slot)| self.heap.get_env(er).get_slot(slot))
+                .unwrap_or(JsValue::EMPTY);
+            if bound_this.is_empty() {
+                let err = make_error_obj(
+                    &mut self.heap,
+                    &mut self.strings,
+                    &self.wk,
+                    self.realm.reference_error_proto,
+                    "ReferenceError",
+                    "Must call super constructor in derived class before accessing 'this' or returning from derived constructor",
+                );
+                if !self.throw_value(err) {
+                    self.last_error = err;
+                    return Some(JsValue::UNDEFINED);
+                }
+                return None;
+            }
+            bound_this
         } else if self.invoke_type == INVOKE_CONSTRUCT && !value.is_obj() {
             self.this_val
         } else {
@@ -3478,16 +3521,18 @@ impl Vm {
             return None;
         }
         let mut derived_init_after: Option<GcRef> = None;
+        let mut derived_bind_this = false;
         if let FrameType::CompileSetProto(proto_ref) = caller.kind {
             if let Some(obj) = effective.as_obj() {
                 self.heap.set_proto(obj, Some(proto_ref));
             }
-        } else if let FrameType::DerivedClassInit { proto, ctor } = caller.kind {
+        } else if let FrameType::DerivedClassInit { proto, ctor, bind_this } = caller.kind {
+            derived_bind_this = bind_this;
             if let Some(obj) = effective.as_obj() {
                 if let Some(p) = proto {
                     self.heap.set_proto(obj, Some(p));
                 }
-                derived_init_after = Some(ctor);
+                derived_init_after = ctor;
             }
         }
         if caller.kind == FrameType::TopLevel || (caller.pc == usize::MAX && caller.is_top_level) {
@@ -3535,6 +3580,29 @@ impl Vm {
         self.invoke_type = caller.invoke_type;
         self.strict = caller.strict;
         self.try_base = caller.try_base;
+        if derived_bind_this {
+            if let Some((er, slot)) = self.heap.env_resolve_opt(self.scope, self.wk.special_this) {
+                if !self.heap.get_env(er).get_slot(slot).is_empty() {
+                    let err = make_error_obj(
+                        &mut self.heap,
+                        &mut self.strings,
+                        &self.wk,
+                        self.realm.reference_error_proto,
+                        "ReferenceError",
+                        "Super constructor may only be called once",
+                    );
+                    if !self.throw_value(err) {
+                        self.last_error = err;
+                        return Some(JsValue::UNDEFINED);
+                    }
+                    return None;
+                }
+                self.heap.get_env_mut(er).set_slot(slot, effective);
+            }
+            if effective.is_obj() {
+                self.this_val = effective;
+            }
+        }
         if let Some(ctor) = derived_init_after {
             if let Some(obj) = effective.as_obj() {
                 let inst_inits = self.clone_class_instance_inits(ctor);
@@ -3951,6 +4019,9 @@ impl Vm {
             if let HeapObj::Generator(g) = self.heap.get_mut(ys.gen_ref) {
                 g.delegate = Some(ir);
             }
+            self.ensure_stack(ys.slot + 1);
+            self.stack[ys.slot] = JsValue::UNDEFINED;
+            self.sp = ys.slot + 1;
             self.pc = ys.op_pc;
             return;
         }
@@ -3997,6 +4068,7 @@ impl Vm {
             } else {
                 0
             };
+            self.sp = slot + call_argc;
             ys.stage = YS_STAGE_STEP;
             let saved_flen = self.frames.len();
             let saved_glen = self.gen_callers.len();
@@ -5574,6 +5646,26 @@ impl Vm {
                 CallOutcome::Returned
             }
             Dispatch::Proxy { target: p_target, handler } => {
+                if invoke_type == INVOKE_CONSTRUCT && !self.is_constructor_ref(p_target) {
+                    return CallOutcome::Throw(make_error_obj(
+                        &mut self.heap,
+                        &mut self.strings,
+                        &self.wk,
+                        self.realm.type_error_proto,
+                        "TypeError",
+                        "Proxy target is not a constructor",
+                    ));
+                }
+                if invoke_type == INVOKE_APPLY && !self.is_callable_ref(p_target) {
+                    return CallOutcome::Throw(make_error_obj(
+                        &mut self.heap,
+                        &mut self.strings,
+                        &self.wk,
+                        self.realm.type_error_proto,
+                        "TypeError",
+                        "Proxy target is not a function",
+                    ));
+                }
                 let Some(h) = handler else {
                     return CallOutcome::Throw(make_error_obj(
                         &mut self.heap,
@@ -5921,7 +6013,7 @@ impl Vm {
                 CallOutcome::EnteredFrame
             }
             Dispatch::Native(id) => {
-                if invoke_type == INVOKE_CONSTRUCT && !is_native_constructor(id) {
+                if invoke_type == INVOKE_CONSTRUCT && (!is_native_constructor(id) || matches!(id, B_SYMBOL_CTOR | B_BIGINT_CTOR)) {
                     return CallOutcome::Throw(make_error_obj(
                         &mut self.heap,
                         &mut self.strings,
@@ -5960,6 +6052,12 @@ impl Vm {
                         }
                         if self.heap.env_resolve_opt(self.scope, self.wk.special_super_home).is_some() {
                             compile_flags |= 8; // allowDirectEvalSuperProperty
+                        }
+                        let k_ici = self.strings.intern_str("[inClassInit]");
+                        if let Some((er, slot)) = self.heap.env_resolve_opt(self.scope, k_ici) {
+                            if self.heap.get_env(er).get_slot(slot) == JsValue::TRUE {
+                                compile_flags |= 16; // inClassInitializer
+                            }
                         }
                     }
                     self.pending_compile = Some(PendingCompile {
@@ -6101,7 +6199,7 @@ impl Vm {
                                 CallOutcome::EnteredFrame => {
                                     if let Some(f) = self.frames.get_mut(before_frames) {
                                         if f.kind == FrameType::Normal {
-                                            f.kind = FrameType::DerivedClassInit { proto, ctor: cr };
+                                            f.kind = FrameType::DerivedClassInit { proto, ctor: Some(cr), bind_this: false };
                                         }
                                     }
                                 }
@@ -7598,6 +7696,50 @@ impl Vm {
         }
     }
 
+    pub(crate) fn is_constructor_ref(&self, r: GcRef) -> bool {
+        match self.heap.get(r) {
+            HeapObj::Fn(f) => matches!(f.fn_type, 3 | 4 | 9 | FN_TYPE_DERIVED_CTOR),
+            HeapObj::NativeFn(nf) => is_native_constructor(nf.id),
+            HeapObj::BoundFn(bf) => self.is_constructor_ref(bf.target),
+            HeapObj::Proxy(p) => self.is_constructor_ref(p.target),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn is_constructor_val(&self, v: JsValue) -> bool {
+        v.as_obj().map_or(false, |r| self.is_constructor_ref(r))
+    }
+
+    fn set_function_name_for_key(&mut self, fn_ref: GcRef, key: PropKey, prefix: &str) {
+        let should_set = match self.heap.get(fn_ref) {
+            HeapObj::Fn(f) => f.name == self.wk.empty,
+            _ => false,
+        };
+        if !should_set {
+            return;
+        }
+        let base = match key {
+            PropKey::Str(sr) => self.strings.get(sr).to_rust_string(),
+            PropKey::Sym(sid) => match self.symbols.description(sid) {
+                Some(dsr) => {
+                    let d = self.strings.get(dsr).to_rust_string();
+                    format!("[{d}]")
+                }
+                None => String::new(),
+            },
+        };
+        let full = if prefix.is_empty() { base } else { format!("{prefix}{base}") };
+        let name_sr = self.strings.intern_str(&full);
+        if let HeapObj::Fn(f) = self.heap.get_mut(fn_ref) {
+            f.name = name_sr;
+        }
+        self.heap.define_own_str_prop(
+            fn_ref,
+            self.wk.name,
+            PropDesc::readonly(JsValue::from_str(name_sr), false, true),
+        );
+    }
+
     fn is_unscopable(&self, wo: GcRef, name: StrRef) -> bool {
         if let Some(ud) = self.lookup_proto_prop(Some(wo), PropKey::Sym(SYM_UNSCOPABLES)) {
             if let PropKind::Data { value, .. } = ud.kind {
@@ -7946,6 +8088,10 @@ impl Vm {
         }
     }
 
+    fn is_coercible_key(&self, v: JsValue) -> bool {
+        v.as_obj().map_or(false, |r| !matches!(self.heap.get(r), HeapObj::PrivateBrand(_)))
+    }
+
     /// Invokes a JS helper for `ToPrimitiveCont` with arguments staged cleanly at `tp.saved_sp`.
     /// Returns `Ok(Some(val))` if synchronous, `Ok(None)` if a JS frame was entered (continuation attached),
     /// or `Err(CoerceOutcome)` on Throw/HostCall/CompileRequest.
@@ -7962,6 +8108,7 @@ impl Vm {
         for (i, &a) in args.iter().enumerate() {
             self.stack[arg_start + i] = a;
         }
+        let orig_pc = self.pc;
         self.sp = arg_start + args.len();
         self.pc = tp.op_pc;
         let saved_flen = self.frames.len();
@@ -7976,12 +8123,14 @@ impl Vm {
             CallOutcome::Returned => {
                 let v = self.stack[ret_tmp];
                 self.sp = tp.saved_sp;
+                self.pc = orig_pc;
                 Ok(Some(v))
             }
             CallOutcome::HostCall(id) => Err(CoerceOutcome::HostCall(id)),
             CallOutcome::CompileRequest => Err(CoerceOutcome::CompileRequest),
             CallOutcome::Throw(err) => {
                 self.sp = tp.saved_sp;
+                self.pc = orig_pc;
                 Err(CoerceOutcome::Throw(err))
             }
         }
@@ -8845,10 +8994,21 @@ impl Vm {
                             HeapObj::Fn(f) => f.home_object,
                             _ => None,
                         });
+                        let callee_in_class_init = self.callee.as_obj().map_or(false, |r| match self.heap.get(r) {
+                            HeapObj::Fn(f) => f.in_class_init,
+                            _ => false,
+                        });
+                        let k_ici = self.strings.intern_str("[inClassInit]");
                         let super_home_key = self.wk.special_super_home;
                         let env = self.heap.get_env_mut(scope);
-                        env.push_binding(this_key, effective_this, 0);
+                        let init_this = if fn_type == FN_TYPE_DERIVED_CTOR {
+                            JsValue::EMPTY
+                        } else {
+                            effective_this
+                        };
+                        env.push_binding(this_key, init_this, 0);
                         env.push_binding(nt_key, nt_val, 0);
+                        env.push_binding(k_ici, if callee_in_class_init { JsValue::TRUE } else { JsValue::FALSE }, 0);
                         if fn_type == FN_TYPE_DERIVED_CTOR {
                             env.push_binding(super_key, super_val, 0);
                         }
@@ -9034,6 +9194,16 @@ impl Vm {
                 }
                 // 28: Set | 31: SetKeepCtx
                 28 | 31 => {
+                    if !self.stack[sp - 3].is_nullish() && self.is_coercible_key(self.stack[sp - 2]) {
+                        sync_to_self!();
+                        match self.coerce_object_at(sp - 2, "string", op_pc) {
+                            CoerceOutcome::Ready => { sync_from_self!(); }
+                            CoerceOutcome::Called => { sync_from_self!(); continue; }
+                            CoerceOutcome::HostCall(id) => return StepResult::HostCall(id),
+                            CoerceOutcome::CompileRequest => return StepResult::CompileRequest,
+                            CoerceOutcome::Throw(err) => { sync_from_self!(); handle_throw!(err); }
+                        }
+                    }
                     sp -= 3;
                     let target = self.stack[sp];
                     let key = self.stack[sp + 1];
@@ -9128,6 +9298,16 @@ impl Vm {
                 }
                 // 33: DefineKeepCtx
                 33 => {
+                    if !self.stack[sp - 3].is_nullish() && self.is_coercible_key(self.stack[sp - 2]) {
+                        sync_to_self!();
+                        match self.coerce_object_at(sp - 2, "string", op_pc) {
+                            CoerceOutcome::Ready => { sync_from_self!(); }
+                            CoerceOutcome::Called => { sync_from_self!(); continue; }
+                            CoerceOutcome::HostCall(id) => return StepResult::HostCall(id),
+                            CoerceOutcome::CompileRequest => return StepResult::CompileRequest,
+                            CoerceOutcome::Throw(err) => { sync_from_self!(); handle_throw!(err); }
+                        }
+                    }
                     sp -= 3;
                     let target = self.stack[sp];
                     let key = self.stack[sp + 1];
@@ -9183,6 +9363,16 @@ impl Vm {
                 }
                 // 35: Get | 36: GetKeepCtx
                 35 | 36 => {
+                    if !self.stack[sp - 2].is_nullish() && self.is_coercible_key(self.stack[sp - 1]) {
+                        sync_to_self!();
+                        match self.coerce_object_at(sp - 1, "string", op_pc) {
+                            CoerceOutcome::Ready => { sync_from_self!(); }
+                            CoerceOutcome::Called => { sync_from_self!(); continue; }
+                            CoerceOutcome::HostCall(id) => return StepResult::HostCall(id),
+                            CoerceOutcome::CompileRequest => return StepResult::CompileRequest,
+                            CoerceOutcome::Throw(err) => { sync_from_self!(); handle_throw!(err); }
+                        }
+                    }
                     let key = self.stack[sp - 1];
                     let target = self.stack[sp - 2];
                     if op == 35 {
@@ -9499,6 +9689,7 @@ impl Vm {
                         capture: scope,
                         fn_type,
                         is_builtin,
+                        in_class_init: false,
                         name,
                         length,
                         proto: Some(fn_obj_proto),
@@ -9850,6 +10041,16 @@ impl Vm {
                 }
                 // 59: ToPropertyKey
                 59 => {
+                    if self.stack[sp - 1].is_obj() {
+                        sync_to_self!();
+                        match self.coerce_object_at(sp - 1, "string", op_pc) {
+                            CoerceOutcome::Ready => { sync_from_self!(); }
+                            CoerceOutcome::Called => { sync_from_self!(); continue; }
+                            CoerceOutcome::HostCall(id) => return StepResult::HostCall(id),
+                            CoerceOutcome::CompileRequest => return StepResult::CompileRequest,
+                            CoerceOutcome::Throw(err) => { sync_from_self!(); handle_throw!(err); }
+                        }
+                    }
                     let v = self.stack[sp - 1];
                     if !v.is_sym() {
                         let k = self.to_str_key(v);
@@ -9858,6 +10059,18 @@ impl Vm {
                 }
                 // 60: TypeofReference
                 60 => {
+                    let target_peek = self.stack[sp - 2];
+                    let is_env = target_peek.as_obj().map_or(false, |r| matches!(self.heap.get(r), HeapObj::Env(_)));
+                    if !target_peek.is_nullish() && !is_env && self.is_coercible_key(self.stack[sp - 1]) {
+                        sync_to_self!();
+                        match self.coerce_object_at(sp - 1, "string", op_pc) {
+                            CoerceOutcome::Ready => { sync_from_self!(); }
+                            CoerceOutcome::Called => { sync_from_self!(); continue; }
+                            CoerceOutcome::HostCall(id) => return StepResult::HostCall(id),
+                            CoerceOutcome::CompileRequest => return StepResult::CompileRequest,
+                            CoerceOutcome::Throw(err) => { sync_from_self!(); handle_throw!(err); }
+                        }
+                    }
                     sp -= 2;
                     let target = self.stack[sp];
                     let key = self.stack[sp + 1];
@@ -10499,10 +10712,10 @@ impl Vm {
                 }
                 // 78: BIn
                 78 => {
-                    sp -= 1;
-                    let right = self.stack[sp];
-                    let left = self.stack[sp - 1];
+                    let right = self.stack[sp - 1];
+                    let left = self.stack[sp - 2];
                     let Some(rr) = right.as_obj() else {
+                        sp -= 2;
                         let err = make_error_obj(
                             &mut self.heap,
                             &mut self.strings,
@@ -10515,11 +10728,22 @@ impl Vm {
                     };
                     if let Some(br) = left.as_obj() {
                         if let HeapObj::PrivateBrand(pb) = self.heap.get(br) {
+                            sp -= 1;
                             let has = pb.entries.iter().any(|(k, _)| *k == rr);
                             self.stack[sp - 1] = JsValue::from_bool(has);
                             continue;
                         }
+                        sync_to_self!();
+                        match self.coerce_object_at(sp - 2, "string", op_pc) {
+                            CoerceOutcome::Ready => { sync_from_self!(); }
+                            CoerceOutcome::Called => { sync_from_self!(); continue; }
+                            CoerceOutcome::HostCall(id) => return StepResult::HostCall(id),
+                            CoerceOutcome::CompileRequest => return StepResult::CompileRequest,
+                            CoerceOutcome::Throw(err) => { sync_from_self!(); handle_throw!(err); }
+                        }
                     }
+                    sp -= 1;
+                    let left = self.stack[sp - 1];
                     let proxy_in_target = if matches!(self.heap.get(rr), HeapObj::Proxy(_)) {
                         Some(rr)
                     } else {
@@ -10968,10 +11192,9 @@ impl Vm {
                 }
                 // 114: Delete
                 114 => {
-                    sp -= 2;
-                    let target = self.stack[sp];
-                    let key = self.stack[sp + 1];
-                    if target.is_nullish() {
+                    let target_peek = self.stack[sp - 2];
+                    if target_peek.is_nullish() {
+                        sp -= 2;
                         let err = make_error_obj(
                             &mut self.heap, &mut self.strings, &self.wk,
                             self.realm.type_error_proto, "TypeError",
@@ -10979,6 +11202,20 @@ impl Vm {
                         );
                         handle_throw!(err);
                     }
+                    let is_env = target_peek.as_obj().map_or(false, |r| matches!(self.heap.get(r), HeapObj::Env(_)));
+                    if !is_env && self.is_coercible_key(self.stack[sp - 1]) {
+                        sync_to_self!();
+                        match self.coerce_object_at(sp - 1, "string", op_pc) {
+                            CoerceOutcome::Ready => { sync_from_self!(); }
+                            CoerceOutcome::Called => { sync_from_self!(); continue; }
+                            CoerceOutcome::HostCall(id) => return StepResult::HostCall(id),
+                            CoerceOutcome::CompileRequest => return StepResult::CompileRequest,
+                            CoerceOutcome::Throw(err) => { sync_from_self!(); handle_throw!(err); }
+                        }
+                    }
+                    sp -= 2;
+                    let target = self.stack[sp];
+                    let key = self.stack[sp + 1];
                     let mut ok = true;
                     if let Some(mut r) = target.as_obj() {
                         if let HeapObj::Proxy(px) = self.heap.get(r) {
@@ -11276,13 +11513,39 @@ impl Vm {
                     if has_heritage {
                         if super_val.is_null() {
                             proto_parent = None;
-                        } else if let Some(sr) = super_val.as_obj() {
-                            proto_parent = self
-                                .lookup_proto_prop(Some(sr), PropKey::Str(self.wk.prototype))
-                                .and_then(|d| match d.kind {
-                                    PropKind::Data { value, .. } => value.as_obj(),
-                                    _ => None,
-                                });
+                        } else if self.is_constructor_val(super_val) {
+                            let sr = super_val.as_obj().unwrap();
+                            let proto_val = match self.get_property_or_env(super_val, JsValue::from_str(self.wk.prototype)) {
+                                Ok(PropGet::Value(v)) => v,
+                                Ok(PropGet::Getter(getter, recv)) => {
+                                    // Synchronous fallback or getter check
+                                    self.lookup_proto_prop(Some(sr), PropKey::Str(self.wk.prototype))
+                                        .and_then(|d| match d.kind {
+                                            PropKind::Data { value, .. } => Some(value),
+                                            _ => None,
+                                        })
+                                        .unwrap_or_else(|| { let _ = (getter, recv); JsValue::UNDEFINED })
+                                }
+                                Err(err) => {
+                                    handle_throw!(err);
+                                }
+                                _ => JsValue::UNDEFINED,
+                            };
+                            if proto_val.is_null() {
+                                proto_parent = None;
+                            } else if let Some(pr) = proto_val.as_obj() {
+                                proto_parent = Some(pr);
+                            } else {
+                                let err = make_error_obj(
+                                    &mut self.heap,
+                                    &mut self.strings,
+                                    &self.wk,
+                                    self.realm.type_error_proto,
+                                    "TypeError",
+                                    "Class extends value does not have valid prototype property",
+                                );
+                                handle_throw!(err);
+                            }
                             ctor_parent = Some(sr);
                         } else {
                             let err = make_error_obj(
@@ -11362,6 +11625,16 @@ impl Vm {
                 }
                 // 134: DefineMethod
                 134 => {
+                    if self.stack[sp - 3].is_obj() {
+                        sync_to_self!();
+                        match self.coerce_object_at(sp - 3, "string", op_pc) {
+                            CoerceOutcome::Ready => { sync_from_self!(); }
+                            CoerceOutcome::Called => { sync_from_self!(); continue; }
+                            CoerceOutcome::HostCall(id) => return StepResult::HostCall(id),
+                            CoerceOutcome::CompileRequest => return StepResult::CompileRequest,
+                            CoerceOutcome::Throw(err) => { sync_from_self!(); handle_throw!(err); }
+                        }
+                    }
                     sp -= 4;
                     let obj = self.stack[sp];
                     let key = self.stack[sp + 1];
@@ -11369,10 +11642,26 @@ impl Vm {
                     let enumerable = self.is_truthy(self.stack[sp + 3]);
                     if let Some(or) = obj.as_obj() {
                         let k = self.to_property_key(key);
+                        if let Some(props) = self.heap.own_props(or) {
+                            if let Some(existing) = prop_list_get(props, k) {
+                                if !existing.configurable {
+                                    let err = make_error_obj(
+                                        &mut self.heap,
+                                        &mut self.strings,
+                                        &self.wk,
+                                        self.realm.type_error_proto,
+                                        "TypeError",
+                                        "Cannot redefine non-configurable property",
+                                    );
+                                    handle_throw!(err);
+                                }
+                            }
+                        }
                         if let Some(fr) = fn_val.as_obj() {
                             if let HeapObj::Fn(f) = self.heap.get_mut(fr) {
                                 f.home_object = Some(or);
                             }
+                            self.set_function_name_for_key(fr, k, "");
                         }
                         self.heap.define_own_prop(or, k, PropDesc::method(fn_val, enumerable));
                     }
@@ -11381,6 +11670,16 @@ impl Vm {
                 }
                 // 135: DefineGetter | 136: DefineSetter
                 135 | 136 => {
+                    if self.stack[sp - 3].is_obj() {
+                        sync_to_self!();
+                        match self.coerce_object_at(sp - 3, "string", op_pc) {
+                            CoerceOutcome::Ready => { sync_from_self!(); }
+                            CoerceOutcome::Called => { sync_from_self!(); continue; }
+                            CoerceOutcome::HostCall(id) => return StepResult::HostCall(id),
+                            CoerceOutcome::CompileRequest => return StepResult::CompileRequest,
+                            CoerceOutcome::Throw(err) => { sync_from_self!(); handle_throw!(err); }
+                        }
+                    }
                     sp -= 4;
                     let obj = self.stack[sp];
                     let key = self.stack[sp + 1];
@@ -11392,10 +11691,22 @@ impl Vm {
                             if let HeapObj::Fn(f) = self.heap.get_mut(fr) {
                                 f.home_object = Some(or);
                             }
+                            self.set_function_name_for_key(fr, k, if op == 135 { "get " } else { "set " });
                         }
                         let (mut get_fn, mut set_fn) = (None, None);
                         if let Some(props) = self.heap.own_props(or) {
                             if let Some(existing) = prop_list_get(props, k) {
+                                if !existing.configurable {
+                                    let err = make_error_obj(
+                                        &mut self.heap,
+                                        &mut self.strings,
+                                        &self.wk,
+                                        self.realm.type_error_proto,
+                                        "TypeError",
+                                        "Cannot redefine non-configurable property",
+                                    );
+                                    handle_throw!(err);
+                                }
                                 if let PropKind::Accessor { get, set } = existing.kind {
                                     get_fn = get;
                                     set_fn = set;
@@ -11900,6 +12211,7 @@ impl Vm {
                         } else {
                             0
                         };
+                        sp = slot + call_argc;
                         let ys = YieldStarCont {
                             gen_ref: gc.gen_ref,
                             stage: YS_STAGE_STEP,
@@ -12036,8 +12348,26 @@ impl Vm {
                     let arg_start = sp - count;
                     let super_fn = self.stack[arg_start - 1];
                     let ret_dst = arg_start - 2;
+                    if !self.is_constructor_val(super_fn) {
+                        let err = make_error_obj(
+                            &mut self.heap,
+                            &mut self.strings,
+                            &self.wk,
+                            self.realm.type_error_proto,
+                            "TypeError",
+                            "Super constructor is not a constructor",
+                        );
+                        handle_throw!(err);
+                    }
                     let cur_this = self.this_val;
                     let cur_ctor = self.callee.as_obj();
+                    let cur_nt = self.heap
+                        .env_resolve_opt(scope, self.wk.special_new_target)
+                        .map(|(er, slot)| self.heap.get_env(er).get_slot(slot))
+                        .unwrap_or(JsValue::UNDEFINED);
+                    if cur_nt.is_obj() {
+                        self.pending_new_target = Some(cur_nt);
+                    }
                     sync_to_self!();
                     let before_frames = self.frames.len();
                     // Call super constructor on the derived instance
@@ -12069,6 +12399,21 @@ impl Vm {
                                         self.heap.set_proto(inst, Some(nt_proto));
                                     }
                                     self.this_val = JsValue::from_obj(inst);
+                                }
+                                let bound_val = self.stack[ret_dst];
+                                if let Some((er, slot)) = self.heap.env_resolve_opt(scope, self.wk.special_this) {
+                                    if !self.heap.get_env(er).get_slot(slot).is_empty() {
+                                        let err = make_error_obj(
+                                            &mut self.heap,
+                                            &mut self.strings,
+                                            &self.wk,
+                                            self.realm.reference_error_proto,
+                                            "ReferenceError",
+                                            "Super constructor may only be called once",
+                                        );
+                                        handle_throw!(err);
+                                    }
+                                    self.heap.get_env_mut(er).set_slot(slot, bound_val);
                                 }
                                 if let (Some(inst), Some(ctor_ref)) = (self.stack[ret_dst].as_obj(), cur_ctor) {
                                     let inst_inits = self.clone_class_instance_inits(ctor_ref);
@@ -12105,13 +12450,12 @@ impl Vm {
                                 // Ensure derived constructor receives `cur_this` on return
                                 self.invoke_type = INVOKE_CONSTRUCT;
                                 self.this_val = cur_this;
-                                if let Some(ctor_ref) = cur_ctor {
-                                    if !self.clone_class_instance_inits(ctor_ref).is_empty() {
-                                        if let Some(f) = self.frames.get_mut(before_frames) {
-                                            if f.kind == FrameType::Normal {
-                                                f.kind = FrameType::DerivedClassInit { proto: None, ctor: ctor_ref };
-                                            }
-                                        }
+                                if cur_nt.is_obj() {
+                                    self.new_target = cur_nt;
+                                }
+                                if let Some(f) = self.frames.get_mut(before_frames) {
+                                    if f.kind == FrameType::Normal {
+                                        f.kind = FrameType::DerivedClassInit { proto: None, ctor: cur_ctor, bind_this: true };
                                     }
                                 }
                             }
@@ -12268,6 +12612,16 @@ impl Vm {
                 }
                 // 145: DefineClassField | 153: DefineAutoAccessor
                 145 | 153 => {
+                    if !self.is_truthy(self.stack[sp - 3]) && self.stack[sp - 4].is_obj() {
+                        sync_to_self!();
+                        match self.coerce_object_at(sp - 4, "string", op_pc) {
+                            CoerceOutcome::Ready => { sync_from_self!(); }
+                            CoerceOutcome::Called => { sync_from_self!(); continue; }
+                            CoerceOutcome::HostCall(id) => return StepResult::HostCall(id),
+                            CoerceOutcome::CompileRequest => return StepResult::CompileRequest,
+                            CoerceOutcome::Throw(err) => { sync_from_self!(); handle_throw!(err); }
+                        }
+                    }
                     sp -= 4;
                     let name = self.stack[sp];
                     let is_private = self.is_truthy(self.stack[sp + 1]);
@@ -12294,8 +12648,20 @@ impl Vm {
                                 _ => None,
                             })
                     };
+                    if is_static && !is_private && self.to_property_key(name) == PropKey::Str(self.wk.prototype) {
+                        let err = make_error_obj(
+                            &mut self.heap,
+                            &mut self.strings,
+                            &self.wk,
+                            self.realm.type_error_proto,
+                            "TypeError",
+                            "Classes may not have a static property named 'prototype'",
+                        );
+                        handle_throw!(err);
+                    }
                     if let HeapObj::Fn(f) = self.heap.get_mut(init_ref) {
                         f.home_object = home;
+                        f.in_class_init = true;
                     }
                     let storage = if op == 153 {
                         // DefineAutoAccessor: allocate private storage + getter/setter pair
@@ -12400,6 +12766,7 @@ impl Vm {
                     if let (Some(ctor_ref), Some(block_ref)) = (ctor_val.as_obj(), block_val.as_obj()) {
                         if let HeapObj::Fn(f) = self.heap.get_mut(block_ref) {
                             f.home_object = Some(ctor_ref);
+                            f.in_class_init = true;
                         }
                         self.register_class_init(
                             ctor_ref,

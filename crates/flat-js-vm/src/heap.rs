@@ -633,6 +633,7 @@ pub struct JsFn {
     pub capture: GcRef,
     pub fn_type: u8,
     pub is_builtin: bool,
+    pub in_class_init: bool,
     pub name: StrRef,
     pub length: u32,
     pub proto: Option<GcRef>,

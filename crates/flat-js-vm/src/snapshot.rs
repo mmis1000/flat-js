@@ -226,6 +226,7 @@ impl Vm {
                     w.u32(f.capture.0);
                     w.u8(f.fn_type);
                     w.u8(f.is_builtin as u8);
+                    w.u8(f.in_class_init as u8);
                     w.u32(f.name.0);
                     w.u32(f.length);
                     w.opt_ref(f.proto);
@@ -379,10 +380,11 @@ impl Vm {
                 FrameType::TopLevel => { w.u8(1); w.u32(0); }
                 FrameType::NativeContinuation(idx) => { w.u8(2); w.u32(idx as u32); }
                 FrameType::CompileSetProto(p) => { w.u8(3); w.u32(p.0); }
-                FrameType::DerivedClassInit { proto, ctor } => {
+                FrameType::DerivedClassInit { proto, ctor, bind_this } => {
                     w.u8(4);
                     w.opt_ref(proto);
-                    w.u32(ctor.0);
+                    w.opt_ref(ctor);
+                    w.u8(if bind_this { 1 } else { 0 });
                 }
                 FrameType::ModuleEval(mid) => { w.u8(5); w.u32(mid); }
                 FrameType::ProxyConstructCheck => { w.u8(6); }
@@ -567,6 +569,7 @@ impl Vm {
                     capture: GcRef(r.u32()?),
                     fn_type: r.u8()?,
                     is_builtin: r.u8()? != 0,
+                    in_class_init: r.u8()? != 0,
                     name: StrRef(r.u32()?),
                     length: r.u32()?,
                     proto: r.opt_ref()?,
@@ -748,8 +751,9 @@ impl Vm {
                 3 => FrameType::CompileSetProto(GcRef(r.u32()?)),
                 4 => {
                     let proto = r.opt_ref()?;
-                    let ctor = GcRef(r.u32()?);
-                    FrameType::DerivedClassInit { proto, ctor }
+                    let ctor = r.opt_ref()?;
+                    let bind_this = r.u8()? != 0;
+                    FrameType::DerivedClassInit { proto, ctor, bind_this }
                 }
                 5 => FrameType::ModuleEval(r.u32()?),
                 6 => FrameType::ProxyConstructCheck,

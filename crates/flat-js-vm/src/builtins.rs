@@ -667,6 +667,8 @@ pub fn is_native_constructor(id: u16) -> bool {
     matches!(
         id,
         B_OBJECT_CTOR
+            | B_SYMBOL_CTOR
+            | B_BIGINT_CTOR
             | B_FUNCTION_CTOR
             | B_GENERATOR_FUNCTION_CTOR
             | B_ASYNC_FUNCTION_CTOR
