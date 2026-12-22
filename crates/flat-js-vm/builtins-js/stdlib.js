@@ -1490,13 +1490,15 @@
             throw new TypeErrorCtor("Promise constructor must be a function");
         }
         let resFn, rejFn;
-        const promise = new C(function (resolve, reject) {
+        const execFn = (resolve, reject) => {
             if (resFn !== undefined || rejFn !== undefined) {
                 throw new TypeErrorCtor("Promise executor already invoked with resolve/reject");
             }
             resFn = resolve;
             rejFn = reject;
-        });
+        };
+        __vm__.setMeta(execFn, "", 2, false);
+        const promise = new C(execFn);
         if (typeof resFn !== "function" || typeof rejFn !== "function") {
             throw new TypeErrorCtor("Promise resolve or reject function is not callable");
         }
@@ -1555,14 +1557,19 @@
         if (typeof onFinally !== "function") {
             return promise.then(onFinally, onFinally);
         }
-        return promise.then(
-            function (value) {
-                return PromiseCtor.resolve.call(C, onFinally()).then(function () { return value; });
-            },
-            function (reason) {
-                return PromiseCtor.resolve.call(C, onFinally()).then(function () { throw reason; });
-            }
-        );
+        const thenFinally = (value) => {
+            const valThunk = () => value;
+            __vm__.setMeta(valThunk, "", 0, false);
+            return PromiseCtor.resolve.call(C, onFinally()).then(valThunk);
+        };
+        const catchFinally = (reason) => {
+            const thrower = () => { throw reason; };
+            __vm__.setMeta(thrower, "", 0, false);
+            return PromiseCtor.resolve.call(C, onFinally()).then(thrower);
+        };
+        __vm__.setMeta(thenFinally, "", 1, false);
+        __vm__.setMeta(catchFinally, "", 1, false);
+        return promise.then(thenFinally, catchFinally);
     });
 
     def(PromiseCtor, "all", function all(iterable) {
@@ -1579,20 +1586,19 @@
             let index = 0;
             for (const nextValue of iterable) {
                 const curIdx = index++;
-                values.push(undefined);
+                defineProperty(values, curIdx, { value: undefined, writable: true, enumerable: true, configurable: true });
                 remaining++;
                 const nextPromise = fnCall.call(promiseResolve, C, nextValue);
                 let alreadyCalled = false;
-                nextPromise.then(
-                    function (x) {
-                        if (alreadyCalled) return;
-                        alreadyCalled = true;
-                        values[curIdx] = x;
-                        remaining--;
-                        if (remaining === 0) cap.resolve(values);
-                    },
-                    cap.reject
-                );
+                const onFulfilled = (x) => {
+                    if (alreadyCalled) return;
+                    alreadyCalled = true;
+                    defineProperty(values, curIdx, { value: x, writable: true, enumerable: true, configurable: true });
+                    remaining--;
+                    if (remaining === 0) cap.resolve(values);
+                };
+                __vm__.setMeta(onFulfilled, "", 1, false);
+                nextPromise.then(onFulfilled, cap.reject);
             }
             remaining--;
             if (remaining === 0) cap.resolve(values);
@@ -1633,26 +1639,27 @@
             let index = 0;
             for (const nextValue of iterable) {
                 const curIdx = index++;
-                values.push(undefined);
+                defineProperty(values, curIdx, { value: undefined, writable: true, enumerable: true, configurable: true });
                 remaining++;
                 const nextPromise = fnCall.call(promiseResolve, C, nextValue);
                 let alreadyCalled = false;
-                nextPromise.then(
-                    function (x) {
-                        if (alreadyCalled) return;
-                        alreadyCalled = true;
-                        values[curIdx] = { status: "fulfilled", value: x };
-                        remaining--;
-                        if (remaining === 0) cap.resolve(values);
-                    },
-                    function (r) {
-                        if (alreadyCalled) return;
-                        alreadyCalled = true;
-                        values[curIdx] = { status: "rejected", reason: r };
-                        remaining--;
-                        if (remaining === 0) cap.resolve(values);
-                    }
-                );
+                const onFulfilled = (x) => {
+                    if (alreadyCalled) return;
+                    alreadyCalled = true;
+                    defineProperty(values, curIdx, { value: { status: "fulfilled", value: x }, writable: true, enumerable: true, configurable: true });
+                    remaining--;
+                    if (remaining === 0) cap.resolve(values);
+                };
+                const onRejected = (r) => {
+                    if (alreadyCalled) return;
+                    alreadyCalled = true;
+                    defineProperty(values, curIdx, { value: { status: "rejected", reason: r }, writable: true, enumerable: true, configurable: true });
+                    remaining--;
+                    if (remaining === 0) cap.resolve(values);
+                };
+                __vm__.setMeta(onFulfilled, "", 1, false);
+                __vm__.setMeta(onRejected, "", 1, false);
+                nextPromise.then(onFulfilled, onRejected);
             }
             remaining--;
             if (remaining === 0) cap.resolve(values);
@@ -1675,20 +1682,19 @@
             let index = 0;
             for (const nextValue of iterable) {
                 const curIdx = index++;
-                errors.push(undefined);
+                defineProperty(errors, curIdx, { value: undefined, writable: true, enumerable: true, configurable: true });
                 remaining++;
                 const nextPromise = fnCall.call(promiseResolve, C, nextValue);
                 let alreadyCalled = false;
-                nextPromise.then(
-                    cap.resolve,
-                    function (r) {
-                        if (alreadyCalled) return;
-                        alreadyCalled = true;
-                        errors[curIdx] = r;
-                        remaining--;
-                        if (remaining === 0) cap.reject(new AggregateError(errors, "All promises were rejected"));
-                    }
-                );
+                const onRejected = (r) => {
+                    if (alreadyCalled) return;
+                    alreadyCalled = true;
+                    defineProperty(errors, curIdx, { value: r, writable: true, enumerable: true, configurable: true });
+                    remaining--;
+                    if (remaining === 0) cap.reject(new AggregateError(errors, "All promises were rejected"));
+                };
+                __vm__.setMeta(onRejected, "", 1, false);
+                nextPromise.then(cap.resolve, onRejected);
             }
             remaining--;
             if (remaining === 0) cap.reject(new AggregateError(errors, "All promises were rejected"));
@@ -4819,6 +4825,78 @@
         __vm__.defineRootHook("[proxySet]", proxySetStrict);
         __vm__.defineRootHook("[proxyDelete]", proxyDeleteStrict);
 
+        const origFreeze = Object.freeze;
+        const origSeal = Object.seal;
+        const origIsFrozen = Object.isFrozen;
+        const origIsSealed = Object.isSealed;
+
+        function setIntegrityLevel(O, level) {
+            if (!reflPreventExtensions(O)) return false;
+            const keys = reflOwnKeys(O);
+            if (level === "sealed") {
+                for (let i = 0; i < keys.length; i++) {
+                    if (!reflDefineProperty(O, keys[i], { configurable: false })) {
+                        throw new TypeErrorCtor("Cannot redefine property");
+                    }
+                }
+            } else {
+                for (let i = 0; i < keys.length; i++) {
+                    const k = keys[i];
+                    const cur = reflGetOwnPropDesc(O, k);
+                    if (cur !== undefined) {
+                        const desc = isAccessorDesc(cur) ? { configurable: false } : { configurable: false, writable: false };
+                        if (!reflDefineProperty(O, k, desc)) {
+                            throw new TypeErrorCtor("Cannot redefine property");
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+
+        function testIntegrityLevel(O, level) {
+            if (reflIsExtensible(O)) return false;
+            const keys = reflOwnKeys(O);
+            for (let i = 0; i < keys.length; i++) {
+                const d = reflGetOwnPropDesc(O, keys[i]);
+                if (d !== undefined) {
+                    if (d.configurable) return false;
+                    if (level === "frozen" && isDataDesc(d) && d.writable) return false;
+                }
+            }
+            return true;
+        }
+
+        function objFreeze(O) {
+            if (!isObjLike(O)) return O;
+            if (proxyInfo(O) !== undefined) {
+                if (!setIntegrityLevel(O, "frozen")) throw new TypeErrorCtor("Cannot freeze proxy");
+                return O;
+            }
+            return origFreeze(O);
+        }
+
+        function objSeal(O) {
+            if (!isObjLike(O)) return O;
+            if (proxyInfo(O) !== undefined) {
+                if (!setIntegrityLevel(O, "sealed")) throw new TypeErrorCtor("Cannot seal proxy");
+                return O;
+            }
+            return origSeal(O);
+        }
+
+        function objIsFrozen(O) {
+            if (!isObjLike(O)) return true;
+            if (proxyInfo(O) !== undefined) return testIntegrityLevel(O, "frozen");
+            return origIsFrozen(O);
+        }
+
+        function objIsSealed(O) {
+            if (!isObjLike(O)) return true;
+            if (proxyInfo(O) !== undefined) return testIntegrityLevel(O, "sealed");
+            return origIsSealed(O);
+        }
+
         const origProxyRevocable = Proxy.revocable;
         function proxyRevocable(target, handler) {
             const r = origProxyRevocable(target, handler);
@@ -4850,6 +4928,10 @@
             [Reflect, "isExtensible", reflIsExtensible, 1],
             [Object, "preventExtensions", objPreventExtensions, 1],
             [Reflect, "preventExtensions", reflPreventExtensions, 1],
+            [Object, "freeze", objFreeze, 1],
+            [Object, "seal", objSeal, 1],
+            [Object, "isFrozen", objIsFrozen, 1],
+            [Object, "isSealed", objIsSealed, 1],
         ];
         for (let i = 0; i < wrapMeta.length; i++) {
             const [obj, name, fn, len] = wrapMeta[i];

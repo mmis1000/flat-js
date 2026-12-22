@@ -991,6 +991,7 @@ pub struct JsGenerator {
     pub pending_resume_val: JsValue,
     pub async_promise: Option<GcRef>,
     pub delegate: Option<GcRef>,
+    pub delegate_next: Option<JsValue>,
     pub is_async_gen: bool,
     pub awaiting_ys_result: bool,
     pub proto: Option<GcRef>,
@@ -1640,6 +1641,7 @@ impl Heap {
                     if let Some(p) = g.proto { child_refs.push(p); }
                     if let Some(ap) = g.async_promise { child_refs.push(ap); }
                     if let Some(dl) = g.delegate { child_refs.push(dl); }
+                    if let Some(dn) = g.delegate_next { if let Some(r) = dn.as_gc_ref() { child_refs.push(r); } }
                     if let Some(r) = g.this_val.as_gc_ref() { child_refs.push(r); }
                     if let Some(r) = g.callee.as_gc_ref() { child_refs.push(r); }
                     if let Some(r) = g.pending_resume_val.as_gc_ref() { child_refs.push(r); }
