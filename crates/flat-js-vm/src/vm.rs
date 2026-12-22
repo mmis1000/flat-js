@@ -457,6 +457,47 @@ pub(crate) struct ProxyCallTrapCont {
 }
 
 #[derive(Clone, Debug)]
+pub(crate) struct CreateClassProtoCont {
+    pub ctor_val: JsValue,
+    pub super_ref: GcRef,
+    pub name_val: JsValue,
+    pub op_pc: usize,
+    pub next_pc: usize,
+    pub ret_dst: usize,
+    pub caller_prog_id: usize,
+    pub caller_scope: GcRef,
+    pub caller_arg_base: usize,
+    pub caller_arg_count: usize,
+    pub caller_is_top_level: bool,
+    pub caller_is_eval: bool,
+    pub caller_this_val: JsValue,
+    pub caller_callee: JsValue,
+    pub caller_invoke_type: u8,
+    pub caller_strict: bool,
+    pub caller_try_base: usize,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CallAfterGetCont {
+    pub receiver: JsValue,
+    pub ret_dst: usize,
+    pub fallback_sync_iter: bool,
+    pub err_kind: u8, // 0 = sync iter, 1 = async iter, 2 = next
+    pub next_pc: usize,
+    pub caller_prog_id: usize,
+    pub caller_scope: GcRef,
+    pub caller_arg_base: usize,
+    pub caller_arg_count: usize,
+    pub caller_is_top_level: bool,
+    pub caller_is_eval: bool,
+    pub caller_this_val: JsValue,
+    pub caller_callee: JsValue,
+    pub caller_invoke_type: u8,
+    pub caller_strict: bool,
+    pub caller_try_base: usize,
+}
+
+#[derive(Clone, Debug)]
 pub(crate) enum NativeContinuation {
     ArrayCallback(ArrayCallbackFrame),
     ClassInit(ClassInitFrame),
@@ -470,6 +511,8 @@ pub(crate) enum NativeContinuation {
     IterClose(IterCloseCont),
     ToPrimitive(ToPrimitiveCont),
     ProxyCallTrap(ProxyCallTrapCont),
+    CreateClassProto(CreateClassProtoCont),
+    CallAfterGet(CallAfterGetCont),
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -1584,6 +1627,20 @@ impl Vm {
                     for a in &pc.args { if let Some(r) = a.as_gc_ref() { self.root_refs_scratch.push(r); } }
                     if let Some(r) = pc.caller_this_val.as_gc_ref() { self.root_refs_scratch.push(r); }
                     if let Some(r) = pc.caller_callee.as_gc_ref() { self.root_refs_scratch.push(r); }
+                }
+                NativeContinuation::CreateClassProto(cc) => {
+                    if let Some(r) = cc.ctor_val.as_gc_ref() { self.root_refs_scratch.push(r); }
+                    self.root_refs_scratch.push(cc.super_ref);
+                    if let Some(r) = cc.name_val.as_gc_ref() { self.root_refs_scratch.push(r); }
+                    self.root_refs_scratch.push(cc.caller_scope);
+                    if let Some(r) = cc.caller_this_val.as_gc_ref() { self.root_refs_scratch.push(r); }
+                    if let Some(r) = cc.caller_callee.as_gc_ref() { self.root_refs_scratch.push(r); }
+                }
+                NativeContinuation::CallAfterGet(cag) => {
+                    if let Some(r) = cag.receiver.as_gc_ref() { self.root_refs_scratch.push(r); }
+                    self.root_refs_scratch.push(cag.caller_scope);
+                    if let Some(r) = cag.caller_this_val.as_gc_ref() { self.root_refs_scratch.push(r); }
+                    if let Some(r) = cag.caller_callee.as_gc_ref() { self.root_refs_scratch.push(r); }
                 }
                 NativeContinuation::ApplyDecorators(dc) => {
                     self.root_refs_scratch.push(dc.ctor_ref);
@@ -3322,6 +3379,36 @@ impl Vm {
                                 self.try_base = pc.caller_try_base;
                                 self.sp = pc.ret_dst;
                             }
+                            NativeContinuation::CreateClassProto(cc) => {
+                                self.prog_id = cc.caller_prog_id;
+                                self.pc = cc.next_pc;
+                                self.scope = cc.caller_scope;
+                                self.arg_base = cc.caller_arg_base;
+                                self.arg_count = cc.caller_arg_count;
+                                self.is_top_level = cc.caller_is_top_level;
+                                self.is_eval = cc.caller_is_eval;
+                                self.this_val = cc.caller_this_val;
+                                self.callee = cc.caller_callee;
+                                self.invoke_type = cc.caller_invoke_type;
+                                self.strict = cc.caller_strict;
+                                self.try_base = cc.caller_try_base;
+                                self.sp = cc.ret_dst;
+                            }
+                            NativeContinuation::CallAfterGet(cag) => {
+                                self.prog_id = cag.caller_prog_id;
+                                self.pc = cag.next_pc;
+                                self.scope = cag.caller_scope;
+                                self.arg_base = cag.caller_arg_base;
+                                self.arg_count = cag.caller_arg_count;
+                                self.is_top_level = cag.caller_is_top_level;
+                                self.is_eval = cag.caller_is_eval;
+                                self.this_val = cag.caller_this_val;
+                                self.callee = cag.caller_callee;
+                                self.invoke_type = cag.caller_invoke_type;
+                                self.strict = cag.caller_strict;
+                                self.try_base = cag.caller_try_base;
+                                self.sp = cag.ret_dst;
+                            }
                         }
                     }
                     continue;
@@ -3777,6 +3864,45 @@ impl Vm {
             }
             NativeContinuation::ProxyCallTrap(pc) => {
                 self.resume_proxy_call_trap(pc, ret_val);
+            }
+            NativeContinuation::CreateClassProto(cc) => {
+                self.prog_id = cc.caller_prog_id;
+                self.pc = cc.next_pc;
+                self.scope = cc.caller_scope;
+                self.arg_base = cc.caller_arg_base;
+                self.arg_count = cc.caller_arg_count;
+                self.is_top_level = cc.caller_is_top_level;
+                self.is_eval = cc.caller_is_eval;
+                self.this_val = cc.caller_this_val;
+                self.callee = cc.caller_callee;
+                self.invoke_type = cc.caller_invoke_type;
+                self.strict = cc.caller_strict;
+                self.try_base = cc.caller_try_base;
+                let proto_parent = if ret_val.is_null() {
+                    None
+                } else if let Some(pr) = ret_val.as_obj() {
+                    Some(pr)
+                } else {
+                    self.sp = cc.ret_dst;
+                    let err = make_error_obj(
+                        &mut self.heap,
+                        &mut self.strings,
+                        &self.wk,
+                        self.realm.type_error_proto,
+                        "TypeError",
+                        "Class extends value does not have valid prototype property",
+                    );
+                    if !self.throw_value(err) { self.last_error = err; }
+                    return;
+                };
+                let class_ref = self.finish_create_class(cc.ctor_val, Some(cc.super_ref), proto_parent, cc.name_val, cc.op_pc);
+                self.sp = cc.ret_dst;
+                self.ensure_stack(self.sp + 1);
+                self.stack[self.sp] = JsValue::from_obj(class_ref);
+                self.sp += 1;
+            }
+            NativeContinuation::CallAfterGet(cag) => {
+                self.resume_call_after_get(cag, ret_val);
             }
         }
     }
@@ -8088,6 +8214,172 @@ impl Vm {
         }
     }
 
+    fn finish_create_class(
+        &mut self,
+        ctor_val: JsValue,
+        ctor_parent: Option<GcRef>,
+        proto_parent: Option<GcRef>,
+        name_val: JsValue,
+        op_pc: usize,
+    ) -> GcRef {
+        let class_ref = if let Some(cr) = ctor_val.as_obj() {
+            if let Some(cname) = name_val.as_str() {
+                if cname != self.wk.empty {
+                    let should_set = match self.heap.get(cr) {
+                        HeapObj::Fn(f) => f.name == self.wk.empty,
+                        _ => false,
+                    };
+                    if should_set {
+                        if let HeapObj::Fn(f) = self.heap.get_mut(cr) {
+                            f.name = cname;
+                        }
+                        self.heap.define_own_str_prop(
+                            cr,
+                            self.wk.name,
+                            PropDesc::readonly(JsValue::from_str(cname), false, true),
+                        );
+                    }
+                }
+            }
+            cr
+        } else {
+            let cname = name_val.as_str().unwrap_or(self.wk.empty);
+            let mut props = Vec::with_capacity(3);
+            prop_list_define(
+                &mut props,
+                PropKey::Str(self.wk.length),
+                PropDesc::readonly(JsValue::from_i32(0), false, true),
+            );
+            prop_list_define(
+                &mut props,
+                PropKey::Str(self.wk.name),
+                PropDesc::readonly(JsValue::from_str(cname), false, true),
+            );
+            let cr = self.heap.alloc(HeapObj::NativeFn(crate::heap::JsNativeFn {
+                id: B_DEFAULT_CLASS_CTOR,
+                name: cname,
+                length: 0,
+                proto: ctor_parent,
+                props: Some(Box::new(props)),
+            }));
+            self.default_ctor_sites.push((cr, self.prog_id, op_pc));
+            cr
+        };
+        self.heap.set_proto(class_ref, ctor_parent);
+
+        let class_proto = self.heap.alloc(HeapObj::Object(JsObject::new(proto_parent)));
+        self.heap.define_own_str_prop(
+            class_proto,
+            self.wk.constructor,
+            PropDesc::method(JsValue::from_obj(class_ref), false),
+        );
+        self.heap.define_own_str_prop(
+            class_ref,
+            self.wk.prototype,
+            PropDesc::readonly(JsValue::from_obj(class_proto), false, false),
+        );
+        if let HeapObj::Fn(f) = self.heap.get_mut(class_ref) {
+            f.home_object = Some(class_proto);
+        }
+        class_ref
+    }
+
+    fn resume_call_after_get(&mut self, cag: CallAfterGetCont, method_val: JsValue) {
+        self.prog_id = cag.caller_prog_id;
+        self.pc = cag.next_pc;
+        self.scope = cag.caller_scope;
+        self.arg_base = cag.caller_arg_base;
+        self.arg_count = cag.caller_arg_count;
+        self.is_top_level = cag.caller_is_top_level;
+        self.is_eval = cag.caller_is_eval;
+        self.this_val = cag.caller_this_val;
+        self.callee = cag.caller_callee;
+        self.invoke_type = cag.caller_invoke_type;
+        self.strict = cag.caller_strict;
+        self.try_base = cag.caller_try_base;
+        self.sp = cag.ret_dst + 1;
+        if cag.fallback_sync_iter && method_val.is_nullish() {
+            let mut next_cag = cag;
+            next_cag.fallback_sync_iter = false;
+            match self.get_property_or_env(next_cag.receiver, JsValue::from_sym(SYM_ITERATOR)) {
+                Ok(PropGet::Value(v)) => {
+                    self.resume_call_after_get(next_cag, v);
+                }
+                Ok(PropGet::Getter(getter, recv)) => {
+                    let arg_start = self.sp;
+                    self.ensure_stack(arg_start + 2);
+                    let saved_flen = self.frames.len();
+                    let saved_glen = self.gen_callers.len();
+                    match self.invoke_callable(JsValue::from_obj(getter), recv, arg_start, 0, arg_start, INVOKE_APPLY, false) {
+                        CallOutcome::EnteredFrame => {
+                            let cidx = self.continuations.len();
+                            self.continuations.push(NativeContinuation::CallAfterGet(next_cag));
+                            self.attach_continuation(saved_flen, saved_glen, cidx);
+                        }
+                        CallOutcome::Returned => {
+                            let v = self.stack[arg_start];
+                            self.resume_call_after_get(next_cag, v);
+                        }
+                        CallOutcome::Throw(err) => {
+                            if !self.throw_value(err) { self.last_error = err; }
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(PropGet::ProxyTrap { trap, handler, target, key, receiver }) => {
+                    let arg_start = self.sp;
+                    self.ensure_stack(arg_start + 4);
+                    self.stack[arg_start] = JsValue::from_obj(target);
+                    self.stack[arg_start + 1] = key;
+                    self.stack[arg_start + 2] = receiver;
+                    self.sp = arg_start + 3;
+                    let saved_flen = self.frames.len();
+                    let saved_glen = self.gen_callers.len();
+                    match self.invoke_callable(JsValue::from_obj(trap), JsValue::from_obj(handler), arg_start, 3, arg_start, INVOKE_APPLY, false) {
+                        CallOutcome::EnteredFrame => {
+                            let cidx = self.continuations.len();
+                            self.continuations.push(NativeContinuation::CallAfterGet(next_cag));
+                            self.attach_continuation(saved_flen, saved_glen, cidx);
+                        }
+                        CallOutcome::Returned => {
+                            let v = self.stack[arg_start];
+                            self.resume_call_after_get(next_cag, v);
+                        }
+                        CallOutcome::Throw(err) => {
+                            if !self.throw_value(err) { self.last_error = err; }
+                        }
+                        _ => {}
+                    }
+                }
+                Err(err) => {
+                    if !self.throw_value(err) { self.last_error = err; }
+                }
+                _ => {
+                    self.resume_call_after_get(next_cag, JsValue::UNDEFINED);
+                }
+            }
+            return;
+        }
+        if method_val.is_nullish() || !method_val.as_obj().map_or(false, |r| self.is_callable_ref(r)) {
+            let msg = match cag.err_kind {
+                1 => "Value is not async iterable",
+                2 => "Iterator next is not a function",
+                _ => "Value is not iterable",
+            };
+            let err = make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", msg);
+            if !self.throw_value(err) { self.last_error = err; }
+            return;
+        }
+        let arg_start = self.sp;
+        match self.invoke_callable(method_val, cag.receiver, arg_start, 0, cag.ret_dst, INVOKE_APPLY, false) {
+            CallOutcome::EnteredFrame | CallOutcome::Returned => {}
+            CallOutcome::Throw(err) => {
+                if !self.throw_value(err) { self.last_error = err; }
+            }
+            _ => {}
+        }
+    }
+
     fn is_coercible_key(&self, v: JsValue) -> bool {
         v.as_obj().map_or(false, |r| !matches!(self.heap.get(r), HeapObj::PrivateBrand(_)))
     }
@@ -10239,15 +10531,90 @@ impl Vm {
                     }));
                     self.stack[sp - 1] = JsValue::from_obj(it);
                 }
-                // 65: GetIterator (for..of — supports custom `[Symbol.iterator]` + built-ins)
+                // 65: GetIterator (for..of — supports custom `[Symbol.iterator]` + built-ins + getters/Proxies)
                 65 => {
                     let iterable = self.stack[sp - 1];
+                    let slot = sp - 1;
+                    let make_cag = |this: &Self, scope: GcRef, pc: usize| CallAfterGetCont {
+                        receiver: iterable,
+                        ret_dst: slot,
+                        fallback_sync_iter: false,
+                        err_kind: 0,
+                        next_pc: pc,
+                        caller_prog_id: this.prog_id,
+                        caller_scope: scope,
+                        caller_arg_base: this.arg_base,
+                        caller_arg_count: this.arg_count,
+                        caller_is_top_level: this.is_top_level,
+                        caller_is_eval: this.is_eval,
+                        caller_this_val: this.this_val,
+                        caller_callee: this.callee,
+                        caller_invoke_type: this.invoke_type,
+                        caller_strict: this.strict,
+                        caller_try_base: this.try_base,
+                    };
                     let iter_method = match self.get_property_or_env(iterable, JsValue::from_sym(SYM_ITERATOR)) {
                         Ok(PropGet::Value(v)) => v,
-                        Ok(PropGet::Getter(_, _)) | Ok(PropGet::ProxyTrap { .. }) | Ok(PropGet::WithUnscopables { .. }) => JsValue::UNDEFINED,
+                        Ok(PropGet::Getter(getter, recv)) => {
+                            let cag = make_cag(self, scope, pc);
+                            let arg_start = sp;
+                            self.ensure_stack(arg_start + 2);
+                            sync_to_self!();
+                            let saved_flen = self.frames.len();
+                            let saved_glen = self.gen_callers.len();
+                            match self.invoke_callable(JsValue::from_obj(getter), recv, arg_start, 0, arg_start, INVOKE_APPLY, false) {
+                                CallOutcome::EnteredFrame => {
+                                    let cidx = self.continuations.len();
+                                    self.continuations.push(NativeContinuation::CallAfterGet(cag));
+                                    self.attach_continuation(saved_flen, saved_glen, cidx);
+                                    sync_from_self!();
+                                    continue;
+                                }
+                                CallOutcome::Returned => {
+                                    let v = self.stack[arg_start];
+                                    self.resume_call_after_get(cag, v);
+                                    sync_from_self!();
+                                    continue;
+                                }
+                                CallOutcome::HostCall(id) => return StepResult::HostCall(id),
+                                CallOutcome::CompileRequest => return StepResult::CompileRequest,
+                                CallOutcome::Throw(err) => handle_throw!(err),
+                            }
+                        }
+                        Ok(PropGet::ProxyTrap { trap, handler, target, key, receiver }) => {
+                            let cag = make_cag(self, scope, pc);
+                            let arg_start = sp;
+                            self.ensure_stack(arg_start + 4);
+                            self.stack[arg_start] = JsValue::from_obj(target);
+                            self.stack[arg_start + 1] = key;
+                            self.stack[arg_start + 2] = receiver;
+                            sp = arg_start + 3;
+                            sync_to_self!();
+                            let saved_flen = self.frames.len();
+                            let saved_glen = self.gen_callers.len();
+                            match self.invoke_callable(JsValue::from_obj(trap), JsValue::from_obj(handler), arg_start, 3, arg_start, INVOKE_APPLY, false) {
+                                CallOutcome::EnteredFrame => {
+                                    let cidx = self.continuations.len();
+                                    self.continuations.push(NativeContinuation::CallAfterGet(cag));
+                                    self.attach_continuation(saved_flen, saved_glen, cidx);
+                                    sync_from_self!();
+                                    continue;
+                                }
+                                CallOutcome::Returned => {
+                                    let v = self.stack[arg_start];
+                                    self.resume_call_after_get(cag, v);
+                                    sync_from_self!();
+                                    continue;
+                                }
+                                CallOutcome::HostCall(id) => return StepResult::HostCall(id),
+                                CallOutcome::CompileRequest => return StepResult::CompileRequest,
+                                CallOutcome::Throw(err) => handle_throw!(err),
+                            }
+                        }
+                        Ok(PropGet::WithUnscopables { .. }) => JsValue::UNDEFINED,
                         Err(err) => handle_throw!(err),
                     };
-                    if iter_method.is_nullish() || !iter_method.is_obj() {
+                    if iter_method.is_nullish() || !iter_method.as_obj().map_or(false, |r| self.is_callable_ref(r)) {
                         let err = make_error_obj(
                             &mut self.heap,
                             &mut self.strings,
@@ -10258,7 +10625,6 @@ impl Vm {
                         );
                         handle_throw!(err);
                     }
-                    let slot = sp - 1;
                     sync_to_self!();
                     match self.invoke_callable(iter_method, iterable, sp, 0, slot, INVOKE_APPLY, false) {
                         CallOutcome::EnteredFrame | CallOutcome::Returned => sync_from_self!(),
@@ -10270,8 +10636,83 @@ impl Vm {
                 // 66: GetAsyncIterator (for await..of — checks `[Symbol.asyncIterator]`, falls back to `[Symbol.iterator]`)
                 66 => {
                     let iterable = self.stack[sp - 1];
+                    let slot = sp - 1;
+                    let make_cag = |this: &Self, scope: GcRef, pc: usize, fb: bool| CallAfterGetCont {
+                        receiver: iterable,
+                        ret_dst: slot,
+                        fallback_sync_iter: fb,
+                        err_kind: 1,
+                        next_pc: pc,
+                        caller_prog_id: this.prog_id,
+                        caller_scope: scope,
+                        caller_arg_base: this.arg_base,
+                        caller_arg_count: this.arg_count,
+                        caller_is_top_level: this.is_top_level,
+                        caller_is_eval: this.is_eval,
+                        caller_this_val: this.this_val,
+                        caller_callee: this.callee,
+                        caller_invoke_type: this.invoke_type,
+                        caller_strict: this.strict,
+                        caller_try_base: this.try_base,
+                    };
                     let async_m = match self.get_property_or_env(iterable, JsValue::from_sym(SYM_ASYNC_ITERATOR)) {
-                        Ok(PropGet::Value(v)) if !v.is_nullish() => v,
+                        Ok(PropGet::Value(v)) => v,
+                        Ok(PropGet::Getter(getter, recv)) => {
+                            let cag = make_cag(self, scope, pc, true);
+                            let arg_start = sp;
+                            self.ensure_stack(arg_start + 2);
+                            sync_to_self!();
+                            let saved_flen = self.frames.len();
+                            let saved_glen = self.gen_callers.len();
+                            match self.invoke_callable(JsValue::from_obj(getter), recv, arg_start, 0, arg_start, INVOKE_APPLY, false) {
+                                CallOutcome::EnteredFrame => {
+                                    let cidx = self.continuations.len();
+                                    self.continuations.push(NativeContinuation::CallAfterGet(cag));
+                                    self.attach_continuation(saved_flen, saved_glen, cidx);
+                                    sync_from_self!();
+                                    continue;
+                                }
+                                CallOutcome::Returned => {
+                                    let v = self.stack[arg_start];
+                                    self.resume_call_after_get(cag, v);
+                                    sync_from_self!();
+                                    continue;
+                                }
+                                CallOutcome::HostCall(id) => return StepResult::HostCall(id),
+                                CallOutcome::CompileRequest => return StepResult::CompileRequest,
+                                CallOutcome::Throw(err) => handle_throw!(err),
+                            }
+                        }
+                        Ok(PropGet::ProxyTrap { trap, handler, target, key, receiver }) => {
+                            let cag = make_cag(self, scope, pc, true);
+                            let arg_start = sp;
+                            self.ensure_stack(arg_start + 4);
+                            self.stack[arg_start] = JsValue::from_obj(target);
+                            self.stack[arg_start + 1] = key;
+                            self.stack[arg_start + 2] = receiver;
+                            sp = arg_start + 3;
+                            sync_to_self!();
+                            let saved_flen = self.frames.len();
+                            let saved_glen = self.gen_callers.len();
+                            match self.invoke_callable(JsValue::from_obj(trap), JsValue::from_obj(handler), arg_start, 3, arg_start, INVOKE_APPLY, false) {
+                                CallOutcome::EnteredFrame => {
+                                    let cidx = self.continuations.len();
+                                    self.continuations.push(NativeContinuation::CallAfterGet(cag));
+                                    self.attach_continuation(saved_flen, saved_glen, cidx);
+                                    sync_from_self!();
+                                    continue;
+                                }
+                                CallOutcome::Returned => {
+                                    let v = self.stack[arg_start];
+                                    self.resume_call_after_get(cag, v);
+                                    sync_from_self!();
+                                    continue;
+                                }
+                                CallOutcome::HostCall(id) => return StepResult::HostCall(id),
+                                CallOutcome::CompileRequest => return StepResult::CompileRequest,
+                                CallOutcome::Throw(err) => handle_throw!(err),
+                            }
+                        }
                         Err(err) => handle_throw!(err),
                         _ => JsValue::UNDEFINED,
                     };
@@ -10280,18 +10721,73 @@ impl Vm {
                     } else {
                         match self.get_property_or_env(iterable, JsValue::from_sym(SYM_ITERATOR)) {
                             Ok(PropGet::Value(v)) => v,
+                            Ok(PropGet::Getter(getter, recv)) => {
+                                let cag = make_cag(self, scope, pc, false);
+                                let arg_start = sp;
+                                self.ensure_stack(arg_start + 2);
+                                sync_to_self!();
+                                let saved_flen = self.frames.len();
+                                let saved_glen = self.gen_callers.len();
+                                match self.invoke_callable(JsValue::from_obj(getter), recv, arg_start, 0, arg_start, INVOKE_APPLY, false) {
+                                    CallOutcome::EnteredFrame => {
+                                        let cidx = self.continuations.len();
+                                        self.continuations.push(NativeContinuation::CallAfterGet(cag));
+                                        self.attach_continuation(saved_flen, saved_glen, cidx);
+                                        sync_from_self!();
+                                        continue;
+                                    }
+                                    CallOutcome::Returned => {
+                                        let v = self.stack[arg_start];
+                                        self.resume_call_after_get(cag, v);
+                                        sync_from_self!();
+                                        continue;
+                                    }
+                                    CallOutcome::HostCall(id) => return StepResult::HostCall(id),
+                                    CallOutcome::CompileRequest => return StepResult::CompileRequest,
+                                    CallOutcome::Throw(err) => handle_throw!(err),
+                                }
+                            }
+                            Ok(PropGet::ProxyTrap { trap, handler, target, key, receiver }) => {
+                                let cag = make_cag(self, scope, pc, false);
+                                let arg_start = sp;
+                                self.ensure_stack(arg_start + 4);
+                                self.stack[arg_start] = JsValue::from_obj(target);
+                                self.stack[arg_start + 1] = key;
+                                self.stack[arg_start + 2] = receiver;
+                                sp = arg_start + 3;
+                                sync_to_self!();
+                                let saved_flen = self.frames.len();
+                                let saved_glen = self.gen_callers.len();
+                                match self.invoke_callable(JsValue::from_obj(trap), JsValue::from_obj(handler), arg_start, 3, arg_start, INVOKE_APPLY, false) {
+                                    CallOutcome::EnteredFrame => {
+                                        let cidx = self.continuations.len();
+                                        self.continuations.push(NativeContinuation::CallAfterGet(cag));
+                                        self.attach_continuation(saved_flen, saved_glen, cidx);
+                                        sync_from_self!();
+                                        continue;
+                                    }
+                                    CallOutcome::Returned => {
+                                        let v = self.stack[arg_start];
+                                        self.resume_call_after_get(cag, v);
+                                        sync_from_self!();
+                                        continue;
+                                    }
+                                    CallOutcome::HostCall(id) => return StepResult::HostCall(id),
+                                    CallOutcome::CompileRequest => return StepResult::CompileRequest,
+                                    CallOutcome::Throw(err) => handle_throw!(err),
+                                }
+                            }
                             Err(err) => handle_throw!(err),
                             _ => JsValue::UNDEFINED,
                         }
                     };
-                    if iter_method.is_nullish() || !iter_method.is_obj() {
+                    if iter_method.is_nullish() || !iter_method.as_obj().map_or(false, |r| self.is_callable_ref(r)) {
                         let err = make_error_obj(
                             &mut self.heap, &mut self.strings, &self.wk,
                             self.realm.type_error_proto, "TypeError", "Value is not async iterable",
                         );
                         handle_throw!(err);
                     }
-                    let slot = sp - 1;
                     sync_to_self!();
                     match self.invoke_callable(iter_method, iterable, sp, 0, slot, INVOKE_APPLY, false) {
                         CallOutcome::EnteredFrame | CallOutcome::Returned => sync_from_self!(),
@@ -10312,13 +10808,87 @@ impl Vm {
                             }
                         }
                     }
-                    // General path: invoke `iter.next()` non-reentrantly (covers Generators & custom iterators!)
+                    let slot = sp - 1;
+                    let make_cag = |this: &Self, scope: GcRef, pc: usize| CallAfterGetCont {
+                        receiver: iter_val,
+                        ret_dst: slot,
+                        fallback_sync_iter: false,
+                        err_kind: 2,
+                        next_pc: pc,
+                        caller_prog_id: this.prog_id,
+                        caller_scope: scope,
+                        caller_arg_base: this.arg_base,
+                        caller_arg_count: this.arg_count,
+                        caller_is_top_level: this.is_top_level,
+                        caller_is_eval: this.is_eval,
+                        caller_this_val: this.this_val,
+                        caller_callee: this.callee,
+                        caller_invoke_type: this.invoke_type,
+                        caller_strict: this.strict,
+                        caller_try_base: this.try_base,
+                    };
+                    // General path: invoke `iter.next()` non-reentrantly (covers Generators, custom iterators, getters & Proxies!)
                     let next_fn = match self.get_property_or_env(iter_val, JsValue::from_str(self.wk.next)) {
                         Ok(PropGet::Value(v)) => v,
-                        Ok(PropGet::Getter(_, _)) | Ok(PropGet::ProxyTrap { .. }) | Ok(PropGet::WithUnscopables { .. }) => JsValue::UNDEFINED,
+                        Ok(PropGet::Getter(getter, recv)) => {
+                            let cag = make_cag(self, scope, pc);
+                            let arg_start = sp;
+                            self.ensure_stack(arg_start + 2);
+                            sync_to_self!();
+                            let saved_flen = self.frames.len();
+                            let saved_glen = self.gen_callers.len();
+                            match self.invoke_callable(JsValue::from_obj(getter), recv, arg_start, 0, arg_start, INVOKE_APPLY, false) {
+                                CallOutcome::EnteredFrame => {
+                                    let cidx = self.continuations.len();
+                                    self.continuations.push(NativeContinuation::CallAfterGet(cag));
+                                    self.attach_continuation(saved_flen, saved_glen, cidx);
+                                    sync_from_self!();
+                                    continue;
+                                }
+                                CallOutcome::Returned => {
+                                    let v = self.stack[arg_start];
+                                    self.resume_call_after_get(cag, v);
+                                    sync_from_self!();
+                                    continue;
+                                }
+                                CallOutcome::HostCall(id) => return StepResult::HostCall(id),
+                                CallOutcome::CompileRequest => return StepResult::CompileRequest,
+                                CallOutcome::Throw(err) => handle_throw!(err),
+                            }
+                        }
+                        Ok(PropGet::ProxyTrap { trap, handler, target, key, receiver }) => {
+                            let cag = make_cag(self, scope, pc);
+                            let arg_start = sp;
+                            self.ensure_stack(arg_start + 4);
+                            self.stack[arg_start] = JsValue::from_obj(target);
+                            self.stack[arg_start + 1] = key;
+                            self.stack[arg_start + 2] = receiver;
+                            sp = arg_start + 3;
+                            sync_to_self!();
+                            let saved_flen = self.frames.len();
+                            let saved_glen = self.gen_callers.len();
+                            match self.invoke_callable(JsValue::from_obj(trap), JsValue::from_obj(handler), arg_start, 3, arg_start, INVOKE_APPLY, false) {
+                                CallOutcome::EnteredFrame => {
+                                    let cidx = self.continuations.len();
+                                    self.continuations.push(NativeContinuation::CallAfterGet(cag));
+                                    self.attach_continuation(saved_flen, saved_glen, cidx);
+                                    sync_from_self!();
+                                    continue;
+                                }
+                                CallOutcome::Returned => {
+                                    let v = self.stack[arg_start];
+                                    self.resume_call_after_get(cag, v);
+                                    sync_from_self!();
+                                    continue;
+                                }
+                                CallOutcome::HostCall(id) => return StepResult::HostCall(id),
+                                CallOutcome::CompileRequest => return StepResult::CompileRequest,
+                                CallOutcome::Throw(err) => handle_throw!(err),
+                            }
+                        }
+                        Ok(PropGet::WithUnscopables { .. }) => JsValue::UNDEFINED,
                         Err(err) => handle_throw!(err),
                     };
-                    let slot = sp - 1;
                     sync_to_self!();
                     match self.invoke_callable(next_fn, iter_val, sp, 0, slot, INVOKE_APPLY, false) {
                         CallOutcome::EnteredFrame | CallOutcome::Returned => sync_from_self!(),
@@ -10519,7 +11089,23 @@ impl Vm {
                                 CallOutcome::Throw(err) => handle_throw!(err),
                             }
                         }
-                        Ok(PropGet::ProxyTrap { .. }) | Ok(PropGet::WithUnscopables { .. }) => {
+                        Ok(PropGet::ProxyTrap { trap, handler, target, key, receiver }) => {
+                            let slot = sp - 1;
+                            let arg_start = sp;
+                            self.ensure_stack(arg_start + 4);
+                            self.stack[arg_start] = JsValue::from_obj(target);
+                            self.stack[arg_start + 1] = key;
+                            self.stack[arg_start + 2] = receiver;
+                            sp = arg_start + 3;
+                            sync_to_self!();
+                            match self.invoke_callable(JsValue::from_obj(trap), JsValue::from_obj(handler), arg_start, 3, slot, INVOKE_APPLY, false) {
+                                CallOutcome::EnteredFrame | CallOutcome::Returned => sync_from_self!(),
+                                CallOutcome::HostCall(id) => return StepResult::HostCall(id),
+                                CallOutcome::CompileRequest => return StepResult::CompileRequest,
+                                CallOutcome::Throw(err) => handle_throw!(err),
+                            }
+                        }
+                        Ok(PropGet::WithUnscopables { .. }) => {
                             self.stack[sp - 1] = JsValue::FALSE;
                         }
                         Err(err) => handle_throw!(err),
@@ -10542,7 +11128,23 @@ impl Vm {
                                 CallOutcome::Throw(err) => handle_throw!(err),
                             }
                         }
-                        Ok(PropGet::ProxyTrap { .. }) | Ok(PropGet::WithUnscopables { .. }) => {
+                        Ok(PropGet::ProxyTrap { trap, handler, target, key, receiver }) => {
+                            let slot = sp - 1;
+                            let arg_start = sp;
+                            self.ensure_stack(arg_start + 4);
+                            self.stack[arg_start] = JsValue::from_obj(target);
+                            self.stack[arg_start + 1] = key;
+                            self.stack[arg_start + 2] = receiver;
+                            sp = arg_start + 3;
+                            sync_to_self!();
+                            match self.invoke_callable(JsValue::from_obj(trap), JsValue::from_obj(handler), arg_start, 3, slot, INVOKE_APPLY, false) {
+                                CallOutcome::EnteredFrame | CallOutcome::Returned => sync_from_self!(),
+                                CallOutcome::HostCall(id) => return StepResult::HostCall(id),
+                                CallOutcome::CompileRequest => return StepResult::CompileRequest,
+                                CallOutcome::Throw(err) => handle_throw!(err),
+                            }
+                        }
+                        Ok(PropGet::WithUnscopables { .. }) => {
                             self.stack[sp - 1] = JsValue::UNDEFINED;
                         }
                         Err(err) => handle_throw!(err),
@@ -11515,16 +12117,81 @@ impl Vm {
                             proto_parent = None;
                         } else if self.is_constructor_val(super_val) {
                             let sr = super_val.as_obj().unwrap();
+                            let make_cc = |this: &Self, scope: GcRef, pc: usize, ret_dst: usize| CreateClassProtoCont {
+                                ctor_val,
+                                super_ref: sr,
+                                name_val,
+                                op_pc,
+                                next_pc: pc,
+                                ret_dst,
+                                caller_prog_id: this.prog_id,
+                                caller_scope: scope,
+                                caller_arg_base: this.arg_base,
+                                caller_arg_count: this.arg_count,
+                                caller_is_top_level: this.is_top_level,
+                                caller_is_eval: this.is_eval,
+                                caller_this_val: this.this_val,
+                                caller_callee: this.callee,
+                                caller_invoke_type: this.invoke_type,
+                                caller_strict: this.strict,
+                                caller_try_base: this.try_base,
+                            };
                             let proto_val = match self.get_property_or_env(super_val, JsValue::from_str(self.wk.prototype)) {
                                 Ok(PropGet::Value(v)) => v,
                                 Ok(PropGet::Getter(getter, recv)) => {
-                                    // Synchronous fallback or getter check
-                                    self.lookup_proto_prop(Some(sr), PropKey::Str(self.wk.prototype))
-                                        .and_then(|d| match d.kind {
-                                            PropKind::Data { value, .. } => Some(value),
-                                            _ => None,
-                                        })
-                                        .unwrap_or_else(|| { let _ = (getter, recv); JsValue::UNDEFINED })
+                                    let cc = make_cc(self, scope, pc, sp);
+                                    let arg_start = sp;
+                                    self.ensure_stack(arg_start + 2);
+                                    sync_to_self!();
+                                    let saved_flen = self.frames.len();
+                                    let saved_glen = self.gen_callers.len();
+                                    match self.invoke_callable(JsValue::from_obj(getter), recv, arg_start, 0, arg_start, INVOKE_APPLY, false) {
+                                        CallOutcome::EnteredFrame => {
+                                            let cidx = self.continuations.len();
+                                            self.continuations.push(NativeContinuation::CreateClassProto(cc));
+                                            self.attach_continuation(saved_flen, saved_glen, cidx);
+                                            sync_from_self!();
+                                            continue;
+                                        }
+                                        CallOutcome::Returned => {
+                                            let pv = self.stack[arg_start];
+                                            sync_from_self!();
+                                            pv
+                                        }
+                                        CallOutcome::HostCall(id) => return StepResult::HostCall(id),
+                                        CallOutcome::CompileRequest => return StepResult::CompileRequest,
+                                        CallOutcome::Throw(err) => handle_throw!(err),
+                                    }
+                                }
+                                Ok(PropGet::ProxyTrap { trap, handler, target, key, receiver }) => {
+                                    let cc = make_cc(self, scope, pc, sp);
+                                    let arg_start = sp;
+                                    self.ensure_stack(arg_start + 4);
+                                    self.stack[arg_start] = JsValue::from_obj(target);
+                                    self.stack[arg_start + 1] = key;
+                                    self.stack[arg_start + 2] = receiver;
+                                    sp = arg_start + 3;
+                                    sync_to_self!();
+                                    let saved_flen = self.frames.len();
+                                    let saved_glen = self.gen_callers.len();
+                                    match self.invoke_callable(JsValue::from_obj(trap), JsValue::from_obj(handler), arg_start, 3, arg_start, INVOKE_APPLY, false) {
+                                        CallOutcome::EnteredFrame => {
+                                            let cidx = self.continuations.len();
+                                            self.continuations.push(NativeContinuation::CreateClassProto(cc));
+                                            self.attach_continuation(saved_flen, saved_glen, cidx);
+                                            sync_from_self!();
+                                            continue;
+                                        }
+                                        CallOutcome::Returned => {
+                                            let pv = self.stack[arg_start];
+                                            self.sp = arg_start;
+                                            sync_from_self!();
+                                            pv
+                                        }
+                                        CallOutcome::HostCall(id) => return StepResult::HostCall(id),
+                                        CallOutcome::CompileRequest => return StepResult::CompileRequest,
+                                        CallOutcome::Throw(err) => handle_throw!(err),
+                                    }
                                 }
                                 Err(err) => {
                                     handle_throw!(err);
@@ -11560,66 +12227,7 @@ impl Vm {
                         }
                     }
 
-                    let class_ref = if let Some(cr) = ctor_val.as_obj() {
-                        if let Some(cname) = name_val.as_str() {
-                            if cname != self.wk.empty {
-                                let should_set = match self.heap.get(cr) {
-                                    HeapObj::Fn(f) => f.name == self.wk.empty,
-                                    _ => false,
-                                };
-                                if should_set {
-                                    if let HeapObj::Fn(f) = self.heap.get_mut(cr) {
-                                        f.name = cname;
-                                    }
-                                    self.heap.define_own_str_prop(
-                                        cr,
-                                        self.wk.name,
-                                        PropDesc::readonly(JsValue::from_str(cname), false, true),
-                                    );
-                                }
-                            }
-                        }
-                        cr
-                    } else {
-                        // Synthesize a minimal default constructor with materialized `length` and `name`
-                        let cname = name_val.as_str().unwrap_or(self.wk.empty);
-                        let mut props = Vec::with_capacity(3);
-                        prop_list_define(
-                            &mut props,
-                            PropKey::Str(self.wk.length),
-                            PropDesc::readonly(JsValue::from_i32(0), false, true),
-                        );
-                        prop_list_define(
-                            &mut props,
-                            PropKey::Str(self.wk.name),
-                            PropDesc::readonly(JsValue::from_str(cname), false, true),
-                        );
-                        let cr = self.heap.alloc(HeapObj::NativeFn(crate::heap::JsNativeFn {
-                            id: B_DEFAULT_CLASS_CTOR,
-                            name: cname,
-                            length: 0,
-                            proto: ctor_parent,
-                            props: Some(Box::new(props)),
-                        }));
-                        self.default_ctor_sites.push((cr, self.prog_id, op_pc));
-                        cr
-                    };
-                    self.heap.set_proto(class_ref, ctor_parent);
-
-                    let class_proto = self.heap.alloc(HeapObj::Object(JsObject::new(proto_parent)));
-                    self.heap.define_own_str_prop(
-                        class_proto,
-                        self.wk.constructor,
-                        PropDesc::method(JsValue::from_obj(class_ref), false),
-                    );
-                    self.heap.define_own_str_prop(
-                        class_ref,
-                        self.wk.prototype,
-                        PropDesc::readonly(JsValue::from_obj(class_proto), false, false),
-                    );
-                    if let HeapObj::Fn(f) = self.heap.get_mut(class_ref) {
-                        f.home_object = Some(class_proto);
-                    }
+                    let class_ref = self.finish_create_class(ctor_val, ctor_parent, proto_parent, name_val, op_pc);
                     self.stack[sp] = JsValue::from_obj(class_ref);
                     sp += 1;
                 }
