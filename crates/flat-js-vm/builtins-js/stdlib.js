@@ -4888,6 +4888,53 @@
             return d !== undefined && !!d.enumerable;
         }, 1);
 
+        def(Object.prototype, "isPrototypeOf", function isPrototypeOf(V) {
+            if (!isObjLike(V)) return false;
+            if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
+            const O = Object(this);
+            let cur = V;
+            while (true) {
+                cur = Object.getPrototypeOf(cur);
+                if (cur === null) return false;
+                if (O === cur) return true;
+            }
+        }, 1);
+
+        // ES2025 Iterator.prototype[Symbol.toStringTag] & Iterator.prototype.constructor accessors
+        if (iterProto) {
+            function setterIgnoringProto(thisVal, home, p, v) {
+                if (!isObjLike(thisVal)) {
+                    throw new TypeErrorCtor("Cannot set property on non-object");
+                }
+                if (thisVal === home) {
+                    throw new TypeErrorCtor("Cannot set property directly on Iterator.prototype");
+                }
+                const desc = reflGetOwnPropDesc(thisVal, p);
+                if (desc === undefined) {
+                    defineProperty(thisVal, p, { value: v, writable: true, enumerable: true, configurable: true });
+                } else {
+                    thisVal[p] = v;
+                }
+            }
+            const tagGet = __vm__.setMeta(function () { return "Iterator"; }, "get [Symbol.toStringTag]", 0, false);
+            const tagSet = __vm__.setMeta(function (v) { setterIgnoringProto(this, iterProto, Symbol.toStringTag, v); }, "set [Symbol.toStringTag]", 1, false);
+            defineProperty(iterProto, Symbol.toStringTag, {
+                get: tagGet,
+                set: tagSet,
+                enumerable: false,
+                configurable: true,
+            });
+            const iterCtorVal = Iterator;
+            const ctorGet = __vm__.setMeta(function () { return iterCtorVal; }, "get constructor", 0, false);
+            const ctorSet = __vm__.setMeta(function (v) { setterIgnoringProto(this, iterProto, "constructor", v); }, "set constructor", 1, false);
+            defineProperty(iterProto, "constructor", {
+                get: ctorGet,
+                set: ctorSet,
+                enumerable: false,
+                configurable: true,
+            });
+        }
+
         function reflOwnKeys(O) {
             if (!isObjLike(O)) throw new TypeErrorCtor("Reflect.ownKeys called on non-object");
             const pi = proxyInfo(O);

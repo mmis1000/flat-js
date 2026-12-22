@@ -724,6 +724,7 @@ pub fn is_native_constructor(id: u16) -> bool {
             | B_TEMP_PLAIN_YM_CTOR
             | B_TEMP_PLAIN_MD_CTOR
             | B_TEMP_ZDT_CTOR
+            | B_TYPED_ARRAY_BASE_CTOR
             | B_INT8_ARRAY_CTOR
             | B_UINT8_ARRAY_CTOR
             | B_UINT8_CLAMPED_ARRAY_CTOR
@@ -5164,14 +5165,31 @@ pub fn call_leaf_builtin(
             let mut entries = Vec::new();
             if args.len() >= 1 && !arg(0).is_nullish() {
                 if let Some(ir) = arg(0).as_obj() {
+                    let k0 = PropKey::Str(strings.intern_str("0"));
+                    let k1 = PropKey::Str(strings.intern_str("1"));
                     let pairs: Vec<(JsValue, JsValue)> = match heap.get(ir) {
-                        HeapObj::Array(a) => a.elements.iter().filter_map(|&el| {
-                            let er = el.as_obj()?;
-                            match heap.get(er) {
-                                HeapObj::Array(pa) => Some((pa.get(0), pa.get(1))),
-                                _ => None,
+                        HeapObj::Array(a) => {
+                            let elems = a.elements.clone();
+                            let mut out = Vec::with_capacity(elems.len());
+                            for el in elems {
+                                let Some(er) = el.as_obj() else {
+                                    return Err(make_error_obj(
+                                        heap, strings, wk, realm.type_error_proto,
+                                        "TypeError", "Iterator value is not an entry object",
+                                    ));
+                                };
+                                let pair = match heap.get(er) {
+                                    HeapObj::Array(pa) => (pa.get(0), pa.get(1)),
+                                    _ => {
+                                        let v0 = lookup_data_prop_chain(heap, er, k0).unwrap_or(JsValue::UNDEFINED);
+                                        let v1 = lookup_data_prop_chain(heap, er, k1).unwrap_or(JsValue::UNDEFINED);
+                                        (v0, v1)
+                                    }
+                                };
+                                out.push(pair);
                             }
-                        }).collect(),
+                            out
+                        }
                         HeapObj::Map(m) => m.entries.clone(),
                         _ => Vec::new(),
                     };
