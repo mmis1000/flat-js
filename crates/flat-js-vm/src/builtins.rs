@@ -1115,6 +1115,7 @@ pub fn init_realm(
         ("values", B_ARRAY_VALUES, 0),
         ("keys", B_ARRAY_KEYS, 0),
         ("entries", B_ARRAY_ENTRIES, 0),
+        ("toString", B_ARRAY_JOIN, 0),
         ("toLocaleString", B_ARRAY_JOIN, 0),
     ] {
         def_method(heap, strings, function_proto, array_proto, name, id, len);
