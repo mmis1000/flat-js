@@ -64,6 +64,10 @@ function runRustVm(source, fuelLimit = 500_000) {
         while (true) {
             const st = exp.vm_step(h, fuelLimit)
             if (st === 0) return { ok: true }
+            if (st === 6) {
+                exp.vm_host_return_f64(h, Date.now())
+                continue
+            }
             if (st === 1) return { ok: false, phase: 'runtime', error: 'FuelExhausted' }
             if (st === 4) {
                 if (++compileCount > 40) return { ok: false, phase: 'runtime', error: 'CompileLoopLimit' }

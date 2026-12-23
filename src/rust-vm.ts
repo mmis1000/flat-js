@@ -8,6 +8,7 @@ export const RUST_VM_STATUS_YIELD_FUEL = 1
 export const RUST_VM_STATUS_HOST_CALL = 2
 export const RUST_VM_STATUS_THROWN = 3
 export const RUST_VM_STATUS_COMPILE_REQUEST = 4
+export const RUST_VM_STATUS_TIME_REQUEST = 6
 export const RUST_VM_STATUS_ERROR = -1
 
 const QNAN_TAG_BASE = 0xfff8000000000000n
@@ -25,6 +26,7 @@ export interface RustVmWasmExports {
     vm_prepare(handle: number, end: number): number
     vm_set_program_source?(handle: number, progId: number, srcLen: number, spanCount: number): void
     vm_current_prog_id?(handle: number): number
+    vm_seed_random(handle: number, seed: bigint): void
     vm_step(handle: number, fuel: number): number
     vm_result_bits(handle: number): bigint
     vm_result_f64(handle: number): number
@@ -116,15 +118,31 @@ export function encodeNanBoxedPrimitive(val: unknown): bigint {
 
 export type HostCapabilityFn = (...args: unknown[]) => unknown
 
+export interface RustVmHostOptions {
+    /** Clock behind `Date` and `Temporal.Now`, in epoch ms, called each time JS asks for the time. Default: `Date.now`. */
+    now?: () => number
+    /** Seed for `Math.random`. Default: random. A restored session continues its saved sequence unless this is given. */
+    randomSeed?: bigint
+}
+
+function randomSeed(): bigint {
+    const half = () => BigInt(Math.floor(Math.random() * 2 ** 32))
+    return (half() << 32n) | half()
+}
+
 export class RustVmSession {
     readonly exp: RustVmWasmExports
     handle: number
     private hostFns = new Map<number, HostCapabilityFn>()
     private nextHostId = 1
+    private readonly now: () => number
 
-    constructor(wasmPath?: string, existingHandle?: number) {
+    constructor(wasmPath?: string, existingHandle?: number, options: RustVmHostOptions = {}) {
         this.exp = loadRustVmWasm(wasmPath)
         this.handle = existingHandle ?? this.exp.vm_new()
+        this.now = options.now ?? Date.now
+        const seed = options.randomSeed ?? (existingHandle === undefined ? randomSeed() : undefined)
+        if (seed !== undefined) this.exp.vm_seed_random(this.handle, seed)
     }
 
     dispose(): void {
@@ -172,7 +190,11 @@ export class RustVmSession {
     }
 
     step(fuel: number = 0x7fffffff): number {
-        return this.exp.vm_step(this.handle, fuel >>> 0)
+        while (true) {
+            const status = this.exp.vm_step(this.handle, fuel >>> 0)
+            if (status !== RUST_VM_STATUS_TIME_REQUEST) return status
+            this.exp.vm_host_return_f64(this.handle, this.now())
+        }
     }
 
     runToCompletion(fuelPerSlice: number = 100_000): unknown {
@@ -263,7 +285,7 @@ export class RustVmSession {
         return new Uint8Array(this.exp.memory.buffer, ptr, len).slice()
     }
 
-    static restore(bytes: Uint8Array, hostFns?: Map<number, HostCapabilityFn>, wasmPath?: string): RustVmSession {
+    static restore(bytes: Uint8Array, hostFns?: Map<number, HostCapabilityFn>, wasmPath?: string, options?: RustVmHostOptions): RustVmSession {
         const exp = loadRustVmWasm(wasmPath)
         const scratch = exp.vm_new()
         try {
@@ -273,7 +295,7 @@ export class RustVmSession {
             if (newHandle === 0xffffffff) {
                 throw new Error('Failed to restore Rust VM snapshot')
             }
-            const sess = new RustVmSession(wasmPath, newHandle)
+            const sess = new RustVmSession(wasmPath, newHandle, options)
             if (hostFns) {
                 for (const [k, v] of hostFns) {
                     sess.hostFns.set(k, v)
@@ -292,6 +314,10 @@ export class RustVmSession {
     drainMicrotasks(fuel: number = 1_000_000): number {
         while (true) {
             const status = this.exp.vm_drain_microtasks(this.handle, fuel >>> 0)
+            if (status === RUST_VM_STATUS_TIME_REQUEST) {
+                this.exp.vm_host_return_f64(this.handle, this.now())
+                continue
+            }
             if (status === RUST_VM_STATUS_HOST_CALL) {
                 const hostId = this.exp.vm_host_call_id(this.handle)
                 const fn = this.hostFns.get(hostId)
@@ -310,8 +336,8 @@ export class RustVmSession {
     }
 }
 
-export function evalRustVm(source: string, hostCapabilities?: Record<string, HostCapabilityFn>): unknown {
-    const sess = new RustVmSession()
+export function evalRustVm(source: string, hostCapabilities?: Record<string, HostCapabilityFn>, options?: RustVmHostOptions): unknown {
+    const sess = new RustVmSession(undefined, undefined, options)
     try {
         if (hostCapabilities) {
             for (const [name, fn] of Object.entries(hostCapabilities)) {

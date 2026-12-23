@@ -3,17 +3,70 @@
 // and executed once at realm initialization in `Vm::new()`.
 (function () {
     "use strict";
+    // Captured before user code can replace them; see scripts/check-vm-builtins.cjs
+    let AggregateErrorCtor = AggregateError;
+    const AtomicsObj = Atomics;
+    const NumberCtor = Number;
+    const ProxyCtor = Proxy;
+    const ReferenceErrorCtor = ReferenceError;
+    const StringCtor = String;
+    let SuppressedErrorCtor = SuppressedError;
+    const SyntaxErrorCtor = SyntaxError;
+    const Uint8ArrayCtor = Uint8Array;
+    const arrIndexOf = Array.prototype.indexOf;
+    const arrJoin = Array.prototype.join;
+    const arrPop = Array.prototype.pop;
+    const arrPush = Array.prototype.push;
+    const indirectEval = eval;
+    const isFiniteFn = isFinite;
+    const mathCeil = Math.ceil;
+    const mathFloor = Math.floor;
+    const mathMax = Math.max;
+    const mathMin = Math.min;
+    let objIsPrototypeOf = Object.prototype.isPrototypeOf;
+    let objectCreate = Object.create;
+    let objectFreeze = Object.freeze;
+    let objectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+    let objectGetOwnPropertyNames = Object.getOwnPropertyNames;
+    let objectGetPrototypeOf = Object.getPrototypeOf;
+    let objectIs = Object.is;
+    let objectKeys = Object.keys;
+    let objectPreventExtensions = Object.preventExtensions;
+    let objectSetPrototypeOf = Object.setPrototypeOf;
+    const promiseThen = __vm__.promiseThen;
+    const realmGlobal = globalThis;
+    let reflectDefineProperty = Reflect.defineProperty;
+    let reflectDeleteProperty = Reflect.deleteProperty;
+    let reflectGet = Reflect.get;
+    let reflectGetOwnPropertyDescriptor = Reflect.getOwnPropertyDescriptor;
+    let reflectHas = Reflect.has;
+    let reflectOwnKeys = Reflect.ownKeys;
+    let rejectPromise = Promise.reject;
+    let resolvePromise = Promise.resolve;
+    const strCharAt = String.prototype.charAt;
+    const strCharCodeAt = String.prototype.charCodeAt;
+    const strSlice = String.prototype.slice;
+    const symAsyncDispose = Symbol.asyncDispose;
+    const symDispose = Symbol.dispose;
+    const symToStringTag = Symbol.toStringTag;
+    const symbolKeyFor = Symbol.keyFor;
+    let taSort = Object.getPrototypeOf(Uint8Array.prototype).sort;
+    const vmCall = __vm__.call;
+    const weakGet = WeakMap.prototype.get;
+    const weakHas = WeakMap.prototype.has;
+    const weakSet = WeakMap.prototype.set;
     const defineProperty = Object.defineProperty;
     const TypeErrorCtor = TypeError;
     const RangeErrorCtor = RangeError;
     const ArrayCtor = Array;
+    const BigIntCtor = BigInt;
+    const ObjectCtor = Object;
     const MapCtor = Map;
     const SetCtor = Set;
     const PromiseCtor = Promise;
     const symIterator = Symbol.iterator;
     const symAsyncIterator = Symbol.asyncIterator;
     const symSpecies = Symbol.species;
-    const fnCall = Function.prototype.call;
     const strProto = String.prototype;
     const arrProto = Array.prototype;
     const mapProto = Map.prototype;
@@ -39,10 +92,135 @@
         return n - (n % 1);
     }
 
-    function mergeSort(arr, cmp) {
-        const n = arr.length;
-        if (n <= 1) return arr;
-        const aux = new ArrayCtor(n);
+    // --- ES262 abstract operations, also used by the later files through `__vm__.lib` ---
+    const rApply = Reflect.apply;
+    const rConstruct = Reflect.construct;
+    const isArrayFn = Array.isArray;
+    const slotOf = __vm__.slotOf;
+    const vmTaInfo = __vm__.taInfo;
+    const taKindGetter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), Symbol.toStringTag).get;
+    // "Int8Array" etc., or undefined for anything but a typed array
+    function taKind(v) {
+        return vmCall(taKindGetter, v);
+    }
+    const realmProto = __vm__.realmProto;
+    const isConstructor = __vm__.isConstructor;
+    const symToPrimitive = Symbol.toPrimitive;
+    // Proxy-aware versions of the Object functions, filled in once they are defined
+    const full = { __proto__: null, defineProperty, keys: Object.keys, proxyInfo: __vm__.proxyInfo };
+    function isObj(v) {
+        return v !== null && (typeof v === "object" || typeof v === "function");
+    }
+    function toPrim(v, hint) {
+        if (!isObj(v)) return v;
+        const exotic = v[symToPrimitive];
+        if (exotic !== undefined && exotic !== null) {
+            if (typeof exotic !== "function") throw new TypeErrorCtor("Symbol.toPrimitive is not a function");
+            const res = rApply(exotic, v, [hint]);
+            if (!isObj(res)) return res;
+        } else {
+            for (let i = 0; i < 2; i++) {
+                const m = (hint === "string") === (i === 0) ? v.toString : v.valueOf;
+                if (typeof m === "function") {
+                    const res = rApply(m, v, []);
+                    if (!isObj(res)) return res;
+                }
+            }
+        }
+        throw new TypeErrorCtor("Cannot convert object to primitive value");
+    }
+    function toStr(v) {
+        if (typeof v === "string") return v;
+        const p = toPrim(v, "string");
+        if (typeof p === "symbol") throw new TypeErrorCtor("Cannot convert a Symbol value to a string");
+        return `${p}`;
+    }
+    function toKey(v) {
+        if (typeof v === "string") return v;
+        const p = toPrim(v, "string");
+        return typeof p === "symbol" ? p : toStr(p);
+    }
+    function toObj(v) {
+        if (v === undefined || v === null) throw new TypeErrorCtor("Cannot convert undefined or null to object");
+        return ObjectCtor(v);
+    }
+    function toBigInt(v) {
+        const p = toPrim(v, "number");
+        if (typeof p === "bigint") return p;
+        if (typeof p !== "string" && typeof p !== "boolean") throw new TypeErrorCtor("Cannot convert value to a BigInt");
+        return BigIntCtor(p);
+    }
+    // CreateDataPropertyOrThrow
+    const vmCreateData = __vm__.createData;
+    const nativeIsEnumerable = Object.prototype.propertyIsEnumerable;
+    function createData(O, k, value) {
+        if (!vmCreateData(O, k, value)) full.defineProperty(O, k, { __proto__: null, value, writable: true, enumerable: true, configurable: true });
+    }
+    // GetPrototypeFromConstructor
+    function protoFor(newTarget, defaultProto) {
+        const proto = newTarget.prototype;
+        return isObj(proto) ? proto : realmProto(newTarget, defaultProto);
+    }
+    function speciesConstructor(O, defaultCtor) {
+        const C = O.constructor;
+        if (C === undefined) return defaultCtor;
+        if (!isObj(C)) throw new TypeErrorCtor("The .constructor property is not an object");
+        const S = C[symSpecies];
+        if (S === undefined || S === null) return defaultCtor;
+        if (!isConstructor(S)) throw new TypeErrorCtor("Symbol.species is not a constructor");
+        return S;
+    }
+    // Close an iterator because of an error, which wins over any error from `return`
+    function closeQuietly(iter) {
+        try {
+            const ret = iter.return;
+            if (ret !== undefined && ret !== null) rApply(ret, iter, []);
+        } catch (_) {}
+    }
+    function closeNormally(iter) {
+        const ret = iter.return;
+        if (ret === undefined || ret === null) return;
+        if (!isObj(rApply(ret, iter, []))) throw new TypeErrorCtor("Iterator result is not an object");
+    }
+    // GetIterator for a method that is already looked up; `stepValue` returns DONE at the end
+    const DONE = { __proto__: null };
+    function openIterator(obj, method) {
+        if (typeof method !== "function") throw new TypeErrorCtor("Object is not iterable");
+        const iter = rApply(method, obj, []);
+        if (!isObj(iter)) throw new TypeErrorCtor("Iterator is not an object");
+        return { __proto__: null, iter, next: iter.next };
+    }
+    function stepValue(rec) {
+        const res = rApply(rec.next, rec.iter, []);
+        if (!isObj(res)) throw new TypeErrorCtor("Iterator result is not an object");
+        return res.done ? DONE : res.value;
+    }
+    // Call `fn` for each value. Unlike for-of, an error inside a function `fn` calls closes the iterator too.
+    function iterate(iterable, fn) {
+        if (iterable === undefined || iterable === null) throw new TypeErrorCtor("Object is not iterable");
+        const rec = openIterator(iterable, iterable[symIterator]);
+        while (true) {
+            const value = stepValue(rec);
+            if (value === DONE) return;
+            try {
+                fn(value);
+            } catch (e) {
+                closeQuietly(rec.iter);
+                throw e;
+            }
+        }
+    }
+    __vm__.lib = { __proto__: null, isObj, toPrim, toStr, toObj, createData, protoFor, iterate, speciesConstructor };
+
+    // Lists without a prototype, so that holes and accessors on Array.prototype can't interfere
+    const rawSetProto = Object.setPrototypeOf;
+    function rawList() {
+        return rawSetProto([], null);
+    }
+    // Sort the first `n` entries of a raw list; returns the list with the result
+    function mergeSort(arr, n, cmp) {
+        let from = arr;
+        let to = rawList();
         for (let width = 1; width < n; width *= 2) {
             for (let left = 0; left < n; left += 2 * width) {
                 const mid = left + width < n ? left + width : n;
@@ -51,24 +229,39 @@
                 let j = mid;
                 let k = left;
                 while (i < mid && j < right) {
-                    const c = cmp(arr[i], arr[j]);
-                    if (c > 0) {
-                        aux[k++] = arr[j++];
-                    } else {
-                        aux[k++] = arr[i++];
-                    }
+                    if (cmp(from[i], from[j]) > 0) to[k++] = from[j++];
+                    else to[k++] = from[i++];
                 }
-                while (i < mid) aux[k++] = arr[i++];
-                while (j < right) aux[k++] = arr[j++];
-                for (let p = left; p < right; p++) arr[p] = aux[p];
+                while (i < mid) to[k++] = from[i++];
+                while (j < right) to[k++] = from[j++];
             }
+            const swap = from;
+            from = to;
+            to = swap;
         }
-        return arr;
+        return from;
+    }
+    // Sorts the values of `obj`; `undefined` goes last and holes are left out or read as undefined
+    function sortedValues(obj, len, comparefn, skipHoles) {
+        const items = rawList();
+        const isDefault = comparefn === undefined;
+        let n = 0;
+        let undefCount = 0;
+        for (let i = 0; i < len; i++) {
+            if (skipHoles && !(i in obj)) continue;
+            const v = obj[i];
+            if (v === undefined) undefCount++;
+            else items[n++] = v;
+        }
+        const list = mergeSort(items, n, isDefault ? defaultCompare : (a, b) => +comparefn(a, b));
+        for (let i = 0; i < undefCount; i++) list[n++] = undefined;
+        list.length = n;
+        return list;
     }
 
     function defaultCompare(a, b) {
-        const sa = String(a);
-        const sb = String(b);
+        const sa = toStr(a);
+        const sb = toStr(b);
         return sa < sb ? -1 : sa > sb ? 1 : 0;
     }
 
@@ -77,26 +270,12 @@
         if (comparefn !== undefined && typeof comparefn !== "function") {
             throw new TypeErrorCtor("The comparison function must be either a function or undefined");
         }
-        if (this == null) throw new TypeErrorCtor("Cannot convert undefined or null to object");
-        const obj = Object(this);
+        const obj = toObj(this);
         const len = toLength(obj.length);
-        const items = [];
-        let undefCount = 0;
-        for (let i = 0; i < len; i++) {
-            if (i in obj) {
-                const v = obj[i];
-                if (v === undefined) undefCount++;
-                else items.push(v);
-            }
-        }
-        const cmp = comparefn !== undefined
-            ? function (a, b) { return Number(comparefn(a, b)); }
-            : defaultCompare;
-        mergeSort(items, cmp);
-        let pos = 0;
-        for (let i = 0; i < items.length; i++) obj[pos++] = items[i];
-        for (let i = 0; i < undefCount; i++) obj[pos++] = undefined;
-        for (let i = pos; i < len; i++) delete obj[i];
+        const list = sortedValues(obj, len, comparefn, true);
+        const n = list.length;
+        for (let i = 0; i < n; i++) obj[i] = list[i];
+        for (let i = n; i < len; i++) if (i in obj) delete obj[i];
         return obj;
     });
 
@@ -104,31 +283,18 @@
         if (comparefn !== undefined && typeof comparefn !== "function") {
             throw new TypeErrorCtor("The comparison function must be either a function or undefined");
         }
-        if (this == null) throw new TypeErrorCtor("Cannot convert undefined or null to object");
-        const obj = Object(this);
+        const obj = toObj(this);
         const len = toLength(obj.length);
-        const items = [];
-        let undefCount = 0;
-        for (let i = 0; i < len; i++) {
-            const v = obj[i];
-            if (v === undefined) undefCount++;
-            else items.push(v);
-        }
-        const cmp = comparefn !== undefined
-            ? function (a, b) { return Number(comparefn(a, b)); }
-            : defaultCompare;
-        mergeSort(items, cmp);
-        const out = new ArrayCtor(len);
-        let pos = 0;
-        for (let i = 0; i < items.length; i++) out[pos++] = items[i];
-        for (let i = 0; i < undefCount; i++) out[pos++] = undefined;
+        const out = arrayCreate(len);
+        const list = sortedValues(obj, len, comparefn, false);
+        for (let i = 0; i < len; i++) createData(out, i, list[i]);
         return out;
     });
 
     // --- Array.prototype.reduceRight ---
     def(arrProto, "reduceRight", function reduceRight(callbackfn) {
         if (this == null) throw new TypeErrorCtor("Cannot convert undefined or null to object");
-        const obj = Object(this);
+        const obj = ObjectCtor(this);
         const len = toLength(obj.length);
         if (typeof callbackfn !== "function") throw new TypeErrorCtor("Callback is not a function");
         let k = len - 1;
@@ -162,150 +328,183 @@
     });
 
     // --- Array.prototype.flatMap ---
-    def(arrProto, "flatMap", function flatMap(mapperFunction) {
-        if (this == null) throw new TypeErrorCtor("Cannot convert undefined or null to object");
-        const obj = Object(this);
-        const len = toLength(obj.length);
-        if (typeof mapperFunction !== "function") throw new TypeErrorCtor("Callback is not a function");
-        const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
-        const out = [];
+    function flattenInto(target, start, source, len, depth, mapper, thisArg) {
         for (let i = 0; i < len; i++) {
-            if (i in obj) {
-                const mapped = fnCall.call(mapperFunction, thisArg, obj[i], i, obj);
-                if (ArrayCtor.isArray(mapped)) {
-                    for (let j = 0; j < mapped.length; j++) {
-                        if (j in mapped) out.push(mapped[j]);
-                    }
-                } else {
-                    out.push(mapped);
-                }
-            }
+            if (!(i in source)) continue;
+            let el = source[i];
+            if (mapper !== undefined) el = rApply(mapper, thisArg, [el, i, source]);
+            if (depth > 0 && isArrayFn(el)) start = flattenInto(target, start, el, toLength(el.length), depth - 1);
+            else createData(target, start++, el);
         }
-        return out;
-    });
+        return start;
+    }
+    def(arrProto, "flatMap", function flatMap(mapperFunction, thisArg) {
+        const O = toObj(this);
+        const len = toLength(O.length);
+        if (typeof mapperFunction !== "function") throw new TypeErrorCtor("Callback is not a function");
+        const A = arraySpeciesCreate(O, 0);
+        flattenInto(A, 0, O, len, 1, mapperFunction, thisArg);
+        return A;
+    }, 1);
 
     // --- Array.prototype.findLast & findLastIndex ---
     def(arrProto, "findLast", function findLast(predicate) {
         if (this == null) throw new TypeErrorCtor("Cannot convert undefined or null to object");
-        const obj = Object(this);
+        const obj = ObjectCtor(this);
         const len = toLength(obj.length);
         if (typeof predicate !== "function") throw new TypeErrorCtor("Predicate is not a function");
         const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
         for (let k = len - 1; k >= 0; k--) {
             const v = obj[k];
-            if (fnCall.call(predicate, thisArg, v, k, obj)) return v;
+            if (vmCall(predicate, thisArg, v, k, obj)) return v;
         }
         return undefined;
     });
 
     def(arrProto, "findLastIndex", function findLastIndex(predicate) {
         if (this == null) throw new TypeErrorCtor("Cannot convert undefined or null to object");
-        const obj = Object(this);
+        const obj = ObjectCtor(this);
         const len = toLength(obj.length);
         if (typeof predicate !== "function") throw new TypeErrorCtor("Predicate is not a function");
         const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
         for (let k = len - 1; k >= 0; k--) {
             const v = obj[k];
-            if (fnCall.call(predicate, thisArg, v, k, obj)) return k;
+            if (vmCall(predicate, thisArg, v, k, obj)) return k;
         }
         return -1;
     });
 
     // --- Array.fromAsync ---
-    def(ArrayCtor, "fromAsync", async function fromAsync(asyncItems, mapfn, thisArg) {
-        if (mapfn !== undefined && typeof mapfn !== "function") {
-            throw new TypeErrorCtor("mapfn is not a function");
-        }
-        if (asyncItems == null) throw new TypeErrorCtor("Cannot convert undefined or null to object");
-        const out = [];
-        const hasAsync = asyncItems[symAsyncIterator] != null;
-        const hasSync = asyncItems[symIterator] != null;
-        let k = 0;
-        if (hasAsync || hasSync) {
-            for await (const item of asyncItems) {
-                const v = mapfn !== undefined ? await fnCall.call(mapfn, thisArg, item, k) : item;
-                out.push(v);
-                k++;
+    def(ArrayCtor, "fromAsync", function fromAsync(asyncItems, mapfn, thisArg) {
+        return fromAsyncImpl(this, asyncItems, mapfn, thisArg);
+    }, 1);
+    async function fromAsyncImpl(C, asyncItems, mapfn, thisArg) {
+        const mapping = mapfn !== undefined;
+        if (mapping && typeof mapfn !== "function") throw new TypeErrorCtor("mapfn is not a function");
+        const asyncMethod = asyncItems[symAsyncIterator];
+        const isAsync = asyncMethod !== undefined && asyncMethod !== null;
+        const method = isAsync ? asyncMethod : asyncItems[symIterator];
+        if (method !== undefined && method !== null) {
+            if (typeof method !== "function") throw new TypeErrorCtor("Object is not iterable");
+            const A = isConstructor(C) ? new C() : [];
+            const rec = openIterator(asyncItems, method);
+            for (let k = 0; ; k++) {
+                let step = rApply(rec.next, rec.iter, []);
+                if (isAsync) step = await step;
+                if (!isObj(step)) throw new TypeErrorCtor("Iterator result is not an object");
+                if (step.done) {
+                    A.length = k;
+                    return A;
+                }
+                let value = step.value;
+                try {
+                    if (!isAsync) value = await value;
+                    if (mapping) value = await vmCall(mapfn, thisArg, value, k);
+                    createData(A, k, value);
+                } catch (e) {
+                    try {
+                        const ret = rec.iter.return;
+                        if (ret !== undefined && ret !== null) await rApply(ret, rec.iter, []);
+                    } catch (_) {}
+                    throw e;
+                }
             }
-        } else {
-            const obj = Object(asyncItems);
-            const len = toLength(obj.length);
-            for (let i = 0; i < len; i++) {
-                const raw = await obj[i];
-                const v = mapfn !== undefined ? await fnCall.call(mapfn, thisArg, raw, i) : raw;
-                out.push(v);
-            }
         }
-        return out;
-    });
+        const obj = ObjectCtor(asyncItems);
+        const len = toLength(obj.length);
+        const A = isConstructor(C) ? new C(len) : arrayCreate(len);
+        for (let k = 0; k < len; k++) {
+            let value = await obj[k];
+            if (mapping) value = await vmCall(mapfn, thisArg, value, k);
+            createData(A, k, value);
+        }
+        A.length = len;
+        return A;
+    }
 
     // --- Object.groupBy & Map.groupBy ---
+    function groupInto(items, callbackfn, addTo) {
+        if (items === undefined || items === null) throw new TypeErrorCtor("Cannot convert undefined or null to object");
+        if (typeof callbackfn !== "function") throw new TypeErrorCtor("callbackfn is not a function");
+        let k = 0;
+        iterate(items, function (item) {
+            const list = addTo(callbackfn(item, k++));
+            createData(list, list.length, item);
+        });
+    }
     def(Object, "groupBy", function groupBy(items, callbackfn) {
-        if (items == null) throw new TypeErrorCtor("Cannot convert undefined or null to object");
-        if (typeof callbackfn !== "function") throw new TypeErrorCtor("callbackfn is not a function");
-        const out = Object.create(null);
-        let k = 0;
-        for (const item of items) {
-            const key = callbackfn(item, k++);
-            const propKey = typeof key === "symbol" ? key : String(key);
-            if (out[propKey] === undefined) {
-                out[propKey] = [item];
-            } else {
-                out[propKey].push(item);
-            }
-        }
+        const out = { __proto__: null };
+        groupInto(items, callbackfn, function (key) {
+            const k = toKey(key);
+            let list = out[k];
+            if (list === undefined) createData(out, k, list = []);
+            return list;
+        });
         return out;
     });
-
+    const mapGet = mapProto.get;
+    const mapSet = mapProto.set;
+    const mapHas = mapProto.has;
+    const mapEntries = mapProto.entries;
+    const mapIterNext = Object.getPrototypeOf(new MapCtor().entries()).next;
+    const setAdd = setProto.add;
+    const setHas = setProto.has;
+    const setDelete = setProto.delete;
+    const setValues = setProto.values;
+    const setSize = Object.getOwnPropertyDescriptor(setProto, "size").get;
+    const setIterNext = Object.getPrototypeOf(new SetCtor().values()).next;
     def(MapCtor, "groupBy", function groupBy(items, callbackfn) {
-        if (items == null) throw new TypeErrorCtor("Cannot convert undefined or null to object");
-        if (typeof callbackfn !== "function") throw new TypeErrorCtor("callbackfn is not a function");
         const out = new MapCtor();
-        let k = 0;
-        for (const item of items) {
-            const key = callbackfn(item, k++);
-            const normKey = key === 0 ? 0 : key;
-            const list = out.get(normKey);
-            if (list === undefined) {
-                out.set(normKey, [item]);
-            } else {
-                list.push(item);
-            }
-        }
+        groupInto(items, callbackfn, function (key) {
+            let list = rApply(mapGet, out, [key]);
+            if (list === undefined) rApply(mapSet, out, [key, list = []]);
+            return list;
+        });
         return out;
     });
 
-    // --- Map.prototype.forEach & Set.prototype.forEach ---
-    def(mapProto, "forEach", function forEach(callbackfn) {
+    // --- Map.prototype.forEach & Set.prototype.forEach (entries added meanwhile are visited too) ---
+    def(mapProto, "forEach", function forEach(callbackfn, thisArg) {
+        const it = rApply(mapEntries, this, []);
         if (typeof callbackfn !== "function") throw new TypeErrorCtor("callbackfn is not a function");
-        const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
-        for (const entry of this) {
-            fnCall.call(callbackfn, thisArg, entry[1], entry[0], this);
+        while (true) {
+            const step = rApply(mapIterNext, it, []);
+            if (step.done) return;
+            const entry = step.value;
+            rApply(callbackfn, thisArg, [entry[1], entry[0], this]);
         }
-    });
-
-    def(setProto, "forEach", function forEach(callbackfn) {
-        if (typeof callbackfn !== "function") throw new TypeErrorCtor("callbackfn is not a function");
-        const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
-        for (const val of this) {
-            fnCall.call(callbackfn, thisArg, val, val, this);
+    }, 1);
+    def(setProto, "forEach", function forEach(callbackfn, thisArg) {
+        if (typeof callbackfn !== "function") {
+            rApply(setSize, this, []);
+            throw new TypeErrorCtor("callbackfn is not a function");
         }
-    });
+        const self = this;
+        eachInSet(self, function (v) { rApply(callbackfn, thisArg, [v, v, self]); });
+    }, 1);
+    // Stops early when `fn` returns true
+    function eachInSet(set, fn) {
+        const it = rApply(setValues, set, []);
+        while (true) {
+            const step = rApply(setIterNext, it, []);
+            if (step.done) return false;
+            if (fn(step.value) === true) return true;
+        }
+    }
 
     // --- String.raw ---
     def(String, "raw", function raw(template) {
-        if (template == null) throw new TypeErrorCtor("Cannot convert undefined or null to object");
-        const cooked = Object(template);
-        const rawArr = Object(cooked.raw);
+        const cooked = toObj(template);
+        const rawArr = toObj(cooked.raw);
         const literalSegments = toLength(rawArr.length);
         if (literalSegments <= 0) return "";
         let out = "";
         const subCount = arguments.length - 1;
         for (let i = 0; i < literalSegments; i++) {
-            out += "" + rawArr[i];
+            out += toStr(rawArr[i]);
             if (i + 1 === literalSegments) return out;
             if (i < subCount) {
-                out += "" + arguments[i + 1];
+                out += toStr(arguments[i + 1]);
             }
         }
         return out;
@@ -313,272 +512,260 @@
 
     // --- ES2025/2026 Iterator & Iterator.prototype Helpers ---
     if (iterProto) {
-        function closeIter(iter) {
-            if (iter != null && typeof iter === "object") {
-                const ret = iter.return;
-                if (ret !== undefined && ret !== null) {
-                    if (typeof ret !== "function") throw new TypeErrorCtor("iterator.return is not a function");
-                    fnCall.call(ret, iter);
+        const closeIter = closeNormally;
+        // One `next` call; the method was looked up before and may not even be callable
+        function step1(next, iter) {
+            const step = vmCall(next, iter);
+            if (!isObj(step)) throw new TypeErrorCtor("Iterator result is not an object");
+            return step;
+        }
+        const finished = () => ({ value: undefined, done: true });
+
+        // GetIteratorFlattenable
+        function flattenable(obj, allowString) {
+            if (!isObj(obj) && !(allowString && typeof obj === "string")) throw new TypeErrorCtor("Value is not an iterator or iterable");
+            const method = obj[symIterator];
+            if (method === undefined || method === null) {
+                return { __proto__: null, iter: obj, next: obj.next };
+            }
+            return openIterator(obj, method);
+        }
+
+        const IteratorCtor = Iterator;
+        __vm__.setFallback(IteratorCtor, function () {
+            if (new.target === undefined || new.target === IteratorCtor) throw new TypeErrorCtor("Iterator is not directly constructable");
+            return objectCreate(protoFor(new.target, iterProto));
+        }, 2 | 256);
+
+        const wrapProto = Object.create(iterProto);
+        const wrapState = new WeakMap();
+        const wmGet = WeakMap.prototype.get;
+        const wmSet = WeakMap.prototype.set;
+        const wrapped = (v) => {
+            const rec = isObj(v) ? rApply(wmGet, wrapState, [v]) : undefined;
+            if (rec === undefined) throw new TypeErrorCtor("Receiver was not created by Iterator.from");
+            return rec;
+        };
+        def(wrapProto, "next", function next() {
+            const rec = wrapped(this);
+            return vmCall(rec.next, rec.iter);
+        }, 0);
+        def(wrapProto, "return", function () {
+            const { iter } = wrapped(this);
+            const ret = iter.return;
+            return ret === undefined || ret === null ? finished() : vmCall(ret, iter);
+        }, 0);
+        def(Iterator, "from", function from(O) {
+            const rec = flattenable(O, true);
+            if (vmCall(objIsPrototypeOf, iterProto, rec.iter)) return rec.iter;
+            const wrapper = objectCreate(wrapProto);
+            rApply(wmSet, wrapState, [wrapper, rec]);
+            return wrapper;
+        }, 1);
+
+        // Close in reverse order. An error from `return` only counts when there is none yet.
+        function closeAllQuietly(iters) {
+            for (let i = iters.length - 1; i >= 0; i--) closeQuietly(iters[i]);
+        }
+        function closeAll(iters) {
+            for (let i = iters.length - 1; i >= 0; i--) {
+                try {
+                    closeNormally(iters[i]);
+                } catch (e) {
+                    iters.length = i;
+                    closeAllQuietly(iters);
+                    throw e;
                 }
             }
         }
-
-        function getNextMethod(iter) {
-            if (iter == null || typeof iter !== "object") {
-                throw new TypeErrorCtor("Iterator helper requires an object receiver");
-            }
-            const next = iter.next;
-            if (typeof next !== "function") {
-                throw new TypeErrorCtor("Iterator next is not a function");
-            }
-            return next;
+        function zipOptions(iterables, options) {
+            if (!isObj(iterables)) throw new TypeErrorCtor("Iterator.zip requires an object");
+            if (options === undefined) return { mode: "shortest", padding: undefined };
+            if (!isObj(options)) throw new TypeErrorCtor("options must be an object");
+            let mode = options.mode;
+            if (mode === undefined) mode = "shortest";
+            if (mode !== "shortest" && mode !== "longest" && mode !== "strict") throw new TypeErrorCtor("Invalid zip mode");
+            const padding = mode === "longest" ? options.padding : undefined;
+            if (padding !== undefined && !isObj(padding)) throw new TypeErrorCtor("padding must be an object");
+            return { mode, padding };
         }
-
-        // Iterator.from (handles strings/primitives, iterables, and plain iterator objects)
-        def(Iterator, "from", function from(O) {
-            if (O == null) throw new TypeErrorCtor("Iterator.from requires an object or string");
-            const obj = typeof O === "string" ? Object(O) : O;
-            if (typeof obj !== "object" && typeof obj !== "function") {
-                throw new TypeErrorCtor("Iterator.from requires an object or string");
-            }
-            const symMethod = obj[symIterator];
-            let iter;
-            if (symMethod !== undefined && symMethod !== null) {
-                if (typeof symMethod !== "function") throw new TypeErrorCtor("@@iterator is not a function");
-                iter = fnCall.call(symMethod, obj);
-                if (iter == null || typeof iter !== "object") throw new TypeErrorCtor("Iterator is not an object");
-            } else {
-                iter = obj;
-            }
-            const next = getNextMethod(iter);
-            if (iter instanceof Iterator) return iter;
-            const wrapper = Object.create(iterProto);
-            def(wrapper, "next", function nextWrap() {
-                return fnCall.call(next, iter);
-            });
-            def(wrapper, "return", function returnWrap() {
-                const ret = iter.return;
-                if (ret === undefined || ret === null) return { value: undefined, done: true };
-                return fnCall.call(ret, iter);
-            });
-            return wrapper;
-        });
-
-        // Iterator.zip (iterables, options) & Iterator.zipKeyed (iterables, options)
-        const getZipMode = function (options) {
-            if (options === undefined) return "shortest";
-            if (options === null || (typeof options !== "object" && typeof options !== "function")) {
-                throw new TypeErrorCtor("options must be an object");
-            }
-            const mode = options.mode;
-            if (mode === undefined) return "shortest";
-            if (mode !== "shortest" && mode !== "longest" && mode !== "strict") {
-                throw new TypeErrorCtor("Invalid zip mode: " + mode);
-            }
-            return mode;
+        // recs: iterator records; finish(values) makes the result of one step
+        function zipIterators(recs, mode, padding, finish) {
+            const open = [];
+            for (let i = 0; i < recs.length; i++) createData(open, i, recs[i].iter);
+            const drop = (iter) => {
+                let n = 0;
+                let found = false;
+                for (let i = 0; i < open.length; i++) {
+                    if (!found && open[i] === iter) found = true;
+                    else open[n++] = open[i];
+                }
+                open.length = n;
+            };
+            // stepValue that closes the other iterators when this one fails
+            const advance = (rec, wantValue) => {
+                try {
+                    const step = step1(rec.next, rec.iter);
+                    if (step.done) {
+                        drop(rec.iter);
+                        return DONE;
+                    }
+                    return wantValue ? step.value : undefined;
+                } catch (e) {
+                    drop(rec.iter);
+                    closeAllQuietly(open);
+                    throw e;
+                }
+            };
+            const mismatch = () => {
+                closeAllQuietly(open);
+                throw new TypeErrorCtor("Iterators have different lengths");
+            };
+            return makeIterHelper((st) => {
+                const values = [];
+                if (recs.length === 0) {
+                    st.done = true;
+                    return finished();
+                }
+                for (let i = 0; i < recs.length; i++) {
+                    let value;
+                    if (recs[i] === null) {
+                        value = padding[i];
+                    } else {
+                        value = advance(recs[i], true);
+                        if (value === DONE) {
+                            if (mode === "shortest") {
+                                st.done = true;
+                                closeAll(open);
+                                return finished();
+                            }
+                            if (mode === "strict") {
+                                if (i !== 0) mismatch();
+                                for (let k = 1; k < recs.length; k++) {
+                                    if (advance(recs[k], false) !== DONE) mismatch();
+                                }
+                                st.done = true;
+                                return finished();
+                            }
+                            if (open.length === 0) {
+                                st.done = true;
+                                return finished();
+                            }
+                            recs[i] = null;
+                            value = padding[i];
+                        }
+                    }
+                    createData(values, i, value);
+                }
+                return { value: finish(values), done: false };
+            }, () => closeAll(open));
+        }
+        const itersOf = (recs) => {
+            const out = [];
+            for (let i = 0; i < recs.length; i++) createData(out, i, recs[i].iter);
+            return out;
         };
         def(Iterator, "zip", function zip(iterables, options) {
-            if (iterables === null || (typeof iterables !== "object" && typeof iterables !== "function")) {
-                throw new TypeErrorCtor("Iterator.zip requires an iterable object");
-            }
-            const mode = getZipMode(options);
-            const iters = [];
-            for (const it of iterables) {
-                iters.push(Iterator.from(it));
-            }
-            const padding = [];
-            if (mode === "longest" && options && options.padding !== undefined) {
-                for (const p of options.padding) padding.push(p);
-            }
-            return (function* () {
-                if (iters.length === 0) return;
-                const doneFlags = [];
-                for (let i = 0; i < iters.length; i++) doneFlags.push(false);
-                while (true) {
-                    const row = [];
-                    let anyDone = false;
-                    let allDone = true;
-                    for (let i = 0; i < iters.length; i++) {
-                        if (doneFlags[i]) {
-                            anyDone = true;
-                            row.push(i < padding.length ? padding[i] : undefined);
-                        } else {
-                            const step = iters[i].next();
-                            if (step.done) {
-                                doneFlags[i] = true;
-                                anyDone = true;
-                                row.push(i < padding.length ? padding[i] : undefined);
-                            } else {
-                                allDone = false;
-                                row.push(step.value);
-                            }
-                        }
-                    }
-                    if (allDone) return;
-                    if (mode === "shortest" && anyDone) return;
-                    if (mode === "strict" && anyDone) throw new TypeErrorCtor("Iterators have different lengths");
-                    yield row;
+            const { mode, padding } = zipOptions(iterables, options);
+            const recs = [];
+            const input = openIterator(iterables, iterables[symIterator]);
+            while (true) {
+                let value;
+                try {
+                    value = stepValue(input);
+                } catch (e) {
+                    closeAllQuietly(itersOf(recs));
+                    throw e;
                 }
-            })();
+                if (value === DONE) break;
+                try {
+                    createData(recs, recs.length, flattenable(value, false));
+                } catch (e) {
+                    closeAllQuietly(itersOf(recs));
+                    closeQuietly(input.iter);
+                    throw e;
+                }
+            }
+            const pad = [];
+            if (mode === "longest") {
+                try {
+                    let source = padding === undefined ? undefined : openIterator(padding, padding[symIterator]);
+                    for (let i = 0; i < recs.length; i++) {
+                        let value = source === undefined ? DONE : stepValue(source);
+                        if (value === DONE) source = value = undefined;
+                        createData(pad, i, value);
+                    }
+                    if (source !== undefined) closeNormally(source.iter);
+                } catch (e) {
+                    closeAllQuietly(itersOf(recs));
+                    throw e;
+                }
+            }
+            return zipIterators(recs, mode, pad, (values) => values);
         }, 1);
         def(Iterator, "zipKeyed", function zipKeyed(iterables, options) {
-            if (iterables === null || (typeof iterables !== "object" && typeof iterables !== "function")) {
-                throw new TypeErrorCtor("Iterator.zipKeyed requires an object");
-            }
-            const mode = getZipMode(options);
-            const keys = Object.keys(iterables);
-            const iters = [];
-            for (let i = 0; i < keys.length; i++) {
-                const v = iterables[keys[i]];
-                if (v !== undefined) iters.push([keys[i], Iterator.from(v)]);
-            }
-            const padObj = (mode === "longest" && options && options.padding !== undefined) ? options.padding : null;
-            return (function* () {
-                if (iters.length === 0) return;
-                const doneFlags = [];
-                for (let i = 0; i < iters.length; i++) doneFlags.push(false);
-                while (true) {
-                    const row = Object.create(null);
-                    let anyDone = false;
-                    let allDone = true;
-                    for (let i = 0; i < iters.length; i++) {
-                        const k = iters[i][0];
-                        if (doneFlags[i]) {
-                            anyDone = true;
-                            row[k] = padObj ? padObj[k] : undefined;
-                        } else {
-                            const step = iters[i][1].next();
-                            if (step.done) {
-                                doneFlags[i] = true;
-                                anyDone = true;
-                                row[k] = padObj ? padObj[k] : undefined;
-                            } else {
-                                allDone = false;
-                                row[k] = step.value;
-                            }
-                        }
-                    }
-                    if (allDone) return;
-                    if (mode === "shortest" && anyDone) return;
-                    if (mode === "strict" && anyDone) throw new TypeErrorCtor("Iterators have different lengths");
-                    yield row;
+            const { mode, padding } = zipOptions(iterables, options);
+            const recs = [];
+            const keys = [];
+            const allKeys = full.ownKeys(iterables);
+            const pad = [];
+            try {
+                for (let i = 0; i < allKeys.length; i++) {
+                    const desc = full.getOwnDesc(iterables, allKeys[i]);
+                    if (desc === undefined || !desc.enumerable) continue;
+                    const value = iterables[allKeys[i]];
+                    if (value === undefined) continue;
+                    createData(keys, keys.length, allKeys[i]);
+                    createData(recs, recs.length, flattenable(value, false));
                 }
-            })();
+                if (mode === "longest") {
+                    for (let i = 0; i < keys.length; i++) createData(pad, i, padding === undefined ? undefined : padding[keys[i]]);
+                }
+            } catch (e) {
+                closeAllQuietly(itersOf(recs));
+                throw e;
+            }
+            return zipIterators(recs, mode, pad, (values) => {
+                const out = objectCreate(null);
+                for (let i = 0; i < keys.length; i++) createData(out, keys[i], values[i]);
+                return out;
+            });
         }, 1);
 
-        // Iterator.concat (...items)
         def(Iterator, "concat", function concat() {
-            const openables = [];
+            const items = [];
             for (let i = 0; i < arguments.length; i++) {
                 const item = arguments[i];
-                if (item == null || typeof item !== "object") {
-                    throw new TypeErrorCtor("Iterator.concat requires object iterables");
-                }
+                if (!isObj(item)) throw new TypeErrorCtor("Iterator.concat requires objects");
                 const method = item[symIterator];
-                if (typeof method !== "function") {
-                    throw new TypeErrorCtor("Iterator.concat argument is not iterable");
-                }
-                openables.push([item, method]);
+                if (typeof method !== "function") throw new TypeErrorCtor("Iterator.concat argument is not iterable");
+                createData(items, i, [item, method]);
             }
-            return (function* () {
-                for (let i = 0; i < openables.length; i++) {
-                    const pair = openables[i];
-                    const iter = fnCall.call(pair[1], pair[0]);
-                    if (iter == null || typeof iter !== "object") {
-                        throw new TypeErrorCtor("Iterator is not an object");
-                    }
-                    const next = getNextMethod(iter);
-                    while (true) {
-                        const step = fnCall.call(next, iter);
-                        if (step == null || typeof step !== "object") {
-                            throw new TypeErrorCtor("Iterator result is not an object");
-                        }
-                        if (step.done) break;
-                        yield step.value;
-                    }
-                }
-            })();
-        });
-
-        // Iterator.zip (iterables, options)
-        def(Iterator, "zip", function zip(iterables, options) {
-            if (iterables == null || typeof iterables !== "object") {
-                throw new TypeErrorCtor("Iterator.zip requires an iterable of iterables");
-            }
-            let mode = "shortest";
-            let padding = undefined;
-            if (options !== undefined) {
-                if (options == null || typeof options !== "object") {
-                    throw new TypeErrorCtor("options must be an object");
-                }
-                if (options.mode !== undefined) {
-                    mode = options.mode;
-                    if (mode !== "shortest" && mode !== "longest" && mode !== "strict") {
-                        throw new TypeErrorCtor("Invalid mode for Iterator.zip");
-                    }
-                }
-                if (mode === "longest" && options.padding !== undefined) {
-                    padding = options.padding;
-                }
-            }
-            const iters = [];
-            for (const item of iterables) {
-                iters.push(Iterator.from(item));
-            }
-            const padValues = [];
-            if (mode === "longest") {
-                if (padding !== undefined) {
-                    const pIter = Iterator.from(padding);
-                    for (let i = 0; i < iters.length; i++) {
-                        const s = pIter.next();
-                        padValues.push(s.done ? undefined : s.value);
-                    }
-                } else {
-                    for (let i = 0; i < iters.length; i++) padValues.push(undefined);
-                }
-            }
-            return (function* () {
-                if (iters.length === 0) return;
-                const doneFlags = new ArrayCtor(iters.length);
-                for (let i = 0; i < iters.length; i++) doneFlags[i] = false;
+            let at = 0;
+            let cur;
+            return makeIterHelper((st) => {
                 while (true) {
-                    const row = new ArrayCtor(iters.length);
-                    let doneCount = 0;
-                    for (let i = 0; i < iters.length; i++) {
-                        if (doneFlags[i]) {
-                            doneCount++;
-                            row[i] = padValues[i];
-                            continue;
+                    if (cur === undefined) {
+                        if (at === items.length) {
+                            st.done = true;
+                            return finished();
                         }
-                        const s = iters[i].next();
-                        if (s.done) {
-                            doneFlags[i] = true;
-                            doneCount++;
-                            if (mode === "shortest") {
-                                for (let j = 0; j < iters.length; j++) if (!doneFlags[j]) closeIter(iters[j]);
-                                return;
-                            }
-                            row[i] = padValues[i];
-                        } else {
-                            row[i] = s.value;
-                        }
+                        const pair = items[at++];
+                        cur = openIterator(pair[0], pair[1]);
                     }
-                    if (doneCount === iters.length) return;
-                    if (mode === "strict" && doneCount > 0) {
-                        for (let j = 0; j < iters.length; j++) if (!doneFlags[j]) closeIter(iters[j]);
-                        throw new TypeErrorCtor("Iterator.zip strict mode length mismatch");
-                    }
-                    yield row;
+                    const step = step1(cur.next, cur.iter);
+                    if (!step.done) return { value: step.value, done: false };
+                    cur = undefined;
                 }
-            })();
-        });
+            }, () => { if (cur !== undefined) closeNormally(cur.iter); });
+        }, 0);
 
         // Iterator.prototype[Symbol.dispose]
         if (typeof Symbol.dispose !== "undefined") {
             def(iterProto, Symbol.dispose, function dispose() {
                 const ret = this.return;
                 if (ret !== undefined && ret !== null) {
-                    fnCall.call(ret, this);
+                    vmCall(ret, this);
                 }
             });
         }
@@ -592,13 +779,14 @@
         });
         const helperState = new WeakMap();
         def(iterHelperProto, "next", function next() {
-            const st = isObjVal(this) ? helperState.get(this) : undefined;
+            const st = isObjVal(this) ? vmCall(weakGet, helperState, this) : undefined;
             if (!st) throw new TypeErrorCtor("Iterator Helper.prototype.next called on incompatible receiver");
             if (st.executing) throw new TypeErrorCtor("Iterator helper is already executing");
             if (st.done) return { value: undefined, done: true };
+            st.started = true;
             st.executing = true;
             try {
-                return st.step();
+                return vmCall(st.step, st);
             } catch (e) {
                 st.done = true;
                 throw e;
@@ -607,45 +795,45 @@
             }
         }, 0);
         def(iterHelperProto, "return", function returnMethod() {
-            const st = isObjVal(this) ? helperState.get(this) : undefined;
+            const st = isObjVal(this) ? vmCall(weakGet, helperState, this) : undefined;
             if (!st) throw new TypeErrorCtor("Iterator Helper.prototype.return called on incompatible receiver");
             if (st.executing) throw new TypeErrorCtor("Iterator helper is already executing");
             if (st.done) return { value: undefined, done: true };
             st.done = true;
-            st.executing = true;
+            st.executing = st.started;
             try {
-                if (st.onReturn) st.onReturn();
+                if (st.onReturn) vmCall(st.onReturn, st);
             } finally {
                 st.executing = false;
             }
             return { value: undefined, done: true };
         }, 0);
         function makeIterHelper(stepFn, onReturnFn) {
-            const h = Object.create(iterHelperProto);
-            const st = { done: false, executing: false, step: null, onReturn: onReturnFn };
+            const h = objectCreate(iterHelperProto);
+            const st = { done: false, started: false, executing: false, step: null, onReturn: onReturnFn };
             st.step = function () { return stepFn(st); };
-            helperState.set(h, st);
+            vmCall(weakSet, helperState, h, st);
             return h;
         }
 
         def(iterProto, "map", function map(mapper) {
-            if (this == null || typeof this !== "object") throw new TypeErrorCtor("Iterator.prototype.map requires an object receiver");
+            if (!isObj(this)) throw new TypeErrorCtor("Iterator.prototype.map requires an object receiver");
             const iter = this;
             if (typeof mapper !== "function") {
-                closeIter(iter);
+                closeQuietly(iter);
                 throw new TypeErrorCtor("mapper is not a function");
             }
-            const next = getNextMethod(iter);
+            const next = iter.next;
             let i = 0;
             return makeIterHelper(function (st) {
-                const step = fnCall.call(next, iter);
+                const step = step1(next, iter);
                 if (step.done) { st.done = true; return { value: undefined, done: true }; }
                 const v = step.value;
                 let mapped;
                 try {
                     mapped = mapper(v, i++);
                 } catch (e) {
-                    closeIter(iter);
+                    closeQuietly(iter);
                     throw e;
                 }
                 return { value: mapped, done: false };
@@ -653,24 +841,24 @@
         }, 1);
 
         def(iterProto, "filter", function filter(predicate) {
-            if (this == null || typeof this !== "object") throw new TypeErrorCtor("Iterator.prototype.filter requires an object receiver");
+            if (!isObj(this)) throw new TypeErrorCtor("Iterator.prototype.filter requires an object receiver");
             const iter = this;
             if (typeof predicate !== "function") {
-                closeIter(iter);
+                closeQuietly(iter);
                 throw new TypeErrorCtor("predicate is not a function");
             }
-            const next = getNextMethod(iter);
+            const next = iter.next;
             let i = 0;
             return makeIterHelper(function (st) {
                 while (true) {
-                    const step = fnCall.call(next, iter);
+                    const step = step1(next, iter);
                     if (step.done) { st.done = true; return { value: undefined, done: true }; }
                     const v = step.value;
                     let ok;
                     try {
                         ok = predicate(v, i++);
                     } catch (e) {
-                        closeIter(iter);
+                        closeQuietly(iter);
                         throw e;
                     }
                     if (ok) return { value: v, done: false };
@@ -679,19 +867,19 @@
         }, 1);
 
         def(iterProto, "take", function take(limit) {
-            if (this == null || typeof this !== "object") throw new TypeErrorCtor("Iterator.prototype.take requires an object receiver");
+            if (!isObj(this)) throw new TypeErrorCtor("Iterator.prototype.take requires an object receiver");
             const iter = this;
             let intLimit;
             try {
-                const n = Number(limit);
+                const n = NumberCtor(limit);
                 if (n !== n) throw new RangeErrorCtor("limit must not be NaN");
                 intLimit = n === Infinity || n === -Infinity ? n : (n - (n % 1));
                 if (intLimit < 0) throw new RangeErrorCtor("limit must be a non-negative number");
             } catch (e) {
-                closeIter(iter);
+                closeQuietly(iter);
                 throw e;
             }
-            const next = getNextMethod(iter);
+            const next = iter.next;
             let remaining = intLimit;
             return makeIterHelper(function (st) {
                 if (remaining === 0) {
@@ -700,59 +888,64 @@
                     return { value: undefined, done: true };
                 }
                 if (remaining !== Infinity) remaining--;
-                const step = fnCall.call(next, iter);
+                const step = step1(next, iter);
                 if (step.done) { st.done = true; return { value: undefined, done: true }; }
                 return { value: step.value, done: false };
             }, function () { closeIter(iter); });
         }, 1);
 
         def(iterProto, "drop", function drop(limit) {
-            if (this == null || typeof this !== "object") throw new TypeErrorCtor("Iterator.prototype.drop requires an object receiver");
+            if (!isObj(this)) throw new TypeErrorCtor("Iterator.prototype.drop requires an object receiver");
             const iter = this;
             let intLimit;
             try {
-                const n = Number(limit);
+                const n = NumberCtor(limit);
                 if (n !== n) throw new RangeErrorCtor("limit must not be NaN");
                 intLimit = n === Infinity || n === -Infinity ? n : (n - (n % 1));
                 if (intLimit < 0) throw new RangeErrorCtor("limit must be a non-negative number");
             } catch (e) {
-                closeIter(iter);
+                closeQuietly(iter);
                 throw e;
             }
-            const next = getNextMethod(iter);
+            const next = iter.next;
             let remaining = intLimit;
             return makeIterHelper(function (st) {
                 while (remaining > 0) {
                     if (remaining !== Infinity) remaining--;
-                    const step = fnCall.call(next, iter);
+                    const step = step1(next, iter);
                     if (step.done) { st.done = true; return { value: undefined, done: true }; }
                 }
-                const step = fnCall.call(next, iter);
+                const step = step1(next, iter);
                 if (step.done) { st.done = true; return { value: undefined, done: true }; }
                 return { value: step.value, done: false };
             }, function () { closeIter(iter); });
         }, 1);
 
         def(iterProto, "flatMap", function flatMap(mapper) {
-            if (this == null || typeof this !== "object") throw new TypeErrorCtor("Iterator.prototype.flatMap requires an object receiver");
+            if (!isObj(this)) throw new TypeErrorCtor("Iterator.prototype.flatMap requires an object receiver");
             const iter = this;
             if (typeof mapper !== "function") {
-                closeIter(iter);
+                closeQuietly(iter);
                 throw new TypeErrorCtor("mapper is not a function");
             }
-            const next = getNextMethod(iter);
+            const next = iter.next;
             let i = 0;
             let innerIter = null;
             let innerNext = null;
             return makeIterHelper(function (st) {
                 while (true) {
                     if (innerIter !== null) {
-                        const innerStep = fnCall.call(innerNext, innerIter);
-                        if (!innerStep.done) return { value: innerStep.value, done: false };
+                        try {
+                            const innerStep = step1(innerNext, innerIter);
+                            if (!innerStep.done) return { value: innerStep.value, done: false };
+                        } catch (e) {
+                            closeQuietly(iter);
+                            throw e;
+                        }
                         innerIter = null;
                         innerNext = null;
                     }
-                    const step = fnCall.call(next, iter);
+                    const step = step1(next, iter);
                     if (step.done) { st.done = true; return { value: undefined, done: true }; }
                     const v = step.value;
                     try {
@@ -761,18 +954,15 @@
                             throw new TypeErrorCtor("Iterator.prototype.flatMap mapper must return an iterable");
                         }
                         const symIt = mapped[symIterator];
-                        if (symIt !== undefined && symIt !== null) {
-                            if (typeof symIt !== "function") throw new TypeErrorCtor("Symbol.iterator is not a function");
-                            innerIter = fnCall.call(symIt, mapped);
-                        } else {
-                            innerIter = mapped;
-                        }
-                        if (!isObjVal(innerIter)) throw new TypeErrorCtor("Iterator is not an object");
-                        innerNext = getNextMethod(innerIter);
+                        const inner = symIt !== undefined && symIt !== null
+                            ? openIterator(mapped, symIt)
+                            : { iter: mapped, next: mapped.next };
+                        innerIter = inner.iter;
+                        innerNext = inner.next;
                     } catch (e) {
                         innerIter = null;
                         innerNext = null;
-                        closeIter(iter);
+                        closeQuietly(iter);
                         throw e;
                     }
                 }
@@ -781,80 +971,80 @@
                     const ii = innerIter;
                     innerIter = null;
                     innerNext = null;
-                    try { closeIter(ii); } catch (e) { closeIter(iter); throw e; }
+                    try { closeIter(ii); } catch (e) { closeQuietly(iter); throw e; }
                 }
                 closeIter(iter);
             });
         }, 1);
 
         def(iterProto, "reduce", function reduce(reducer) {
-            if (this == null || typeof this !== "object") throw new TypeErrorCtor("Iterator.prototype.reduce requires an object receiver");
+            if (!isObj(this)) throw new TypeErrorCtor("Iterator.prototype.reduce requires an object receiver");
             if (typeof reducer !== "function") {
-                closeIter(this);
+                closeQuietly(this);
                 throw new TypeErrorCtor("reducer is not a function");
             }
-            const next = getNextMethod(this);
+            const next = this.next;
             let acc;
             let i = 0;
             if (arguments.length >= 2) {
                 acc = arguments[1];
             } else {
-                const first = fnCall.call(next, this);
+                const first = step1(next, this);
                 if (first.done) throw new TypeErrorCtor("Reduce of empty iterator with no initial value");
                 acc = first.value;
                 i = 1;
             }
             while (true) {
-                const step = fnCall.call(next, this);
+                const step = step1(next, this);
                 if (step.done) return acc;
                 const v = step.value;
                 try {
                     acc = reducer(acc, v, i++);
                 } catch (e) {
-                    closeIter(this);
+                    closeQuietly(this);
                     throw e;
                 }
             }
         }, 1);
 
         def(iterProto, "forEach", function forEach(fn) {
-            if (this == null || typeof this !== "object") throw new TypeErrorCtor("Iterator.prototype.forEach requires an object receiver");
+            if (!isObj(this)) throw new TypeErrorCtor("Iterator.prototype.forEach requires an object receiver");
             if (typeof fn !== "function") {
-                closeIter(this);
+                closeQuietly(this);
                 throw new TypeErrorCtor("fn is not a function");
             }
-            const next = getNextMethod(this);
+            const next = this.next;
             let i = 0;
             while (true) {
-                const step = fnCall.call(next, this);
+                const step = step1(next, this);
                 if (step.done) return undefined;
                 const v = step.value;
                 try {
                     fn(v, i++);
                 } catch (e) {
-                    closeIter(this);
+                    closeQuietly(this);
                     throw e;
                 }
             }
         }, 1);
 
         def(iterProto, "some", function some(predicate) {
-            if (this == null || typeof this !== "object") throw new TypeErrorCtor("Iterator.prototype.some requires an object receiver");
+            if (!isObj(this)) throw new TypeErrorCtor("Iterator.prototype.some requires an object receiver");
             if (typeof predicate !== "function") {
-                closeIter(this);
+                closeQuietly(this);
                 throw new TypeErrorCtor("predicate is not a function");
             }
-            const next = getNextMethod(this);
+            const next = this.next;
             let i = 0;
             while (true) {
-                const step = fnCall.call(next, this);
+                const step = step1(next, this);
                 if (step.done) return false;
                 const v = step.value;
                 let ok;
                 try {
                     ok = predicate(v, i++);
                 } catch (e) {
-                    closeIter(this);
+                    closeQuietly(this);
                     throw e;
                 }
                 if (ok) {
@@ -865,22 +1055,22 @@
         }, 1);
 
         def(iterProto, "every", function every(predicate) {
-            if (this == null || typeof this !== "object") throw new TypeErrorCtor("Iterator.prototype.every requires an object receiver");
+            if (!isObj(this)) throw new TypeErrorCtor("Iterator.prototype.every requires an object receiver");
             if (typeof predicate !== "function") {
-                closeIter(this);
+                closeQuietly(this);
                 throw new TypeErrorCtor("predicate is not a function");
             }
-            const next = getNextMethod(this);
+            const next = this.next;
             let i = 0;
             while (true) {
-                const step = fnCall.call(next, this);
+                const step = step1(next, this);
                 if (step.done) return true;
                 const v = step.value;
                 let ok;
                 try {
                     ok = predicate(v, i++);
                 } catch (e) {
-                    closeIter(this);
+                    closeQuietly(this);
                     throw e;
                 }
                 if (!ok) {
@@ -891,22 +1081,22 @@
         }, 1);
 
         def(iterProto, "find", function find(predicate) {
-            if (this == null || typeof this !== "object") throw new TypeErrorCtor("Iterator.prototype.find requires an object receiver");
+            if (!isObj(this)) throw new TypeErrorCtor("Iterator.prototype.find requires an object receiver");
             if (typeof predicate !== "function") {
-                closeIter(this);
+                closeQuietly(this);
                 throw new TypeErrorCtor("predicate is not a function");
             }
-            const next = getNextMethod(this);
+            const next = this.next;
             let i = 0;
             while (true) {
-                const step = fnCall.call(next, this);
+                const step = step1(next, this);
                 if (step.done) return undefined;
                 const v = step.value;
                 let ok;
                 try {
                     ok = predicate(v, i++);
                 } catch (e) {
-                    closeIter(this);
+                    closeQuietly(this);
                     throw e;
                 }
                 if (ok) {
@@ -917,13 +1107,13 @@
         }, 1);
 
         def(iterProto, "toArray", function toArray() {
-            if (this == null || typeof this !== "object") throw new TypeErrorCtor("Iterator.prototype.toArray requires an object receiver");
-            const next = getNextMethod(this);
+            if (!isObj(this)) throw new TypeErrorCtor("Iterator.prototype.toArray requires an object receiver");
+            const next = this.next;
             const out = [];
             while (true) {
-                const step = fnCall.call(next, this);
+                const step = step1(next, this);
                 if (step.done) return out;
-                out.push(step.value);
+                vmCall(arrPush, out, step.value);
             }
         });
     }
@@ -932,14 +1122,43 @@
     const taProtoParent = Object.getPrototypeOf(Uint8Array.prototype);
     const taProto = (taProtoParent && taProtoParent !== Object.prototype) ? taProtoParent : Uint8Array.prototype;
     if (taProto && taProto !== Object.prototype) {
-        const vmValidateTA = __vm__.validateTA;
-        function validateTypedArray(O) {
-            return vmValidateTA(O);
+        const validateTypedArray = __vm__.validateTA;
+        const taInfo = __vm__.taInfo;
+        const holdsBigInt = (ta) => taInfo(ta, 3);
+        const toElement = (ta, v) => taInfo(ta, 3) ? toBigInt(v) : +v;
+        // Current length, 0 when the buffer is gone
+        const liveLength = (ta) => {
+            const n = taInfo(ta, 0);
+            return n > 0 ? n : 0;
+        };
+        __vm__.defineRootHook("[setElement]", (O, P, V) => { O[P] = toElement(O, V); });
+        // TypedArrayCreateFromCtor
+        function taCreate(Ctor, args) {
+            const out = rConstruct(Ctor, args);
+            const outLen = validateTypedArray(out);
+            if (args.length === 1 && typeof args[0] === "number" && outLen < args[0]) {
+                throw new TypeErrorCtor("Derived TypedArray constructor created too small array");
+            }
+            return out;
+        }
+        // The values of an iterable, without running the iterator of a plain array
+        const arrayValues = arrProto.values;
+        const arrayIterProto = Object.getPrototypeOf([].values());
+        const arrayIterNext = arrayIterProto.next;
+        function valuesOf(obj, method) {
+            const list = rawList();
+            let n = 0;
+            if (method === arrayValues && isArrayFn(obj) && arrayIterProto.next === arrayIterNext) {
+                for (; n < obj.length; n++) list[n] = obj[n];
+                return list;
+            }
+            const rec = openIterator(obj, method);
+            for (let v = stepValue(rec); v !== DONE; v = stepValue(rec)) list[n++] = v;
+            return list;
         }
         const taCtorByTag = Object.create(null);
         function taSpeciesCreateArgs(exemplar, argsList) {
-            const tag = exemplar[Symbol.toStringTag];
-            const defaultCtor = (tag && taCtorByTag[tag]) ? taCtorByTag[tag] : Uint8Array;
+            const defaultCtor = taCtorByTag[taKind(exemplar)];
             const C = exemplar.constructor;
             let ctor;
             if (C === undefined) {
@@ -948,21 +1167,16 @@
                 if (C === null || (typeof C !== "object" && typeof C !== "function")) {
                     throw new TypeErrorCtor("TypedArray constructor is not an object");
                 }
-                const S = C[Symbol.species];
+                const S = C[symSpecies];
                 if (S === undefined || S === null) {
                     ctor = defaultCtor;
                 } else {
-                    if (typeof S !== "function") throw new TypeErrorCtor("Species is not a constructor");
+                    if (!isConstructor(S)) throw new TypeErrorCtor("Species is not a constructor");
                     ctor = S;
                 }
             }
-            const out = argsList.length === 1
-                ? new ctor(argsList[0])
-                : (argsList.length === 2 ? new ctor(argsList[0], argsList[1]) : new ctor(argsList[0], argsList[1], argsList[2]));
-            const outLen = validateTypedArray(out);
-            if (argsList.length === 1 && outLen < argsList[0]) {
-                throw new TypeErrorCtor("Derived TypedArray constructor created too small array");
-            }
+            const out = taCreate(ctor, argsList);
+            if (holdsBigInt(out) !== holdsBigInt(exemplar)) throw new TypeErrorCtor("Content types of the typed arrays differ");
             return out;
         }
         function taSpeciesCreate(exemplar, len) {
@@ -972,14 +1186,14 @@
             const len = validateTypedArray(this);
             if (typeof cb !== "function") throw new TypeErrorCtor("Callback is not a function");
             const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
-            for (let i = 0; i < len; i++) fnCall.call(cb, thisArg, this[i], i, this);
+            for (let i = 0; i < len; i++) vmCall(cb, thisArg, this[i], i, this);
         }, 1);
         def(taProto, "map", function map(cb) {
             const len = validateTypedArray(this);
             if (typeof cb !== "function") throw new TypeErrorCtor("Callback is not a function");
             const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
             const out = taSpeciesCreate(this, len);
-            for (let i = 0; i < len; i++) out[i] = fnCall.call(cb, thisArg, this[i], i, this);
+            for (let i = 0; i < len; i++) out[i] = vmCall(cb, thisArg, this[i], i, this);
             return out;
         }, 1);
         def(taProto, "filter", function filter(cb) {
@@ -989,7 +1203,7 @@
             const kept = [];
             for (let i = 0; i < len; i++) {
                 const v = this[i];
-                if (fnCall.call(cb, thisArg, v, i, this)) kept.push(v);
+                if (vmCall(cb, thisArg, v, i, this)) vmCall(arrPush, kept, v);
             }
             const out = taSpeciesCreate(this, kept.length);
             for (let i = 0; i < kept.length; i++) out[i] = kept[i];
@@ -1028,14 +1242,14 @@
             const len = validateTypedArray(this);
             if (typeof cb !== "function") throw new TypeErrorCtor("Callback is not a function");
             const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
-            for (let i = 0; i < len; i++) if (fnCall.call(cb, thisArg, this[i], i, this)) return true;
+            for (let i = 0; i < len; i++) if (vmCall(cb, thisArg, this[i], i, this)) return true;
             return false;
         }, 1);
         def(taProto, "every", function every(cb) {
             const len = validateTypedArray(this);
             if (typeof cb !== "function") throw new TypeErrorCtor("Callback is not a function");
             const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
-            for (let i = 0; i < len; i++) if (!fnCall.call(cb, thisArg, this[i], i, this)) return false;
+            for (let i = 0; i < len; i++) if (!vmCall(cb, thisArg, this[i], i, this)) return false;
             return true;
         }, 1);
         def(taProto, "find", function find(cb) {
@@ -1044,7 +1258,7 @@
             const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
             for (let i = 0; i < len; i++) {
                 const v = this[i];
-                if (fnCall.call(cb, thisArg, v, i, this)) return v;
+                if (vmCall(cb, thisArg, v, i, this)) return v;
             }
             return undefined;
         }, 1);
@@ -1052,7 +1266,7 @@
             const len = validateTypedArray(this);
             if (typeof cb !== "function") throw new TypeErrorCtor("Callback is not a function");
             const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
-            for (let i = 0; i < len; i++) if (fnCall.call(cb, thisArg, this[i], i, this)) return i;
+            for (let i = 0; i < len; i++) if (vmCall(cb, thisArg, this[i], i, this)) return i;
             return -1;
         }, 1);
         def(taProto, "findLast", function findLast(cb) {
@@ -1061,7 +1275,7 @@
             const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
             for (let i = len - 1; i >= 0; i--) {
                 const v = this[i];
-                if (fnCall.call(cb, thisArg, v, i, this)) return v;
+                if (vmCall(cb, thisArg, v, i, this)) return v;
             }
             return undefined;
         }, 1);
@@ -1069,7 +1283,7 @@
             const len = validateTypedArray(this);
             if (typeof cb !== "function") throw new TypeErrorCtor("Callback is not a function");
             const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
-            for (let i = len - 1; i >= 0; i--) if (fnCall.call(cb, thisArg, this[i], i, this)) return i;
+            for (let i = len - 1; i >= 0; i--) if (vmCall(cb, thisArg, this[i], i, this)) return i;
             return -1;
         }, 1);
         def(taProto, "sort", function sort(comparefn) {
@@ -1077,7 +1291,7 @@
                 throw new TypeErrorCtor("The comparison function must be either a function or undefined");
             }
             const len = validateTypedArray(this);
-            const items = new ArrayCtor(len);
+            let items = rawList();
             for (let i = 0; i < len; i++) items[i] = this[i];
             const cmp = comparefn !== undefined
                 ? function (a, b) { return +comparefn(a, b); }
@@ -1095,13 +1309,12 @@
                     }
                     return 0;
                 };
-            mergeSort(items, cmp);
+            items = mergeSort(items, len, cmp);
             for (let i = 0; i < len; i++) this[i] = items[i];
             return this;
         }, 1);
         function taDefaultCtor(exemplar) {
-            const tag = exemplar[Symbol.toStringTag];
-            return (tag && taCtorByTag[tag]) ? taCtorByTag[tag] : Uint8Array;
+            return taCtorByTag[taKind(exemplar)];
         }
         def(taProto, "toSorted", function toSorted(comparefn) {
             if (comparefn !== undefined && typeof comparefn !== "function") {
@@ -1111,7 +1324,7 @@
             const C = taDefaultCtor(this);
             const copy = new C(len);
             for (let i = 0; i < len; i++) copy[i] = this[i];
-            return copy.sort(comparefn);
+            return vmCall(taSort, copy, comparefn);
         }, 1);
         def(taProto, "toReversed", function toReversed() {
             const len = validateTypedArray(this);
@@ -1131,10 +1344,8 @@
             const len = validateTypedArray(this);
             let k = toIntOrInf(index);
             if (k < 0) k += len;
-            const isBI = (typeof BigInt64Array === "function" && this instanceof BigInt64Array)
-                || (typeof BigUint64Array === "function" && this instanceof BigUint64Array);
-            const val = isBI ? BigInt(value) : +value;
-            const curLen = validateTypedArray(this);
+            const val = toElement(this, value);
+            const curLen = liveLength(this);
             if (k < 0 || k >= curLen) throw new RangeErrorCtor("Invalid typed array index");
             const C = taDefaultCtor(this);
             const out = new C(len);
@@ -1148,14 +1359,15 @@
             if (n >= len) return -1;
             let k = n >= 0 ? n : len + n;
             if (k < 0) k = 0;
-            for (; k < len; k++) if (this[k] === searchElement) return k;
+            const end = mathMin(len, liveLength(this));
+            for (; k < end; k++) if (this[k] === searchElement) return k;
             return -1;
         }, 1);
         def(taProto, "lastIndexOf", function lastIndexOf(searchElement, fromIndex) {
             const len = validateTypedArray(this);
             if (len === 0) return -1;
             const n = arguments.length >= 2 ? toIntOrInf(fromIndex) : len - 1;
-            let k = n >= 0 ? (n < len - 1 ? n : len - 1) : len + n;
+            let k = mathMin(n >= 0 ? (n < len - 1 ? n : len - 1) : len + n, liveLength(this) - 1);
             for (; k >= 0; k--) if (this[k] === searchElement) return k;
             return -1;
         }, 1);
@@ -1174,7 +1386,7 @@
         }, 1);
         def(taProto, "join", function join(separator) {
             const len = validateTypedArray(this);
-            const sep = separator === undefined ? "," : "" + separator;
+            const sep = separator === undefined ? "," : toStr(separator);
             let out = "";
             for (let i = 0; i < len; i++) {
                 if (i > 0) out += sep;
@@ -1196,13 +1408,11 @@
         }, 0);
         def(taProto, "fill", function fill(value, start, end) {
             const len = validateTypedArray(this);
-            const isBI = (typeof BigInt64Array === "function" && this instanceof BigInt64Array)
-                || (typeof BigUint64Array === "function" && this instanceof BigUint64Array);
-            const val = isBI ? BigInt(value) : +value;
+            const val = toElement(this, value);
             let k = start === undefined ? 0 : toIntOrInf(start);
-            k = k < 0 ? Math.max(len + k, 0) : Math.min(k, len);
+            k = k < 0 ? mathMax(len + k, 0) : mathMin(k, len);
             let fin = end === undefined ? len : toIntOrInf(end);
-            fin = fin < 0 ? Math.max(len + fin, 0) : Math.min(fin, len);
+            fin = fin < 0 ? mathMax(len + fin, 0) : mathMin(fin, len);
             const curLen = validateTypedArray(this);
             if (fin > curLen) fin = curLen;
             for (; k < fin; k++) this[k] = val;
@@ -1211,12 +1421,12 @@
         def(taProto, "copyWithin", function copyWithin(target, start, end) {
             const len = validateTypedArray(this);
             let to = toIntOrInf(target);
-            to = to < 0 ? Math.max(len + to, 0) : Math.min(to, len);
+            to = to < 0 ? mathMax(len + to, 0) : mathMin(to, len);
             let from = toIntOrInf(start);
-            from = from < 0 ? Math.max(len + from, 0) : Math.min(from, len);
+            from = from < 0 ? mathMax(len + from, 0) : mathMin(from, len);
             let fin = end === undefined ? len : toIntOrInf(end);
-            fin = fin < 0 ? Math.max(len + fin, 0) : Math.min(fin, len);
-            let count = Math.min(fin - from, len - to);
+            fin = fin < 0 ? mathMax(len + fin, 0) : mathMin(fin, len);
+            let count = mathMin(fin - from, len - to);
             if (count > 0) {
                 const curLen = validateTypedArray(this);
                 if (from + count > curLen) count = curLen - from;
@@ -1229,29 +1439,25 @@
             }
             return this;
         }, 2);
+        const taBuffer = Object.getOwnPropertyDescriptor(taProto, "buffer").get;
+        const taTag = Object.getOwnPropertyDescriptor(taProto, Symbol.toStringTag).get;
         def(taProto, "subarray", function subarray(begin, end) {
-            const srcLen = validateTypedArray(this);
-            const buffer = this.buffer;
-            const srcByteOffset = this.byteOffset;
-            const bpe = this.BYTES_PER_ELEMENT;
-            let k = begin === undefined ? 0 : toIntOrInf(begin);
-            k = k < 0 ? Math.max(srcLen + k, 0) : Math.min(k, srcLen);
-            const beginByteOffset = srcByteOffset + k * bpe;
-            if (end === undefined) {
-                return taSpeciesCreateArgs(this, [buffer, beginByteOffset]);
-            }
-            let fin = toIntOrInf(end);
-            fin = fin < 0 ? Math.max(srcLen + fin, 0) : Math.min(fin, srcLen);
-            const newLen = Math.max(fin - k, 0);
-            return taSpeciesCreateArgs(this, [buffer, beginByteOffset, newLen]);
+            const buffer = rApply(taBuffer, this, []);
+            const srcLen = liveLength(this);
+            const bpe = taCtorByTag[rApply(taTag, this, [])].BYTES_PER_ELEMENT;
+            const k = clampIndex(begin, srcLen);
+            const fin = end === undefined ? srcLen : clampIndex(end, srcLen);
+            const args = [buffer, taInfo(this, 1) + k * bpe];
+            if (!taInfo(this, 2) || end !== undefined) createData(args, 2, fin > k ? fin - k : 0);
+            return taSpeciesCreateArgs(this, args);
         }, 2);
         def(taProto, "slice", function slice(start, end) {
             const len = validateTypedArray(this);
             let k = start === undefined ? 0 : toIntOrInf(start);
-            k = k < 0 ? Math.max(len + k, 0) : Math.min(k, len);
+            k = k < 0 ? mathMax(len + k, 0) : mathMin(k, len);
             let fin = end === undefined ? len : toIntOrInf(end);
-            fin = fin < 0 ? Math.max(len + fin, 0) : Math.min(fin, len);
-            const count = Math.max(fin - k, 0);
+            fin = fin < 0 ? mathMax(len + fin, 0) : mathMin(fin, len);
+            const count = mathMax(fin - k, 0);
             const out = taSpeciesCreate(this, count);
             if (count > 0) {
                 const curLen = validateTypedArray(this);
@@ -1262,28 +1468,23 @@
             return out;
         }, 2);
         def(taProto, "set", function set(source, offset) {
-            validateTypedArray(this);
-            const targetOffset = offset === undefined ? 0 : toIntOrInf(offset);
+            if (slotOf(this) !== "TypedArray") throw new TypeErrorCtor("TypedArray.prototype.set called on incompatible receiver");
+            const targetOffset = toIntOrInf(offset);
             if (targetOffset < 0) throw new RangeErrorCtor("offset is out of bounds");
             const targetLen = validateTypedArray(this);
-            const isBI = (typeof BigInt64Array === "function" && this instanceof BigInt64Array)
-                || (typeof BigUint64Array === "function" && this instanceof BigUint64Array);
-            if (source !== null && typeof source === "object" && ArrayBuffer.isView(source) && !(source instanceof DataView)) {
+            if (slotOf(source) === "TypedArray") {
                 const srcLen = validateTypedArray(source);
+                if (holdsBigInt(this) !== holdsBigInt(source)) throw new TypeErrorCtor("Cannot mix BigInt and other types");
                 if (srcLen + targetOffset > targetLen) throw new RangeErrorCtor("Source is too large");
-                const tmp = new ArrayCtor(srcLen);
+                // Read everything first, the two may share memory
+                const tmp = rawList();
                 for (let i = 0; i < srcLen; i++) tmp[i] = source[i];
-                for (let i = 0; i < srcLen; i++) this[targetOffset + i] = isBI ? BigInt(tmp[i]) : +tmp[i];
+                for (let i = 0; i < srcLen; i++) this[targetOffset + i] = tmp[i];
             } else {
-                if (source === null || source === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
-                const src = Object(source);
+                const src = toObj(source);
                 const srcLen = toLength(src.length);
                 if (srcLen + targetOffset > targetLen) throw new RangeErrorCtor("Source is too large");
-                for (let i = 0; i < srcLen; i++) {
-                    const v = isBI ? BigInt(src[i]) : +src[i];
-                    const curLen = validateTypedArray(this);
-                    if (targetOffset + i < curLen) this[targetOffset + i] = v;
-                }
+                for (let i = 0; i < srcLen; i++) this[targetOffset + i] = src[i];
             }
         }, 1);
         def(taProto, "toLocaleString", function toLocaleString(locales, options) {
@@ -1293,7 +1494,7 @@
                 if (i > 0) out += ",";
                 const el = this[i];
                 if (el !== undefined && el !== null) {
-                    out += "" + el.toLocaleString(locales, options);
+                    out += toStr(el.toLocaleString(locales, options)); // observable
                 }
             }
             return out;
@@ -1303,15 +1504,15 @@
         const arrEntriesFn = arrProto.entries;
         def(taProto, "keys", function keys() {
             validateTypedArray(this);
-            return fnCall.call(arrKeysFn, this);
+            return vmCall(arrKeysFn, this);
         }, 0);
         def(taProto, "values", function values() {
             validateTypedArray(this);
-            return fnCall.call(arrValuesFn, this);
+            return vmCall(arrValuesFn, this);
         }, 0);
         def(taProto, "entries", function entries() {
             validateTypedArray(this);
-            return fnCall.call(arrEntriesFn, this);
+            return vmCall(arrEntriesFn, this);
         }, 0);
         defineProperty(taProto, symIterator, { value: taProto.values, writable: true, enumerable: false, configurable: true });
         defineProperty(taProto, "toString", { value: arrProto.toString, writable: true, enumerable: false, configurable: true });
@@ -1319,36 +1520,21 @@
         if (taCtor && taCtor !== Object) {
             def(taCtor, "of", function of() {
                 const len = arguments.length;
-                const out = new this(len);
+                if (!isConstructor(this)) throw new TypeErrorCtor("TypedArray.of requires a constructor");
+                const out = taCreate(this, [len]);
                 for (let i = 0; i < len; i++) out[i] = arguments[i];
                 return out;
             }, 0);
             def(taCtor, "from", function from(source, mapfn, thisArg) {
-                if (typeof this !== "function") throw new TypeErrorCtor("TypedArray.from requires a constructor");
+                if (!isConstructor(this)) throw new TypeErrorCtor("TypedArray.from requires a constructor");
                 if (mapfn !== undefined && typeof mapfn !== "function") throw new TypeErrorCtor("mapfn must be a function");
-                if (source === null || source === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
-                const items = [];
-                const usingIterator = source[symIterator];
-                if (usingIterator !== undefined && usingIterator !== null) {
-                    if (typeof usingIterator !== "function") throw new TypeErrorCtor("Symbol.iterator is not a function");
-                    const it = fnCall.call(usingIterator, source);
-                    while (true) {
-                        const step = it.next();
-                        if (step.done) break;
-                        items.push(step.value);
-                    }
-                } else {
-                    const obj = Object(source);
-                    const len = toLength(obj.length);
-                    for (let i = 0; i < len; i++) items.push(obj[i]);
-                }
-                const out = new this(items.length);
-                const outLen = validateTypedArray(out);
-                if (outLen < items.length) {
-                    throw new TypeErrorCtor("Derived TypedArray constructor created too small array");
-                }
-                for (let i = 0; i < items.length; i++) {
-                    out[i] = mapfn !== undefined ? fnCall.call(mapfn, thisArg, items[i], i) : items[i];
+                const method = source[symIterator];
+                const items = method !== undefined && method !== null ? valuesOf(source, method) : toObj(source);
+                const len = toLength(items.length);
+                const out = taCreate(this, [len]);
+                for (let i = 0; i < len; i++) {
+                    const v = items[i];
+                    out[i] = mapfn !== undefined ? rApply(mapfn, thisArg, [v, i]) : v;
                 }
                 return out;
             }, 1);
@@ -1359,54 +1545,55 @@
                 "Int16Array", "Uint16Array", "Int32Array", "Uint32Array",
                 "Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array",
             ];
+            const getterOf = (proto, name) => objectGetOwnPropertyDescriptor(proto, name).get;
+            const abDetached = getterOf(ArrayBuffer.prototype, "detached");
+            const abByteLength = getterOf(ArrayBuffer.prototype, "byteLength");
+            const abResizable = getterOf(ArrayBuffer.prototype, "resizable");
+            const sabByteLength = getterOf(SharedArrayBuffer.prototype, "byteLength");
+            const sabGrowable = getterOf(SharedArrayBuffer.prototype, "growable");
             for (let t = 0; t < taNames.length; t++) {
                 const taName = taNames[t];
                 const NativeTA = globalThis[taName];
                 if (typeof NativeTA !== "function") continue;
                 const concreteProto = NativeTA.prototype;
                 const bpe = NativeTA.BYTES_PER_ELEMENT;
-                const isBI = taName === "BigInt64Array" || taName === "BigUint64Array";
                 const WrappedTA = function (arg0, arg1, arg2) {
                     if (!new.target) throw new TypeErrorCtor("Constructor " + taName + " requires 'new'");
-                    let inst;
-                    if (arguments.length === 0 || arg0 === null || typeof arg0 !== "object") {
+                    if (!isObj(arg0)) {
                         const len = toIndex(arg0);
-                        inst = new NativeTA(len);
-                    } else if (arg0 instanceof ArrayBuffer || arg0 instanceof SharedArrayBuffer) {
-                        const bo = arg1 === undefined ? 0 : toIndex(arg1);
-                        if (bo % bpe !== 0) throw new RangeErrorCtor("byteOffset must be a multiple of BYTES_PER_ELEMENT");
-                        if (arg2 === undefined) {
-                            inst = new NativeTA(arg0, bo);
-                        } else {
-                            const len = toIndex(arg2);
-                            inst = new NativeTA(arg0, bo, len);
-                        }
-                    } else if (ArrayBuffer.isView(arg0) && !(arg0 instanceof DataView)) {
+                        return withProto(new NativeTA(len), new.target);
+                    }
+                    const proto = new.target === WrappedTA ? concreteProto : protoFor(new.target, concreteProto);
+                    const kind = slotOf(arg0);
+                    let inst;
+                    if (kind === "TypedArray") {
+                        validateTypedArray(arg0);
                         inst = new NativeTA(arg0);
+                        if (holdsBigInt(inst) !== holdsBigInt(arg0)) throw new TypeErrorCtor("Cannot mix BigInt and other types");
+                    } else if (kind === "ArrayBuffer" || kind === "SharedArrayBuffer") {
+                        const offset = toIndex(arg1);
+                        if (offset % bpe !== 0) throw new RangeErrorCtor("Start offset of " + taName + " should be a multiple of " + bpe);
+                        const len = arg2 === undefined ? undefined : toIndex(arg2);
+                        if (kind === "ArrayBuffer" && rApply(abDetached, arg0, [])) throw new TypeErrorCtor("ArrayBuffer is detached");
+                        const size = rApply(kind === "ArrayBuffer" ? abByteLength : sabByteLength, arg0, []);
+                        const fixed = !rApply(kind === "ArrayBuffer" ? abResizable : sabGrowable, arg0, []);
+                        if (len === undefined && fixed && size % bpe !== 0) throw new RangeErrorCtor("Byte length of " + taName + " should be a multiple of " + bpe);
+                        if (offset + (len === undefined ? 0 : len * bpe) > size) throw new RangeErrorCtor("Invalid typed array length");
+                        inst = len === undefined ? new NativeTA(arg0, offset) : new NativeTA(arg0, offset, len);
                     } else {
-                        const usingIter = arg0[symIterator];
-                        if (usingIter !== undefined && usingIter !== null) {
-                            if (typeof usingIter !== "function") throw new TypeErrorCtor("Symbol.iterator is not a function");
-                            const items = [];
-                            const it = fnCall.call(usingIter, arg0);
-                            while (true) {
-                                const step = it.next();
-                                if (step.done) break;
-                                items.push(step.value);
-                            }
-                            inst = new NativeTA(items.length);
-                            for (let i = 0; i < items.length; i++) inst[i] = isBI ? BigInt(items[i]) : +items[i];
-                        } else {
-                            const len = toLength(arg0.length);
-                            inst = new NativeTA(len);
-                            for (let i = 0; i < len; i++) inst[i] = isBI ? BigInt(arg0[i]) : +arg0[i];
-                        }
+                        const method = arg0[symIterator];
+                        const items = method !== undefined && method !== null ? valuesOf(arg0, method) : arg0;
+                        const len = toLength(items.length);
+                        inst = new NativeTA(len);
+                        for (let i = 0; i < len; i++) inst[i] = items[i];
                     }
-                    if (new.target !== WrappedTA && new.target.prototype && typeof new.target.prototype === "object") {
-                        Object.setPrototypeOf(inst, new.target.prototype);
-                    }
+                    if (proto !== concreteProto) rawSetProto(inst, proto);
                     return inst;
                 };
+                function withProto(inst, newTarget) {
+                    if (newTarget !== WrappedTA) rawSetProto(inst, protoFor(newTarget, concreteProto));
+                    return inst;
+                }
                 __vm__.setMeta(WrappedTA, taName, 3, true);
                 Object.setPrototypeOf(WrappedTA, taCtor);
                 defineProperty(WrappedTA, "prototype", { value: concreteProto, writable: false, enumerable: false, configurable: false });
@@ -1418,27 +1605,6 @@
         }
     }
 
-    // --- String.prototype.matchAll ---
-    def(strProto, "matchAll", function matchAll(regexp) {
-        if (this == null) throw new TypeErrorCtor("String.prototype.matchAll called on null or undefined");
-        const s = String(this);
-        if (regexp != null && typeof regexp === "object" && regexp instanceof RegExp) {
-            if (!regexp.global) {
-                throw new TypeErrorCtor("String.prototype.matchAll called with a non-global RegExp argument");
-            }
-        }
-        const rx = regexp instanceof RegExp ? new RegExp(regexp.source, regexp.flags) : new RegExp(regexp === undefined ? "" : String(regexp), "g");
-        if (regexp instanceof RegExp) rx.lastIndex = regexp.lastIndex;
-        return (function* () {
-            while (true) {
-                const m = rx.exec(s);
-                if (m === null) return;
-                yield m;
-                if (m[0] === "") rx.lastIndex++;
-            }
-        })();
-    });
-
     // --- Dynamic import hooks: [import], [import.source], [import.defer] ---
     const vmModInfo = __vm__.modInfo;
     const vmModSetStatus = __vm__.modSetStatus;
@@ -1446,10 +1612,17 @@
     const modEvalPromises = Object.create(null);
     const modCycleRoots = Object.create(null);
 
+    // Rejects as soon as one of the promises does
+    function waitForAll(promises) {
+        return new PromiseCtor((resolve, reject) => {
+            let remaining = promises.length;
+            for (let i = 0; i < promises.length; i++) promiseThen(promises[i], () => { if (--remaining === 0) resolve(undefined); }, reject);
+        });
+    }
     function evaluateVmModuleGraph(rootId) {
         const stack = [];
         let nextIndex = 0;
-        const low = Object.create(null);
+        const low = objectCreate(null);
         function visit(mid) {
             if (mid in modCycleRoots) mid = modCycleRoots[mid];
             const info = vmModInfo(mid);
@@ -1461,20 +1634,20 @@
             vmModSetStatus(mid, 1, undefined);
             const start = nextIndex++;
             low[mid] = start;
-            stack.push(mid);
+            vmCall(arrPush, stack, mid);
             const deps = info[2];
             const waiting = [];
             for (let i = 0; i < deps.length; i++) {
                 const depId = deps[i];
                 const job = visit(depId);
                 if (depId in low && low[depId] < low[mid]) low[mid] = low[depId];
-                if (job !== undefined && waiting.indexOf(job) === -1) waiting.push(job);
+                if (job !== undefined && vmCall(arrIndexOf, waiting, job) === -1) vmCall(arrPush, waiting, job);
             }
             const job = waiting.length > 0
-                ? PromiseCtor.all(waiting).then(function () { return vmExecModBody(mid); })
+                ? promiseThen(waitForAll(waiting), function () { return vmExecModBody(mid); })
                 : vmExecModBody(mid);
-            if (job !== undefined && job !== null && typeof job.then === "function") {
-                modEvalPromises[mid] = job.then(function () {
+            if (slotOf(job) === "Promise") {
+                modEvalPromises[mid] = promiseThen(job, function () {
                     vmModSetStatus(mid, 2, undefined);
                 }, function (err) {
                     vmModSetStatus(mid, 3, err);
@@ -1486,7 +1659,7 @@
             if (low[mid] === start) {
                 let member;
                 do {
-                    member = stack.pop();
+                    member = vmCall(arrPop, stack);
                     delete low[member];
                     modCycleRoots[member] = mid;
                 } while (member !== mid);
@@ -1508,7 +1681,7 @@
             return new PromiseCtor(function (resolve, reject) {
                 let spec;
                 try {
-                    spec = String(specifier);
+                    spec = StringCtor(specifier);
                 } catch (e) {
                     reject(e);
                     return;
@@ -1525,7 +1698,7 @@
                             reject(new TypeErrorCtor("Import attributes must be an object"));
                             return;
                         }
-                        const keys = Object.keys(attrs);
+                        const keys = objectKeys(attrs);
                         for (let i = 0; i < keys.length; i++) {
                             const k = keys[i];
                             const v = attrs[k];
@@ -1538,28 +1711,28 @@
                     }
                 }
                 if (kind === "source") {
-                    reject(new SyntaxError("import.source is not supported for specifier: " + spec));
+                    reject(new SyntaxErrorCtor("import.source is not supported for specifier: " + spec));
                     return;
                 }
-                if (typeof globalThis.__t262_import === "function") {
-                    PromiseCtor.resolve().then(function () {
-                        const res = globalThis.__t262_import(spec, kind, attrType);
+                if (typeof realmGlobal.__t262_import === "function") {
+                    promiseThen(promiseThen(vmCall(resolvePromise, PromiseCtor, undefined), function () {
+                        const res = (0, realmGlobal.__t262_import)(spec, kind, attrType);
                         if (res !== null && typeof res === "object" && typeof res.__vmModId === "number") {
                             const mid = res.__vmModId;
                             const evalJob = evaluateVmModuleGraph(mid);
                             const info = vmModInfo(mid);
                             const ns = kind === "defer" && info && info[4] !== undefined ? info[4] : (info ? info[3] : undefined);
-                            if (evalJob !== undefined && evalJob !== null && typeof evalJob.then === "function") {
-                                return evalJob.then(function () { return ns; });
+                            if (slotOf(evalJob) === "Promise") {
+                                return promiseThen(evalJob, function () { return ns; });
                             }
                             return ns;
                         }
                         return res;
-                    }).then(resolve, reject);
+                    }), resolve, reject);
                     return;
                 }
-                const ns = Object.create(null);
-                defineProperty(ns, Symbol.toStringTag, { value: "Module", writable: false, enumerable: false, configurable: false });
+                const ns = objectCreate(null);
+                defineProperty(ns, symToStringTag, { __proto__: null, value: "Module", writable: false, enumerable: false, configurable: false });
                 resolve(ns);
             });
         };
@@ -1568,49 +1741,49 @@
     __vm__.defineRootHook("[import.source]", makeDynamicImport("source"));
     __vm__.defineRootHook("[import.defer]", makeDynamicImport("defer"));
     __vm__.defineRootHook("[makeDeferredNs]", function makeDeferredNs(ns, trigger) {
-        const target = Object.create(null);
-        const keys = Object.getOwnPropertyNames(ns);
+        const target = objectCreate(null);
+        const keys = objectGetOwnPropertyNames(ns);
         for (let i = 0; i < keys.length; i++) {
-            defineProperty(target, keys[i], { value: undefined, writable: true, enumerable: true, configurable: false });
+            defineProperty(target, keys[i], { __proto__: null, value: undefined, writable: true, enumerable: true, configurable: false });
         }
-        defineProperty(target, Symbol.toStringTag, { value: "Deferred Module", writable: false, enumerable: false, configurable: false });
-        Object.preventExtensions(target);
+        defineProperty(target, symToStringTag, { __proto__: null, value: "Deferred Module", writable: false, enumerable: false, configurable: false });
+        objectPreventExtensions(target);
         function isSymLike(k) {
             return typeof k === "symbol" || k === "then";
         }
-        return new Proxy(target, {
+        return new ProxyCtor(target, {
             ownKeys() {
                 trigger();
-                return Reflect.ownKeys(target);
+                return reflectOwnKeys(target);
             },
             has(t, k) {
                 if (!isSymLike(k)) trigger();
-                return Reflect.has(t, k);
+                return reflectHas(t, k);
             },
             deleteProperty(t, k) {
                 if (!isSymLike(k)) trigger();
-                return Reflect.deleteProperty(t, k);
+                return reflectDeleteProperty(t, k);
             },
             get(t, k, r) {
-                if (isSymLike(k)) return Reflect.get(t, k, r);
+                if (isSymLike(k)) return reflectGet(t, k, r);
                 trigger();
-                return Reflect.get(ns, k, ns);
+                return reflectGet(ns, k, ns);
             },
             getOwnPropertyDescriptor(t, k) {
-                if (isSymLike(k)) return Reflect.getOwnPropertyDescriptor(t, k);
+                if (isSymLike(k)) return reflectGetOwnPropertyDescriptor(t, k);
                 trigger();
-                return Reflect.getOwnPropertyDescriptor(ns, k);
+                return reflectGetOwnPropertyDescriptor(ns, k);
             },
             defineProperty(t, k, desc) {
-                if (isSymLike(k)) return Reflect.defineProperty(t, k, desc);
+                if (isSymLike(k)) return reflectDefineProperty(t, k, desc);
                 trigger();
-                const cur = Reflect.getOwnPropertyDescriptor(ns, k);
+                const cur = reflectGetOwnPropertyDescriptor(ns, k);
                 if (!cur) return false;
                 if (desc.configurable) return false;
                 if (desc.enumerable === false) return false;
                 if (desc.writable === false) return false;
                 if ("get" in desc || "set" in desc) return false;
-                if ("value" in desc && !Object.is(cur.value, desc.value)) return false;
+                if ("value" in desc && !objectIs(cur.value, desc.value)) return false;
                 return true;
             },
             set() {
@@ -1620,14 +1793,14 @@
     });
     __vm__.defineRootHook("[copyDataProps]", function copyDataProperties(target, source) {
         if (source === null || source === undefined) return target;
-        const from = Object(source);
-        const keys = Reflect.ownKeys(from);
+        const from = ObjectCtor(source);
+        const keys = reflectOwnKeys(from);
         for (let i = 0; i < keys.length; i++) {
             const key = keys[i];
-            const desc = Object.getOwnPropertyDescriptor(from, key);
+            const desc = objectGetOwnPropertyDescriptor(from, key);
             if (desc !== undefined && desc.enumerable) {
                 const val = from[key];
-                defineProperty(target, key, { value: val, writable: true, enumerable: true, configurable: true });
+                defineProperty(target, key, { __proto__: null, value: val, writable: true, enumerable: true, configurable: true });
             }
         }
         return target;
@@ -1660,12 +1833,12 @@
         }
         const cap = newPromiseCapability(this);
         const args = [];
-        for (let i = 1; i < arguments.length; i++) args.push(arguments[i]);
+        for (let i = 1; i < arguments.length; i++) vmCall(arrPush, args, arguments[i]);
         try {
-            const val = callbackfn.apply(undefined, args);
-            cap.resolve(val);
+            const val = rApply(callbackfn, undefined, args);
+            rApply(cap.resolve, undefined, [val]);
         } catch (e) {
-            cap.reject(e);
+            rApply(cap.reject, undefined, [e]);
         }
         return cap.promise;
     });
@@ -1674,25 +1847,125 @@
         if (this == null || (typeof this !== "object" && typeof this !== "function")) {
             throw new TypeErrorCtor("Promise.resolve requires an object receiver");
         }
-        if (x instanceof PromiseCtor && x.constructor === this) {
+        if (slotOf(x) === "Promise" && x.constructor === this) {
             return x;
         }
         const cap = newPromiseCapability(this);
-        cap.resolve(x);
+        rApply(cap.resolve, undefined, [x]);
         return cap.promise;
     });
+
+    const promiseResolveFn = PromiseCtor.resolve;
+
+    def(PromiseCtor, "withResolvers", function withResolvers() {
+        const cap = newPromiseCapability(this);
+        return { promise: cap.promise, resolve: cap.resolve, reject: cap.reject };
+    }, 0);
+
+    // PromiseResolve and PerformPromiseThen, with an error from the former as a rejection
+    function settleWith(resolve, reject, value, onFulfilled, onError) {
+        let p;
+        try {
+            p = rApply(promiseResolveFn, PromiseCtor, [value]);
+        } catch (e) {
+            if (onError !== undefined) onError();
+            reject(e);
+            return;
+        }
+        vmThen(p, (v) => resolve(onFulfilled(v)), (e) => {
+            if (onError !== undefined) onError();
+            reject(e);
+        });
+    }
+    __vm__.defineRootHook("[awaitReturn]", (value) => new PromiseCtor((resolve, reject) => {
+        settleWith(resolve, reject, value, (v) => ({ value: v, done: true }));
+    }));
+    // %AsyncFromSyncIteratorPrototype%
+    function asyncFromSync(rec) {
+        const { iter } = rec;
+        const perform = (fn) => new PromiseCtor((resolve, reject) => {
+            // step(result, closeOnRejection)
+            fn((result, close) => {
+                if (!isObj(result)) throw new TypeErrorCtor("Iterator result is not an object");
+                const done = !!result.done;
+                const value = result.value;
+                settleWith(resolve, reject, value, (v) => ({ value: v, done }), close && !done ? () => closeQuietly(iter) : undefined);
+            }, resolve);
+        });
+        return {
+            __proto__: null,
+            next() {
+                const args = arguments;
+                return perform((step) => step(rApply(rec.next, iter, args), true));
+            },
+            return(value) {
+                const args = arguments;
+                return perform((step, resolve) => {
+                    const method = iter.return;
+                    if (method === undefined || method === null) resolve({ value, done: true });
+                    else step(rApply(method, iter, args), false);
+                });
+            },
+            throw() {
+                const args = arguments;
+                return perform((step) => {
+                    const method = iter.throw;
+                    if (method === undefined || method === null) {
+                        closeNormally(iter);
+                        throw new TypeErrorCtor("The iterator does not provide a 'throw' method");
+                    }
+                    step(rApply(method, iter, args), true);
+                });
+            },
+        };
+    }
+    // GetIterator(iterable, async)
+    __vm__.defineRootHook("[asyncIteratorOf]", function () {
+        if (this === undefined || this === null) throw new TypeErrorCtor("Value is not async iterable");
+        const method = this[symAsyncIterator];
+        if (method === undefined || method === null) return asyncFromSync(openIterator(this, this[symIterator]));
+        if (typeof method !== "function") throw new TypeErrorCtor("Value is not async iterable");
+        const iter = rApply(method, this, []);
+        if (!isObj(iter)) throw new TypeErrorCtor("Async iterator is not an object");
+        return iter;
+    });
+
+    // The native `then` always creates an intrinsic promise; this is for the other species
+    const vmThen = __vm__.promiseThen;
+    const FB_SPECIES = 2048;
+    __vm__.setFallback(PromiseCtor.prototype.then, function then(onFulfilled, onRejected) {
+        const C = speciesConstructor(this, PromiseCtor);
+        if (C === PromiseCtor) return vmThen(this, onFulfilled, onRejected);
+        const cap = newPromiseCapability(C);
+        const { resolve, reject } = cap;
+        const reaction = (handler, settle) => (value) => {
+            let result = value;
+            if (typeof handler === "function") {
+                try {
+                    result = rApply(handler, undefined, [value]);
+                } catch (e) {
+                    rApply(reject, undefined, [e]);
+                    return;
+                }
+                settle = resolve;
+            }
+            rApply(settle, undefined, [result]);
+        };
+        vmThen(this, reaction(onFulfilled, resolve), reaction(onRejected, reject));
+        return cap.promise;
+    }, FB_SPECIES);
 
     def(PromiseCtor, "reject", function reject(r) {
         if (this == null || (typeof this !== "object" && typeof this !== "function")) {
             throw new TypeErrorCtor("Promise.reject requires an object receiver");
         }
         const cap = newPromiseCapability(this);
-        cap.reject(r);
+        rApply(cap.reject, undefined, [r]);
         return cap.promise;
     });
 
     def(PromiseCtor.prototype, "catch", function catchFn(onRejected) {
-        return this.then(undefined, onRejected);
+        return this.then(undefined, onRejected); // observable
     });
 
     def(PromiseCtor.prototype, "finally", function finallyFn(onFinally) {
@@ -1700,25 +1973,23 @@
         if (promise == null || (typeof promise !== "object" && typeof promise !== "function")) {
             throw new TypeErrorCtor("Promise.prototype.finally requires an object receiver");
         }
-        const C = (promise.constructor !== undefined && promise.constructor[Symbol.species] !== undefined && promise.constructor[Symbol.species] !== null)
-            ? promise.constructor[Symbol.species]
-            : (typeof promise.constructor === "function" ? promise.constructor : PromiseCtor);
+        const C = speciesConstructor(promise, PromiseCtor);
         if (typeof onFinally !== "function") {
-            return promise.then(onFinally, onFinally);
+            return promise.then(onFinally, onFinally); // observable
         }
         const thenFinally = (value) => {
             const valThunk = () => value;
             __vm__.setMeta(valThunk, "", 0, false);
-            return PromiseCtor.resolve.call(C, onFinally()).then(valThunk);
+            return rApply(promiseResolveFn, C, [onFinally()]).then(valThunk); // observable
         };
         const catchFinally = (reason) => {
             const thrower = () => { throw reason; };
             __vm__.setMeta(thrower, "", 0, false);
-            return PromiseCtor.resolve.call(C, onFinally()).then(thrower);
+            return rApply(promiseResolveFn, C, [onFinally()]).then(thrower); // observable
         };
         __vm__.setMeta(thenFinally, "", 1, false);
         __vm__.setMeta(catchFinally, "", 1, false);
-        return promise.then(thenFinally, catchFinally);
+        return promise.then(thenFinally, catchFinally); // observable
     });
 
     def(PromiseCtor, "all", function all(iterable) {
@@ -1733,26 +2004,26 @@
             const values = [];
             let remaining = 1;
             let index = 0;
-            for (const nextValue of iterable) {
+            iterate(iterable, function (nextValue) {
                 const curIdx = index++;
-                defineProperty(values, curIdx, { value: undefined, writable: true, enumerable: true, configurable: true });
+                defineProperty(values, curIdx, { __proto__: null, value: undefined, writable: true, enumerable: true, configurable: true });
                 remaining++;
-                const nextPromise = fnCall.call(promiseResolve, C, nextValue);
+                const nextPromise = vmCall(promiseResolve, C, nextValue);
                 let alreadyCalled = false;
                 const onFulfilled = (x) => {
                     if (alreadyCalled) return;
                     alreadyCalled = true;
-                    defineProperty(values, curIdx, { value: x, writable: true, enumerable: true, configurable: true });
+                    defineProperty(values, curIdx, { __proto__: null, value: x, writable: true, enumerable: true, configurable: true });
                     remaining--;
-                    if (remaining === 0) cap.resolve(values);
+                    if (remaining === 0) rApply(cap.resolve, undefined, [values]);
                 };
                 __vm__.setMeta(onFulfilled, "", 1, false);
-                nextPromise.then(onFulfilled, cap.reject);
-            }
+                nextPromise.then(onFulfilled, cap.reject); // observable
+            });
             remaining--;
-            if (remaining === 0) cap.resolve(values);
+            if (remaining === 0) rApply(cap.resolve, undefined, [values]);
         } catch (e) {
-            cap.reject(e);
+            rApply(cap.reject, undefined, [e]);
         }
         return cap.promise;
     });
@@ -1765,12 +2036,12 @@
             if (typeof promiseResolve !== "function") {
                 throw new TypeErrorCtor("Promise.resolve is not a function");
             }
-            for (const nextValue of iterable) {
-                const nextPromise = fnCall.call(promiseResolve, C, nextValue);
-                nextPromise.then(cap.resolve, cap.reject);
-            }
+            iterate(iterable, function (nextValue) {
+                const nextPromise = vmCall(promiseResolve, C, nextValue);
+                nextPromise.then(cap.resolve, cap.reject); // observable
+            });
         } catch (e) {
-            cap.reject(e);
+            rApply(cap.reject, undefined, [e]);
         }
         return cap.promise;
     });
@@ -1786,34 +2057,34 @@
             const values = [];
             let remaining = 1;
             let index = 0;
-            for (const nextValue of iterable) {
+            iterate(iterable, function (nextValue) {
                 const curIdx = index++;
-                defineProperty(values, curIdx, { value: undefined, writable: true, enumerable: true, configurable: true });
+                defineProperty(values, curIdx, { __proto__: null, value: undefined, writable: true, enumerable: true, configurable: true });
                 remaining++;
-                const nextPromise = fnCall.call(promiseResolve, C, nextValue);
+                const nextPromise = vmCall(promiseResolve, C, nextValue);
                 let alreadyCalled = false;
                 const onFulfilled = (x) => {
                     if (alreadyCalled) return;
                     alreadyCalled = true;
-                    defineProperty(values, curIdx, { value: { status: "fulfilled", value: x }, writable: true, enumerable: true, configurable: true });
+                    defineProperty(values, curIdx, { __proto__: null, value: { status: "fulfilled", value: x }, writable: true, enumerable: true, configurable: true });
                     remaining--;
-                    if (remaining === 0) cap.resolve(values);
+                    if (remaining === 0) rApply(cap.resolve, undefined, [values]);
                 };
                 const onRejected = (r) => {
                     if (alreadyCalled) return;
                     alreadyCalled = true;
-                    defineProperty(values, curIdx, { value: { status: "rejected", reason: r }, writable: true, enumerable: true, configurable: true });
+                    defineProperty(values, curIdx, { __proto__: null, value: { status: "rejected", reason: r }, writable: true, enumerable: true, configurable: true });
                     remaining--;
-                    if (remaining === 0) cap.resolve(values);
+                    if (remaining === 0) rApply(cap.resolve, undefined, [values]);
                 };
                 __vm__.setMeta(onFulfilled, "", 1, false);
                 __vm__.setMeta(onRejected, "", 1, false);
-                nextPromise.then(onFulfilled, onRejected);
-            }
+                nextPromise.then(onFulfilled, onRejected); // observable
+            });
             remaining--;
-            if (remaining === 0) cap.resolve(values);
+            if (remaining === 0) rApply(cap.resolve, undefined, [values]);
         } catch (e) {
-            cap.reject(e);
+            rApply(cap.reject, undefined, [e]);
         }
         return cap.promise;
     });
@@ -1829,26 +2100,26 @@
             const errors = [];
             let remaining = 1;
             let index = 0;
-            for (const nextValue of iterable) {
+            iterate(iterable, function (nextValue) {
                 const curIdx = index++;
-                defineProperty(errors, curIdx, { value: undefined, writable: true, enumerable: true, configurable: true });
+                defineProperty(errors, curIdx, { __proto__: null, value: undefined, writable: true, enumerable: true, configurable: true });
                 remaining++;
-                const nextPromise = fnCall.call(promiseResolve, C, nextValue);
+                const nextPromise = vmCall(promiseResolve, C, nextValue);
                 let alreadyCalled = false;
                 const onRejected = (r) => {
                     if (alreadyCalled) return;
                     alreadyCalled = true;
-                    defineProperty(errors, curIdx, { value: r, writable: true, enumerable: true, configurable: true });
+                    defineProperty(errors, curIdx, { __proto__: null, value: r, writable: true, enumerable: true, configurable: true });
                     remaining--;
-                    if (remaining === 0) cap.reject(new AggregateError(errors, "All promises were rejected"));
+                    if (remaining === 0) rApply(cap.reject, undefined, [new AggregateErrorCtor(errors, "All promises were rejected")]);
                 };
                 __vm__.setMeta(onRejected, "", 1, false);
-                nextPromise.then(cap.resolve, onRejected);
-            }
+                nextPromise.then(cap.resolve, onRejected); // observable
+            });
             remaining--;
-            if (remaining === 0) cap.reject(new AggregateError(errors, "All promises were rejected"));
+            if (remaining === 0) rApply(cap.reject, undefined, [new AggregateErrorCtor(errors, "All promises were rejected")]);
         } catch (e) {
-            cap.reject(e);
+            rApply(cap.reject, undefined, [e]);
         }
         return cap.promise;
     });
@@ -1859,310 +2130,182 @@
     const nativeJsonStringify = JSON.stringify;
 
     def(JSON, "rawJSON", function rawJSON(text) {
-        const jsonString = String(text);
-        if (jsonString.length === 0) throw new SyntaxError("JSON.rawJSON cannot be empty");
-        const first = jsonString.charCodeAt(0);
-        const last = jsonString.charCodeAt(jsonString.length - 1);
+        const jsonString = toStr(text);
+        if (jsonString.length === 0) throw new SyntaxErrorCtor("JSON.rawJSON cannot be empty");
+        const first = vmCall(strCharCodeAt, jsonString, 0);
+        const last = vmCall(strCharCodeAt, jsonString, jsonString.length - 1);
         if (first === 0x20 || first === 0x09 || first === 0x0A || first === 0x0D ||
             last === 0x20 || last === 0x09 || last === 0x0A || last === 0x0D ||
             first === 0x7B || first === 0x5B) {
-            throw new SyntaxError("Invalid rawJSON value");
+            throw new SyntaxErrorCtor("Invalid rawJSON value");
         }
         nativeJsonParse(jsonString);
-        const obj = Object.create(null);
-        defineProperty(obj, "rawJSON", { value: jsonString, writable: false, enumerable: true, configurable: false });
-        Object.freeze(obj);
-        rawJsonSet.set(obj, true);
+        const obj = objectCreate(null);
+        defineProperty(obj, "rawJSON", { __proto__: null, value: jsonString, writable: false, enumerable: true, configurable: false });
+        objectFreeze(obj);
+        vmCall(weakSet, rawJsonSet, obj, true);
         return obj;
     });
 
     def(JSON, "isRawJSON", function isRawJSON(O) {
-        return O !== null && typeof O === "object" && rawJsonSet.has(O);
+        return O !== null && typeof O === "object" && vmCall(weakHas, rawJsonSet, O);
     });
 
-    def(JSON, "parse", function parse(text, reviver) {
-        const jsonStr = String(text);
-        const root = nativeJsonParse(jsonStr);
-        if (typeof reviver !== "function") return root;
-        function walk(holder, name) {
-            const val = holder[name];
-            const context = {};
-            if (val !== null && typeof val === "object") {
-                if (ArrayCtor.isArray(val)) {
-                    const len = val.length;
-                    for (let i = 0; i < len; i++) {
-                        const key = String(i);
-                        const newEl = walk(val, key);
-                        if (newEl === undefined) Reflect.deleteProperty(val, key);
-                        else Reflect.defineProperty(val, key, { value: newEl, writable: true, enumerable: true, configurable: true });
-                    }
-                } else {
-                    const keys = Object.keys(val);
-                    for (let i = 0; i < keys.length; i++) {
-                        const key = keys[i];
-                        const newEl = walk(val, key);
-                        if (newEl === undefined) Reflect.deleteProperty(val, key);
-                        else Reflect.defineProperty(val, key, { value: newEl, writable: true, enumerable: true, configurable: true });
-                    }
-                }
-            } else {
-                context.source = nativeJsonStringify(val);
+    // `node` is [value, source text or child nodes] from the parser, or undefined
+    function internalize(holder, name, reviver, node) {
+        const val = holder[name];
+        const matches = node !== undefined && objectIs(node[0], val);
+        const context = {};
+        if (isObj(val)) {
+            const isArr = isArrayFn(val);
+            const children = matches ? node[1] : undefined;
+            const keys = isArr ? undefined : full.keys(val);
+            const len = isArr ? toLength(val.length) : keys.length;
+            for (let i = 0; i < len; i++) {
+                const key = isArr ? StringCtor(i) : keys[i];
+                const child = children === undefined || (isArr && i >= children.length) ? undefined : children[key];
+                const el = internalize(val, key, reviver, child);
+                if (el === undefined) reflectDeleteProperty(val, key);
+                else reflectDefineProperty(val, key, { __proto__: null, value: el, writable: true, enumerable: true, configurable: true });
             }
-            return fnCall.call(reviver, holder, name, val, context);
+        } else if (matches) {
+            createData(context, "source", node[1]);
         }
-        const wrapper = { "": root };
-        return walk(wrapper, "");
+        return rApply(reviver, holder, [name, val, context]);
+    }
+    def(JSON, "parse", function parse(text, reviver) {
+        const source = toStr(text);
+        if (typeof reviver !== "function") return nativeJsonParse(source);
+        const node = nativeJsonParse(source, true);
+        return internalize({ "": node[0] }, "", reviver, node);
     }, 2);
 
+    const booleanValueOf = Boolean.prototype.valueOf;
+    const bigintValueOf = BigInt.prototype.valueOf;
     def(JSON, "stringify", function stringify(value, replacer, space) {
-        if (replacer === undefined && space === undefined && !(value !== null && typeof value === "object" && rawJsonSet.has(value))) {
+        if (replacer === undefined && space === undefined && !(value !== null && typeof value === "object" && vmCall(weakHas, rawJsonSet, value))) {
             // Fast path when no replacer/space and no toJSON/rawJSON on top-level
-            if (value === null || typeof value !== "object") {
-                if (typeof value === "bigint") throw new TypeErrorCtor("Do not know how to serialize a BigInt");
-                return nativeJsonStringify(value);
-            }
+            if (value === null || (!isObj(value) && typeof value !== "bigint")) return nativeJsonStringify(value);
         }
         const replacerFn = typeof replacer === "function" ? replacer : null;
         let propList = null;
-        if (ArrayCtor.isArray(replacer)) {
+        if (isArrayFn(replacer)) {
             propList = [];
-            for (let i = 0; i < replacer.length; i++) {
+            const len = toLength(replacer.length);
+            for (let i = 0; i < len; i++) {
                 const item = replacer[i];
                 let s = null;
                 if (typeof item === "string") s = item;
-                else if (typeof item === "number") s = String(item);
-                else if (item instanceof String || item instanceof Number) s = String(item);
-                if (s !== null && propList.indexOf(s) === -1) propList.push(s);
+                else if (typeof item === "number") s = toStr(item);
+                else if (slotOf(item) === "String" || slotOf(item) === "Number") s = toStr(item);
+                if (s !== null && vmCall(arrIndexOf, propList, s) === -1) vmCall(arrPush, propList, s);
             }
         }
         let gap = "";
-        if (typeof space === "number" || space instanceof Number) {
-            const n = Math.min(10, Math.max(0, Math.floor(Number(space))));
+        if (typeof space === "number" || slotOf(space) === "Number") {
+            const n = mathMin(10, toIntOrInf(space));
             for (let i = 0; i < n; i++) gap += " ";
-        } else if (typeof space === "string" || space instanceof String) {
-            gap = String(space).slice(0, 10);
+        } else if (typeof space === "string" || slotOf(space) === "String") {
+            gap = vmCall(strSlice, toStr(space), 0, 10);
         }
         const stack = [];
         function ser(holder, key, indent) {
             let val = holder[key];
-            if (val !== null && (typeof val === "object" || typeof val === "bigint")) {
+            if (isObj(val) || typeof val === "bigint") {
                 const toJSON = val.toJSON;
-                if (typeof toJSON === "function") val = fnCall.call(toJSON, val, key);
+                if (typeof toJSON === "function") val = vmCall(toJSON, val, key);
             }
-            if (replacerFn !== null) val = fnCall.call(replacerFn, holder, key, val);
+            if (replacerFn !== null) val = vmCall(replacerFn, holder, key, val);
             if (val !== null && typeof val === "object") {
-                if (rawJsonSet.has(val)) return val.rawJSON;
-                if (val instanceof Number) val = Number(val);
-                else if (val instanceof String) val = String(val);
-                else if (val instanceof Boolean) val = val.valueOf();
+                if (vmCall(weakHas, rawJsonSet, val)) return val.rawJSON;
+                const slot = slotOf(val);
+                if (slot === "Number") val = +val;
+                else if (slot === "String") val = toStr(val);
+                else if (slot === "Boolean") val = rApply(booleanValueOf, val, []);
+                else if (slot === "BigInt") val = rApply(bigintValueOf, val, []);
             }
             if (val === null) return "null";
             if (val === true) return "true";
             if (val === false) return "false";
             if (typeof val === "string") return nativeJsonStringify(val);
-            if (typeof val === "number") return isFinite(val) ? String(val) : "null";
+            if (typeof val === "number") return isFiniteFn(val) ? StringCtor(val) : "null";
             if (typeof val === "bigint") throw new TypeErrorCtor("Do not know how to serialize a BigInt");
             if (typeof val !== "object") return undefined;
             for (let i = 0; i < stack.length; i++) {
                 if (stack[i] === val) throw new TypeErrorCtor("Converting circular structure to JSON");
             }
-            stack.push(val);
+            vmCall(arrPush, stack, val);
             const stepback = indent;
             const nextIndent = indent + gap;
             let out;
-            if (ArrayCtor.isArray(val)) {
+            if (isArrayFn(val)) {
                 const parts = [];
-                for (let i = 0; i < val.length; i++) {
-                    const p = ser(val, String(i), nextIndent);
-                    parts.push(p === undefined ? "null" : p);
+                const len = toLength(val.length);
+                for (let i = 0; i < len; i++) {
+                    const p = ser(val, StringCtor(i), nextIndent);
+                    vmCall(arrPush, parts, p === undefined ? "null" : p);
                 }
                 if (parts.length === 0) out = "[]";
-                else if (gap === "") out = "[" + parts.join(",") + "]";
-                else out = "[\n" + nextIndent + parts.join(",\n" + nextIndent) + "\n" + stepback + "]";
+                else if (gap === "") out = "[" + vmCall(arrJoin, parts, ",") + "]";
+                else out = "[\n" + nextIndent + vmCall(arrJoin, parts, ",\n" + nextIndent) + "\n" + stepback + "]";
             } else {
-                const keys = propList !== null ? propList : Object.keys(val);
+                const keys = propList !== null ? propList : full.keys(val);
                 const parts = [];
                 for (let i = 0; i < keys.length; i++) {
                     const k = keys[i];
                     const p = ser(val, k, nextIndent);
                     if (p !== undefined) {
-                        parts.push(nativeJsonStringify(k) + (gap === "" ? ":" : ": ") + p);
+                        vmCall(arrPush, parts, nativeJsonStringify(k) + (gap === "" ? ":" : ": ") + p);
                     }
                 }
                 if (parts.length === 0) out = "{}";
-                else if (gap === "") out = "{" + parts.join(",") + "}";
-                else out = "{\n" + nextIndent + parts.join(",\n" + nextIndent) + "\n" + stepback + "}";
+                else if (gap === "") out = "{" + vmCall(arrJoin, parts, ",") + "}";
+                else out = "{\n" + nextIndent + vmCall(arrJoin, parts, ",\n" + nextIndent) + "\n" + stepback + "}";
             }
-            stack.pop();
+            vmCall(arrPop, stack);
             return out;
         }
         return ser({ "": value }, "", "");
     });
 
-    // --- RegExp.escape (ES2025) & RegExp.prototype[@@match / @@search] ---
-    def(RegExp, "escape", function escape(S) {
-        if (typeof S !== "string") throw new TypeErrorCtor("RegExp.escape requires a string argument");
-        const syntax = "^$\\.*+?()[]{}|/";
-        let out = "";
-        for (let i = 0; i < S.length; i++) {
-            const ch = S[i];
-            if (syntax.indexOf(ch) !== -1) out += "\\" + ch;
-            else out += ch;
-        }
-        return out;
-    });
-
-    if (typeof Symbol.match !== "undefined") {
-        def(RegExp.prototype, Symbol.match, function matchSym(string) {
-            if (this == null || typeof this !== "object") throw new TypeErrorCtor("RegExp.prototype[@@match] requires an object");
-            const S = String(string);
-            if (!this.global) return this.exec(S);
-            this.lastIndex = 0;
-            const res = [];
-            while (true) {
-                const m = this.exec(S);
-                if (m === null) return res.length === 0 ? null : res;
-                const matchStr = String(m[0]);
-                res.push(matchStr);
-                if (matchStr === "") this.lastIndex++;
-            }
-        });
-    }
-
-    if (typeof Symbol.search !== "undefined") {
-        def(RegExp.prototype, Symbol.search, function searchSym(string) {
-            if (this == null || typeof this !== "object") throw new TypeErrorCtor("RegExp.prototype[@@search] requires an object");
-            const S = String(string);
-            const prev = this.lastIndex;
-            this.lastIndex = 0;
-            const m = this.exec(S);
-            this.lastIndex = prev;
-            return m === null ? -1 : m.index;
-        });
-    }
-
-    // --- Object.create(proto, props), Object.defineProperties, Object.assign, legacy __defineGetter__/__defineSetter__/__lookupGetter__/__lookupSetter__ ---
-    const nativeObjectCreate = Object.create;
-    const nativeGetOwnPropDesc = Object.getOwnPropertyDescriptor;
-    const nativeGetOwnPropNames = Object.getOwnPropertyNames;
-    const nativeGetOwnPropSyms = Object.getOwnPropertySymbols;
-
-    def(Object, "defineProperties", function defineProperties(O, Properties) {
-        if (O === null || (typeof O !== "object" && typeof O !== "function")) {
-            throw new TypeErrorCtor("Object.defineProperties called on non-object");
-        }
-        if (Properties === null || Properties === undefined) {
-            throw new TypeErrorCtor("Cannot convert undefined or null to object");
-        }
-        const props = Object(Properties);
-        const names = nativeGetOwnPropNames(props);
-        const syms = nativeGetOwnPropSyms(props);
-        const descriptors = [];
-        for (let i = 0; i < names.length; i++) {
-            const k = names[i];
-            const d = nativeGetOwnPropDesc(props, k);
-            if (d !== undefined && d.enumerable) {
-                descriptors.push([k, props[k]]);
-            }
-        }
-        for (let i = 0; i < syms.length; i++) {
-            const k = syms[i];
-            const d = nativeGetOwnPropDesc(props, k);
-            if (d !== undefined && d.enumerable) {
-                descriptors.push([k, props[k]]);
-            }
-        }
-        for (let i = 0; i < descriptors.length; i++) {
-            defineProperty(O, descriptors[i][0], descriptors[i][1]);
-        }
-        return O;
-    });
-
-    def(Object, "create", function create(O, Properties) {
-        if (O !== null && typeof O !== "object" && typeof O !== "function") {
-            throw new TypeErrorCtor("Object prototype may only be an Object or null");
-        }
-        const obj = nativeObjectCreate(O);
-        if (Properties !== undefined) {
-            return Object.defineProperties(obj, Properties);
-        }
-        return obj;
-    });
-
-    def(Object, "assign", function assign(target, source) {
-        if (target === null || target === undefined) {
-            throw new TypeErrorCtor("Cannot convert undefined or null to object");
-        }
-        const to = Object(target);
-        for (let i = 1; i < arguments.length; i++) {
-            const nextSource = arguments[i];
-            if (nextSource === null || nextSource === undefined) continue;
-            const from = Object(nextSource);
-            const keys = Reflect.ownKeys(from);
-            for (let j = 0; j < keys.length; j++) {
-                const k = keys[j];
-                const d = Object.getOwnPropertyDescriptor(from, k);
-                if (d !== undefined && d.enumerable) {
-                    to[k] = from[k];
-                }
-            }
-        }
-        return to;
-    }, 2);
+    // --- legacy __defineGetter__/__defineSetter__/__lookupGetter__/__lookupSetter__ ---
 
     def(Object.prototype, "__defineGetter__", function __defineGetter__(P, getter) {
         if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
         if (typeof getter !== "function") throw new TypeErrorCtor("Getter must be a function");
-        defineProperty(Object(this), P, { get: getter, enumerable: true, configurable: true });
+        full.defineProperty(ObjectCtor(this), toKey(P), { __proto__: null, get: getter, enumerable: true, configurable: true });
     });
 
     def(Object.prototype, "__defineSetter__", function __defineSetter__(P, setter) {
         if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
         if (typeof setter !== "function") throw new TypeErrorCtor("Setter must be a function");
-        defineProperty(Object(this), P, { set: setter, enumerable: true, configurable: true });
+        full.defineProperty(ObjectCtor(this), toKey(P), { __proto__: null, set: setter, enumerable: true, configurable: true });
     });
 
     def(Object.prototype, "__lookupGetter__", function __lookupGetter__(P) {
         if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
-        let cur = Object(this);
+        let cur = ObjectCtor(this);
+        const key = toKey(P);
         while (cur !== null) {
-            const d = nativeGetOwnPropDesc(cur, P);
-            if (d !== undefined) return d.get;
-            cur = Object.getPrototypeOf(cur);
+            const d = objectGetOwnPropertyDescriptor(cur, key);
+            if (d !== undefined) return "value" in d ? undefined : d.get;
+            cur = objectGetPrototypeOf(cur);
         }
         return undefined;
     });
 
     def(Object.prototype, "__lookupSetter__", function __lookupSetter__(P) {
         if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
-        let cur = Object(this);
+        let cur = ObjectCtor(this);
+        const key = toKey(P);
         while (cur !== null) {
-            const d = nativeGetOwnPropDesc(cur, P);
-            if (d !== undefined) return d.set;
-            cur = Object.getPrototypeOf(cur);
+            const d = objectGetOwnPropertyDescriptor(cur, key);
+            if (d !== undefined) return "value" in d ? undefined : d.set;
+            cur = objectGetPrototypeOf(cur);
         }
         return undefined;
     });
 
-    // --- Atomics.waitAsync ---
-    if (typeof Atomics !== "undefined") {
-        def(Atomics, "waitAsync", function waitAsync(typedArray, index, value, timeout) {
-            if (!(typedArray instanceof Int32Array) && !(typedArray instanceof BigInt64Array)) {
-                throw new TypeErrorCtor("Atomics.waitAsync requires Int32Array or BigInt64Array");
-            }
-            const idx = Number(index);
-            if (!(idx >= 0 && idx < typedArray.length) || idx !== Math.trunc(idx)) {
-                throw new RangeErrorCtor("Index out of range");
-            }
-            if (typedArray[idx] !== value) {
-                return { async: false, value: "not-equal" };
-            }
-            if (timeout !== undefined && Number(timeout) <= 0) {
-                return { async: false, value: "timed-out" };
-            }
-            return { async: true, value: PromiseCtor.resolve("timed-out") };
-        });
-    }
 
     // --- Array.prototype[Symbol.unscopables] & [Symbol.iterator] === values ---
     if (typeof Symbol.unscopables !== "undefined") {
@@ -2192,13 +2335,13 @@
     // --- String.prototype.isWellFormed & toWellFormed ---
     def(strProto, "isWellFormed", function isWellFormed() {
         if (this === null || this === undefined) throw new TypeErrorCtor("String.prototype.isWellFormed called on null or undefined");
-        const s = "" + this;
+        const s = toStr(this);
         const len = s.length;
         for (let i = 0; i < len; i++) {
-            const c = s.charCodeAt(i);
+            const c = vmCall(strCharCodeAt, s, i);
             if (c >= 0xD800 && c <= 0xDBFF) {
                 if (i + 1 >= len) return false;
-                const c2 = s.charCodeAt(i + 1);
+                const c2 = vmCall(strCharCodeAt, s, i + 1);
                 if (c2 < 0xDC00 || c2 > 0xDFFF) return false;
                 i++;
             } else if (c >= 0xDC00 && c <= 0xDFFF) {
@@ -2210,16 +2353,16 @@
 
     def(strProto, "toWellFormed", function toWellFormed() {
         if (this === null || this === undefined) throw new TypeErrorCtor("String.prototype.toWellFormed called on null or undefined");
-        const s = "" + this;
+        const s = toStr(this);
         const len = s.length;
         let out = "";
         for (let i = 0; i < len; i++) {
-            const c = s.charCodeAt(i);
+            const c = vmCall(strCharCodeAt, s, i);
             if (c >= 0xD800 && c <= 0xDBFF) {
                 if (i + 1 < len) {
-                    const c2 = s.charCodeAt(i + 1);
+                    const c2 = vmCall(strCharCodeAt, s, i + 1);
                     if (c2 >= 0xDC00 && c2 <= 0xDFFF) {
-                        out += s.charAt(i) + s.charAt(i + 1);
+                        out += vmCall(strCharAt, s, i) + vmCall(strCharAt, s, i + 1);
                         i++;
                         continue;
                     }
@@ -2228,7 +2371,7 @@
             } else if (c >= 0xDC00 && c <= 0xDFFF) {
                 out += "\uFFFD";
             } else {
-                out += s.charAt(i);
+                out += vmCall(strCharAt, s, i);
             }
         }
         return out;
@@ -2251,119 +2394,109 @@
         return { set: obj, size: intSize, has, keys };
     }
 
-    function requireSet(o) {
-        if (!(o instanceof SetCtor)) throw new TypeErrorCtor("Method Set.prototype called on incompatible receiver");
-        return o;
+    function keysOf(rec) {
+        const iter = rApply(rec.keys, rec.set, []);
+        if (!isObj(iter)) throw new TypeErrorCtor("Set-like keys() must return an object");
+        return { __proto__: null, iter, next: iter.next };
+    }
+    function eachKey(keys, fn) {
+        while (true) {
+            const v = stepValue(keys);
+            if (v === DONE) return;
+            fn(v);
+        }
+    }
+    function sizeOf(set) {
+        return rApply(setSize, set, []);
+    }
+    function copySet(set) {
+        const out = new SetCtor();
+        eachInSet(set, function (v) { rApply(setAdd, out, [v]); });
+        return out;
     }
 
     def(setProto, "union", function union(other) {
-        const O = requireSet(this);
-        const rec = getSetRecord(other);
-        const it = fnCall.call(rec.keys, rec.set);
-        const out = new SetCtor();
-        for (const v of O) out.add(v);
-        while (true) {
-            const step = it.next();
-            if (step.done) break;
-            out.add(step.value);
-        }
+        sizeOf(this);
+        const keys = keysOf(getSetRecord(other));
+        const out = copySet(this);
+        eachKey(keys, function (v) { rApply(setAdd, out, [v]); });
         return out;
     }, 1);
 
     def(setProto, "intersection", function intersection(other) {
-        const O = requireSet(this);
+        const O = this;
+        sizeOf(O);
         const rec = getSetRecord(other);
         const out = new SetCtor();
-        if (O.size <= rec.size) {
-            for (const v of O) {
-                if (fnCall.call(rec.has, rec.set, v)) out.add(v);
-            }
+        if (sizeOf(O) <= rec.size) {
+            eachInSet(O, function (v) {
+                if (rApply(rec.has, rec.set, [v])) rApply(setAdd, out, [v]);
+            });
         } else {
-            const it = fnCall.call(rec.keys, rec.set);
-            while (true) {
-                const step = it.next();
-                if (step.done) break;
-                if (O.has(step.value)) out.add(step.value);
-            }
+            eachKey(keysOf(rec), function (v) {
+                if (rApply(setHas, O, [v])) rApply(setAdd, out, [v]);
+            });
         }
         return out;
     }, 1);
 
     def(setProto, "difference", function difference(other) {
-        const O = requireSet(this);
+        const O = this;
+        sizeOf(O);
         const rec = getSetRecord(other);
-        const out = new SetCtor();
-        for (const v of O) out.add(v);
-        if (O.size <= rec.size) {
-            for (const v of out) {
-                if (fnCall.call(rec.has, rec.set, v)) out.delete(v);
-            }
+        const out = copySet(O);
+        if (sizeOf(O) <= rec.size) {
+            eachInSet(O, function (v) {
+                if (rApply(rec.has, rec.set, [v])) rApply(setDelete, out, [v]);
+            });
         } else {
-            const it = fnCall.call(rec.keys, rec.set);
-            while (true) {
-                const step = it.next();
-                if (step.done) break;
-                out.delete(step.value);
-            }
+            eachKey(keysOf(rec), function (v) { rApply(setDelete, out, [v]); });
         }
         return out;
     }, 1);
 
     def(setProto, "symmetricDifference", function symmetricDifference(other) {
-        const O = requireSet(this);
-        const rec = getSetRecord(other);
-        const it = fnCall.call(rec.keys, rec.set);
-        const out = new SetCtor();
-        for (const v of O) out.add(v);
-        while (true) {
-            const step = it.next();
-            if (step.done) break;
-            const e = step.value;
-            if (O.has(e)) out.delete(e);
-            else out.add(e);
-        }
+        const O = this;
+        sizeOf(O);
+        const keys = keysOf(getSetRecord(other));
+        const out = copySet(O);
+        eachKey(keys, function (v) {
+            rApply(rApply(setHas, O, [v]) ? setDelete : setAdd, out, [v]);
+        });
         return out;
     }, 1);
 
     def(setProto, "isSubsetOf", function isSubsetOf(other) {
-        const O = requireSet(this);
+        sizeOf(this);
         const rec = getSetRecord(other);
-        if (O.size > rec.size) return false;
-        for (const v of O) {
-            if (!fnCall.call(rec.has, rec.set, v)) return false;
-        }
-        return true;
+        if (sizeOf(this) > rec.size) return false;
+        return !eachInSet(this, function (v) { return !rApply(rec.has, rec.set, [v]); });
     }, 1);
 
-    def(setProto, "isSupersetOf", function isSupersetOf(other) {
-        const O = requireSet(this);
-        const rec = getSetRecord(other);
-        if (O.size < rec.size) return false;
-        const it = fnCall.call(rec.keys, rec.set);
+    // Whether some key of `rec` is (or is not) in `set`; closes the iterator when it finds one
+    function someKey(rec, set, wanted) {
+        const keys = keysOf(rec);
         while (true) {
-            const step = it.next();
-            if (step.done) break;
-            if (!O.has(step.value)) return false;
+            const v = stepValue(keys);
+            if (v === DONE) return false;
+            if (rApply(setHas, set, [v]) === wanted) {
+                closeNormally(keys.iter);
+                return true;
+            }
         }
-        return true;
+    }
+
+    def(setProto, "isSupersetOf", function isSupersetOf(other) {
+        sizeOf(this);
+        const rec = getSetRecord(other);
+        return sizeOf(this) >= rec.size && !someKey(rec, this, false);
     }, 1);
 
     def(setProto, "isDisjointFrom", function isDisjointFrom(other) {
-        const O = requireSet(this);
+        sizeOf(this);
         const rec = getSetRecord(other);
-        if (O.size <= rec.size) {
-            for (const v of O) {
-                if (fnCall.call(rec.has, rec.set, v)) return false;
-            }
-        } else {
-            const it = fnCall.call(rec.keys, rec.set);
-            while (true) {
-                const step = it.next();
-                if (step.done) break;
-                if (O.has(step.value)) return false;
-            }
-        }
-        return true;
+        if (sizeOf(this) > rec.size) return !someKey(rec, this, true);
+        return !eachInSet(this, function (v) { return !!rApply(rec.has, rec.set, [v]); });
     }, 1);
 
     // --- Generic ES2023+ Array.prototype methods (ToObject, ToLength, ToIntegerOrInfinity, Proxy-safe) ---
@@ -2376,15 +2509,15 @@
 
     def(arrProto, "copyWithin", function copyWithin(target, start, end) {
         if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
-        const O = Object(this);
+        const O = ObjectCtor(this);
         const len = toLength(O.length);
         const relTarget = toIntOrInf(target);
-        let to = relTarget === -Infinity ? 0 : relTarget < 0 ? Math.max(len + relTarget, 0) : Math.min(relTarget, len);
+        let to = relTarget === -Infinity ? 0 : relTarget < 0 ? mathMax(len + relTarget, 0) : mathMin(relTarget, len);
         const relStart = toIntOrInf(start);
-        let from = relStart === -Infinity ? 0 : relStart < 0 ? Math.max(len + relStart, 0) : Math.min(relStart, len);
+        let from = relStart === -Infinity ? 0 : relStart < 0 ? mathMax(len + relStart, 0) : mathMin(relStart, len);
         const relEnd = end === undefined ? len : toIntOrInf(end);
-        const fin = relEnd === -Infinity ? 0 : relEnd < 0 ? Math.max(len + relEnd, 0) : Math.min(relEnd, len);
-        let count = Math.min(fin - from, len - to);
+        const fin = relEnd === -Infinity ? 0 : relEnd < 0 ? mathMax(len + relEnd, 0) : mathMin(relEnd, len);
+        let count = mathMin(fin - from, len - to);
         let dir = 1;
         if (from < to && to < from + count) {
             dir = -1;
@@ -2406,7 +2539,7 @@
 
     def(arrProto, "with", function withMethod(index, value) {
         if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
-        const O = Object(this);
+        const O = ObjectCtor(this);
         const len = toLength(O.length);
         const rel = toIntOrInf(index);
         const actual = rel >= 0 ? rel : len + rel;
@@ -2420,7 +2553,7 @@
 
     def(arrProto, "toReversed", function toReversed() {
         if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
-        const O = Object(this);
+        const O = ObjectCtor(this);
         const len = toLength(O.length);
         const A = new ArrayCtor(len);
         for (let k = 0; k < len; k++) A[k] = O[len - 1 - k];
@@ -2429,15 +2562,15 @@
 
     def(arrProto, "toSpliced", function toSpliced(start, skipCount) {
         if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
-        const O = Object(this);
+        const O = ObjectCtor(this);
         const len = toLength(O.length);
         const relStart = toIntOrInf(start);
-        const actualStart = relStart === -Infinity ? 0 : relStart < 0 ? Math.max(len + relStart, 0) : Math.min(relStart, len);
+        const actualStart = relStart === -Infinity ? 0 : relStart < 0 ? mathMax(len + relStart, 0) : mathMin(relStart, len);
         const insertCount = arguments.length > 2 ? arguments.length - 2 : 0;
         let actualSkip;
         if (arguments.length === 0) actualSkip = 0;
         else if (arguments.length === 1) actualSkip = len - actualStart;
-        else actualSkip = Math.min(Math.max(toIntOrInf(skipCount), 0), len - actualStart);
+        else actualSkip = mathMin(mathMax(toIntOrInf(skipCount), 0), len - actualStart);
         const newLen = len + insertCount - actualSkip;
         if (newLen > 9007199254740991) throw new TypeErrorCtor("Invalid array length");
         const A = new ArrayCtor(newLen);
@@ -2450,7 +2583,7 @@
 
     def(arrProto, "at", function at(index) {
         if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
-        const O = Object(this);
+        const O = ObjectCtor(this);
         const len = toLength(O.length);
         const rel = toIntOrInf(index);
         const k = rel >= 0 ? rel : len + rel;
@@ -2460,12 +2593,12 @@
 
     def(arrProto, "fill", function fill(value, start, end) {
         if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
-        const O = Object(this);
+        const O = ObjectCtor(this);
         const len = toLength(O.length);
         const relStart = toIntOrInf(start);
-        let k = relStart === -Infinity ? 0 : relStart < 0 ? Math.max(len + relStart, 0) : Math.min(relStart, len);
+        let k = relStart === -Infinity ? 0 : relStart < 0 ? mathMax(len + relStart, 0) : mathMin(relStart, len);
         const relEnd = end === undefined ? len : toIntOrInf(end);
-        const fin = relEnd === -Infinity ? 0 : relEnd < 0 ? Math.max(len + relEnd, 0) : Math.min(relEnd, len);
+        const fin = relEnd === -Infinity ? 0 : relEnd < 0 ? mathMax(len + relEnd, 0) : mathMin(relEnd, len);
         for (; k < fin; k++) O[k] = value;
         return O;
     }, 1);
@@ -2475,10 +2608,10 @@
     def(arrProto, "indexOf", function indexOf(searchElement, fromIndex) {
         if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
         if (arguments.length <= 1 && arrIsArray(this)) {
-            const idx = fnCall.call(nativeArrIndexOf, this, searchElement);
+            const idx = vmCall(nativeArrIndexOf, this, searchElement);
             if (idx !== -2) return idx;
         }
-        const O = Object(this);
+        const O = ObjectCtor(this);
         const len = toLength(O.length);
         if (len === 0) return -1;
         const n = arguments.length >= 2 ? toIntOrInf(fromIndex) : 0;
@@ -2493,11 +2626,11 @@
 
     def(arrProto, "lastIndexOf", function lastIndexOf(searchElement, fromIndex) {
         if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
-        const O = Object(this);
+        const O = ObjectCtor(this);
         const len = toLength(O.length);
         if (len === 0) return -1;
         const n = arguments.length >= 2 ? toIntOrInf(fromIndex) : len - 1;
-        let k = n >= 0 ? Math.min(n, len - 1) : len + n;
+        let k = n >= 0 ? mathMin(n, len - 1) : len + n;
         for (; k >= 0; k--) {
             if (k in O && O[k] === searchElement) return k;
         }
@@ -2506,7 +2639,7 @@
 
     def(arrProto, "includes", function includes(searchElement, fromIndex) {
         if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
-        const O = Object(this);
+        const O = ObjectCtor(this);
         const len = toLength(O.length);
         if (len === 0) return false;
         const n = toIntOrInf(fromIndex);
@@ -2523,33 +2656,43 @@
     // --- Generic ES2023+ Array.prototype callback methods & flat ---
     def(arrProto, "forEach", function forEach(callbackfn) {
         if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
-        const O = Object(this);
+        const O = ObjectCtor(this);
         const len = toLength(O.length);
         if (typeof callbackfn !== "function") throw new TypeErrorCtor("Callback is not a function");
         const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
         for (let k = 0; k < len; k++) {
             k = vmNextPresentIndex(O, k, len);
             if (k >= len) break;
-            if (k in O) fnCall.call(callbackfn, thisArg, O[k], k, O);
+            if (k in O) vmCall(callbackfn, thisArg, O[k], k, O);
         }
     }, 1);
 
+    function arrayCreate(len) {
+        if (len > 4294967295) throw new RangeErrorCtor("Invalid array length");
+        return new ArrayCtor(len);
+    }
     function arraySpeciesCreate(O, len) {
-        if (!ArrayCtor.isArray(O)) return new ArrayCtor(len);
+        if (!isArrayFn(O)) return arrayCreate(len);
         let C = O.constructor;
-        if (C === undefined) return new ArrayCtor(len);
-        if (C === null || (typeof C !== "object" && typeof C !== "function")) {
-            throw new TypeErrorCtor("Invalid constructor");
+        if (C === ArrayCtor || C === undefined) {
+            if (C === undefined) return arrayCreate(len);
+        } else if (isConstructor(C) && full.proxyInfo(C) === undefined) {
+            // The Array constructor of another realm counts as this realm's
+            const otherProto = realmProto(C, arrProto);
+            if (otherProto !== arrProto && C.prototype === otherProto) return arrayCreate(len);
         }
-        C = C[symSpecies];
-        if (C === undefined || C === null) return new ArrayCtor(len);
-        if (typeof C !== "function") throw new TypeErrorCtor("Species is not a constructor");
+        if (isObj(C)) {
+            C = C[symSpecies];
+            if (C === null) C = undefined;
+        }
+        if (C === undefined) return arrayCreate(len);
+        if (!isConstructor(C)) throw new TypeErrorCtor("Species is not a constructor");
         return new C(len);
     }
 
     def(arrProto, "map", function map(callbackfn) {
         if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
-        const O = Object(this);
+        const O = ObjectCtor(this);
         const len = toLength(O.length);
         if (typeof callbackfn !== "function") throw new TypeErrorCtor("Callback is not a function");
         const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
@@ -2558,8 +2701,8 @@
             k = vmNextPresentIndex(O, k, len);
             if (k >= len) break;
             if (k in O) {
-                const v = fnCall.call(callbackfn, thisArg, O[k], k, O);
-                defineProperty(A, k, { value: v, writable: true, enumerable: true, configurable: true });
+                const v = vmCall(callbackfn, thisArg, O[k], k, O);
+                createData(A, k, v);
             }
         }
         return A;
@@ -2567,7 +2710,7 @@
 
     def(arrProto, "filter", function filter(callbackfn) {
         if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
-        const O = Object(this);
+        const O = ObjectCtor(this);
         const len = toLength(O.length);
         if (typeof callbackfn !== "function") throw new TypeErrorCtor("Callback is not a function");
         const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
@@ -2578,8 +2721,8 @@
             if (k >= len) break;
             if (k in O) {
                 const v = O[k];
-                if (fnCall.call(callbackfn, thisArg, v, k, O)) {
-                    defineProperty(A, to, { value: v, writable: true, enumerable: true, configurable: true });
+                if (vmCall(callbackfn, thisArg, v, k, O)) {
+                    createData(A, to, v);
                     to++;
                 }
             }
@@ -2589,60 +2732,60 @@
 
     def(arrProto, "every", function every(callbackfn) {
         if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
-        const O = Object(this);
+        const O = ObjectCtor(this);
         const len = toLength(O.length);
         if (typeof callbackfn !== "function") throw new TypeErrorCtor("Callback is not a function");
         const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
         for (let k = 0; k < len; k++) {
             k = vmNextPresentIndex(O, k, len);
             if (k >= len) break;
-            if (k in O && !fnCall.call(callbackfn, thisArg, O[k], k, O)) return false;
+            if (k in O && !vmCall(callbackfn, thisArg, O[k], k, O)) return false;
         }
         return true;
     }, 1);
 
     def(arrProto, "some", function some(callbackfn) {
         if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
-        const O = Object(this);
+        const O = ObjectCtor(this);
         const len = toLength(O.length);
         if (typeof callbackfn !== "function") throw new TypeErrorCtor("Callback is not a function");
         const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
         for (let k = 0; k < len; k++) {
             k = vmNextPresentIndex(O, k, len);
             if (k >= len) break;
-            if (k in O && fnCall.call(callbackfn, thisArg, O[k], k, O)) return true;
+            if (k in O && vmCall(callbackfn, thisArg, O[k], k, O)) return true;
         }
         return false;
     }, 1);
 
     def(arrProto, "find", function find(predicate) {
         if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
-        const O = Object(this);
+        const O = ObjectCtor(this);
         const len = toLength(O.length);
         if (typeof predicate !== "function") throw new TypeErrorCtor("Predicate is not a function");
         const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
         for (let k = 0; k < len; k++) {
             const v = O[k];
-            if (fnCall.call(predicate, thisArg, v, k, O)) return v;
+            if (vmCall(predicate, thisArg, v, k, O)) return v;
         }
         return undefined;
     }, 1);
 
     def(arrProto, "findIndex", function findIndex(predicate) {
         if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
-        const O = Object(this);
+        const O = ObjectCtor(this);
         const len = toLength(O.length);
         if (typeof predicate !== "function") throw new TypeErrorCtor("Predicate is not a function");
         const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
         for (let k = 0; k < len; k++) {
-            if (fnCall.call(predicate, thisArg, O[k], k, O)) return k;
+            if (vmCall(predicate, thisArg, O[k], k, O)) return k;
         }
         return -1;
     }, 1);
 
     def(arrProto, "reduce", function reduce(callbackfn) {
         if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
-        const O = Object(this);
+        const O = ObjectCtor(this);
         const len = toLength(O.length);
         if (typeof callbackfn !== "function") throw new TypeErrorCtor("Callback is not a function");
         let k = 0;
@@ -2668,36 +2811,23 @@
     }, 1);
 
     def(arrProto, "flat", function flat(depth) {
-        if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
-        const O = Object(this);
+        const O = toObj(this);
         const len = toLength(O.length);
         const d = depth === undefined ? 1 : toIntOrInf(depth);
-        const out = [];
-        function flatten(src, srcLen, curDepth) {
-            for (let i = 0; i < srcLen; i++) {
-                if (i in src) {
-                    const el = src[i];
-                    if (curDepth > 0 && ArrayCtor.isArray(el)) {
-                        flatten(el, toLength(el.length), curDepth - 1);
-                    } else {
-                        out.push(el);
-                    }
-                }
-            }
-        }
-        flatten(O, len, d);
-        return out;
+        const A = arraySpeciesCreate(O, 0);
+        flattenInto(A, 0, O, len, d);
+        return A;
     }, 0);
 
     def(arrProto, "slice", function slice(start, end) {
         if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
-        const O = Object(this);
+        const O = ObjectCtor(this);
         const len = toLength(O.length);
         const relStart = toIntOrInf(start);
-        let k = relStart === -Infinity ? 0 : relStart < 0 ? Math.max(len + relStart, 0) : Math.min(relStart, len);
+        let k = relStart === -Infinity ? 0 : relStart < 0 ? mathMax(len + relStart, 0) : mathMin(relStart, len);
         const relEnd = end === undefined ? len : toIntOrInf(end);
-        const fin = relEnd === -Infinity ? 0 : relEnd < 0 ? Math.max(len + relEnd, 0) : Math.min(relEnd, len);
-        const count = Math.max(fin - k, 0);
+        const fin = relEnd === -Infinity ? 0 : relEnd < 0 ? mathMax(len + relEnd, 0) : mathMin(relEnd, len);
+        const count = mathMax(fin - k, 0);
         const A = arraySpeciesCreate(O, count);
         let n = 0;
         while (k < fin) {
@@ -2708,7 +2838,7 @@
                 if (k >= fin) break;
             }
             if (k in O) {
-                defineProperty(A, n, { value: O[k], writable: true, enumerable: true, configurable: true });
+                createData(A, n, O[k]);
             }
             k++;
             n++;
@@ -2719,10 +2849,10 @@
 
     def(arrProto, "splice", function splice(start, deleteCount) {
         if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
-        const O = Object(this);
+        const O = ObjectCtor(this);
         const len = toLength(O.length);
         const relStart = toIntOrInf(start);
-        const actualStart = relStart === -Infinity ? 0 : relStart < 0 ? Math.max(len + relStart, 0) : Math.min(relStart, len);
+        const actualStart = relStart === -Infinity ? 0 : relStart < 0 ? mathMax(len + relStart, 0) : mathMin(relStart, len);
         const argCount = arguments.length;
         let insertCount, actualDeleteCount;
         if (argCount === 0) {
@@ -2734,7 +2864,7 @@
         } else {
             insertCount = argCount - 2;
             const dc = toIntOrInf(deleteCount);
-            actualDeleteCount = Math.min(Math.max(dc, 0), len - actualStart);
+            actualDeleteCount = mathMin(mathMax(dc, 0), len - actualStart);
         }
         if (len + insertCount - actualDeleteCount > 9007199254740991) {
             throw new TypeErrorCtor("Invalid array length");
@@ -2743,7 +2873,7 @@
         for (let k = 0; k < actualDeleteCount; k++) {
             const from = actualStart + k;
             if (from in O) {
-                defineProperty(A, k, { value: O[from], writable: true, enumerable: true, configurable: true });
+                createData(A, k, O[from]);
             }
         }
         A.length = actualDeleteCount;
@@ -2781,15 +2911,8 @@
     def(ArrayCtor, "of", function of() {
         const len = arguments.length;
         const C = this;
-        let A;
-        if (typeof C === "function") {
-            A = new C(len);
-        } else {
-            A = new ArrayCtor(len);
-        }
-        for (let k = 0; k < len; k++) {
-            defineProperty(A, k, { value: arguments[k], writable: true, enumerable: true, configurable: true });
-        }
+        const A = isConstructor(C) ? new C(len) : arrayCreate(len);
+        for (let k = 0; k < len; k++) createData(A, k, arguments[k]);
         A.length = len;
         return A;
     }, 0);
@@ -2799,12 +2922,12 @@
         if (!isObjVal(O)) return false;
         const spreadable = O[symIsConcatSpreadable];
         if (spreadable !== undefined) return !!spreadable;
-        return ArrayCtor.isArray(O);
+        return isArrayFn(O);
     }
 
     def(arrProto, "concat", function concat() {
         if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
-        const O = Object(this);
+        const O = ObjectCtor(this);
         const A = arraySpeciesCreate(O, 0);
         let n = 0;
         const totalItems = 1 + arguments.length;
@@ -2822,14 +2945,14 @@
                         if (k >= len) break;
                     }
                     if (k in E) {
-                        defineProperty(A, n, { value: E[k], writable: true, enumerable: true, configurable: true });
+                        createData(A, n, E[k]);
                     }
                     n++;
                     k++;
                 }
             } else {
                 if (n >= 9007199254740991) throw new TypeErrorCtor("Invalid array length");
-                defineProperty(A, n, { value: E, writable: true, enumerable: true, configurable: true });
+                createData(A, n, E);
                 n++;
             }
         }
@@ -2845,94 +2968,32 @@
         const usingIterator = items[symIterator];
         if (usingIterator !== undefined && usingIterator !== null) {
             if (typeof usingIterator !== "function") throw new TypeErrorCtor("Symbol.iterator is not a function");
-            const A = typeof C === "function" ? new C() : [];
-            const it = fnCall.call(usingIterator, items);
-            let k = 0;
-            while (true) {
-                const step = it.next();
-                if (step.done) {
+            const A = isConstructor(C) ? new C() : [];
+            const rec = openIterator(items, usingIterator);
+            for (let k = 0; ; k++) {
+                const value = stepValue(rec);
+                if (value === DONE) {
                     A.length = k;
                     return A;
                 }
-                const mapped = mapping ? fnCall.call(mapfn, thisArg, step.value, k) : step.value;
-                defineProperty(A, k, { value: mapped, writable: true, enumerable: true, configurable: true });
-                k++;
+                try {
+                    createData(A, k, mapping ? vmCall(mapfn, thisArg, value, k) : value);
+                } catch (e) {
+                    closeQuietly(rec.iter);
+                    throw e;
+                }
             }
         }
-        const arrayLike = Object(items);
+        const arrayLike = ObjectCtor(items);
         const len = toLength(arrayLike.length);
-        const A = typeof C === "function" ? new C(len) : new ArrayCtor(len);
+        const A = isConstructor(C) ? new C(len) : arrayCreate(len);
         for (let k = 0; k < len; k++) {
-            const kValue = arrayLike[k];
-            const mapped = mapping ? fnCall.call(mapfn, thisArg, kValue, k) : kValue;
-            defineProperty(A, k, { value: mapped, writable: true, enumerable: true, configurable: true });
+            const value = arrayLike[k];
+            createData(A, k, mapping ? vmCall(mapfn, thisArg, value, k) : value);
         }
         A.length = len;
         return A;
     }, 1);
-
-    // --- Map.prototype.{keys, values, entries} & Set.prototype.{keys, values, entries} ---
-    def(mapProto, "keys", function* keys() {
-        for (const pair of this) yield pair[0];
-    }, 0);
-    def(mapProto, "values", function* values() {
-        for (const pair of this) yield pair[1];
-    }, 0);
-    if (typeof mapProto[symIterator] === "function") {
-        defineProperty(mapProto, "entries", { value: mapProto[symIterator], writable: true, enumerable: false, configurable: true });
-    }
-    if (typeof setProto[symIterator] === "function") {
-        defineProperty(setProto, "values", { value: setProto[symIterator], writable: true, enumerable: false, configurable: true });
-        defineProperty(setProto, "keys", { value: setProto[symIterator], writable: true, enumerable: false, configurable: true });
-    }
-    def(setProto, "entries", function* entries() {
-        for (const v of this) yield [v, v];
-    }, 0);
-
-    // --- RegExp.prototype[@@split] & [@@replace] + String.prototype.{split, replace, match, search} dispatch ---
-    const symSplit = Symbol.split;
-    const symReplace = Symbol.replace;
-    const symMatch = Symbol.match;
-    const symSearch = Symbol.search;
-    const nativeStrSplit = strProto.split;
-    const nativeStrReplace = strProto.replace;
-
-    function getSubstitution(matched, str, pos, captures, repl) {
-        let out = "";
-        const len = repl.length;
-        for (let i = 0; i < len; i++) {
-            const ch = repl.charAt(i);
-            if (ch === "$" && i + 1 < len) {
-                const next = repl.charAt(i + 1);
-                if (next === "$") { out += "$"; i++; continue; }
-                if (next === "&") { out += matched; i++; continue; }
-                if (next === "`") { out += str.slice(0, pos); i++; continue; }
-                if (next === "'") { out += str.slice(pos + matched.length); i++; continue; }
-                if (next >= "0" && next <= "9") {
-                    let n = Number(next);
-                    let consumed = 1;
-                    if (i + 2 < len) {
-                        const d2 = repl.charAt(i + 2);
-                        if (d2 >= "0" && d2 <= "9") {
-                            const nn = n * 10 + Number(d2);
-                            if (nn > 0 && nn <= captures.length) {
-                                n = nn;
-                                consumed = 2;
-                            }
-                        }
-                    }
-                    if (n > 0 && n <= captures.length) {
-                        const cap = captures[n - 1];
-                        if (cap !== undefined) out += cap;
-                        i += consumed;
-                        continue;
-                    }
-                }
-            }
-            out += ch;
-        }
-        return out;
-    }
 
     // --- Function.prototype[Symbol.hasInstance] (ES262 20.2.3.6) ---
     if (typeof Symbol.hasInstance !== "undefined") {
@@ -2952,7 +3013,7 @@
             }
             let O = V;
             while (true) {
-                O = Object.getPrototypeOf(O);
+                O = objectGetPrototypeOf(O);
                 if (O === null) return false;
                 if (P === O) return true;
             }
@@ -2965,221 +3026,13 @@
         });
     }
 
-    // --- RegExp.prototype.exec & test (JS ToString coercion + ES262 22.2.5.15) ---
-    const nativeRegExpExec = RegExp.prototype.exec;
-    def(RegExp.prototype, "exec", function exec(string) {
-        if (!isObjVal(this)) throw new TypeErrorCtor("RegExp.prototype.exec requires a RegExp");
-        const S = "" + string;
-        return fnCall.call(nativeRegExpExec, this, S);
-    }, 1);
-    def(RegExp.prototype, "test", function test(S) {
-        if (!isObjVal(this)) throw new TypeErrorCtor("RegExp.prototype.test requires an object");
-        const str = "" + S;
-        const execFn = this.exec;
-        if (typeof execFn === "function") {
-            const res = fnCall.call(execFn, this, str);
-            if (res !== null && !isObjVal(res)) {
-                throw new TypeErrorCtor("RegExp exec method returned something other than an Object or null");
-            }
-            return res !== null;
-        }
-        return fnCall.call(nativeRegExpExec, this, str) !== null;
-    }, 1);
-
-    if (typeof symSplit !== "undefined") {
-        def(RegExp.prototype, symSplit, function splitSym(string, limit) {
-            if (!isObjVal(this)) throw new TypeErrorCtor("RegExp.prototype[@@split] requires an object");
-            const S = "" + string;
-            let C = this.constructor;
-            if (C === undefined) {
-                C = RegExp;
-            } else if (!isObjVal(C)) {
-                throw new TypeErrorCtor("Invalid constructor");
-            } else {
-                C = C[symSpecies];
-                if (C === undefined || C === null) C = RegExp;
-                else if (typeof C !== "function") throw new TypeErrorCtor("Species is not a constructor");
-            }
-            const rawFlags = this.flags;
-            if (rawFlags === undefined || rawFlags === null) {
-                throw new TypeErrorCtor("RegExp.prototype[@@split] flags is null or undefined");
-            }
-            const flags = "" + rawFlags;
-            const unicodeMatching = flags.indexOf("u") >= 0 || flags.indexOf("v") >= 0;
-            const newFlags = flags.indexOf("y") >= 0 ? flags : flags + "y";
-            const splitter = new C(this, newFlags);
-            const A = [];
-            let lengthA = 0;
-            const lim = limit === undefined ? 4294967295 : (limit >>> 0);
-            if (lim === 0) return A;
-            const size = S.length;
-            if (size === 0) {
-                const z = splitter.exec(S);
-                if (z !== null) return A;
-                defineProperty(A, 0, { value: S, writable: true, enumerable: true, configurable: true });
-                return A;
-            }
-            let p = 0;
-            let q = 0;
-            while (q < size) {
-                splitter.lastIndex = q;
-                const z = splitter.exec(S);
-                if (z === null) {
-                    q = unicodeMatching && q + 1 < size && S.charCodeAt(q) >= 0xD800 && S.charCodeAt(q) <= 0xDBFF && S.charCodeAt(q + 1) >= 0xDC00 && S.charCodeAt(q + 1) <= 0xDFFF ? q + 2 : q + 1;
-                } else {
-                    const e = Math.min(toLength(splitter.lastIndex), size);
-                    if (e === p) {
-                        q = unicodeMatching && q + 1 < size && S.charCodeAt(q) >= 0xD800 && S.charCodeAt(q) <= 0xDBFF && S.charCodeAt(q + 1) >= 0xDC00 && S.charCodeAt(q + 1) <= 0xDFFF ? q + 2 : q + 1;
-                    } else {
-                        defineProperty(A, lengthA, { value: S.slice(p, q), writable: true, enumerable: true, configurable: true });
-                        lengthA++;
-                        if (lengthA === lim) return A;
-                        p = e;
-                        const numCaps = Math.max(toLength(z.length) - 1, 0);
-                        for (let i = 1; i <= numCaps; i++) {
-                            defineProperty(A, lengthA, { value: z[i], writable: true, enumerable: true, configurable: true });
-                            lengthA++;
-                            if (lengthA === lim) return A;
-                        }
-                        q = p;
-                    }
-                }
-            }
-            defineProperty(A, lengthA, { value: S.slice(p, size), writable: true, enumerable: true, configurable: true });
-            return A;
-        }, 2);
-    }
-
-    const defaultRegExpExec = RegExp.prototype.exec;
-    let defaultRegExpReplace = null;
-    if (typeof symReplace !== "undefined") {
-        defaultRegExpReplace = function replaceSym(string, replaceValue) {
-            if (this === null || typeof this !== "object") throw new TypeErrorCtor("RegExp.prototype[@@replace] requires an object");
-            const S = "" + string;
-            const functional = typeof replaceValue === "function";
-            const replStr = functional ? "" : "" + replaceValue;
-            if (!functional && this instanceof RegExp && this.exec === defaultRegExpExec && replStr.indexOf("$") === -1) {
-                return nativeStrReplace.call(S, this, replStr);
-            }
-            const global = !!this.global;
-            if (global) this.lastIndex = 0;
-            const results = [];
-            while (true) {
-                const m = this.exec(S);
-                if (m === null) break;
-                results.push(m);
-                if (!global) break;
-                if (String(m[0]) === "") this.lastIndex++;
-            }
-            let out = "";
-            let nextSrcPos = 0;
-            for (let i = 0; i < results.length; i++) {
-                const m = results[i];
-                const matched = String(m[0]);
-                const pos = Math.max(Math.min(m.index, S.length), 0);
-                const captures = [];
-                for (let n = 1; n < m.length; n++) {
-                    captures.push(m[n] === undefined ? undefined : String(m[n]));
-                }
-                let replacement;
-                if (functional) {
-                    const args = [matched];
-                    for (let n = 0; n < captures.length; n++) args.push(captures[n]);
-                    args.push(pos, S);
-                    replacement = "" + replaceValue.apply(undefined, args);
-                } else {
-                    replacement = getSubstitution(matched, S, pos, captures, replStr);
-                }
-                if (pos >= nextSrcPos) {
-                    out += S.slice(nextSrcPos, pos) + replacement;
-                    nextSrcPos = pos + matched.length;
-                }
-            }
-            if (nextSrcPos < S.length) out += S.slice(nextSrcPos);
-            return out;
-        };
-        def(RegExp.prototype, symReplace, defaultRegExpReplace, 2);
-    }
-
-    if (typeof Symbol.matchAll !== "undefined") {
-        const rxIterState = new WeakMap();
-        const RegExpStringIteratorPrototype = Object.create(Iterator.prototype);
-        defineProperty(RegExpStringIteratorPrototype, Symbol.toStringTag, {
-            value: "RegExp String Iterator",
-            writable: false,
-            enumerable: false,
-            configurable: true,
-        });
-        def(RegExpStringIteratorPrototype, "next", function next() {
-            const st = (this !== null && typeof this === "object") ? rxIterState.get(this) : undefined;
-            if (!st) {
-                throw new TypeErrorCtor("RegExp String Iterator.prototype.next called on incompatible receiver");
-            }
-            if (st.done) return { value: undefined, done: true };
-            const match = st.matcher.exec(st.str);
-            if (match === null) {
-                st.done = true;
-                return { value: undefined, done: true };
-            }
-            if (st.global) {
-                if ("" + match[0] === "") {
-                    const thisIndex = toLength(st.matcher.lastIndex);
-                    st.matcher.lastIndex = thisIndex + 1;
-                }
-            } else {
-                st.done = true;
-            }
-            return { value: match, done: false };
-        }, 0);
-
-        def(RegExp.prototype, Symbol.matchAll, function matchAllSym(string) {
-            if (this === null || typeof this !== "object") {
-                throw new TypeErrorCtor("RegExp.prototype[@@matchAll] requires an object");
-            }
-            const S = "" + string;
-            const C = this.constructor === undefined ? RegExp : (this.constructor[Symbol.species] || this.constructor);
-            const flags = "" + this.flags;
-            const matcher = new C(this, flags);
-            matcher.lastIndex = toLength(this.lastIndex);
-            const global = flags.indexOf("g") >= 0;
-            const iter = Object.create(RegExpStringIteratorPrototype);
-            rxIterState.set(iter, { matcher: matcher, str: S, global: global, done: false });
-            return iter;
-        }, 1);
-
-        def(strProto, "matchAll", function matchAll(regexp) {
-            if (this === null || this === undefined) {
-                throw new TypeErrorCtor("String.prototype.matchAll called on null or undefined");
-            }
-            if (isObjVal(regexp)) {
-                const isRe = regexp[symMatch];
-                if (isRe !== undefined ? !!isRe : (regexp instanceof RegExp)) {
-                    const flags = regexp.flags;
-                    if (flags === undefined || flags === null) {
-                        throw new TypeErrorCtor("String.prototype.matchAll called with a non-global RegExp argument");
-                    }
-                    if (("" + flags).indexOf("g") === -1) {
-                        throw new TypeErrorCtor("String.prototype.matchAll called with a non-global RegExp argument");
-                    }
-                }
-                const matcher = regexp[Symbol.matchAll];
-                if (matcher !== undefined && matcher !== null) {
-                    return fnCall.call(matcher, regexp, this);
-                }
-            }
-            const S = "" + this;
-            const rx = new RegExp(regexp, "g");
-            return rx[Symbol.matchAll](S);
-        }, 1);
-    }
-
     // --- %IteratorPrototype%[@@dispose] & %AsyncIteratorPrototype%[@@asyncDispose] ---
     if (typeof Symbol.dispose !== "undefined") {
         def(Iterator.prototype, Symbol.dispose, function dispose() {
             const ret = this.return;
             if (ret !== undefined && ret !== null) {
                 if (typeof ret !== "function") throw new TypeErrorCtor("return is not a function");
-                fnCall.call(ret, this);
+                vmCall(ret, this);
             }
         }, 0);
     }
@@ -3189,7 +3042,7 @@
         if (AsyncIteratorPrototype && AsyncIteratorPrototype !== Object.prototype) {
             def(AsyncIteratorPrototype, Symbol.asyncDispose, function asyncDispose() {
                 const O = this;
-                return new Promise(function (resolve, reject) {
+                return new PromiseCtor(function (resolve, reject) {
                     let ret;
                     try {
                         ret = O.return;
@@ -3207,12 +3060,12 @@
                     }
                     let result;
                     try {
-                        result = fnCall.call(ret, O);
+                        result = vmCall(ret, O);
                     } catch (e) {
                         reject(e);
                         return;
                     }
-                    Promise.resolve(result).then(function () { resolve(undefined); }, reject);
+                    promiseThen(vmCall(resolvePromise, PromiseCtor, result), function () { resolve(undefined); }, reject);
                 });
             }, 0);
         }
@@ -3226,143 +3079,12 @@
         }, 1);
     }
 
-    def(strProto, "split", function split(separator, limit) {
-        if (this === null || this === undefined) throw new TypeErrorCtor("String.prototype.split called on null or undefined");
-        if (isObjVal(separator)) {
-            const splitter = separator[symSplit];
-            if (splitter !== undefined && splitter !== null) {
-                return fnCall.call(splitter, separator, this, limit);
-            }
-        }
-        const S = "" + this;
-        const lim = limit === undefined ? 4294967295 : (limit >>> 0);
-        if (lim === 0) return [];
-        if (separator === undefined) return [S];
-        const R = "" + separator;
-        const res = nativeStrSplit.call(S, R);
-        if (res.length > lim) res.length = lim;
-        return res;
-    }, 2);
-
-    def(strProto, "replace", function replace(searchValue, replaceValue) {
-        if (this === null || this === undefined) throw new TypeErrorCtor("String.prototype.replace called on null or undefined");
-        if (isObjVal(searchValue)) {
-            const replacer = searchValue[symReplace];
-            if (replacer !== undefined && replacer !== null) {
-                return fnCall.call(replacer, searchValue, this, replaceValue);
-            }
-        }
-        const S = "" + this;
-        const searchStr = "" + searchValue;
-        const functional = typeof replaceValue === "function";
-        const replStr = functional ? "" : "" + replaceValue;
-        const pos = S.indexOf(searchStr);
-        if (pos < 0) return S;
-        const replacement = functional
-            ? "" + replaceValue(searchStr, pos, S)
-            : getSubstitution(searchStr, S, pos, [], replStr);
-        return S.slice(0, pos) + replacement + S.slice(pos + searchStr.length);
-    }, 2);
-
-    def(strProto, "replaceAll", function replaceAll(searchValue, replaceValue) {
-        if (this === null || this === undefined) throw new TypeErrorCtor("String.prototype.replaceAll called on null or undefined");
-        if (isObjVal(searchValue)) {
-            const isRe = searchValue[symMatch];
-            if (isRe !== undefined ? !!isRe : (searchValue instanceof RegExp)) {
-                const flags = searchValue.flags;
-                if (flags === undefined || flags === null) {
-                    throw new TypeErrorCtor("String.prototype.replaceAll called with a non-global RegExp argument");
-                }
-                if (("" + flags).indexOf("g") === -1) {
-                    throw new TypeErrorCtor("String.prototype.replaceAll called with a non-global RegExp argument");
-                }
-            }
-            const replacer = searchValue[symReplace];
-            if (replacer !== undefined && replacer !== null) {
-                return fnCall.call(replacer, searchValue, this, replaceValue);
-            }
-        }
-        const S = "" + this;
-        const searchStr = "" + searchValue;
-        const functional = typeof replaceValue === "function";
-        const replStr = functional ? "" : "" + replaceValue;
-        const searchLen = searchStr.length;
-        const advanceBy = searchLen > 0 ? searchLen : 1;
-        const matchPositions = [];
-        let pos = S.indexOf(searchStr, 0);
-        while (pos !== -1) {
-            matchPositions.push(pos);
-            if (pos + advanceBy > S.length) break;
-            pos = S.indexOf(searchStr, pos + advanceBy);
-        }
-        let endOfLastMatch = 0;
-        let result = "";
-        for (let i = 0; i < matchPositions.length; i++) {
-            const p = matchPositions[i];
-            const preserved = S.slice(endOfLastMatch, p);
-            const replacement = functional
-                ? "" + replaceValue(searchStr, p, S)
-                : getSubstitution(searchStr, S, p, [], replStr);
-            result += preserved + replacement;
-            endOfLastMatch = p + searchLen;
-        }
-        if (endOfLastMatch < S.length) result += S.slice(endOfLastMatch);
-        return result;
-    }, 2);
-
-    def(strProto, "match", function match(regexp) {
-        if (this === null || this === undefined) throw new TypeErrorCtor("String.prototype.match called on null or undefined");
-        if (isObjVal(regexp)) {
-            const matcher = regexp[symMatch];
-            if (matcher !== undefined && matcher !== null) {
-                return fnCall.call(matcher, regexp, this);
-            }
-        }
-        const S = "" + this;
-        const rx = new RegExp(regexp, undefined);
-        return rx[symMatch](S);
-    }, 1);
-
-    def(strProto, "search", function search(regexp) {
-        if (this === null || this === undefined) throw new TypeErrorCtor("String.prototype.search called on null or undefined");
-        if (isObjVal(regexp)) {
-            const searcher = regexp[symSearch];
-            if (searcher !== undefined && searcher !== null) {
-                return fnCall.call(searcher, regexp, this);
-            }
-        }
-        const S = "" + this;
-        const rx = new RegExp(regexp, undefined);
-        return rx[symSearch](S);
-    }, 1);
-
-    // Ensure String.prototype methods perform full JS ToString(RequireObjectCoercible(this))
-    const nativeStrIter = strProto[symIterator];
-    if (typeof nativeStrIter === "function") {
-        def(strProto, symIterator, function () {
-            if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
-            return fnCall.call(nativeStrIter, "" + this);
-        }, 0);
-    }
-    const strCoerceMethods = ["trim", "trimStart", "trimEnd", "toLowerCase", "toUpperCase", "toLocaleLowerCase", "toLocaleUpperCase"];
-    for (let i = 0; i < strCoerceMethods.length; i++) {
-        const mName = strCoerceMethods[i];
-        const origM = strProto[mName];
-        if (typeof origM === "function") {
-            def(strProto, mName, function () {
-                if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
-                return fnCall.call(origM, "" + this);
-            }, 0);
-        }
-    }
     // Keep trimLeft/trimRight aliases pointing to the exact same function object as trimStart/trimEnd
     defineProperty(strProto, "trimLeft", { value: strProto.trimStart, writable: true, enumerable: false, configurable: true });
     defineProperty(strProto, "trimRight", { value: strProto.trimEnd, writable: true, enumerable: false, configurable: true });
 
     // --- Date.prototype setters, [Symbol.toPrimitive], toJSON, toDateString, toTimeString ---
     const dateProto = Date.prototype;
-    const origSetTime = dateProto.setTime;
-    const origGetTime = dateProto.getTime;
 
     function dateToPrimitive(hint) {
         if (this === null || (typeof this !== "object" && typeof this !== "function")) {
@@ -3376,7 +3098,7 @@
         for (let i = 0; i < 2; i++) {
             const m = this[order[i]];
             if (typeof m === "function") {
-                const res = fnCall.call(m, this);
+                const res = vmCall(m, this);
                 if (res === null || (typeof res !== "object" && typeof res !== "function")) return res;
             }
         }
@@ -3391,127 +3113,6 @@
             configurable: true,
         });
     }
-
-    def(dateProto, "toJSON", function toJSON(key) {
-        const O = Object(this);
-        const tv = +O;
-        if (typeof tv === "number" && !isFinite(tv)) return null;
-        return O.toISOString();
-    }, 1);
-
-    def(dateProto, "toDateString", function toDateString() {
-        const ms = fnCall.call(origGetTime, this);
-        if (ms !== ms) return "Invalid Date";
-        const days = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-        const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-        const y = this.getUTCFullYear();
-        const m = this.getUTCMonth();
-        const d = this.getUTCDate();
-        const dow = this.getUTCDay();
-        const ds = d < 10 ? "0" + d : "" + d;
-        const ys = y < 0 ? "-" + String(-y).padStart(4, "0") : String(y).padStart(4, "0");
-        return days[dow] + " " + months[m] + " " + ds + " " + ys;
-    }, 0);
-
-    def(dateProto, "toTimeString", function toTimeString() {
-        const ms = fnCall.call(origGetTime, this);
-        if (ms !== ms) return "Invalid Date";
-        const hh = String(this.getUTCHours()).padStart(2, "0");
-        const mm = String(this.getUTCMinutes()).padStart(2, "0");
-        const ss = String(this.getUTCSeconds()).padStart(2, "0");
-        return hh + ":" + mm + ":" + ss + " GMT+0000 (Coordinated Universal Time)";
-    }, 0);
-
-    function setDateHelper(d, yr, mo, dt, hr, mn, sc, ms) {
-        const t = Date.UTC(yr, mo, dt, hr, mn, sc, ms);
-        return fnCall.call(origSetTime, d, t);
-    }
-
-    function setMsImpl(msArg) {
-        const t = fnCall.call(origGetTime, this);
-        const ms = +msArg;
-        if (t !== t) return NaN;
-        if (ms !== ms || !isFinite(ms)) return fnCall.call(origSetTime, this, NaN);
-        return setDateHelper(this, this.getUTCFullYear(), this.getUTCMonth(), this.getUTCDate(), this.getUTCHours(), this.getUTCMinutes(), this.getUTCSeconds(), ms);
-    }
-    def(dateProto, "setMilliseconds", setMsImpl, 1);
-    def(dateProto, "setUTCMilliseconds", function setUTCMilliseconds(ms) { return fnCall.call(setMsImpl, this, ms); }, 1);
-
-    function setSecImpl(s, ms) {
-        const t = fnCall.call(origGetTime, this);
-        const sv = +s;
-        const msv = arguments.length >= 2 ? +ms : (t === t ? this.getUTCMilliseconds() : NaN);
-        if (t !== t) return NaN;
-        return setDateHelper(this, this.getUTCFullYear(), this.getUTCMonth(), this.getUTCDate(), this.getUTCHours(), this.getUTCMinutes(), sv, msv);
-    }
-    def(dateProto, "setSeconds", setSecImpl, 2);
-    def(dateProto, "setUTCSeconds", function setUTCSeconds(s, ms) {
-        return arguments.length >= 2 ? fnCall.call(setSecImpl, this, s, ms) : fnCall.call(setSecImpl, this, s);
-    }, 2);
-
-    function setMinImpl(m, s, ms) {
-        const t = fnCall.call(origGetTime, this);
-        const mv = +m;
-        const sv = arguments.length >= 2 ? +s : (t === t ? this.getUTCSeconds() : NaN);
-        const msv = arguments.length >= 3 ? +ms : (t === t ? this.getUTCMilliseconds() : NaN);
-        if (t !== t) return NaN;
-        return setDateHelper(this, this.getUTCFullYear(), this.getUTCMonth(), this.getUTCDate(), this.getUTCHours(), mv, sv, msv);
-    }
-    def(dateProto, "setMinutes", setMinImpl, 3);
-    def(dateProto, "setUTCMinutes", function setUTCMinutes(m, s, ms) {
-        return setMinImpl.apply(this, arguments);
-    }, 3);
-
-    function setHrImpl(h, m, s, ms) {
-        const t = fnCall.call(origGetTime, this);
-        const hv = +h;
-        const mv = arguments.length >= 2 ? +m : (t === t ? this.getUTCMinutes() : NaN);
-        const sv = arguments.length >= 3 ? +s : (t === t ? this.getUTCSeconds() : NaN);
-        const msv = arguments.length >= 4 ? +ms : (t === t ? this.getUTCMilliseconds() : NaN);
-        if (t !== t) return NaN;
-        return setDateHelper(this, this.getUTCFullYear(), this.getUTCMonth(), this.getUTCDate(), hv, mv, sv, msv);
-    }
-    def(dateProto, "setHours", setHrImpl, 4);
-    def(dateProto, "setUTCHours", function setUTCHours(h, m, s, ms) {
-        return setHrImpl.apply(this, arguments);
-    }, 4);
-
-    function setDateImpl(dt) {
-        const t = fnCall.call(origGetTime, this);
-        const dv = +dt;
-        if (t !== t) return NaN;
-        return setDateHelper(this, this.getUTCFullYear(), this.getUTCMonth(), dv, this.getUTCHours(), this.getUTCMinutes(), this.getUTCSeconds(), this.getUTCMilliseconds());
-    }
-    def(dateProto, "setDate", setDateImpl, 1);
-    def(dateProto, "setUTCDate", function setUTCDate(dt) { return fnCall.call(setDateImpl, this, dt); }, 1);
-
-    function setMonthImpl(mo, dt) {
-        const t = fnCall.call(origGetTime, this);
-        const mv = +mo;
-        const dv = arguments.length >= 2 ? +dt : (t === t ? this.getUTCDate() : NaN);
-        if (t !== t) return NaN;
-        return setDateHelper(this, this.getUTCFullYear(), mv, dv, this.getUTCHours(), this.getUTCMinutes(), this.getUTCSeconds(), this.getUTCMilliseconds());
-    }
-    def(dateProto, "setMonth", setMonthImpl, 2);
-    def(dateProto, "setUTCMonth", function setUTCMonth(mo, dt) {
-        return setMonthImpl.apply(this, arguments);
-    }, 2);
-
-    function setFullYearImpl(yr, mo, dt) {
-        let t = fnCall.call(origGetTime, this);
-        const yv = +yr;
-        const mv = arguments.length >= 2 ? +mo : (t === t ? this.getUTCMonth() : 0);
-        const dv = arguments.length >= 3 ? +dt : (t === t ? this.getUTCDate() : 1);
-        const hr = t === t ? this.getUTCHours() : 0;
-        const mn = t === t ? this.getUTCMinutes() : 0;
-        const sc = t === t ? this.getUTCSeconds() : 0;
-        const ms = t === t ? this.getUTCMilliseconds() : 0;
-        return setDateHelper(this, yv, mv, dv, hr, mn, sc, ms);
-    }
-    def(dateProto, "setFullYear", setFullYearImpl, 3);
-    def(dateProto, "setUTCFullYear", function setUTCFullYear(yr, mo, dt) {
-        return setFullYearImpl.apply(this, arguments);
-    }, 3);
 
     // --- ShadowRealm (basic TC39 ShadowRealm constructor & prototype) ---
     if (typeof ShadowRealm === "undefined") {
@@ -3536,7 +3137,7 @@
             if (typeof sourceText !== "string") {
                 throw new TypeErrorCtor("sourceText must be a string");
             }
-            const res = (0, eval)(sourceText);
+            const res = indirectEval(sourceText);
             if (res !== null && typeof res === "object") {
                 throw new TypeErrorCtor("ShadowRealm.prototype.evaluate cannot return an object");
             }
@@ -3544,13 +3145,13 @@
         }, 1);
         def(ShadowRealmCtor.prototype, "importValue", function importValue(specifier, exportName) {
             if (!(this instanceof ShadowRealmCtor)) {
-                return PromiseCtor.reject(new TypeErrorCtor("ShadowRealm.prototype.importValue requires a ShadowRealm"));
+                return vmCall(rejectPromise, PromiseCtor, new TypeErrorCtor("ShadowRealm.prototype.importValue requires a ShadowRealm"));
             }
             const spec = "" + specifier;
             if (typeof exportName !== "string") {
-                return PromiseCtor.reject(new TypeErrorCtor("exportName must be a string"));
+                return vmCall(rejectPromise, PromiseCtor, new TypeErrorCtor("exportName must be a string"));
             }
-            return PromiseCtor.reject(new TypeErrorCtor("Cannot import " + exportName + " from " + spec));
+            return vmCall(rejectPromise, PromiseCtor, new TypeErrorCtor("Cannot import " + exportName + " from " + spec));
         }, 2);
         defineProperty(globalThis, "ShadowRealm", {
             value: ShadowRealmCtor,
@@ -3571,6 +3172,39 @@
         return integer;
     }
 
+    function bufferSlice(proto, kind, Ctor) {
+        const isShared = kind === "SharedArrayBuffer";
+        const getLength = objectGetOwnPropertyDescriptor(proto, "byteLength").get;
+        const getDetached = isShared ? undefined : objectGetOwnPropertyDescriptor(proto, "detached").get;
+        const live = (buf) => {
+            if (slotOf(buf) !== kind) throw new TypeErrorCtor("Receiver is not " + (isShared ? "a SharedArrayBuffer" : "an ArrayBuffer"));
+            if (!isShared && rApply(getDetached, buf, [])) throw new TypeErrorCtor("ArrayBuffer is detached");
+        };
+        const Bytes = Uint8ArrayCtor;
+        const setBytes = Bytes.prototype.set;
+        return function slice(start, end) {
+            live(this);
+            const len = rApply(getLength, this, []);
+            const from = clampIndex(start, len);
+            const to = end === undefined ? len : clampIndex(end, len);
+            const size = to > from ? to - from : 0;
+            const C = speciesConstructor(this, Ctor);
+            const out = new C(size);
+            live(out);
+            if (out === this) throw new TypeErrorCtor("Species constructor returned the same buffer");
+            if (rApply(getLength, out, []) < size) throw new TypeErrorCtor("Species constructor returned a buffer that is too small");
+            live(this);
+            const now = rApply(getLength, this, []);
+            const count = (to < now ? to : now) - from;
+            if (count > 0) rApply(setBytes, new Bytes(out, 0, count), [new Bytes(this, from, count)]);
+            return out;
+        };
+    }
+    function clampIndex(v, len) {
+        const n = toIntOrInf(v);
+        return n < 0 ? (len + n > 0 ? len + n : 0) : (n < len ? n : len);
+    }
+
     if (typeof ArrayBuffer === "function") {
         const nativeAB = ArrayBuffer;
         const abProto = nativeAB.prototype;
@@ -3585,22 +3219,19 @@
             const byteLength = toIndex(length);
             let hasMax = false;
             let maxByteLength = 0;
-            if (options !== null && typeof options === "object") {
+            if (isObj(options)) {
                 const rawMax = options.maxByteLength;
                 if (rawMax !== undefined) {
                     maxByteLength = toIndex(rawMax);
-                    if (maxByteLength < byteLength) {
-                        throw new RangeErrorCtor("maxByteLength must be >= byteLength");
-                    }
                     hasMax = true;
                 }
             }
+            if (hasMax && byteLength > maxByteLength) throw new RangeErrorCtor("Invalid array buffer max length");
+            const proto = new.target === WrappedAB ? abProto : protoFor(new.target, abProto);
             const inst = hasMax
                 ? new nativeAB(byteLength, { maxByteLength: maxByteLength })
                 : new nativeAB(byteLength);
-            if (new.target !== WrappedAB && new.target.prototype && typeof new.target.prototype === "object") {
-                Object.setPrototypeOf(inst, new.target.prototype);
-            }
+            if (proto !== abProto) objectSetPrototypeOf(inst, proto);
             return inst;
         };
         __vm__.setMeta(WrappedAB, "ArrayBuffer", 1, true);
@@ -3610,10 +3241,12 @@
         if (abSpeciesDesc) defineProperty(WrappedAB, Symbol.species, abSpeciesDesc);
         defineProperty(globalThis, "ArrayBuffer", { value: WrappedAB, writable: true, enumerable: false, configurable: true });
 
+        def(abProto, "slice", bufferSlice(abProto, "ArrayBuffer", WrappedAB), 2);
+
         if (typeof nativeABResize === "function") {
             def(abProto, "resize", function resize(newLength) {
                 const n = toIndex(newLength);
-                return fnCall.call(nativeABResize, this, n);
+                return vmCall(nativeABResize, this, n);
             }, 1);
         }
     }
@@ -3631,22 +3264,19 @@
             const byteLength = toIndex(length);
             let hasMax = false;
             let maxByteLength = 0;
-            if (options !== null && typeof options === "object") {
+            if (isObj(options)) {
                 const rawMax = options.maxByteLength;
                 if (rawMax !== undefined) {
                     maxByteLength = toIndex(rawMax);
-                    if (maxByteLength < byteLength) {
-                        throw new RangeErrorCtor("maxByteLength must be >= byteLength");
-                    }
                     hasMax = true;
                 }
             }
+            if (hasMax && byteLength > maxByteLength) throw new RangeErrorCtor("Invalid array buffer max length");
+            const proto = new.target === WrappedSAB ? sabProto : protoFor(new.target, sabProto);
             const inst = hasMax
                 ? new nativeSAB(byteLength, { maxByteLength: maxByteLength })
                 : new nativeSAB(byteLength);
-            if (new.target !== WrappedSAB && new.target.prototype && typeof new.target.prototype === "object") {
-                Object.setPrototypeOf(inst, new.target.prototype);
-            }
+            if (proto !== sabProto) objectSetPrototypeOf(inst, proto);
             return inst;
         };
         __vm__.setMeta(WrappedSAB, "SharedArrayBuffer", 1, true);
@@ -3655,10 +3285,12 @@
         if (sabSpeciesDesc) defineProperty(WrappedSAB, Symbol.species, sabSpeciesDesc);
         defineProperty(globalThis, "SharedArrayBuffer", { value: WrappedSAB, writable: true, enumerable: false, configurable: true });
 
+        def(sabProto, "slice", bufferSlice(sabProto, "SharedArrayBuffer", WrappedSAB), 2);
+
         if (typeof nativeSABGrow === "function") {
             def(sabProto, "grow", function grow(newLength) {
                 const n = toIndex(newLength);
-                return fnCall.call(nativeSABGrow, this, n);
+                return vmCall(nativeSABGrow, this, n);
             }, 1);
         }
     }
@@ -3667,30 +3299,21 @@
     if (typeof Atomics === "object" && Atomics !== null) {
         const isValidAtomicTA = function (ta, waitableOnly) {
             if (ta === null || typeof ta !== "object") return false;
-            if (waitableOnly) {
-                return (ta instanceof Int32Array) || (typeof BigInt64Array === "function" && ta instanceof BigInt64Array);
-            }
-            return (ta instanceof Int8Array)
-                || (ta instanceof Uint8Array)
-                || (ta instanceof Int16Array)
-                || (ta instanceof Uint16Array)
-                || (ta instanceof Int32Array)
-                || (ta instanceof Uint32Array)
-                || (typeof BigInt64Array === "function" && ta instanceof BigInt64Array)
-                || (typeof BigUint64Array === "function" && ta instanceof BigUint64Array);
+            const name = taKind(ta);
+            if (waitableOnly) return name === "Int32Array" || name === "BigInt64Array";
+            return name !== undefined && name !== "Uint8ClampedArray" && name !== "Float16Array"
+                && name !== "Float32Array" && name !== "Float64Array";
         };
         const isBigIntTA = function (ta) {
-            return (typeof BigInt64Array === "function" && ta instanceof BigInt64Array)
-                || (typeof BigUint64Array === "function" && ta instanceof BigUint64Array);
+            const name = taKind(ta);
+            return name === "BigInt64Array" || name === "BigUint64Array";
         };
         const validateAtomic = function (ta, index, waitableOnly) {
             if (!isValidAtomicTA(ta, waitableOnly)) {
                 throw new TypeErrorCtor("Atomics operation requires an integer TypedArray");
             }
-            if (ta.buffer && ta.buffer.detached) {
-                throw new TypeErrorCtor("TypedArray buffer is detached");
-            }
-            const len = ta.length;
+            const len = vmTaInfo(ta, 0);
+            if (len < 0) throw new TypeErrorCtor("TypedArray buffer is detached");
             const i = toIndex(index);
             if (i >= len) {
                 throw new RangeErrorCtor("Atomics index out of range");
@@ -3698,73 +3321,107 @@
             return i;
         };
 
-        const natLoad = Atomics.load;
-        const natStore = Atomics.store;
-        const natAdd = Atomics.add;
-        const natSub = Atomics.sub;
-        const natAnd = Atomics.and;
-        const natOr = Atomics.or;
-        const natXor = Atomics.xor;
-        const natExch = Atomics.exchange;
-        const natCmpExch = Atomics.compareExchange;
-
+        // This agent is the only one, so plain element reads and writes are atomic
+        const revalidate = function (ta, i) {
+            const len = vmTaInfo(ta, 0);
+            if (len < 0) throw new TypeErrorCtor("TypedArray buffer is detached");
+            if (i >= len) throw new RangeErrorCtor("Atomics index out of range");
+        };
+        const toElement = function (ta, v) {
+            return isBigIntTA(ta) ? toBigInt(v) : toIntOrInf(v);
+        };
         def(Atomics, "load", function load(typedArray, index) {
             const i = validateAtomic(typedArray, index, false);
-            return fnCall.call(natLoad, Atomics, typedArray, i);
+            revalidate(typedArray, i);
+            return typedArray[i];
         }, 2);
         def(Atomics, "store", function store(typedArray, index, value) {
             const i = validateAtomic(typedArray, index, false);
-            const v = isBigIntTA(typedArray) ? BigInt(value) : toIntOrInf(value);
-            return fnCall.call(natStore, Atomics, typedArray, i, v);
+            const v = toElement(typedArray, value);
+            revalidate(typedArray, i);
+            typedArray[i] = v;
+            return v;
         }, 3);
-        const wrapAtomicOp = function (name, natFn) {
-            def(Atomics, name, function (typedArray, index, value) {
+        const defineOp = function (name, op) {
+            def(AtomicsObj, name, function (typedArray, index, value) {
                 const i = validateAtomic(typedArray, index, false);
-                const v = isBigIntTA(typedArray) ? BigInt(value) : toIntOrInf(value);
-                return fnCall.call(natFn, Atomics, typedArray, i, v);
+                const v = toElement(typedArray, value);
+                revalidate(typedArray, i);
+                const old = typedArray[i];
+                typedArray[i] = op(old, typeof v === "number" ? v | 0 : v);
+                return old;
             }, 3);
-            __vm__.setMeta(Atomics[name], name, 3, false);
+            __vm__.setMeta(AtomicsObj[name], name, 3, false);
         };
-        wrapAtomicOp("add", natAdd);
-        wrapAtomicOp("sub", natSub);
-        wrapAtomicOp("and", natAnd);
-        wrapAtomicOp("or", natOr);
-        wrapAtomicOp("xor", natXor);
-        wrapAtomicOp("exchange", natExch);
+        defineOp("add", (a, b) => a + b);
+        defineOp("sub", (a, b) => a - b);
+        defineOp("and", (a, b) => a & b);
+        defineOp("or", (a, b) => a | b);
+        defineOp("xor", (a, b) => a ^ b);
+        defineOp("exchange", (a, b) => b);
         def(Atomics, "compareExchange", function compareExchange(typedArray, index, expectedValue, replacementValue) {
             const i = validateAtomic(typedArray, index, false);
-            const bi = isBigIntTA(typedArray);
-            const expV = bi ? BigInt(expectedValue) : toIntOrInf(expectedValue);
-            const repV = bi ? BigInt(replacementValue) : toIntOrInf(replacementValue);
-            return fnCall.call(natCmpExch, Atomics, typedArray, i, expV, repV);
+            const expected = toElement(typedArray, expectedValue);
+            const replacement = toElement(typedArray, replacementValue);
+            revalidate(typedArray, i);
+            const old = typedArray[i];
+            // Compare as elements: 65535 matches -1 in an Int16Array
+            typedArray[i] = expected;
+            typedArray[i] = typedArray[i] === old ? replacement : old;
+            return old;
         }, 4);
+        const bigIntAsIntN = BigInt.asIntN;
+        const taBufferOf = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), "buffer").get;
+        const byteOffsetOf = function (ta, i) {
+            return vmTaInfo(ta, 1) + i * (isBigIntTA(ta) ? 8 : 4);
+        };
+        // Pending `waitAsync` calls, oldest first
+        let waiters = null;
+        // Returns "not-equal", "timed-out", or undefined when the caller has to wait
+        const startWait = function (ta, index, value, timeout) {
+            const i = validateAtomic(ta, index, true);
+            const buffer = vmCall(taBufferOf, ta);
+            if (slotOf(buffer) !== "SharedArrayBuffer") throw new TypeErrorCtor("Atomics.wait requires a shared typed array");
+            const v = isBigIntTA(ta) ? toBigInt(value) : value | 0;
+            const t = +timeout;
+            if (ta[i] !== (typeof v === "bigint" ? bigIntAsIntN(64, v) : v)) return "not-equal";
+            return t <= 0 ? "timed-out" : { __proto__: null, buffer, at: byteOffsetOf(ta, i), resolve: undefined, next: null };
+        };
         def(Atomics, "wait", function wait(typedArray, index, value, timeout) {
-            const i = validateAtomic(typedArray, index, true);
-            const bi = isBigIntTA(typedArray);
-            const v = bi ? BigInt(value) : (toIntOrInf(value) | 0);
-            const t = timeout === undefined ? Infinity : +timeout;
-            const cur = typedArray[i];
-            if (cur !== v) return "not-equal";
-            if (t !== t || t <= 0) return "timed-out";
-            return "timed-out";
+            const res = startWait(typedArray, index, value, timeout);
+            // Nobody else could wake this agent
+            return typeof res === "string" ? res : "timed-out";
         }, 4);
         def(Atomics, "waitAsync", function waitAsync(typedArray, index, value, timeout) {
-            const i = validateAtomic(typedArray, index, true);
-            const bi = isBigIntTA(typedArray);
-            const v = bi ? BigInt(value) : (toIntOrInf(value) | 0);
-            const t = timeout === undefined ? Infinity : +timeout;
-            const cur = typedArray[i];
-            if (cur !== v) return { async: false, value: "not-equal" };
-            if (t !== t || t <= 0) return { async: false, value: "timed-out" };
-            return { async: true, value: new PromiseCtor(function () {}) };
+            const res = startWait(typedArray, index, value, timeout);
+            if (typeof res === "string") return { async: false, value: res };
+            const promise = new PromiseCtor((resolve) => { res.resolve = resolve; });
+            if (waiters === null) waiters = res;
+            else {
+                let last = waiters;
+                while (last.next !== null) last = last.next;
+                last.next = res;
+            }
+            return { async: true, value: promise };
         }, 4);
         def(Atomics, "notify", function notify(typedArray, index, count) {
-            validateAtomic(typedArray, index, true);
-            if (count !== undefined) {
-                const c = toIntOrInf(count);
-                if (c <= 0) return 0;
+            const i = validateAtomic(typedArray, index, true);
+            const max = count === undefined ? Infinity : toIntOrInf(count);
+            const buffer = vmCall(taBufferOf, typedArray);
+            const at = byteOffsetOf(typedArray, i);
+            let woken = 0;
+            let prev = null;
+            for (let w = waiters; w !== null && woken < max; w = w.next) {
+                if (w.buffer !== buffer || w.at !== at) {
+                    prev = w;
+                    continue;
+                }
+                if (prev === null) waiters = w.next;
+                else prev.next = w.next;
+                woken++;
+                (0, w.resolve)("ok");
             }
-            return 0;
+            return woken;
         }, 3);
     }
 
@@ -3781,7 +3438,7 @@
             const k = names[i];
             const desc = objGetOwnPropDesc(obj, k);
             if (desc !== undefined && desc.enumerable) {
-                out.push(obj[k]);
+                vmCall(arrPush, out, obj[k]);
             }
         }
         return out;
@@ -3795,7 +3452,7 @@
             const k = names[i];
             const desc = objGetOwnPropDesc(obj, k);
             if (desc !== undefined && desc.enumerable) {
-                out.push([k, obj[k]]);
+                vmCall(arrPush, out, [k, obj[k]]);
             }
         }
         return out;
@@ -3811,42 +3468,42 @@
             }
             const resolveMethod = C.resolve;
             if (typeof resolveMethod !== "function") throw new TypeErrorCtor("Promise.resolve is not a function");
-            const ownKeys = Reflect.ownKeys(promises);
+            const ownKeys = reflectOwnKeys(promises);
             const entries = [];
             for (let i = 0; i < ownKeys.length; i++) {
                 const k = ownKeys[i];
                 const d = objGetOwnPropDesc(promises, k);
                 if (d !== undefined && d.enumerable) {
-                    entries.push([k, promises[k]]);
+                    vmCall(arrPush, entries, [k, promises[k]]);
                 }
             }
-            const result = Object.create(null);
+            const result = objectCreate(null);
             let remaining = entries.length;
             if (remaining === 0) {
-                cap.resolve(result);
+                rApply(cap.resolve, undefined, [result]);
                 return cap.promise;
             }
             for (let i = 0; i < entries.length; i++) {
                 const key = entries[i][0];
-                defineProperty(result, key, { value: undefined, writable: true, enumerable: true, configurable: true });
+                defineProperty(result, key, { __proto__: null, value: undefined, writable: true, enumerable: true, configurable: true });
             }
             for (let i = 0; i < entries.length; i++) {
                 const key = entries[i][0];
                 const val = entries[i][1];
-                const nextP = fnCall.call(resolveMethod, C, val);
+                const nextP = vmCall(resolveMethod, C, val);
                 let alreadyCalled = false;
                 const onFulfilled = function (v) {
                     if (alreadyCalled) return;
                     alreadyCalled = true;
                     result[key] = v;
                     remaining--;
-                    if (remaining === 0) cap.resolve(result);
+                    if (remaining === 0) rApply(cap.resolve, undefined, [result]);
                 };
                 __vm__.setMeta(onFulfilled, "", 1, false);
-                nextP.then(onFulfilled, cap.reject);
+                nextP.then(onFulfilled, cap.reject); // observable
             }
         } catch (e) {
-            cap.reject(e);
+            rApply(cap.reject, undefined, [e]);
         }
         return cap.promise;
     }, 1);
@@ -3860,72 +3517,71 @@
             }
             const resolveMethod = C.resolve;
             if (typeof resolveMethod !== "function") throw new TypeErrorCtor("Promise.resolve is not a function");
-            const ownKeys = Reflect.ownKeys(promises);
+            const ownKeys = reflectOwnKeys(promises);
             const entries = [];
             for (let i = 0; i < ownKeys.length; i++) {
                 const k = ownKeys[i];
                 const d = objGetOwnPropDesc(promises, k);
                 if (d !== undefined && d.enumerable) {
-                    entries.push([k, promises[k]]);
+                    vmCall(arrPush, entries, [k, promises[k]]);
                 }
             }
-            const result = Object.create(null);
+            const result = objectCreate(null);
             let remaining = entries.length;
             if (remaining === 0) {
-                cap.resolve(result);
+                rApply(cap.resolve, undefined, [result]);
                 return cap.promise;
             }
             for (let i = 0; i < entries.length; i++) {
                 const key = entries[i][0];
-                defineProperty(result, key, { value: undefined, writable: true, enumerable: true, configurable: true });
+                defineProperty(result, key, { __proto__: null, value: undefined, writable: true, enumerable: true, configurable: true });
             }
             for (let i = 0; i < entries.length; i++) {
                 const key = entries[i][0];
                 const val = entries[i][1];
-                const nextP = fnCall.call(resolveMethod, C, val);
+                const nextP = vmCall(resolveMethod, C, val);
                 let alreadyCalled = false;
                 const onFulfilled = function (v) {
                     if (alreadyCalled) return;
                     alreadyCalled = true;
                     result[key] = { status: "fulfilled", value: v };
                     remaining--;
-                    if (remaining === 0) cap.resolve(result);
+                    if (remaining === 0) rApply(cap.resolve, undefined, [result]);
                 };
                 const onRejected = function (r) {
                     if (alreadyCalled) return;
                     alreadyCalled = true;
                     result[key] = { status: "rejected", reason: r };
                     remaining--;
-                    if (remaining === 0) cap.resolve(result);
+                    if (remaining === 0) rApply(cap.resolve, undefined, [result]);
                 };
                 __vm__.setMeta(onFulfilled, "", 1, false);
                 __vm__.setMeta(onRejected, "", 1, false);
-                nextP.then(onFulfilled, onRejected);
+                nextP.then(onFulfilled, onRejected); // observable
             }
         } catch (e) {
-            cap.reject(e);
+            rApply(cap.reject, undefined, [e]);
         }
         return cap.promise;
     }, 1);
 
     // --- Map & WeakMap.prototype.{getOrInsert, getOrInsertComputed} (TC39 upsert) ---
     def(mapProto, "getOrInsert", function getOrInsert(key, value) {
-        if (!(this instanceof Map)) throw new TypeErrorCtor("Map.prototype.getOrInsert requires a Map");
-        if (this.has(key)) return this.get(key);
-        this.set(key, value);
+        if (rApply(mapHas, this, [key])) return rApply(mapGet, this, [key]);
+        rApply(mapSet, this, [key, value]);
         return value;
     }, 2);
     def(mapProto, "getOrInsertComputed", function getOrInsertComputed(key, callbackfn) {
-        if (!(this instanceof Map)) throw new TypeErrorCtor("Map.prototype.getOrInsertComputed requires a Map");
+        const found = rApply(mapHas, this, [key]);
         if (typeof callbackfn !== "function") throw new TypeErrorCtor("callbackfn is not a function");
-        if (this.has(key)) return this.get(key);
-        const value = callbackfn(key);
-        this.set(key, value);
+        if (found) return rApply(mapGet, this, [key]);
+        const value = callbackfn(key === 0 ? 0 : key);
+        rApply(mapSet, this, [key, value]);
         return value;
     }, 2);
     function canBeHeldWeakly(key) {
         if (key !== null && (typeof key === "object" || typeof key === "function")) return true;
-        if (typeof key === "symbol" && Symbol.keyFor(key) === undefined) return true;
+        if (typeof key === "symbol" && symbolKeyFor(key) === undefined) return true;
         return false;
     }
 
@@ -3935,48 +3591,15 @@
         const WeakMapWrapper = function WeakMap(iterable) {
             if (!new.target) throw new TypeErrorCtor("Constructor WeakMap requires 'new'");
             const obj = new NativeWeakMap();
-            if (new.target !== WeakMapWrapper) {
-                const ntProto = new.target.prototype;
-                if (ntProto !== null && (typeof ntProto === "object" || typeof ntProto === "function")) {
-                    Object.setPrototypeOf(obj, ntProto);
-                }
-            }
+            if (new.target !== WeakMapWrapper) objectSetPrototypeOf(obj, protoFor(new.target, weakMapProto));
             if (iterable === undefined || iterable === null) return obj;
             const adder = obj.set;
             if (typeof adder !== "function") throw new TypeErrorCtor("WeakMap.prototype.set is not a function");
-            const iterFn = iterable[symIterator];
-            if (typeof iterFn !== "function") throw new TypeErrorCtor("object is not iterable");
-            const iter = fnCall.call(iterFn, iterable);
-            if (iter === null || (typeof iter !== "object" && typeof iter !== "function")) {
-                throw new TypeErrorCtor("Iterator must be an object");
-            }
-            const nextMethod = iter.next;
-            while (true) {
-                const step = fnCall.call(nextMethod, iter);
-                if (step === null || (typeof step !== "object" && typeof step !== "function")) {
-                    throw new TypeErrorCtor("Iterator result is not an object");
-                }
-                if (step.done) break;
-                const nextItem = step.value;
-                if (nextItem === null || (typeof nextItem !== "object" && typeof nextItem !== "function")) {
-                    try {
-                        const ret = iter.return;
-                        if (ret !== undefined && ret !== null) fnCall.call(ret, iter);
-                    } catch (_) {}
-                    throw new TypeErrorCtor("Iterator value is not an entry object");
-                }
-                try {
-                    const k = nextItem[0];
-                    const v = nextItem[1];
-                    fnCall.call(adder, obj, k, v);
-                } catch (e) {
-                    try {
-                        const ret = iter.return;
-                        if (ret !== undefined && ret !== null) fnCall.call(ret, iter);
-                    } catch (_) {}
-                    throw e;
-                }
-            }
+            iterate(iterable, function (item) {
+                if (!isObj(item)) throw new TypeErrorCtor("Iterator value is not an entry object");
+                const k = item[0];
+                rApply(adder, obj, [k, item[1]]);
+            });
             return obj;
         };
         __vm__.setMeta(WeakMapWrapper, "WeakMap", 0, true);
@@ -3984,24 +3607,21 @@
         defineProperty(weakMapProto, "constructor", { value: WeakMapWrapper, writable: true, enumerable: false, configurable: true });
         defineProperty(globalThis, "WeakMap", { value: WeakMapWrapper, writable: true, enumerable: false, configurable: true });
 
+        const wmGet = weakMapProto.get;
+        const wmSet = weakMapProto.set;
+        const wmHas = weakMapProto.has;
         def(weakMapProto, "getOrInsert", function getOrInsert(key, value) {
-            if (!(this instanceof WeakMapWrapper)) throw new TypeErrorCtor("WeakMap.prototype.getOrInsert requires a WeakMap");
-            if (!canBeHeldWeakly(key)) {
-                throw new TypeErrorCtor("Invalid value used as weak map key");
-            }
-            if (this.has(key)) return this.get(key);
-            this.set(key, value);
+            if (rApply(wmHas, this, [key])) return rApply(wmGet, this, [key]);
+            rApply(wmSet, this, [key, value]);
             return value;
         }, 2);
         def(weakMapProto, "getOrInsertComputed", function getOrInsertComputed(key, callbackfn) {
-            if (!(this instanceof WeakMapWrapper)) throw new TypeErrorCtor("WeakMap.prototype.getOrInsertComputed requires a WeakMap");
+            const found = rApply(wmHas, this, [key]);
+            if (!canBeHeldWeakly(key)) throw new TypeErrorCtor("Invalid value used as weak map key");
             if (typeof callbackfn !== "function") throw new TypeErrorCtor("callbackfn is not a function");
-            if (!canBeHeldWeakly(key)) {
-                throw new TypeErrorCtor("Invalid value used as weak map key");
-            }
-            if (this.has(key)) return this.get(key);
+            if (found) return rApply(wmGet, this, [key]);
             const value = callbackfn(key);
-            this.set(key, value);
+            rApply(wmSet, this, [key, value]);
             return value;
         }, 2);
     }
@@ -4012,38 +3632,13 @@
         const WeakSetWrapper = function WeakSet(iterable) {
             if (!new.target) throw new TypeErrorCtor("Constructor WeakSet requires 'new'");
             const obj = new NativeWeakSet();
-            if (new.target !== WeakSetWrapper) {
-                const ntProto = new.target.prototype;
-                if (ntProto !== null && (typeof ntProto === "object" || typeof ntProto === "function")) {
-                    Object.setPrototypeOf(obj, ntProto);
-                }
-            }
+            if (new.target !== WeakSetWrapper) objectSetPrototypeOf(obj, protoFor(new.target, weakSetProto));
             if (iterable === undefined || iterable === null) return obj;
             const adder = obj.add;
             if (typeof adder !== "function") throw new TypeErrorCtor("WeakSet.prototype.add is not a function");
-            const iterFn = iterable[symIterator];
-            if (typeof iterFn !== "function") throw new TypeErrorCtor("object is not iterable");
-            const iter = fnCall.call(iterFn, iterable);
-            if (iter === null || (typeof iter !== "object" && typeof iter !== "function")) {
-                throw new TypeErrorCtor("Iterator must be an object");
-            }
-            const nextMethod = iter.next;
-            while (true) {
-                const step = fnCall.call(nextMethod, iter);
-                if (step === null || (typeof step !== "object" && typeof step !== "function")) {
-                    throw new TypeErrorCtor("Iterator result is not an object");
-                }
-                if (step.done) break;
-                try {
-                    fnCall.call(adder, obj, step.value);
-                } catch (e) {
-                    try {
-                        const ret = iter.return;
-                        if (ret !== undefined && ret !== null) fnCall.call(ret, iter);
-                    } catch (_) {}
-                    throw e;
-                }
-            }
+            iterate(iterable, function (item) {
+                rApply(adder, obj, [item]);
+            });
             return obj;
         };
         __vm__.setMeta(WeakSetWrapper, "WeakSet", 0, true);
@@ -4055,31 +3650,40 @@
     // --- DataView constructor & prototype wrappers (exact ES262 ToIndex, ToBigInt, ToBoolean, new.target order) ---
     if (typeof DataView === "function") {
         const NativeDataView = DataView;
+        const dvDetached = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "detached").get;
+        const dvBufferLength = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength").get;
+        const dvSharedLength = Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, "byteLength").get;
         const dvProto = NativeDataView.prototype;
         const dvToIndex = function (v) {
             if (v === undefined) return 0;
-            const n = Number(v);
-            const i = n !== n || n === 0 ? 0 : (n > 0 ? Math.floor(n) : Math.ceil(n));
+            const n = +v;
+            const i = n !== n || n === 0 ? 0 : (n > 0 ? mathFloor(n) : mathCeil(n));
             if (i < 0 || i > 9007199254740991) throw new RangeErrorCtor("Invalid DataView offset or length");
             return i;
         };
         const DataViewWrapper = function DataView(buffer, byteOffset, byteLength) {
             if (!new.target) throw new TypeErrorCtor("Constructor DataView requires 'new'");
-            if (buffer === null || typeof buffer !== "object") {
+            const isShared = slotOf(buffer) === "SharedArrayBuffer";
+            if (!isShared && slotOf(buffer) !== "ArrayBuffer") {
                 throw new TypeErrorCtor("First argument to DataView constructor must be an ArrayBuffer");
             }
             const offset = dvToIndex(byteOffset);
+            const check = () => {
+                if (!isShared && rApply(dvDetached, buffer, [])) throw new TypeErrorCtor("ArrayBuffer is detached");
+                const size = rApply(isShared ? dvSharedLength : dvBufferLength, buffer, []);
+                if (offset + (viewByteLength === undefined ? 0 : viewByteLength) > size) throw new RangeErrorCtor("Start offset is outside the bounds of the buffer");
+            };
+            let viewByteLength;
             const hasLen = byteLength !== undefined;
-            const viewByteLength = hasLen ? dvToIndex(byteLength) : undefined;
-            let customProto = null;
-            if (new.target !== DataViewWrapper) {
-                const ntProto = new.target.prototype;
-                if (ntProto !== null && (typeof ntProto === "object" || typeof ntProto === "function")) {
-                    customProto = ntProto;
-                }
+            check();
+            if (hasLen) {
+                viewByteLength = dvToIndex(byteLength);
+                check();
             }
+            const customProto = new.target === DataViewWrapper ? null : protoFor(new.target, dvProto);
+            if (customProto !== null) check();
             const dv = hasLen ? new NativeDataView(buffer, offset, viewByteLength) : new NativeDataView(buffer, offset);
-            if (customProto !== null) Object.setPrototypeOf(dv, customProto);
+            if (customProto !== null) objectSetPrototypeOf(dv, customProto);
             return dv;
         };
         __vm__.setMeta(DataViewWrapper, "DataView", 1, true);
@@ -4097,12 +3701,11 @@
             const nativeFn = dvProto[name];
             if (typeof nativeFn !== "function") continue;
             def(dvProto, name, function (byteOffset, littleEndian) {
-                if (!(this instanceof DataViewWrapper)) {
+                if (slotOf(this) !== "DataView") {
                     throw new TypeErrorCtor("DataView.prototype." + name + " called on incompatible receiver");
                 }
                 const off = dvToIndex(byteOffset);
-                const le = Boolean(littleEndian);
-                return fnCall.call(nativeFn, this, off, le);
+                return rApply(nativeFn, this, [off, !!littleEndian]);
             }, 1);
             __vm__.setMeta(dvProto[name], name, 1, false);
         }
@@ -4118,87 +3721,15 @@
             const nativeFn = dvProto[name];
             if (typeof nativeFn !== "function") continue;
             def(dvProto, name, function (byteOffset, value, littleEndian) {
-                if (!(this instanceof DataViewWrapper)) {
+                if (slotOf(this) !== "DataView") {
                     throw new TypeErrorCtor("DataView.prototype." + name + " called on incompatible receiver");
                 }
                 const off = dvToIndex(byteOffset);
-                const v = isBigInt ? BigInt(value) : Number(value);
-                const le = Boolean(littleEndian);
-                return fnCall.call(nativeFn, this, off, v, le);
+                const v = isBigInt ? toBigInt(value) : +value;
+                return rApply(nativeFn, this, [off, v, !!littleEndian]);
             }, 2);
             __vm__.setMeta(dvProto[name], name, 2, false);
         }
-    }
-
-    // --- RegExp constructor & RegExp.prototype.flags getter (ES262 22.2.3.1 & 22.2.6.4) ---
-    if (typeof RegExp === "function") {
-        const NativeRegExp = RegExp;
-        const reProto = NativeRegExp.prototype;
-        const symMatch = Symbol.match;
-        const isRegExp = function (arg) {
-            if (arg === null || (typeof arg !== "object" && typeof arg !== "function")) return false;
-            const matcher = arg[symMatch];
-            if (matcher !== undefined) return Boolean(matcher);
-            return arg instanceof NativeRegExp;
-        };
-        const flagsGetter = function flags() {
-            const R = this;
-            if (R === null || (typeof R !== "object" && typeof R !== "function")) {
-                throw new TypeErrorCtor("RegExp.prototype.flags getter called on non-object");
-            }
-            let result = "";
-            if (R.hasIndices) result += "d";
-            if (R.global) result += "g";
-            if (R.ignoreCase) result += "i";
-            if (R.multiline) result += "m";
-            if (R.dotAll) result += "s";
-            if (R.unicode) result += "u";
-            if (R.unicodeSets) result += "v";
-            if (R.sticky) result += "y";
-            return result;
-        };
-        __vm__.setMeta(flagsGetter, "get flags", 0, false);
-        defineProperty(reProto, "flags", { get: flagsGetter, enumerable: false, configurable: true });
-
-        const RegExpWrapper = function RegExp(pattern, flags) {
-            const patternIsRegExp = isRegExp(pattern);
-            const newTarget = new.target !== undefined ? new.target : RegExpWrapper;
-            if (new.target === undefined && patternIsRegExp && flags === undefined) {
-                const patternCtor = pattern.constructor;
-                if (patternCtor === newTarget) return pattern;
-            }
-            let P;
-            let F;
-            if (pattern instanceof NativeRegExp) {
-                P = pattern.source;
-                F = flags === undefined ? pattern.flags : flags;
-            } else if (patternIsRegExp) {
-                P = pattern.source;
-                F = flags === undefined ? pattern.flags : flags;
-            } else {
-                P = pattern;
-                F = flags;
-            }
-            const pStr = P === undefined ? "" : String(P);
-            const fStr = F === undefined ? "" : String(F);
-            const re = new NativeRegExp(pStr, fStr);
-            if (newTarget !== RegExpWrapper) {
-                const ntProto = newTarget.prototype;
-                if (ntProto !== null && (typeof ntProto === "object" || typeof ntProto === "function")) {
-                    Object.setPrototypeOf(re, ntProto);
-                }
-            }
-            return re;
-        };
-        __vm__.setMeta(RegExpWrapper, "RegExp", 2, true);
-        defineProperty(RegExpWrapper, "prototype", { value: reProto, writable: false, enumerable: false, configurable: false });
-        defineProperty(reProto, "constructor", { value: RegExpWrapper, writable: true, enumerable: false, configurable: true });
-        if (typeof NativeRegExp.escape === "function") {
-            defineProperty(RegExpWrapper, "escape", { value: NativeRegExp.escape, writable: true, enumerable: false, configurable: true });
-        }
-        const reSpeciesDesc = objGetOwnPropDesc(NativeRegExp, symSpecies);
-        if (reSpeciesDesc) defineProperty(RegExpWrapper, symSpecies, reSpeciesDesc);
-        defineProperty(globalThis, "RegExp", { value: RegExpWrapper, writable: true, enumerable: false, configurable: true });
     }
 
     // --- DisposableStack (ES2025 Explicit Resource Management, private WeakMap state) ---
@@ -4211,8 +3742,8 @@
                 new.target !== DisposableStackCtor && new.target.prototype && typeof new.target.prototype === "object"
                     ? new.target.prototype
                     : dsProto;
-            const obj = Object.create(proto);
-            dsState.set(obj, { disposed: false, stack: [] });
+            const obj = objectCreate(proto);
+            vmCall(weakSet, dsState, obj, { disposed: false, stack: [] });
             return obj;
         };
         __vm__.setMeta(DisposableStackCtor, "DisposableStack", 0, true);
@@ -4221,7 +3752,7 @@
         defineProperty(dsProto, Symbol.toStringTag, { value: "DisposableStack", writable: false, enumerable: false, configurable: true });
 
         function getDsState(self, name) {
-            const st = isObjVal(self) ? dsState.get(self) : undefined;
+            const st = isObjVal(self) ? vmCall(weakGet, dsState, self) : undefined;
             if (!st) throw new TypeErrorCtor("DisposableStack.prototype." + name + " called on incompatible receiver");
             return st;
         }
@@ -4232,35 +3763,35 @@
 
         def(dsProto, "use", function use(value) {
             const st = getDsState(this, "use");
-            if (st.disposed) throw new ReferenceError("DisposableStack has already been disposed");
+            if (st.disposed) throw new ReferenceErrorCtor("DisposableStack has already been disposed");
             if (value === null || value === undefined) return value;
             if (!isObjVal(value)) throw new TypeErrorCtor("DisposableStack.prototype.use requires an object or null/undefined");
-            const method = value[Symbol.dispose];
+            const method = value[symDispose];
             if (typeof method !== "function") throw new TypeErrorCtor("Object is not disposable");
-            st.stack.push({ value: value, method: method });
+            vmCall(arrPush, st.stack, { value: value, method: method });
             return value;
         }, 1);
 
         def(dsProto, "adopt", function adopt(value, onDispose) {
             const st = getDsState(this, "adopt");
-            if (st.disposed) throw new ReferenceError("DisposableStack has already been disposed");
+            if (st.disposed) throw new ReferenceErrorCtor("DisposableStack has already been disposed");
             if (typeof onDispose !== "function") throw new TypeErrorCtor("onDispose is not a function");
-            st.stack.push({ value: undefined, method: function () { return onDispose(value); } });
+            vmCall(arrPush, st.stack, { value: undefined, method: function () { return onDispose(value); } });
             return value;
         }, 2);
 
         def(dsProto, "defer", function defer(onDispose) {
             const st = getDsState(this, "defer");
-            if (st.disposed) throw new ReferenceError("DisposableStack has already been disposed");
+            if (st.disposed) throw new ReferenceErrorCtor("DisposableStack has already been disposed");
             if (typeof onDispose !== "function") throw new TypeErrorCtor("onDispose is not a function");
-            st.stack.push({ value: undefined, method: onDispose });
+            vmCall(arrPush, st.stack, { value: undefined, method: onDispose });
         }, 1);
 
         def(dsProto, "move", function move() {
             const st = getDsState(this, "move");
-            if (st.disposed) throw new ReferenceError("DisposableStack has already been disposed");
+            if (st.disposed) throw new ReferenceErrorCtor("DisposableStack has already been disposed");
             const next = new DisposableStackCtor();
-            const nextSt = dsState.get(next);
+            const nextSt = vmCall(weakGet, dsState, next);
             nextSt.stack = st.stack;
             st.stack = [];
             st.disposed = true;
@@ -4278,10 +3809,10 @@
             for (let i = resources.length - 1; i >= 0; i--) {
                 const res = resources[i];
                 try {
-                    fnCall.call(res.method, res.value);
+                    vmCall(res.method, res.value);
                 } catch (e) {
                     if (hasError) {
-                        err = new SuppressedError(e, err, "An error was suppressed during disposal.");
+                        err = new SuppressedErrorCtor(e, err, "An error was suppressed during disposal.");
                     } else {
                         hasError = true;
                         err = e;
@@ -4312,12 +3843,12 @@
         const adsProto = Object.create(Object.prototype);
         const AsyncDisposableStackCtor = function AsyncDisposableStack() {
             if (!new.target) throw new TypeErrorCtor("Constructor AsyncDisposableStack requires 'new'");
-            const obj = Object.create(
+            const obj = objectCreate(
                 new.target !== AsyncDisposableStackCtor && new.target.prototype && typeof new.target.prototype === "object"
                     ? new.target.prototype
                     : adsProto
             );
-            adsState.set(obj, { disposed: false, stack: [] });
+            vmCall(weakSet, adsState, obj, { disposed: false, stack: [] });
             return obj;
         };
         __vm__.setMeta(AsyncDisposableStackCtor, "AsyncDisposableStack", 0, true);
@@ -4326,7 +3857,7 @@
         defineProperty(adsProto, Symbol.toStringTag, { value: "AsyncDisposableStack", writable: false, enumerable: false, configurable: true });
 
         const getAdsState = function (recv, name) {
-            const st = (recv !== null && (typeof recv === "object" || typeof recv === "function")) ? adsState.get(recv) : undefined;
+            const st = (recv !== null && (typeof recv === "object" || typeof recv === "function")) ? vmCall(weakGet, adsState, recv) : undefined;
             if (!st) throw new TypeErrorCtor("AsyncDisposableStack.prototype." + name + " called on incompatible receiver");
             return st;
         };
@@ -4338,31 +3869,31 @@
 
         def(adsProto, "use", function use(value) {
             const st = getAdsState(this, "use");
-            if (st.disposed) throw new ReferenceError("AsyncDisposableStack has already been disposed");
+            if (st.disposed) throw new ReferenceErrorCtor("AsyncDisposableStack has already been disposed");
             if (value === null || value === undefined) return value;
             if (typeof value !== "object" && typeof value !== "function") {
                 throw new TypeErrorCtor("AsyncDisposableStack.prototype.use requires an object or null/undefined");
             }
-            let method = value[Symbol.asyncDispose];
+            let method = value[symAsyncDispose];
             let isSync = false;
             if (method === undefined || method === null) {
-                method = value[Symbol.dispose];
+                method = value[symDispose];
                 isSync = true;
             }
             if (typeof method !== "function") {
                 throw new TypeErrorCtor("Object is not async disposable");
             }
-            st.stack.push({ value: value, method: method, isSync: isSync });
+            vmCall(arrPush, st.stack, { value: value, method: method, isSync: isSync });
             return value;
         }, 1);
 
         def(adsProto, "adopt", function adopt(value, onDisposeAsync) {
             const st = getAdsState(this, "adopt");
-            if (st.disposed) throw new ReferenceError("AsyncDisposableStack has already been disposed");
+            if (st.disposed) throw new ReferenceErrorCtor("AsyncDisposableStack has already been disposed");
             if (typeof onDisposeAsync !== "function") {
                 throw new TypeErrorCtor("onDisposeAsync must be a function");
             }
-            st.stack.push({
+            vmCall(arrPush, st.stack, {
                 value: undefined,
                 method: function () { return onDisposeAsync(value); },
                 isSync: false,
@@ -4372,18 +3903,18 @@
 
         def(adsProto, "defer", function defer(onDisposeAsync) {
             const st = getAdsState(this, "defer");
-            if (st.disposed) throw new ReferenceError("AsyncDisposableStack has already been disposed");
+            if (st.disposed) throw new ReferenceErrorCtor("AsyncDisposableStack has already been disposed");
             if (typeof onDisposeAsync !== "function") {
                 throw new TypeErrorCtor("onDisposeAsync must be a function");
             }
-            st.stack.push({ value: undefined, method: onDisposeAsync, isSync: false });
+            vmCall(arrPush, st.stack, { value: undefined, method: onDisposeAsync, isSync: false });
         }, 1);
 
         def(adsProto, "move", function move() {
             const st = getAdsState(this, "move");
-            if (st.disposed) throw new ReferenceError("AsyncDisposableStack has already been disposed");
+            if (st.disposed) throw new ReferenceErrorCtor("AsyncDisposableStack has already been disposed");
             const next = new AsyncDisposableStackCtor();
-            const nextSt = adsState.get(next);
+            const nextSt = vmCall(weakGet, adsState, next);
             nextSt.stack = st.stack;
             st.stack = [];
             st.disposed = true;
@@ -4410,7 +3941,7 @@
                 let hasErr = false;
                 let errVal;
                 const recordErr = function (e) {
-                    if (hasErr) errVal = new SuppressedError(e, errVal, "An error was suppressed during disposal");
+                    if (hasErr) errVal = new SuppressedErrorCtor(e, errVal, "An error was suppressed during disposal");
                     else { hasErr = true; errVal = e; }
                 };
                 const step = function (i) {
@@ -4422,16 +3953,13 @@
                     const item = items[i];
                     let res;
                     try {
-                        res = fnCall.call(item.method, item.value);
+                        res = vmCall(item.method, item.value);
                     } catch (e) {
                         recordErr(e);
                         step(i - 1);
                         return;
                     }
-                    PromiseCtor.resolve(res).then(
-                        function () { step(i - 1); },
-                        function (e) { recordErr(e); step(i - 1); }
-                    );
+                    promiseThen(vmCall(resolvePromise, PromiseCtor, res), function () { step(i - 1); }, function (e) { recordErr(e); step(i - 1); });
                 };
                 step(items.length - 1);
             });
@@ -4450,18 +3978,15 @@
             const nt = new.target;
             let proto = supErrProto;
             if (nt !== undefined && nt !== SuppressedErrorWrapper) {
-                const p = nt.prototype;
-                if (p !== null && (typeof p === "object" || typeof p === "function")) {
-                    proto = p;
-                }
+                proto = protoFor(nt, supErrProto);
             }
-            const obj = __vm__.markError(Object.create(proto));
+            const obj = __vm__.markError(objectCreate(proto));
             if (message !== undefined) {
-                const msgStr = `${message}`;
-                defineProperty(obj, "message", { value: msgStr, writable: true, enumerable: false, configurable: true });
+                const msgStr = toStr(message);
+                defineProperty(obj, "message", { __proto__: null, value: msgStr, writable: true, enumerable: false, configurable: true });
             }
-            defineProperty(obj, "error", { value: error, writable: true, enumerable: false, configurable: true });
-            defineProperty(obj, "suppressed", { value: suppressed, writable: true, enumerable: false, configurable: true });
+            defineProperty(obj, "error", { __proto__: null, value: error, writable: true, enumerable: false, configurable: true });
+            defineProperty(obj, "suppressed", { __proto__: null, value: suppressed, writable: true, enumerable: false, configurable: true });
             return obj;
         }
         Object.setPrototypeOf(SuppressedErrorWrapper, Error);
@@ -4469,75 +3994,6 @@
         defineProperty(supErrProto, "constructor", { value: SuppressedErrorWrapper, writable: true, enumerable: false, configurable: true });
         __vm__.setMeta(SuppressedErrorWrapper, "SuppressedError", 3, true);
         defineProperty(globalThis, "SuppressedError", { value: SuppressedErrorWrapper, writable: true, enumerable: false, configurable: true });
-    }
-
-    // --- Object.defineProperty & Object.defineProperties ES262 ToPropertyDescriptor wrapper ---
-    {
-        const origDefineProperty = defineProperty;
-        const getOwnPropDesc = Object.getOwnPropertyDescriptor;
-        function toPlainDescriptor(descObj) {
-            if (descObj === null || (typeof descObj !== "object" && typeof descObj !== "function")) {
-                throw new TypeErrorCtor("Property description must be an object");
-            }
-            const out = Object.create(null);
-            if ("enumerable" in descObj) out.enumerable = Boolean(descObj.enumerable);
-            if ("configurable" in descObj) out.configurable = Boolean(descObj.configurable);
-            if ("value" in descObj) out.value = descObj.value;
-            if ("writable" in descObj) out.writable = Boolean(descObj.writable);
-            if ("get" in descObj) {
-                const g = descObj.get;
-                if (g !== undefined && typeof g !== "function") {
-                    throw new TypeErrorCtor("Getter must be a function");
-                }
-                out.get = g;
-            }
-            if ("set" in descObj) {
-                const s = descObj.set;
-                if (s !== undefined && typeof s !== "function") {
-                    throw new TypeErrorCtor("Setter must be a function");
-                }
-                out.set = s;
-            }
-            if (("get" in out || "set" in out) && ("value" in out || "writable" in out)) {
-                throw new TypeErrorCtor("Invalid property descriptor. Cannot both specify accessors and a value or writable attribute");
-            }
-            return out;
-        }
-        function definePropertyWrapper(O, P, Attributes) {
-            if (O === null || (typeof O !== "object" && typeof O !== "function")) {
-                throw new TypeErrorCtor("Object.defineProperty called on non-object");
-            }
-            const key = typeof P === "symbol" ? P : `${P}`;
-            const plain = toPlainDescriptor(Attributes);
-            return origDefineProperty(O, key, plain);
-        }
-        function definePropertiesWrapper(O, Properties) {
-            if (O === null || (typeof O !== "object" && typeof O !== "function")) {
-                throw new TypeErrorCtor("Object.defineProperties called on non-object");
-            }
-            if (Properties === null || Properties === undefined) {
-                throw new TypeErrorCtor("Cannot convert undefined or null to object");
-            }
-            const props = Object(Properties);
-            const keys = Reflect.ownKeys(props);
-            const descriptors = [];
-            for (let i = 0; i < keys.length; i++) {
-                const k = keys[i];
-                const d = getOwnPropDesc(props, k);
-                if (d !== undefined && d.enumerable) {
-                    const descObj = props[k];
-                    descriptors.push([k, toPlainDescriptor(descObj)]);
-                }
-            }
-            for (let i = 0; i < descriptors.length; i++) {
-                origDefineProperty(O, descriptors[i][0], descriptors[i][1]);
-            }
-            return O;
-        }
-        __vm__.setMeta(definePropertyWrapper, "defineProperty", 3, false);
-        __vm__.setMeta(definePropertiesWrapper, "defineProperties", 2, false);
-        origDefineProperty(Object, "defineProperty", { value: definePropertyWrapper, writable: true, enumerable: false, configurable: true });
-        origDefineProperty(Object, "defineProperties", { value: definePropertiesWrapper, writable: true, enumerable: false, configurable: true });
     }
 
     // --- ES2026 Uint8Array Base64 & Hex methods ---
@@ -4548,14 +4004,9 @@
         const HEX_CHARS = "0123456789abcdef";
         const validateTA = __vm__.validateTA;
         const U8Proto = Uint8Array.prototype;
+        const tagOf = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(U8Proto), Symbol.toStringTag).get;
         function checkU8(self) {
-            if (!(self instanceof Uint8Array) || Object.getPrototypeOf(self) !== U8Proto) {
-                // Allow subclasses of Uint8Array, reject other TypedArrays
-                if (!(self instanceof Uint8Array)) {
-                    throw new TypeErrorCtor("Receiver must be a Uint8Array");
-                }
-            }
-            validateTA(self);
+            if (slotOf(self) !== "TypedArray" || rApply(tagOf, self, []) !== "Uint8Array") throw new TypeErrorCtor("Receiver must be a Uint8Array");
             return self;
         }
         function isAsciiWs(cc) {
@@ -4586,11 +4037,12 @@
             let i = 0;
             let written = 0;
             let read = 0;
+            if (maxBytes === 0) return { read, written };
             const chunk = [0, 0, 0, 0];
             let chunkLen = 0;
             let chunkStart = 0;
             while (i < len) {
-                const cc = str.charCodeAt(i);
+                const cc = vmCall(strCharCodeAt, str, i);
                 if (isAsciiWs(cc)) { i++; continue; }
                 if (cc === 61) { // '='
                     if (chunkLen < 2) {
@@ -4603,13 +4055,14 @@
                     }
                     i++;
                     if (chunkLen === 2) {
-                        while (i < len && isAsciiWs(str.charCodeAt(i))) i++;
-                        if (i >= len || str.charCodeAt(i) !== 61) {
+                        while (i < len && isAsciiWs(vmCall(strCharCodeAt, str, i))) i++;
+                        if (i >= len && lastChunkHandling === "stop-before-partial") return { read, written };
+                        if (i >= len || vmCall(strCharCodeAt, str, i) !== 61) {
                             throw new SyntaxErrorCtor("Missing second '=' padding in base64");
                         }
                         i++;
                     }
-                    while (i < len && isAsciiWs(str.charCodeAt(i))) i++;
+                    while (i < len && isAsciiWs(vmCall(strCharCodeAt, str, i))) i++;
                     if (i < len) {
                         throw new SyntaxErrorCtor("Trailing characters after base64 padding");
                     }
@@ -4648,6 +4101,7 @@
                     outArr[written++] = ((chunk[2] & 0x03) << 6) | chunk[3];
                     chunkLen = 0;
                     read = i;
+                    if (written === maxBytes) return { read, written };
                 }
             }
             if (chunkLen === 0) {
@@ -4696,7 +4150,7 @@
             const opts = parseFromB64Opts(arguments.length >= 2 ? arguments[1] : undefined);
             const tmp = [];
             decodeB64Into(string, opts.alphabet, opts.lastChunkHandling, tmp, -1);
-            const res = new Uint8Array(tmp.length);
+            const res = new Uint8ArrayCtor(tmp.length);
             for (let i = 0; i < tmp.length; i++) res[i] = tmp[i];
             return res;
         }
@@ -4704,10 +4158,10 @@
             if (typeof string !== "string") throw new TypeErrorCtor("Uint8Array.fromHex requires a string");
             if ((string.length & 1) !== 0) throw new SyntaxErrorCtor("Hex string must have even length");
             const outLen = string.length >> 1;
-            const res = new Uint8Array(outLen);
+            const res = new Uint8ArrayCtor(outLen);
             for (let i = 0; i < outLen; i++) {
-                const hi = hexVal(string.charCodeAt(i * 2));
-                const lo = hexVal(string.charCodeAt(i * 2 + 1));
+                const hi = hexVal(vmCall(strCharCodeAt, string, i * 2));
+                const lo = hexVal(vmCall(strCharCodeAt, string, i * 2 + 1));
                 if (hi === -1 || lo === -1) throw new SyntaxErrorCtor("Invalid hex character");
                 res[i] = (hi << 4) | lo;
             }
@@ -4723,12 +4177,13 @@
         function setFromHex(string) {
             const ta = checkU8(this);
             if (typeof string !== "string") throw new TypeErrorCtor("setFromHex requires a string");
+            validateTA(ta);
             if ((string.length & 1) !== 0) throw new SyntaxErrorCtor("Hex string must have even length");
-            const maxPairs = Math.min(ta.length, string.length >> 1);
+            const maxPairs = mathMin(ta.length, string.length >> 1);
             let written = 0;
             for (let i = 0; i < maxPairs; i++) {
-                const hi = hexVal(string.charCodeAt(i * 2));
-                const lo = hexVal(string.charCodeAt(i * 2 + 1));
+                const hi = hexVal(vmCall(strCharCodeAt, string, i * 2));
+                const lo = hexVal(vmCall(strCharCodeAt, string, i * 2 + 1));
                 if (hi === -1 || lo === -1) throw new SyntaxErrorCtor("Invalid hex character");
                 ta[written++] = (hi << 4) | lo;
             }
@@ -4750,11 +4205,10 @@
                     }
                     alphabet = rawAlpha;
                 }
-                omitPadding = Boolean(options.omitPadding);
+                omitPadding = !!options.omitPadding;
             }
-            validateTA(ta);
+            const len = validateTA(ta);
             const chars = alphabet === "base64url" ? B64_URL : B64_STD;
-            const len = ta.length;
             let out = "";
             let i = 0;
             for (; i + 2 < len; i += 3) {
@@ -4773,7 +4227,7 @@
         }
         function toHex() {
             const ta = checkU8(this);
-            const len = ta.length;
+            const len = validateTA(ta);
             let out = "";
             for (let i = 0; i < len; i++) {
                 const b = ta[i];
@@ -4828,25 +4282,26 @@
         function toPropKey(p) {
             if (typeof p === "string" || typeof p === "symbol") return p;
             if (!isObjLike(p)) return "" + p;
-            const toPrim = p[Symbol.toPrimitive];
+            const toPrim = p[symToPrimitive];
             if (toPrim !== undefined && toPrim !== null) {
                 if (typeof toPrim !== "function") throw new TypeErrorCtor("@@toPrimitive is not a function");
-                const res = fnCall.call(toPrim, p, "string");
+                const res = vmCall(toPrim, p, "string");
                 if (isObjLike(res)) throw new TypeErrorCtor("Cannot convert object to primitive value");
                 return typeof res === "symbol" ? res : "" + res;
             }
             const ts = p.toString;
             if (typeof ts === "function") {
-                const res = fnCall.call(ts, p);
+                const res = vmCall(ts, p);
                 if (!isObjLike(res)) return typeof res === "symbol" ? res : "" + res;
             }
             const vo = p.valueOf;
             if (typeof vo === "function") {
-                const res = fnCall.call(vo, p);
+                const res = vmCall(vo, p);
                 if (!isObjLike(res)) return typeof res === "symbol" ? res : "" + res;
             }
             throw new TypeErrorCtor("Cannot convert object to primitive value");
         }
+        const descFields = ["value", "writable", "get", "set", "enumerable", "configurable"];
         function isDataDesc(d) {
             return d !== undefined && ("value" in d || "writable" in d);
         }
@@ -4855,11 +4310,11 @@
         }
         function toPropDesc(Obj) {
             if (!isObjLike(Obj)) throw new TypeErrorCtor("Property description must be an object");
-            const desc = {};
-            if ("enumerable" in Obj) desc.enumerable = Boolean(Obj.enumerable);
-            if ("configurable" in Obj) desc.configurable = Boolean(Obj.configurable);
+            const desc = { __proto__: null };
+            if ("enumerable" in Obj) desc.enumerable = !!Obj.enumerable;
+            if ("configurable" in Obj) desc.configurable = !!Obj.configurable;
             if ("value" in Obj) desc.value = Obj.value;
-            if ("writable" in Obj) desc.writable = Boolean(Obj.writable);
+            if ("writable" in Obj) desc.writable = !!Obj.writable;
             if ("get" in Obj) {
                 const g = Obj.get;
                 if (g !== undefined && typeof g !== "function") throw new TypeErrorCtor("Getter must be a function");
@@ -4890,12 +4345,10 @@
         function fromPropDesc(desc) {
             if (desc === undefined) return undefined;
             const obj = {};
-            if ("value" in desc) obj.value = desc.value;
-            if ("writable" in desc) obj.writable = desc.writable;
-            if ("get" in desc) obj.get = desc.get;
-            if ("set" in desc) obj.set = desc.set;
-            if ("enumerable" in desc) obj.enumerable = desc.enumerable;
-            if ("configurable" in desc) obj.configurable = desc.configurable;
+            for (let i = 0; i < descFields.length; i++) {
+                const k = descFields[i];
+                if (k in desc) createData(obj, k, desc[k]);
+            }
             return obj;
         }
         function isCompatiblePropDesc(extensible, desc, current) {
@@ -4905,20 +4358,46 @@
             }
             if (!current.configurable) {
                 if ("configurable" in desc && desc.configurable) return false;
-                if ("enumerable" in desc && Boolean(desc.enumerable) !== Boolean(current.enumerable)) return false;
+                if ("enumerable" in desc && !!desc.enumerable !== !!current.enumerable) return false;
                 if (isDataDesc(desc) || isAccessorDesc(desc)) {
                     if (isDataDesc(current) !== isDataDesc(desc)) return false;
                     if (isDataDesc(current)) {
                         if (!current.writable) {
                             if ("writable" in desc && desc.writable) return false;
-                            if ("value" in desc && !Object.is(desc.value, current.value)) return false;
+                            if ("value" in desc && !objectIs(desc.value, current.value)) return false;
                         }
                     } else {
-                        if ("set" in desc && !Object.is(desc.set, current.set)) return false;
-                        if ("get" in desc && !Object.is(desc.get, current.get)) return false;
+                        if ("set" in desc && !objectIs(desc.set, current.set)) return false;
+                        if ("get" in desc && !objectIs(desc.get, current.get)) return false;
                     }
                 }
             }
+            return true;
+        }
+
+        // User code that the native defineProperty would need: ToUint32 and ToNumber of an array length
+        function convertLength(O, key, desc) {
+            if (key === "length" && isObjLike(desc.value) && slotOf(O) === "Array") {
+                const len = desc.value >>> 0;
+                if (len !== +desc.value) throw new RangeErrorCtor("Invalid array length");
+                desc.value = len;
+            }
+        }
+        // Whether a typed array treats `key` as an element index (valid or not)
+        function isElementKey(O, key) {
+            if (typeof key !== "string" || slotOf(O) !== "TypedArray") return false;
+            return key === "-0" || `${+key}` === key;
+        }
+        function getOwnDesc(O, key) {
+            if (!isElementKey(O, key)) return origGetOwnDesc(O, key);
+            return key in O ? { __proto__: null, value: O[key], writable: true, enumerable: true, configurable: true } : undefined;
+        }
+        // [[DefineOwnProperty]] of a typed array element, or undefined when `key` is an ordinary key
+        function defineElement(O, key, desc) {
+            if (!isElementKey(O, key)) return undefined;
+            if (!(key in O)) return false;
+            if (desc.configurable === false || desc.enumerable === false || desc.writable === false || isAccessorDesc(desc)) return false;
+            if ("value" in desc) O[key] = desc.value;
             return true;
         }
 
@@ -4933,7 +4412,7 @@
                 const trap = getTrap(handler, "defineProperty");
                 if (trap === undefined) return reflDefineProperty(target, key, desc);
                 const descObj = fromPropDesc(desc);
-                const ok = Boolean(trap.call(handler, target, key, descObj));
+                const ok = !!rApply(trap, handler, [target, key, descObj]);
                 if (!ok) return false;
                 const targetDesc = reflGetOwnPropDesc(target, key);
                 const ext = reflIsExtensible(target);
@@ -4955,6 +4434,12 @@
                 }
                 return true;
             }
+            const element = defineElement(O, key, desc);
+            if (element !== undefined) return element;
+            convertLength(O, key, desc);
+            if (key === "length" && desc.value !== undefined && desc.value >>> 0 !== +desc.value && slotOf(O) === "Array") {
+                throw new RangeErrorCtor("Invalid array length");
+            }
             try {
                 origDefProp(O, key, desc);
                 return true;
@@ -4971,7 +4456,13 @@
                 if (!ok) throw new TypeErrorCtor("'defineProperty' on proxy: trap returned falsish");
                 return O;
             }
-            return origDefProp(O, P, Attributes);
+            const key = toPropKey(P);
+            const desc = toPropDesc(Attributes);
+            const element = defineElement(O, key, desc);
+            if (element === false) throw new TypeErrorCtor("Cannot redefine a typed array element");
+            if (element) return O;
+            convertLength(O, key, desc);
+            return origDefProp(O, key, desc);
         }
 
         function reflGetOwnPropDesc(O, P) {
@@ -4983,7 +4474,7 @@
                 const target = pi[0], handler = pi[1];
                 const trap = getTrap(handler, "getOwnPropertyDescriptor");
                 if (trap === undefined) return reflGetOwnPropDesc(target, key);
-                const res = trap.call(handler, target, key);
+                const res = rApply(trap, handler, [target, key]);
                 if (res !== undefined && !isObjLike(res)) {
                     throw new TypeErrorCtor("'getOwnPropertyDescriptor' on proxy: trap returned neither object nor undefined");
                 }
@@ -5009,21 +4500,21 @@
                 }
                 return fromPropDesc(resultDesc);
             }
-            return origGetOwnDesc(O, key);
+            return getOwnDesc(O, key);
         }
 
         function objGetOwnPropDesc(O, P) {
             if (O === null || O === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
-            const obj = Object(O);
+            const obj = ObjectCtor(O);
             const key = toPropKey(P);
             const pi = proxyInfo(obj);
             if (pi !== undefined) return reflGetOwnPropDesc(obj, key);
-            return origGetOwnDesc(obj, key);
+            return getOwnDesc(obj, key);
         }
 
         def(Object, "hasOwn", function hasOwn(O, P) {
             if (O === null || O === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
-            const obj = Object(O);
+            const obj = ObjectCtor(O);
             const key = toPropKey(P);
             return reflGetOwnPropDesc(obj, key) !== undefined;
         }, 2);
@@ -5031,14 +4522,14 @@
         def(Object.prototype, "hasOwnProperty", function hasOwnProperty(V) {
             const key = toPropKey(V);
             if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
-            const obj = Object(this);
+            const obj = ObjectCtor(this);
             return reflGetOwnPropDesc(obj, key) !== undefined;
         }, 1);
 
         def(Object.prototype, "propertyIsEnumerable", function propertyIsEnumerable(V) {
             const key = toPropKey(V);
             if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
-            const obj = Object(this);
+            const obj = ObjectCtor(this);
             const d = reflGetOwnPropDesc(obj, key);
             return d !== undefined && !!d.enumerable;
         }, 1);
@@ -5046,10 +4537,10 @@
         def(Object.prototype, "isPrototypeOf", function isPrototypeOf(V) {
             if (!isObjLike(V)) return false;
             if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
-            const O = Object(this);
+            const O = ObjectCtor(this);
             let cur = V;
             while (true) {
-                cur = Object.getPrototypeOf(cur);
+                cur = objectGetPrototypeOf(cur);
                 if (cur === null) return false;
                 if (O === cur) return true;
             }
@@ -5066,13 +4557,13 @@
                 }
                 const desc = reflGetOwnPropDesc(thisVal, p);
                 if (desc === undefined) {
-                    defineProperty(thisVal, p, { value: v, writable: true, enumerable: true, configurable: true });
+                    defineProperty(thisVal, p, { __proto__: null, value: v, writable: true, enumerable: true, configurable: true });
                 } else {
                     thisVal[p] = v;
                 }
             }
             const tagGet = __vm__.setMeta(function () { return "Iterator"; }, "get [Symbol.toStringTag]", 0, false);
-            const tagSet = __vm__.setMeta(function (v) { setterIgnoringProto(this, iterProto, Symbol.toStringTag, v); }, "set [Symbol.toStringTag]", 1, false);
+            const tagSet = __vm__.setMeta(function (v) { setterIgnoringProto(this, iterProto, symToStringTag, v); }, "set [Symbol.toStringTag]", 1, false);
             defineProperty(iterProto, Symbol.toStringTag, {
                 get: tagGet,
                 set: tagSet,
@@ -5098,21 +4589,21 @@
                 const target = pi[0], handler = pi[1];
                 const trap = getTrap(handler, "ownKeys");
                 if (trap === undefined) return reflOwnKeys(target);
-                const list = trap.call(handler, target);
+                const list = rApply(trap, handler, [target]);
                 if (!isObjLike(list)) throw new TypeErrorCtor("'ownKeys' on proxy: trap returned non-object");
-                const len = Number(list.length) || 0;
+                const len = NumberCtor(list.length) || 0;
                 const keys = [];
-                const seen = new Set();
+                const seen = new SetCtor();
                 for (let i = 0; i < len; i++) {
                     const k = list[i];
                     if (typeof k !== "string" && typeof k !== "symbol") {
                         throw new TypeErrorCtor("'ownKeys' on proxy: trap result must contain only strings and symbols");
                     }
-                    if (seen.has(k)) {
+                    if (vmCall(setHas, seen, k)) {
                         throw new TypeErrorCtor("'ownKeys' on proxy: trap returned duplicate key");
                     }
-                    seen.add(k);
-                    keys.push(k);
+                    vmCall(setAdd, seen, k);
+                    vmCall(arrPush, keys, k);
                 }
                 const ext = reflIsExtensible(target);
                 const targetKeys = reflOwnKeys(target);
@@ -5121,23 +4612,24 @@
                 for (let i = 0; i < targetKeys.length; i++) {
                     const tk = targetKeys[i];
                     const td = reflGetOwnPropDesc(target, tk);
-                    if (td !== undefined && !td.configurable) targetNonCfg.push(tk);
-                    else if (td !== undefined) targetCfg.push(tk);
+                    if (td !== undefined && !td.configurable) vmCall(arrPush, targetNonCfg, tk);
+                    else if (td !== undefined) vmCall(arrPush, targetCfg, tk);
                 }
                 if (ext && targetNonCfg.length === 0) return keys;
-                const unchecked = new Set(keys);
+                const unchecked = new SetCtor();
+                for (let i = 0; i < keys.length; i++) vmCall(setAdd, unchecked, keys[i]);
                 for (let i = 0; i < targetNonCfg.length; i++) {
-                    if (!unchecked.has(targetNonCfg[i])) {
+                    if (!vmCall(setHas, unchecked, targetNonCfg[i])) {
                         throw new TypeErrorCtor("'ownKeys' on proxy: trap result did not include non-configurable property");
                     }
-                    unchecked.delete(targetNonCfg[i]);
+                    vmCall(setDelete, unchecked, targetNonCfg[i]);
                 }
                 if (ext) return keys;
                 for (let i = 0; i < targetCfg.length; i++) {
-                    if (!unchecked.has(targetCfg[i])) {
+                    if (!vmCall(setHas, unchecked, targetCfg[i])) {
                         throw new TypeErrorCtor("'ownKeys' on proxy: trap result did not include property of non-extensible target");
                     }
-                    unchecked.delete(targetCfg[i]);
+                    vmCall(setDelete, unchecked, targetCfg[i]);
                 }
                 if (unchecked.size > 0) {
                     throw new TypeErrorCtor("'ownKeys' on proxy: trap returned extra keys for non-extensible target");
@@ -5153,7 +4645,7 @@
             if (pi !== undefined) {
                 const all = reflOwnKeys(O);
                 const out = [];
-                for (let i = 0; i < all.length; i++) if (typeof all[i] === "string") out.push(all[i]);
+                for (let i = 0; i < all.length; i++) if (typeof all[i] === "string") vmCall(arrPush, out, all[i]);
                 return out;
             }
             return origGetOwnNames(O);
@@ -5165,7 +4657,7 @@
             if (pi !== undefined) {
                 const all = reflOwnKeys(O);
                 const out = [];
-                for (let i = 0; i < all.length; i++) if (typeof all[i] === "symbol") out.push(all[i]);
+                for (let i = 0; i < all.length; i++) if (typeof all[i] === "symbol") vmCall(arrPush, out, all[i]);
                 return out;
             }
             return origGetOwnSyms(O);
@@ -5180,7 +4672,7 @@
                 for (let i = 0; i < all.length; i++) {
                     if (typeof all[i] === "string") {
                         const d = reflGetOwnPropDesc(O, all[i]);
-                        if (d !== undefined && d.enumerable) out.push(all[i]);
+                        if (d !== undefined && d.enumerable) vmCall(arrPush, out, all[i]);
                     }
                 }
                 return out;
@@ -5197,7 +4689,7 @@
                 const target = pi[0], handler = pi[1];
                 const trap = getTrap(handler, "has");
                 if (trap === undefined) return reflHas(target, key);
-                const ok = Boolean(trap.call(handler, target, key));
+                const ok = !!rApply(trap, handler, [target, key]);
                 if (!ok) {
                     const td = reflGetOwnPropDesc(target, key);
                     if (td !== undefined && (!td.configurable || !reflIsExtensible(target))) {
@@ -5206,7 +4698,7 @@
                 }
                 return ok;
             }
-            return origReflHas(O, key);
+            return key in O;
         }
 
         function reflDeleteProperty(O, P) {
@@ -5218,7 +4710,7 @@
                 const target = pi[0], handler = pi[1];
                 const trap = getTrap(handler, "deleteProperty");
                 if (trap === undefined) return reflDeleteProperty(target, key);
-                const ok = Boolean(trap.call(handler, target, key));
+                const ok = !!rApply(trap, handler, [target, key]);
                 if (!ok) return false;
                 const td = reflGetOwnPropDesc(target, key);
                 if (td !== undefined && (!td.configurable || !reflIsExtensible(target))) {
@@ -5226,7 +4718,7 @@
                 }
                 return true;
             }
-            return origReflDel(O, key);
+            return isElementKey(O, key) ? !(key in O) : origReflDel(O, key);
         }
 
         function reflGetProto(O) {
@@ -5237,7 +4729,7 @@
                 const target = pi[0], handler = pi[1];
                 const trap = getTrap(handler, "getPrototypeOf");
                 if (trap === undefined) return reflGetProto(target);
-                const res = trap.call(handler, target);
+                const res = rApply(trap, handler, [target]);
                 if (res !== null && !isObjLike(res)) {
                     throw new TypeErrorCtor("'getPrototypeOf' on proxy: trap returned neither object nor null");
                 }
@@ -5265,7 +4757,7 @@
                 const target = pi[0], handler = pi[1];
                 const trap = getTrap(handler, "setPrototypeOf");
                 if (trap === undefined) return reflSetProto(target, proto);
-                const ok = Boolean(trap.call(handler, target, proto));
+                const ok = !!rApply(trap, handler, [target, proto]);
                 if (!ok) return false;
                 if (!reflIsExtensible(target) && proto !== reflGetProto(target)) {
                     throw new TypeErrorCtor("'setPrototypeOf' on proxy: trap returned truish for non-extensible target");
@@ -5308,7 +4800,7 @@
                 const target = pi[0], handler = pi[1];
                 const trap = getTrap(handler, "isExtensible");
                 if (trap === undefined) return reflIsExtensible(target);
-                const res = Boolean(trap.call(handler, target));
+                const res = !!rApply(trap, handler, [target]);
                 if (res !== reflIsExtensible(target)) {
                     throw new TypeErrorCtor("'isExtensible' on proxy: trap result does not reflect extensibility of proxy target");
                 }
@@ -5324,6 +4816,7 @@
             return origIsExt(O);
         }
 
+        const vmPreventExtensions = Reflect.preventExtensions;
         function reflPreventExtensions(O) {
             if (!isObjLike(O)) throw new TypeErrorCtor("Reflect.preventExtensions called on non-object");
             const pi = proxyInfo(O);
@@ -5332,14 +4825,13 @@
                 const target = pi[0], handler = pi[1];
                 const trap = getTrap(handler, "preventExtensions");
                 if (trap === undefined) return reflPreventExtensions(target);
-                const ok = Boolean(trap.call(handler, target));
+                const ok = !!rApply(trap, handler, [target]);
                 if (ok && reflIsExtensible(target)) {
                     throw new TypeErrorCtor("'preventExtensions' on proxy: trap returned truish but target is extensible");
                 }
                 return ok;
             }
-            origPrevExt(O);
-            return true;
+            return vmPreventExtensions(O);
         }
 
         function objPreventExtensions(O) {
@@ -5352,6 +4844,11 @@
             return origPrevExt(O);
         }
 
+        full.ownKeys = reflOwnKeys;
+        full.getOwnDesc = reflGetOwnPropDesc;
+        full.defineProperty = objDefineProperty;
+        full.keys = objKeys;
+        const Reflect_construct = Reflect.construct;
         const origReflGet = Reflect.get;
         const origReflSet = Reflect.set;
 
@@ -5365,10 +4862,10 @@
                 const target = pi[0], handler = pi[1];
                 const trap = getTrap(handler, "get");
                 if (trap === undefined) return reflGet(target, key, recv);
-                const res = trap.call(handler, target, key, recv);
+                const res = rApply(trap, handler, [target, key, recv]);
                 const td = reflGetOwnPropDesc(target, key);
                 if (td !== undefined && !td.configurable) {
-                    if (isDataDesc(td) && !td.writable && !Object.is(res, td.value)) {
+                    if (isDataDesc(td) && !td.writable && !objectIs(res, td.value)) {
                         throw new TypeErrorCtor("'get' on proxy: property is read-only and non-configurable but trap did not return its actual value");
                     }
                     if (isAccessorDesc(td) && td.get === undefined && res !== undefined) {
@@ -5377,7 +4874,7 @@
                 }
                 return res;
             }
-            return origReflGet(O, key, recv);
+            return isElementKey(O, key) ? O[key] : origReflGet(O, key, recv);
         }
 
         function ordinarySetWithOwnDesc(O, P, V, Receiver, ownDesc) {
@@ -5386,7 +4883,7 @@
                 if (parent !== null) {
                     return reflSet(parent, P, V, Receiver);
                 }
-                ownDesc = { value: undefined, writable: true, enumerable: true, configurable: true };
+                ownDesc = { __proto__: null, value: undefined, writable: true, enumerable: true, configurable: true };
             }
             if (isDataDesc(ownDesc)) {
                 if (!ownDesc.writable) return false;
@@ -5395,13 +4892,13 @@
                 if (existing !== undefined) {
                     if (isAccessorDesc(existing)) return false;
                     if (!existing.writable) return false;
-                    return reflDefineProperty(Receiver, P, { value: V });
+                    return reflDefineProperty(Receiver, P, { __proto__: null, value: V });
                 }
-                return reflDefineProperty(Receiver, P, { value: V, writable: true, enumerable: true, configurable: true });
+                return reflDefineProperty(Receiver, P, { __proto__: null, value: V, writable: true, enumerable: true, configurable: true });
             }
             const setter = ownDesc.set;
             if (setter === undefined) return false;
-            setter.call(Receiver, V);
+            vmCall(setter, Receiver, V);
             return true;
         }
 
@@ -5415,11 +4912,11 @@
                 const target = pi[0], handler = pi[1];
                 const trap = getTrap(handler, "set");
                 if (trap === undefined) return reflSet(target, key, V, recv);
-                const ok = Boolean(trap.call(handler, target, key, V, recv));
+                const ok = !!rApply(trap, handler, [target, key, V, recv]);
                 if (!ok) return false;
                 const td = reflGetOwnPropDesc(target, key);
                 if (td !== undefined && !td.configurable) {
-                    if (isDataDesc(td) && !td.writable && !Object.is(V, td.value)) {
+                    if (isDataDesc(td) && !td.writable && !objectIs(V, td.value)) {
                         throw new TypeErrorCtor("'set' on proxy: trap returned truish for read-only non-configurable property with different value");
                     }
                     if (isAccessorDesc(td) && td.set === undefined) {
@@ -5429,7 +4926,14 @@
                 return true;
             }
             if (vmIsModuleNs(O)) return false;
-            const ownDesc = origGetOwnDesc(O, key);
+            if (isElementKey(O, key)) {
+                if (O === recv) {
+                    O[key] = V;
+                    return true;
+                }
+                if (!(key in O)) return true;
+            }
+            const ownDesc = getOwnDesc(O, key);
             return ordinarySetWithOwnDesc(O, key, V, recv, ownDesc);
         }
 
@@ -5448,8 +4952,44 @@
         __vm__.defineRootHook("[proxyHas]", reflHas);
         __vm__.defineRootHook("[proxySet]", proxySetStrict);
         __vm__.defineRootHook("[proxyDelete]", proxyDeleteStrict);
+        const keysIterator = __vm__.keysIterator;
+        __vm__.defineRootHook("[forInKeys]", (O) => {
+            const keys = [];
+            const seen = { __proto__: null };
+            let n = 0;
+            for (let cur = O; cur !== null; cur = reflGetProto(cur)) {
+                const own = reflOwnKeys(cur);
+                for (let i = 0; i < own.length; i++) {
+                    const k = own[i];
+                    if (typeof k !== "string" || k in seen) continue;
+                    const d = reflGetOwnPropDesc(cur, k);
+                    if (d === undefined) continue;
+                    seen[k] = true;
+                    if (d.enumerable) createData(keys, n++, k);
+                }
+            }
+            return keysIterator(keys);
+        });
+        // `new` of a native constructor when reading `newTarget.prototype` runs user code
+        __vm__.defineRootHook("[constructExotic]", (Ctor, args, newTarget) => {
+            if (Ctor === PromiseCtor && typeof args[0] !== "function") throw new TypeErrorCtor("Promise resolver is not a function");
+            const defaultProto = Ctor.prototype;
+            const proto = protoFor(newTarget, defaultProto);
+            const obj = Reflect_construct(Ctor, args);
+            origSetProto(obj, proto);
+            return obj;
+        });
+        __vm__.defineRootHook("[proxyGet]", (O, P, receiver) => reflGet(O, P, receiver));
+        __vm__.defineRootHook("[proxySetSloppy]", (O, P, V, receiver) => reflSet(O, P, V, receiver));
+        __vm__.defineRootHook("[proxySetStrict]", (O, P, V, receiver) => {
+            if (!reflSet(O, P, V, receiver)) throw new TypeErrorCtor("'set' on proxy: trap returned falsish");
+        });
+        __vm__.defineRootHook("[setLengthStrict]", function (value) {
+            if (!reflDefineProperty(this, "length", { value })) throw new TypeErrorCtor("Cannot assign to read only property 'length'");
+        });
+        __vm__.defineRootHook("[setLengthSloppy]", function (value) { reflDefineProperty(this, "length", { value }); });
         __vm__.defineRootHook("[defineField]", function (obj, key, val) {
-            defineProperty(obj, key, { value: val, writable: true, enumerable: true, configurable: true });
+            defineProperty(obj, key, { __proto__: null, value: val, writable: true, enumerable: true, configurable: true });
         });
 
         const origFreeze = Object.freeze;
@@ -5496,32 +5036,118 @@
 
         function objFreeze(O) {
             if (!isObjLike(O)) return O;
-            if (proxyInfo(O) !== undefined) {
-                if (!setIntegrityLevel(O, "frozen")) throw new TypeErrorCtor("Cannot freeze proxy");
-                return O;
+            // Elements of a typed array can not be frozen
+            if (slotOf(O) === "TypedArray" && (!vmPreventExtensions(O) || 0 in O)) throw new TypeErrorCtor("Cannot freeze array buffer views with elements");
+            if (proxyInfo(O) !== undefined || origFreeze(O) === undefined) {
+                if (!setIntegrityLevel(O, "frozen")) throw new TypeErrorCtor("Cannot freeze object");
             }
-            return origFreeze(O);
+            return O;
         }
 
         function objSeal(O) {
             if (!isObjLike(O)) return O;
-            if (proxyInfo(O) !== undefined) {
-                if (!setIntegrityLevel(O, "sealed")) throw new TypeErrorCtor("Cannot seal proxy");
-                return O;
+            if (proxyInfo(O) !== undefined || origSeal(O) === undefined) {
+                if (!setIntegrityLevel(O, "sealed")) throw new TypeErrorCtor("Cannot seal object");
             }
-            return origSeal(O);
+            return O;
         }
 
         function objIsFrozen(O) {
             if (!isObjLike(O)) return true;
-            if (proxyInfo(O) !== undefined) return testIntegrityLevel(O, "frozen");
-            return origIsFrozen(O);
+            const res = proxyInfo(O) !== undefined ? undefined : origIsFrozen(O);
+            return res !== undefined ? res : testIntegrityLevel(O, "frozen");
         }
 
         function objIsSealed(O) {
             if (!isObjLike(O)) return true;
-            if (proxyInfo(O) !== undefined) return testIntegrityLevel(O, "sealed");
-            return origIsSealed(O);
+            const res = proxyInfo(O) !== undefined ? undefined : origIsSealed(O);
+            return res !== undefined ? res : testIntegrityLevel(O, "sealed");
+        }
+
+        function objDefineProperties(O, Properties) {
+            if (!isObjLike(O)) throw new TypeErrorCtor("Object.defineProperties called on non-object");
+            const props = toObj(Properties);
+            const keys = reflOwnKeys(props);
+            const list = [];
+            let n = 0;
+            for (let i = 0; i < keys.length; i++) {
+                const d = reflGetOwnPropDesc(props, keys[i]);
+                if (d !== undefined && d.enumerable) createData(list, n++, [keys[i], toPropDesc(props[keys[i]])]);
+            }
+            for (let i = 0; i < n; i++) objDefineProperty(O, list[i][0], list[i][1]);
+            return O;
+        }
+        const origObjCreate = Object.create;
+        function objCreate(O, Properties) {
+            if (O !== null && !isObjLike(O)) throw new TypeErrorCtor("Object prototype may only be an Object or null");
+            const obj = origObjCreate(O);
+            return Properties === undefined ? obj : objDefineProperties(obj, Properties);
+        }
+        const origIsEnumerable = nativeIsEnumerable;
+        // Call fn(key) for each own enumerable property that still exists when its turn comes
+        function eachEnumerable(from, symbols, fn) {
+            const plain = proxyInfo(from) === undefined;
+            const keys = plain && !symbols ? origObjKeys(from) : reflOwnKeys(from);
+            for (let i = 0; i < keys.length; i++) {
+                const k = keys[i];
+                if (!symbols && typeof k !== "string") continue;
+                if (plain) {
+                    if (!rApply(origIsEnumerable, from, [k])) continue;
+                } else {
+                    const d = reflGetOwnPropDesc(from, k);
+                    if (d === undefined || !d.enumerable) continue;
+                }
+                fn(k);
+            }
+        }
+        function objAssign(target) {
+            const to = toObj(target);
+            for (let i = 1; i < arguments.length; i++) {
+                if (arguments[i] === null || arguments[i] === undefined) continue;
+                const from = ObjectCtor(arguments[i]);
+                eachEnumerable(from, true, (k) => { to[k] = from[k]; });
+            }
+            return to;
+        }
+        const origObjValues = Object.values;
+        const origObjEntries = Object.entries;
+        function objValues(O) {
+            const obj = toObj(O);
+            const fast = proxyInfo(obj) === undefined ? origObjValues(obj) : undefined;
+            if (fast !== undefined) return fast;
+            const out = [];
+            let n = 0;
+            eachEnumerable(obj, false, (k) => createData(out, n++, obj[k]));
+            return out;
+        }
+        function objEntries(O) {
+            const obj = toObj(O);
+            const fast = proxyInfo(obj) === undefined ? origObjEntries(obj) : undefined;
+            if (fast !== undefined) return fast;
+            const out = [];
+            let n = 0;
+            eachEnumerable(obj, false, (k) => createData(out, n++, [k, obj[k]]));
+            return out;
+        }
+        function objFromEntries(iterable) {
+            const obj = {};
+            iterate(iterable, (entry) => {
+                if (!isObjLike(entry)) throw new TypeErrorCtor("Iterator value is not an entry object");
+                const k = entry[0];
+                const v = entry[1];
+                createData(obj, toPropKey(k), v);
+            });
+            return obj;
+        }
+        function objGetOwnPropDescs(O) {
+            const obj = toObj(O);
+            const keys = reflOwnKeys(obj);
+            const out = {};
+            for (let i = 0; i < keys.length; i++) {
+                const d = reflGetOwnPropDesc(obj, keys[i]);
+                if (d !== undefined) createData(out, keys[i], d);
+            }
+            return out;
         }
 
         const origProxyRevocable = Proxy.revocable;
@@ -5534,6 +5160,13 @@
         }
 
         const wrapMeta = [
+            [Object, "defineProperties", objDefineProperties, 2],
+            [Object, "create", objCreate, 2],
+            [Object, "assign", objAssign, 2],
+            [Object, "values", objValues, 1],
+            [Object, "entries", objEntries, 1],
+            [Object, "fromEntries", objFromEntries, 1],
+            [Object, "getOwnPropertyDescriptors", objGetOwnPropDescs, 1],
             [Proxy, "revocable", proxyRevocable, 2],
             [Reflect, "get", reflGet, 2],
             [Reflect, "set", reflSet, 3],
@@ -5566,4 +5199,27 @@
             origDefProp(obj, name, { value: fn, writable: true, enumerable: false, configurable: true });
         }
     }
+
+    // Some of these were defined or replaced above
+    AggregateErrorCtor = AggregateError;
+    SuppressedErrorCtor = SuppressedError;
+    objIsPrototypeOf = Object.prototype.isPrototypeOf;
+    objectCreate = Object.create;
+    objectFreeze = Object.freeze;
+    objectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+    objectGetOwnPropertyNames = Object.getOwnPropertyNames;
+    objectGetPrototypeOf = Object.getPrototypeOf;
+    objectIs = Object.is;
+    objectKeys = Object.keys;
+    objectPreventExtensions = Object.preventExtensions;
+    objectSetPrototypeOf = Object.setPrototypeOf;
+    reflectDefineProperty = Reflect.defineProperty;
+    reflectDeleteProperty = Reflect.deleteProperty;
+    reflectGet = Reflect.get;
+    reflectGetOwnPropertyDescriptor = Reflect.getOwnPropertyDescriptor;
+    reflectHas = Reflect.has;
+    reflectOwnKeys = Reflect.ownKeys;
+    rejectPromise = Promise.reject;
+    resolvePromise = Promise.resolve;
+    taSort = Object.getPrototypeOf(Uint8Array.prototype).sort;
 })();

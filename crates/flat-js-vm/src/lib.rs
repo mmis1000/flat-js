@@ -6,6 +6,7 @@ pub mod debug;
 pub mod heap;
 pub mod intl;
 pub mod precompiled_builtins;
+pub mod regexp;
 pub mod snapshot;
 pub mod temporal;
 pub mod value;
@@ -23,6 +24,8 @@ pub const STATUS_HOST_CALL: i32 = 2;
 pub const STATUS_THROWN: i32 = 3;
 pub const STATUS_COMPILE_REQUEST: i32 = 4;
 pub const STATUS_DEBUGGER_PAUSE: i32 = 5;
+/// JS read the clock (`Date.now()`, `new Date()`, `Temporal.Now`). Reply with `vm_host_return_f64` in epoch milliseconds.
+pub const STATUS_TIME_REQUEST: i32 = 6;
 pub const STATUS_ERROR: i32 = -1;
 
 // --- Single-instance Benchmark ABI (matches `scripts/wasm-prototype/bench-core.mjs`) ---
@@ -198,6 +201,16 @@ pub extern "C" fn vm_set_program_source(handle: u32, prog_id: u32, src_len: u32,
     }
 }
 
+/// Seed `Math.random`. The same seed gives the same sequence.
+#[no_mangle]
+pub extern "C" fn vm_seed_random(handle: u32, seed: u64) {
+    unsafe {
+        if let Some(slot) = get_slot_mut(handle) {
+            slot.vm.heap.random_state = seed;
+        }
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn vm_step(handle: u32, fuel: u32) -> i32 {
     unsafe {
@@ -208,6 +221,7 @@ pub extern "C" fn vm_step(handle: u32, fuel: u32) -> i32 {
                     STATUS_DONE
                 }
                 StepResult::Yielded => STATUS_YIELD_FUEL,
+                StepResult::HostCall(vm::HOST_ID_TIME) => STATUS_TIME_REQUEST,
                 StepResult::HostCall(_) => STATUS_HOST_CALL,
                 StepResult::CompileRequest => STATUS_COMPILE_REQUEST,
                 StepResult::DebuggerPause => STATUS_DEBUGGER_PAUSE,
@@ -539,6 +553,7 @@ pub extern "C" fn vm_drain_microtasks(handle: u32, fuel: u32) -> i32 {
             Some(slot) => match slot.vm.drain_microtasks(fuel) {
                 StepResult::Done(_) => STATUS_DONE,
                 StepResult::Yielded => STATUS_YIELD_FUEL,
+                StepResult::HostCall(vm::HOST_ID_TIME) => STATUS_TIME_REQUEST,
                 StepResult::HostCall(_) => STATUS_HOST_CALL,
                 StepResult::CompileRequest => STATUS_COMPILE_REQUEST,
                 StepResult::DebuggerPause => STATUS_DEBUGGER_PAUSE,

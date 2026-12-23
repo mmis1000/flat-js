@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs'
+import * as path from 'node:path'
 import { runInNewContext } from 'node:vm'
 import {
     evalRustVm,
@@ -817,6 +819,7 @@ describe('Rust linear-memory Wasm VM conformance', () => {
 
     test('GC reclaims short-lived allocations under loop pressure', () => {
         const sess = new RustVmSession()
+        const builtinCount = sess.gcLiveCount()
         try {
             sess.loadSource(`
                 let acc = 0;
@@ -830,7 +833,7 @@ describe('Rust linear-memory Wasm VM conformance', () => {
             expect(status).toBe(RUST_VM_STATUS_DONE)
             expect(sess.readResult()).toBe((5999 * 6000) / 2)
             // After GC runs during the 6000-iteration loop, live objects must be far below 12000!
-            expect(sess.gcLiveCount()).toBeLessThan(4000)
+            expect(sess.gcLiveCount() - builtinCount).toBeLessThan(4000)
         } finally {
             sess.dispose()
         }
@@ -1027,6 +1030,195 @@ describe('Rust linear-memory Wasm VM conformance', () => {
             expect(restored.runToCompletion()).toBe(expected)
         } finally {
             restored?.dispose()
+            sess.dispose()
+        }
+    })
+
+    describe('host supplied time and randomness', () => {
+        test('the clock is requested from the host each time it is read', () => {
+            let now = 1_700_000_000_000
+            const run = (source: string) => evalRustVm(source, undefined, { now: () => now++ })
+            expect(run('Date.now() + "," + Date.now()')).toBe('1700000000000,1700000000001')
+            expect(run('new Date().getTime() + "|" + new Date().toISOString()'))
+                .toBe('1700000000002|2023-11-14T22:13:20.003Z')
+            expect(run('new Date(5).getTime()')).toBe(5)
+        })
+
+        test('the clock can be read from a microtask', () => {
+            const sess = new RustVmSession(undefined, undefined, { now: () => 42 })
+            try {
+                const log: unknown[] = []
+                sess.defineHostCapability('record', (v) => { log.push(v); return undefined })
+                sess.loadSource('Promise.resolve().then(() => record(Date.now())); 0')
+                sess.runToCompletion()
+                sess.drainMicrotasks()
+                expect(log).toEqual([42])
+            } finally {
+                sess.dispose()
+            }
+        })
+
+        test('Math.random is determined by the seed', () => {
+            const run = (randomSeed?: bigint) =>
+                evalRustVm('[Math.random(), Math.random(), Math.random()].join()', undefined, { randomSeed })
+            expect(run(1n)).toBe(run(1n))
+            expect(run(1n)).not.toBe(run(2n))
+            expect(run()).not.toBe(run())
+            for (const v of String(run(3n)).split(',')) {
+                expect(Number(v)).toBeGreaterThanOrEqual(0)
+                expect(Number(v)).toBeLessThan(1)
+            }
+        })
+
+        test('a restored snapshot continues the same random sequence', () => {
+            const sess = new RustVmSession(undefined, undefined, { randomSeed: 9n })
+            let restored: RustVmSession | undefined
+            try {
+                sess.loadSource('let n = Math.random(); for (let i = 0; i < 5000; i++) n += Math.random(); n')
+                expect(sess.step(20_000)).toBe(RUST_VM_STATUS_YIELD_FUEL)
+                restored = RustVmSession.restore(sess.snapshot())
+                expect(restored.runToCompletion()).toBe(sess.runToCompletion())
+            } finally {
+                restored?.dispose()
+                sess.dispose()
+            }
+        })
+    })
+
+    describe('builtins agree with Node', () => {
+        const cases: Record<string, string> = {
+            'inherited arrays': `
+                const o = Object.create([7, 8]);
+                [o.length, o[1], 1 in o, 5 in o, Object.create(new String("abc")).length].join()`,
+            'array holes and accessors': `
+                const a = [3, , 1]; let seen = 0;
+                Object.defineProperty(a, 0, { get() { seen++; return 9 }, configurable: true });
+                [a.indexOf(9), a.includes(undefined), 1 in a.concat(), a.slice().length, seen > 0].join()`,
+            'array methods on array-likes': `
+                const like = { length: 2, 0: "a", 1: "b" };
+                Array.prototype.push.call(like, "c");
+                [like.length, like[2], Array.prototype.map.call(like, x => x + x).join(), Array.from(like).join()].join("|")`,
+            'argument conversion': `
+                const n = { valueOf() { return 2 } }, s = { toString() { return "b" } };
+                ["abcdef".slice(n), "abc".indexOf(s), [1, 2, 3].at(n), Math.max(n, 1), (255).toString({ valueOf: () => 16 }),
+                 encodeURIComponent({ toString: () => "a b" })].join("|")`,
+            'regular expressions': `
+                const re = /(?<y>\\d{4})-(?<m>\\d\\d)/g;
+                ["2024-05 2025-06".replace(re, "$<m>/$<y>"), [..."a1b2".matchAll(/[a-z](\\d)/g)].map(m => m[1] + m.index).join(),
+                 "aBc".replace(/b/i, (m, i) => m + i), "a,b;c".split(/([,;])/).join("|"),
+                 /a.c/s.flags, /x/y.test("ax")].join("#")`,
+            'proxies': `
+                const log = [];
+                const p = new Proxy({ a: 1 }, {
+                    get(t, k, r) { log.push("get " + String(k)); return Reflect.get(t, k, r) },
+                    has(t, k) { log.push("has " + String(k)); return k in t },
+                    ownKeys(t) { log.push("keys"); return Reflect.ownKeys(t) },
+                    set(t, k, v) { log.push("set " + String(k)); t[k] = v; return true },
+                });
+                p.b = p.a + 1; "b" in p; ({ ...p }); Object.create(p).a;
+                log.join()`,
+            'dates': `
+                const d = new Date(Date.UTC(2024, 0, 31, 12)); d.setUTCMonth(1);
+                [d.toISOString(), new Date(NaN).getTime(), Date.parse("2024-02-30T00:00:00Z"), Date.parse("Tue, 14 Nov 2023 22:13:20 GMT"),
+                 d.toUTCString(), JSON.stringify({ d })].join("|")`,
+            'typed arrays': `
+                const a = new Uint8Array([1, 2, 300]);
+                [a.join(), a["1.5"], "1.5" in a, "-0" in a, 1 in a, delete a[9], a.with(0, 7).join(), a.subarray(1).join(),
+                 Float64Array.from([1.5, 2]).map(x => x * 2).join(), new BigInt64Array([5n])[0].toString(),
+                 a.toString === Array.prototype.toString].join("|")`,
+            'errors': `
+                class E extends TypeError {}
+                const names = [];
+                for (const f of [() => new AggregateError(), () => new Map([1]), () => new FinalizationRegistry(1), () => Symbol() + "",
+                    () => new ArrayBuffer(-1), () => (1).toFixed(101), () => "a".repeat(-1), () => BigInt(1.5)]) {
+                    try { f(); names.push("none") } catch (e) { names.push(e.name) }
+                }
+                [names.join(), new AggregateError(new Set([1, 2]), "m").errors.join(), new E("x", { cause: 3 }).cause, String(new E("x"))].join("|")`,
+            'number and BigInt formatting': `
+                [(0.000001234).toString(), (1e21).toFixed(2), (1.005).toPrecision(3), (123.456).toExponential(2),
+                 (0.5).toString(2), (-255n).toString(16), BigInt.asIntN(8, 255n), Number("0x1f"), parseFloat("1.5e3x")].join("|")`,
+        }
+        for (const [name, source] of Object.entries(cases)) {
+            test(name, () => expectSameAsNode(source))
+        }
+    })
+
+    test('builtins do not go through globals and prototypes that user code can replace', () => {
+        const source = readFileSync(path.join(__dirname, 'fixures/builtins-poisoned-realm.js'), 'utf8')
+        expect(evalRustVm(source)).toMatch(/^checked \d+$/)
+    })
+
+    test('Atomics on every integer element type', () => {
+        expectSameAsNode(`
+            const i16 = new Int16Array([-1]), u32 = new Uint32Array([4294967291]), b64 = new BigInt64Array(1);
+            const i32 = new Int32Array(new SharedArrayBuffer(8));
+            const error = f => { try { return f() } catch (e) { return e.name } };
+            [Atomics.compareExchange(i16, 0, 65535, 7), i16[0], Atomics.add(u32, 0, 6), u32[0], Atomics.add(b64, 0, 5n), b64[0],
+             Atomics.exchange(b64, 0, -1n), Atomics.store(i16, 0, 65536.7), Atomics.load(i16, 0), error(() => Atomics.add(b64, 0, 1)),
+             error(() => Atomics.load(new Float64Array(1), 0)), Atomics.waitAsync(i32, 0, 1).value, Atomics.waitAsync(i32, 0, 0).async,
+             Atomics.notify(i32, 1), Atomics.notify(i32, 0)].join("|")
+        `)
+    })
+
+    test('arguments can be forwarded with apply', () => {
+        expectSameAsNode(`
+            function show(a, b) { return a + ":" + b + ":" + arguments.length }
+            function sloppy(x) { x = 5; return show.apply(this, arguments) }
+            function strict(x) { "use strict"; x = 5; return show.apply(this, arguments) }
+            function holey() { delete arguments[0]; return show.apply(this, arguments) }
+            [sloppy(1, 2), strict(1, 2), holey(1, 2), sloppy(), Math.max.apply(null, { length: 2, 0: 3, 1: 4 })].join("|")
+        `)
+    })
+
+    test('awaiting an object whose "then" is a getter or a proxy trap', () => {
+        const sess = new RustVmSession()
+        try {
+            const log: unknown[] = []
+            sess.defineHostCapability('record', (v) => { log.push(v); return undefined })
+            sess.loadSource(`
+                const thenable = v => ({ get then() { return resolve => resolve(v) } });
+                const proxied = v => new Proxy({ then(resolve) { resolve(v) } }, { get: (t, k) => t[k] });
+                async function returned() { return thenable(3) }
+                async function* yielded() { yield proxied(4) }
+                (async () => {
+                    record(await thenable(1));
+                    record(await proxied(2));
+                    record(await returned());
+                    record((await yielded().next()).value);
+                    try { await { get then() { throw 5 } } } catch (e) { record(e) }
+                })();
+                0
+            `)
+            sess.runToCompletion()
+            sess.drainMicrotasks()
+            expect(log).toEqual([1, 2, 3, 4, 5])
+        } finally {
+            sess.dispose()
+        }
+    })
+
+    test('async generators await and close what they delegate to', () => {
+        const sess = new RustVmSession()
+        try {
+            let out = ''
+            sess.defineHostCapability('putChar', (c) => { out += String.fromCharCode(c as number); return undefined })
+            sess.loadSource(`
+                const log = [];
+                function* sync() { try { yield Promise.resolve(1); yield Promise.reject("no") } finally { log.push("closed") } }
+                async function* outer() { yield* sync() }
+                (async () => {
+                    try { for await (const v of outer()) log.push(v) } catch (e) { log.push(e) }
+                    try { for await (const v of sync()) log.push(v) } catch (e) { log.push(e) }
+                    log.push((await outer().return(Promise.resolve(3))).value);
+                    await outer().next.call(1).catch(e => log.push(e.name));
+                    for (const c of log.join()) putChar(c.charCodeAt(0));
+                })();
+                0
+            `)
+            sess.runToCompletion()
+            sess.drainMicrotasks()
+            expect(out).toBe('1,closed,no,1,closed,no,3,TypeError')
+        } finally {
             sess.dispose()
         }
     })

@@ -111,7 +111,7 @@ function __t262_import(spec, kind, attrType) {
                 const ref = typeof direct === 'string' ? rec.compiled.imports.get(direct) : direct
                 if (!ref) return { rec, name: direct }
                 const dep = rec.deps.get(ref.request)
-                return ref.name === null ? { rec: dep, name: null } : resolveExport(dep, ref.name, seen)
+                return ref.name === null ? { rec: dep, name: null, deferred: ref.request.phase === 'defer' } : resolveExport(dep, ref.name, seen)
             }
             if (name === 'default') return undefined
             let found = undefined
@@ -496,7 +496,8 @@ function __t262_import(spec, kind, attrType) {
                             if (res.name === null) {
                                 const ptr = exp.vm_io_buf_alloc(h, lBytes.length)
                                 new Uint8Array(exp.memory.buffer, ptr, lBytes.length).set(lBytes)
-                                exp.vm_module_bind_import(h, rec.vmModId, res.rec.vmModId, lBytes.length, 0)
+                                if (res.deferred) exp.vm_module_bind_deferred_import(h, rec.vmModId, res.rec.vmModId, lBytes.length)
+                                else exp.vm_module_bind_import(h, rec.vmModId, res.rec.vmModId, lBytes.length, 0)
                             } else {
                                 const tBytes = enc.encode(res.name)
                                 const ptr = exp.vm_io_buf_alloc(h, lBytes.length + tBytes.length)
@@ -522,6 +523,10 @@ function __t262_import(spec, kind, attrType) {
                     const pst = exp.vm_step(h, 500_000)
                     pfuel += 500_000
                     if (pst === 0) break
+                    if (pst === 6) {
+                        exp.vm_host_return_f64(h, Date.now())
+                        continue
+                    }
                     if (pst === 1 && pfuel < 4_000_000) continue
                     if (pst === 4 && ++pCompiles <= 50) {
                         const len = exp.vm_compile_source(h)
@@ -590,6 +595,10 @@ function __t262_import(spec, kind, attrType) {
                                 : exp.vm_step(h, 500_000)
                             dfuel += 500_000
                             if (dst === 0) return null
+                            if (dst === 6) {
+                                exp.vm_host_return_f64(h, Date.now())
+                                continue
+                            }
                             if (dst === 1 && dfuel < 4_000_000) continue
                             if (dst === 2) {
                                 const hostId = exp.vm_host_call_id(h)
@@ -747,6 +756,10 @@ function __t262_import(spec, kind, attrType) {
                     ? exp.vm_drain_microtasks(h, 500_000)
                     : exp.vm_step(h, 500_000)
                 totalFuel += 500_000
+                if (st === 6) {
+                    exp.vm_host_return_f64(h, Date.now())
+                    continue
+                }
                 if (st === 0) {
                     if ((isAsync || hasAwait) && !draining && typeof exp.vm_drain_microtasks === 'function') {
                         draining = true

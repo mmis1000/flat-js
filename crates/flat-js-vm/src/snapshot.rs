@@ -15,7 +15,7 @@ use crate::vm::{ArrayCallbackFrame, CallFrame, FrameType, NativeContinuation, Re
 
 const MAGIC: [u8; 4] = *b"FJVM";
 /// Bump on every layout change. Snapshots are only readable by the version that wrote them.
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 
 struct Writer {
     buf: Vec<u8>,
@@ -203,6 +203,7 @@ impl Vm {
                     w.opt_ref(o.proto);
                     w.bool(o.extensible);
                     w.bool(o.is_error);
+                    w.u8(o.cls);
                     match o.primitive {
                         Some(pv) => { w.u8(1); w.val(pv); }
                         None => w.u8(0),
@@ -253,6 +254,8 @@ impl Vm {
                     w.u32(nf.length);
                     w.opt_ref(nf.proto);
                     w.opt_props(&nf.props);
+                    w.opt_ref(nf.fallback);
+                    w.u16(nf.fb_mode);
                 }
                 Some(HeapObj::Map(m)) => {
                     w.u8(6);
@@ -260,6 +263,8 @@ impl Vm {
                     w.u32(m.entries.len() as u32);
                     for &(k, v) in &m.entries { w.val(k); w.val(v); }
                     w.opt_props(&m.props);
+                    w.u32(m.dead as u32);
+                    w.u32(m.iters as u32);
                 }
                 Some(HeapObj::Set(s)) => {
                     w.u8(7);
@@ -267,6 +272,8 @@ impl Vm {
                     w.u32(s.entries.len() as u32);
                     for &v in &s.entries { w.val(v); }
                     w.opt_props(&s.props);
+                    w.u32(s.dead as u32);
+                    w.u32(s.iters as u32);
                 }
                 Some(HeapObj::WeakMap(wm)) => {
                     w.u8(8);
@@ -281,6 +288,7 @@ impl Vm {
                     w.u8(9);
                     w.opt_ref(ab.proto);
                     w.u8(ab.detached as u8);
+                    w.u8(ab.shared as u8);
                     w.u8(ab.max_byte_length.is_some() as u8);
                     if let Some(m) = ab.max_byte_length {
                         w.u32(m as u32);
@@ -319,7 +327,7 @@ impl Vm {
                         JsIterKind::MapKeys(r) => { w.u8(7); w.u32(r.0); }
                         JsIterKind::MapValues(r) => { w.u8(8); w.u32(r.0); }
                         JsIterKind::Custom(r, nf) => { w.u8(9); w.u32(r.0); w.val(*nf); }
-                        JsIterKind::AsyncFromSync(r) => { w.u8(10); w.u32(r.0); }
+                        JsIterKind::SetEntries(r) => { w.u8(11); w.u32(r.0); }
                     }
                 }
                 Some(HeapObj::Generator(g)) => {
@@ -343,12 +351,13 @@ impl Vm {
                     w.u8(16);
                     w.u32(re.source.0);
                     w.u32(re.flags.0);
-                    w.u32(re.last_index as u32);
+                    let (last_index, writable) = re.last_index();
+                    w.val(last_index);
+                    w.bool(writable);
                     w.opt_ref(re.proto);
                 }
                 Some(HeapObj::Promise(_))
                 | Some(HeapObj::PromiseResolver(_))
-                | Some(HeapObj::PromiseCombinator(_))
                 | Some(HeapObj::Proxy(_))
                 | Some(HeapObj::ProxyRevoker(_))
                 | Some(HeapObj::PrivateBrand(_))
@@ -413,8 +422,7 @@ impl Vm {
                 FrameType::OverrideReturn(v) => { w.u8(7); w.val(v); }
                 FrameType::TypeofResult => w.u8(8),
                 FrameType::WrapCustomIter => w.u8(9),
-                FrameType::WrapAsyncFromSyncIter => w.u8(10),
-                FrameType::PromiseExecutor(p) => { w.u8(11); w.u32(p.0); }
+                FrameType::PromiseExecutor(p, reject) => { w.u8(11); w.u32(p.0); w.u32(reject.0); }
             }
             w.u32(f.prog_id as u32);
             w.u32(f.pc as u32);
@@ -478,6 +486,14 @@ impl Vm {
         }
 
         w.u32(self.prog_id as u32);
+        w.u64(self.heap.random_state);
+        let extra = self.heap.extra_state();
+        w.u32(extra.len() as u32);
+        for (r, extensible, props) in &extra {
+            w.u32(r.0);
+            w.bool(*extensible);
+            w.props(props);
+        }
         w.buf
     }
 
@@ -569,6 +585,7 @@ impl Vm {
                     let proto = r.opt_ref()?;
                     let extensible = r.bool()?;
                     let is_error = r.bool()?;
+                    let cls = r.u8()?;
                     let primitive = if r.u8()? != 0 { Some(r.val()?) } else { None };
                     let mapped_args = if r.u8()? != 0 {
                         let env = GcRef(r.u32()?);
@@ -588,7 +605,7 @@ impl Vm {
                         None
                     };
                     let props = r.props()?;
-                    Some(HeapObj::Object(JsObject { proto, props, extensible, is_error, primitive, mapped_args, module_ns: None }))
+                    Some(HeapObj::Object(JsObject { proto, props, extensible, is_error, cls, primitive, mapped_args, module_ns: None }))
                 }
                 3 => {
                     let proto = r.opt_ref()?;
@@ -620,6 +637,8 @@ impl Vm {
                     length: r.u32()?,
                     proto: r.opt_ref()?,
                     props: r.opt_props()?,
+                    fallback: r.opt_ref()?,
+                    fb_mode: r.u16()?,
                 })),
                 6 => {
                     let proto = r.opt_ref()?;
@@ -627,7 +646,7 @@ impl Vm {
                     let mut entries = Vec::with_capacity(len);
                     for _ in 0..len { entries.push((r.val()?, r.val()?)); }
                     let props = r.opt_props()?;
-                    Some(HeapObj::Map(JsMap { entries, proto, props }))
+                    Some(HeapObj::Map(JsMap { entries, proto, props, dead: r.u32()? as usize, iters: r.u32()? as usize }))
                 }
                 7 => {
                     let proto = r.opt_ref()?;
@@ -635,7 +654,7 @@ impl Vm {
                     let mut entries = Vec::with_capacity(len);
                     for _ in 0..len { entries.push(r.val()?); }
                     let props = r.opt_props()?;
-                    Some(HeapObj::Set(JsSet { entries, proto, props }))
+                    Some(HeapObj::Set(JsSet { entries, proto, props, dead: r.u32()? as usize, iters: r.u32()? as usize }))
                 }
                 8 => {
                     let proto = r.opt_ref()?;
@@ -651,11 +670,12 @@ impl Vm {
                 9 => {
                     let proto = r.opt_ref()?;
                     let detached = r.u8()? != 0;
+                    let shared = r.u8()? != 0;
                     let has_max = r.u8()? != 0;
                     let max_byte_length = if has_max { Some(r.u32()? as usize) } else { None };
                     let len = r.u32()? as usize;
                     let data = r.take(len)?.to_vec();
-                    Some(HeapObj::ArrayBuffer(JsArrayBuffer { data, max_byte_length, detached, proto }))
+                    Some(HeapObj::ArrayBuffer(JsArrayBuffer { data, max_byte_length, shared, detached, proto }))
                 }
                 10 => {
                     let buffer = GcRef(r.u32()?);
@@ -701,7 +721,7 @@ impl Vm {
                         7 => JsIterKind::MapKeys(GcRef(r.u32()?)),
                         8 => JsIterKind::MapValues(GcRef(r.u32()?)),
                         9 => JsIterKind::Custom(GcRef(r.u32()?), r.val()?),
-                        10 => JsIterKind::AsyncFromSync(GcRef(r.u32()?)),
+                        11 => JsIterKind::SetEntries(GcRef(r.u32()?)),
                         _ => return Err(VmError::SnapshotError),
                     };
                     Some(HeapObj::Iterator(JsIterator { kind, index, done, proto }))
@@ -733,13 +753,13 @@ impl Vm {
                 16 => {
                     let src = StrRef(r.u32()?);
                     let flg = StrRef(r.u32()?);
-                    let last_index = r.u32()? as usize;
+                    let (last_index, writable) = (r.val()?, r.bool()?);
                     let proto = r.opt_ref()?;
-                    let s_str = vm.strings.get(src).to_rust_string();
+                    let s_str = vm.strings.get(src).to_utf16();
                     let f_str = vm.strings.get(flg).to_rust_string();
                     let mut re = JsRegExp::compile(&s_str, &f_str, &mut vm.strings, proto)
                         .map_err(|_| VmError::SnapshotError)?;
-                    re.last_index = last_index;
+                    re.set_last_index(last_index, Some(writable));
                     Some(HeapObj::RegExp(re))
                 }
                 12 => Some(HeapObj::SuperRef(JsSuperRef {
@@ -807,8 +827,7 @@ impl Vm {
                 7 => FrameType::OverrideReturn(r.val()?),
                 8 => FrameType::TypeofResult,
                 9 => FrameType::WrapCustomIter,
-                10 => FrameType::WrapAsyncFromSyncIter,
-                11 => FrameType::PromiseExecutor(GcRef(r.u32()?)),
+                11 => FrameType::PromiseExecutor(GcRef(r.u32()?), GcRef(r.u32()?)),
                 _ => return Err(VmError::SnapshotError),
             };
             vm.frames.push(CallFrame {
@@ -901,6 +920,16 @@ impl Vm {
         }
 
         vm.prog_id = r.u32()? as usize;
+        vm.heap.random_state = r.u64()?;
+        for _ in 0..r.u32()? {
+            let obj = GcRef(r.u32()?);
+            if obj.0 as usize >= vm.heap.slots.len() || vm.heap.slots[obj.0 as usize].obj_is_none() {
+                return Err(VmError::SnapshotError);
+            }
+            let extensible = r.bool()?;
+            let props = r.props()?;
+            vm.heap.restore_extra_state(obj, extensible, props);
+        }
         Ok(vm)
     }
 }

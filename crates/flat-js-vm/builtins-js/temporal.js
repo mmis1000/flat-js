@@ -161,6 +161,9 @@
         if (typeof str !== "string" || str.length === 0) {
             throw new RangeErrorCtor("Invalid ISO time string");
         }
+        if (str.indexOf("\u2212") !== -1) {
+            throw new RangeErrorCtor("Variant minus sign not allowed");
+        }
         let core = str;
         const brIdx = core.indexOf("[");
         if (brIdx !== -1) core = core.slice(0, brIdx);
@@ -1325,6 +1328,18 @@
     });
 
     setTag(Temporal, "Temporal");
+    const dateNow = Date.now;
+    defMethods(Temporal.Now, {
+        instant() { return Inst.fromEpochMilliseconds(dateNow()); },
+        plainDateISO() {
+            const d = new Date(dateNow());
+            return new PD(d.getUTCFullYear(), d.getUTCMonth() + 1, d.getUTCDate());
+        },
+        plainTimeISO() {
+            const d = new Date(dateNow());
+            return new PT(d.getUTCHours(), d.getUTCMinutes(), d.getUTCSeconds(), d.getUTCMilliseconds());
+        },
+    });
     setTag(Temporal.Now, "Temporal.Now");
     // --- Wrap Temporal constructors for ES2026 ToIntegerWithTruncation (Infinity -> RangeError + valueOf order) ---
     {

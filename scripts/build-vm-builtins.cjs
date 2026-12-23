@@ -3,12 +3,27 @@
 const fs = require('node:fs')
 const path = require('node:path')
 const { compile } = require('../lib/compiler')
+const { checkBuiltins } = require('./check-vm-builtins.cjs')
 
 const srcPaths = [
     path.resolve(__dirname, '../crates/flat-js-vm/builtins-js/stdlib.js'),
+    path.resolve(__dirname, '../crates/flat-js-vm/builtins-js/fallbacks.js'),
+    path.resolve(__dirname, '../crates/flat-js-vm/builtins-js/regexp.js'),
     path.resolve(__dirname, '../crates/flat-js-vm/builtins-js/temporal.js'),
     path.resolve(__dirname, '../crates/flat-js-vm/builtins-js/intl.js'),
 ]
+// Temporal and Intl are partial implementations that don't follow this rule yet
+const unchecked = ['temporal.js', 'intl.js']
+let problemCount = 0
+for (const p of srcPaths) {
+    if (unchecked.includes(path.basename(p))) continue
+    for (const { line, kind, text } of checkBuiltins(p, fs.readFileSync(p, 'utf8'))) {
+        console.error(`${p}:${line}: user code can change this ${kind}: ${text}`)
+        problemCount++
+    }
+}
+if (problemCount > 0) process.exit(1)
+
 const outPath = path.resolve(__dirname, '../crates/flat-js-vm/src/precompiled_builtins.rs')
 
 const src = srcPaths.map(p => fs.readFileSync(p, 'utf8')).join('\n')

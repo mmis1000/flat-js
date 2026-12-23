@@ -265,8 +265,8 @@ impl Vm {
                 }
                 HeapObj::BoundFn(_) => ("function", "ƒ bound()".to_string(), false),
                 HeapObj::Array(a) => ("object", format!("Array({})", a.elements.len()), true),
-                HeapObj::Map(m) => ("object", format!("Map({})", m.entries.len()), true),
-                HeapObj::Set(s) => ("object", format!("Set({})", s.entries.len()), true),
+                HeapObj::Map(m) => ("object", format!("Map({})", m.len()), true),
+                HeapObj::Set(s) => ("object", format!("Set({})", s.len()), true),
                 HeapObj::RegExp(re) => ("object", format!("/{}/{}", self.str_utf8(re.source), self.str_utf8(re.flags)), true),
                 HeapObj::Promise(p) => {
                     let st = match p.state {
@@ -438,7 +438,7 @@ impl Vm {
                 }
             }
             HeapObj::Map(m) => {
-                for (i, &(k, v)) in m.entries.iter().enumerate() {
+                for (i, (k, v)) in m.live().enumerate() {
                     if count >= max_items { break; }
                     if !first { out.push(','); }
                     first = false;
@@ -466,7 +466,7 @@ impl Vm {
                 }
             }
             HeapObj::Set(s) => {
-                for (i, &v) in s.entries.iter().enumerate() {
+                for (i, v) in s.live().enumerate() {
                     if count >= max_items { break; }
                     if !first { out.push(','); }
                     first = false;

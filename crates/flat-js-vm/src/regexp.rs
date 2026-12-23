@@ -1,0 +1,519 @@
+//! ECMAScript `RegExp` objects on top of the `regress` engine.
+//!
+//! `builtins-js/regexp.js` does everything observable (`exec`, `flags`, species); this module compiles
+//! patterns and matches them on code units.
+
+use crate::builtins::{make_error_obj, Realm, WellKnownStrings};
+use crate::heap::{
+    prop_list_define, Heap, HeapObj, JsArray, JsObject, JsString, PropDesc, PropKey, PropKind, PropList,
+    StringPool,
+};
+use crate::value::{GcRef, JsValue, StrRef};
+
+use core::ops::Range;
+
+/// Freed automatically when the GC sweep drops the object.
+pub struct JsRegExp {
+    regex: regress::Regex,
+    /// Escaped so that `/source/` is a valid literal
+    pub source: StrRef,
+    pub flags: StrRef,
+    /// Group names in source order, each with the capture indexes that share the name
+    names: Vec<(String, Vec<usize>)>,
+    pub has_indices: bool,
+    pub global: bool,
+    pub ignore_case: bool,
+    pub multiline: bool,
+    pub dot_all: bool,
+    pub unicode: bool,
+    pub unicode_sets: bool,
+    pub sticky: bool,
+    pub proto: Option<GcRef>,
+    /// `lastIndex` is always the first property
+    pub props: Option<Box<PropList>>,
+}
+
+impl JsRegExp {
+    pub fn compile(source: &[u16], flags_str: &str, strings: &mut StringPool, proto: Option<GcRef>) -> Result<Self, String> {
+        let mut seen = [false; 8];
+        for ch in flags_str.chars() {
+            match "dgimsuvy".find(ch) {
+                Some(i) if !seen[i] => seen[i] = true,
+                _ => return Err(format!("Invalid regular expression flags: '{flags_str}'")),
+            }
+        }
+        let [has_indices, global, ignore_case, multiline, dot_all, unicode, unicode_sets, sticky] = seen;
+        if unicode && unicode_sets {
+            return Err(format!("Invalid regular expression flags: '{flags_str}'"));
+        }
+        let mut flags = regress::Flags::default();
+        flags.icase = ignore_case;
+        flags.multiline = multiline;
+        flags.dot_all = dot_all;
+        flags.unicode = unicode;
+        flags.unicode_sets = unicode_sets;
+        let (names, pattern) = scan_groups(source, unicode || unicode_sets, unicode_sets)?;
+        let regex = regress::Regex::from_unicode(pattern.iter().copied(), flags)
+            .map_err(|e| format!("Invalid regular expression: {e}"))?;
+        let canon_flags: String = "dgimsuvy".chars().zip(seen).filter(|f| f.1).map(|f| f.0).collect();
+        let mut props = Vec::with_capacity(1);
+        let last_index = PropKey::Str(strings.intern_str("lastIndex"));
+        prop_list_define(&mut props, last_index, PropDesc {
+            kind: PropKind::Data { value: JsValue::from_i32(0), writable: true },
+            enumerable: false,
+            configurable: false,
+        });
+        Ok(Self {
+            regex,
+            source: strings.intern_utf16(&escape_source(source)),
+            flags: strings.intern_str(&canon_flags),
+            names,
+            has_indices,
+            global,
+            ignore_case,
+            multiline,
+            dot_all,
+            unicode,
+            unicode_sets,
+            sticky,
+            proto,
+            props: Some(Box::new(props)),
+        })
+    }
+
+    pub fn last_index(&self) -> (JsValue, bool) {
+        match self.props.as_ref().and_then(|p| p.first()).map(|p| p.1.kind) {
+            Some(PropKind::Data { value, writable }) => (value, writable),
+            _ => (JsValue::from_i32(0), true),
+        }
+    }
+
+    pub fn set_last_index(&mut self, v: JsValue, set_writable: Option<bool>) {
+        if let Some(p) = self.props.as_mut().and_then(|p| p.first_mut()) {
+            if let PropKind::Data { value, writable } = &mut p.1.kind {
+                *value = v;
+                *writable = set_writable.unwrap_or(*writable);
+            }
+        }
+    }
+
+    /// Call `f` for each match from code unit `start` on, until it returns false.
+    fn each_match(&self, s: &JsString, start: usize, mut f: impl FnMut(&regress::Match) -> bool) {
+        let wide;
+        let units: &[u16] = match s {
+            JsString::Latin1(b) if b.is_ascii() => {
+                let text = core::str::from_utf8(b).unwrap_or("");
+                self.regex.find_from(text, start).all(|m| f(&m));
+                return;
+            }
+            JsString::Latin1(_) => {
+                wide = s.to_utf16();
+                &wide
+            }
+            JsString::Utf16(u) => u,
+        };
+        if self.unicode || self.unicode_sets {
+            self.regex.find_from_utf16(units, start).all(|m| f(&m));
+        } else {
+            self.regex.find_from_ucs2(units, start).all(|m| f(&m));
+        }
+    }
+}
+
+fn is_lead(u: u16) -> bool {
+    (0xD800..0xDC00).contains(&u)
+}
+fn is_trail(u: u16) -> bool {
+    (0xDC00..0xE000).contains(&u)
+}
+
+/// Code points of `units`; a lone surrogate stays as it is.
+fn code_points(units: &[u16]) -> Vec<u32> {
+    let mut out = Vec::with_capacity(units.len());
+    let mut i = 0;
+    while i < units.len() {
+        let u = units[i];
+        if is_lead(u) && units.get(i + 1).map_or(false, |&t| is_trail(t)) {
+            out.push(0x10000 + ((u as u32 - 0xD800) << 10) + (units[i + 1] as u32 - 0xDC00));
+            i += 2;
+        } else {
+            out.push(u as u32);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// EscapeRegExpPattern
+fn escape_source(units: &[u16]) -> Vec<u16> {
+    if units.is_empty() {
+        return "(?:)".encode_utf16().collect();
+    }
+    let mut out = Vec::with_capacity(units.len());
+    let (mut escaped, mut in_class) = (false, false);
+    for &u in units {
+        let newline = match u {
+            0x0A => "n",
+            0x0D => "r",
+            0x2028 => "u2028",
+            0x2029 => "u2029",
+            _ => "",
+        };
+        if !newline.is_empty() || (u == b'/' as u16 && !in_class) {
+            if !escaped {
+                out.push(b'\\' as u16);
+            }
+            if newline.is_empty() { out.push(u) } else { out.extend(newline.encode_utf16()) }
+            escaped = false;
+            continue;
+        }
+        out.push(u);
+        if escaped {
+            escaped = false;
+        } else if u == b'\\' as u16 {
+            escaped = true;
+        } else if u == b'[' as u16 {
+            in_class = true;
+        } else if u == b']' as u16 {
+            in_class = false;
+        }
+    }
+    out
+}
+
+/// The text of a group name, with `\u` escapes decoded, and the position after its `>`.
+fn group_name(units: &[u16], start: usize) -> Option<(String, usize)> {
+    let end = start + units[start..].iter().position(|&u| u == b'>' as u16)?;
+    let mut decoded: Vec<u16> = Vec::new();
+    let mut i = start;
+    while i < end {
+        if units[i] != b'\\' as u16 {
+            decoded.push(units[i]);
+            i += 1;
+            continue;
+        }
+        if units.get(i + 1) != Some(&(b'u' as u16)) {
+            return None;
+        }
+        let braced = units.get(i + 2) == Some(&(b'{' as u16));
+        let from = if braced { i + 3 } else { i + 2 };
+        let to = if braced { from + units[from..end].iter().position(|&u| u == b'}' as u16)? } else { from + 4 };
+        if to > end {
+            return None;
+        }
+        let digits = String::from_utf16(&units[from..to]).ok()?;
+        let cp = u32::from_str_radix(&digits, 16).ok()?;
+        if cp > 0xFFFF {
+            decoded.extend(char::from_u32(cp)?.encode_utf16(&mut [0; 2]).iter());
+        } else {
+            decoded.push(cp as u16);
+        }
+        i = if braced { to + 1 } else { to };
+    }
+    Some((String::from_utf16(&decoded).ok()?, end + 1))
+}
+
+/// Find the named groups and return the pattern for `regress`, which takes code points in Unicode mode and
+/// code units otherwise. It does not know names shared by several alternatives, so those get unique names,
+/// and `\k<name>` becomes a reference to all of them: at most one took part, the others match nothing.
+fn scan_groups(units: &[u16], unicode: bool, nested_classes: bool) -> Result<(Vec<(String, Vec<usize>)>, Vec<u32>), String> {
+    let at = |i: usize| units.get(i).map_or(0, |&u| if u < 0x80 { u as u8 } else { 0 });
+    // Name, its position in the pattern, capture index, and the enclosing (disjunction, alternative) pairs
+    let mut groups: Vec<(String, Range<usize>, usize, Vec<(usize, usize)>)> = Vec::new();
+    let mut references: Vec<(String, Range<usize>)> = Vec::new();
+    let mut path = vec![(0usize, 0usize)];
+    let (mut captures, mut disjunctions, mut class_depth, mut i) = (0, 0, 0usize, 0);
+    while i < units.len() {
+        match at(i) {
+            b'\\' => {
+                if class_depth == 0 && at(i + 1) == b'k' && at(i + 2) == b'<' {
+                    if let Some((name, end)) = group_name(units, i + 3) {
+                        references.push((name, i..end));
+                        i = end;
+                        continue;
+                    }
+                }
+                i += 2;
+                continue;
+            }
+            b'[' if class_depth == 0 || nested_classes => class_depth += 1,
+            b']' if class_depth > 0 => class_depth -= 1,
+            _ if class_depth > 0 => {}
+            b'|' => {
+                if let Some(top) = path.last_mut() { top.1 += 1; }
+            }
+            b')' => {
+                if path.len() > 1 { path.pop(); }
+            }
+            b'(' => {
+                let named = at(i + 1) == b'?' && at(i + 2) == b'<' && at(i + 3) != b'=' && at(i + 3) != b'!';
+                if named || at(i + 1) != b'?' {
+                    captures += 1;
+                }
+                if named {
+                    if let Some((name, end)) = group_name(units, i + 3) {
+                        groups.push((name, i + 3..end - 1, captures, path.clone()));
+                        i = end - 1;
+                    }
+                }
+                disjunctions += 1;
+                path.push((disjunctions, 0));
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    let mut names: Vec<(String, Vec<usize>)> = Vec::new();
+    let mut edits: Vec<(Range<usize>, String)> = Vec::new();
+    for (g, (name, range, index, path)) in groups.iter().enumerate() {
+        let clash = groups[..g].iter().any(|(other, _, _, p)| {
+            other == name && !p.iter().zip(path).any(|(a, b)| a.0 == b.0 && a.1 != b.1)
+        });
+        if clash {
+            return Err("Invalid regular expression: Duplicate capture group name".to_string());
+        }
+        match names.iter_mut().find(|n| n.0 == *name) {
+            Some(n) => {
+                edits.push((range.clone(), format!("{name}$${}", n.1.len())));
+                n.1.push(*index);
+            }
+            None => {
+                if !name.is_ascii() { edits.push((range.clone(), name.clone())); }
+                names.push((name.clone(), vec![*index]));
+            }
+        }
+    }
+    for (name, range) in references {
+        let count = names.iter().find(|n| n.0 == name).map_or(0, |n| n.1.len());
+        if count > 1 {
+            let all: String = (1..count).map(|k| format!("\\k<{name}$${k}>")).collect();
+            edits.push((range, format!("(?:\\k<{name}>{all})")));
+        } else if count == 1 && !name.is_ascii() {
+            edits.push((range, format!("\\k<{name}>")));
+        }
+    }
+    edits.sort_by_key(|e| e.0.start);
+
+    let mut from = 0;
+    let mut out: Vec<u32> = Vec::with_capacity(units.len() + 16);
+    let convert = |part: &[u16]| if unicode { code_points(part) } else { part.iter().map(|&u| u as u32).collect() };
+    for (range, text) in edits {
+        out.extend(convert(&units[from..range.start]));
+        out.extend(text.chars().map(|c| c as u32));
+        from = range.end;
+    }
+    out.extend(convert(&units[from..]));
+    Ok((names, out))
+}
+
+fn slice(strings: &mut StringPool, s: StrRef, r: Range<usize>) -> JsValue {
+    if r.start == 0 && r.end == strings.len_of(s) {
+        return JsValue::from_str(s);
+    }
+    JsValue::from_str(strings.slice(s, r.start, r.end))
+}
+
+fn type_error(heap: &mut Heap, strings: &mut StringPool, wk: &WellKnownStrings, realm: &Realm, msg: &str) -> JsValue {
+    make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", msg)
+}
+
+/// `__vm__.regexpMatch(R, S, lastIndex)`: RegExpBuiltinExec, or undefined if `S` or `lastIndex` needs a conversion first.
+pub fn regexp_match(
+    args: &[JsValue],
+    heap: &mut Heap,
+    strings: &mut StringPool,
+    wk: &WellKnownStrings,
+    realm: &Realm,
+) -> Result<JsValue, JsValue> {
+    let re_ref = args.first().and_then(|v| v.as_obj());
+    let Some((r, HeapObj::RegExp(re))) = re_ref.map(|r| (r, heap.get(r))) else {
+        return Err(type_error(heap, strings, wk, realm, "RegExp.prototype.exec requires a RegExp"));
+    };
+    let last_index = args.get(2).copied().unwrap_or(re.last_index().0);
+    let Some(s) = args.get(1).and_then(|v| v.as_str()) else { return Ok(JsValue::UNDEFINED) };
+    if !last_index.is_number() {
+        return Ok(JsValue::UNDEFINED);
+    }
+    let tracks = re.global || re.sticky;
+    let mut start = 0usize;
+    if tracks {
+        let f = crate::builtins::value_to_f64(last_index, strings);
+        start = if f > 0.0 { f as usize } else { 0 };
+    }
+    let text = strings.get(s);
+    let mut found: Option<(Range<usize>, Vec<Option<Range<usize>>>)> = None;
+    if start <= text.len() {
+        // In Unicode mode an index inside a surrogate pair means the whole pair
+        if (re.unicode || re.unicode_sets)
+            && start > 0
+            && text.code_unit_at(start).map_or(false, is_trail)
+            && text.code_unit_at(start - 1).map_or(false, is_lead)
+        {
+            start -= 1;
+        }
+        re.each_match(text, start, |m| {
+            if !re.sticky || m.start() == start {
+                found = Some((m.range(), m.captures.clone()));
+            }
+            false
+        });
+    }
+    let (writable, sticky, has_indices) = (re.last_index().1, re.sticky, re.has_indices);
+    let names = re.names.clone();
+    let new_index = match &found {
+        Some((m, _)) if tracks => Some(m.end),
+        None if tracks || sticky => Some(0),
+        _ => None,
+    };
+    if let Some(i) = new_index {
+        if !writable {
+            return Err(type_error(heap, strings, wk, realm, "Cannot assign to read only property 'lastIndex'"));
+        }
+        if let HeapObj::RegExp(re) = heap.get_mut(r) {
+            re.set_last_index(JsValue::from_f64(i as f64), None);
+        }
+    }
+    let Some((whole, captures)) = found else { return Ok(JsValue::NULL) };
+
+    let index = JsValue::from_i32(whole.start as i32);
+    let ranges: Vec<Option<Range<usize>>> = core::iter::once(Some(whole)).chain(captures).collect();
+    let values: Vec<JsValue> = ranges
+        .iter()
+        .map(|g| g.clone().map_or(JsValue::UNDEFINED, |g| slice(strings, s, g)))
+        .collect();
+    let groups = groups_object(&names, &values, heap, strings);
+    let out = heap.alloc(HeapObj::Array(JsArray::from_vec(values, Some(realm.array_proto))));
+    let mut define = |heap: &mut Heap, obj: GcRef, name: &str, v: JsValue| {
+        let key = strings.intern_str(name);
+        heap.define_own_str_prop(obj, key, PropDesc::data(v));
+    };
+    define(heap, out, "index", index);
+    define(heap, out, "input", JsValue::from_str(s));
+    define(heap, out, "groups", groups);
+    if has_indices {
+        let mut pairs = Vec::with_capacity(ranges.len());
+        for g in ranges {
+            pairs.push(g.map_or(JsValue::UNDEFINED, |g| {
+                let pair = vec![JsValue::from_i32(g.start as i32), JsValue::from_i32(g.end as i32)];
+                JsValue::from_obj(heap.alloc(HeapObj::Array(JsArray::from_vec(pair, Some(realm.array_proto)))))
+            }));
+        }
+        let groups = groups_object(&names, &pairs, heap, strings);
+        let indices = heap.alloc(HeapObj::Array(JsArray::from_vec(pairs, Some(realm.array_proto))));
+        let key = strings.intern_str("groups");
+        heap.define_own_str_prop(indices, key, PropDesc::data(groups));
+        let key = strings.intern_str("indices");
+        heap.define_own_str_prop(out, key, PropDesc::data(JsValue::from_obj(indices)));
+    }
+    Ok(JsValue::from_obj(out))
+}
+
+fn groups_object(names: &[(String, Vec<usize>)], values: &[JsValue], heap: &mut Heap, strings: &mut StringPool) -> JsValue {
+    if names.is_empty() {
+        return JsValue::UNDEFINED;
+    }
+    let mut obj = JsObject::new(None);
+    for (name, indexes) in names {
+        let value = indexes.iter().filter_map(|&i| values.get(i)).find(|v| !v.is_undefined());
+        let key = PropKey::Str(strings.intern_str(name));
+        prop_list_define(&mut obj.props, key, PropDesc::data(value.copied().unwrap_or(JsValue::UNDEFINED)));
+    }
+    JsValue::from_obj(heap.alloc(HeapObj::Object(obj)))
+}
+
+/// `__vm__.regexpScan(R, S, mode, arg)`: see the `SCAN_*` constants in `regexp.js`.
+pub fn regexp_scan(args: &[JsValue], heap: &mut Heap, strings: &mut StringPool, realm: &Realm) -> JsValue {
+    let (Some(HeapObj::RegExp(re)), Some(s)) =
+        (args.first().and_then(|v| v.as_obj()).map(|r| heap.get(r)), args.get(1).and_then(|v| v.as_str()))
+    else {
+        return JsValue::UNDEFINED;
+    };
+    let mode = args.get(2).map_or(0, |v| crate::builtins::value_to_f64(*v, strings) as u32);
+    let text = strings.get(s);
+    let len = text.len();
+    let array = |heap: &mut Heap, v: Vec<JsValue>| {
+        JsValue::from_obj(heap.alloc(HeapObj::Array(JsArray::from_vec(v, Some(realm.array_proto)))))
+    };
+    if mode == 2 {
+        let limit = args.get(3).map_or(u32::MAX as f64, |v| crate::builtins::value_to_f64(*v, strings)) as usize;
+        let mut parts: Vec<Option<Range<usize>>> = Vec::new();
+        let mut p = 0;
+        let mut whole = false;
+        re.each_match(text, 0, |m| {
+            if len == 0 {
+                whole = true;
+                return false;
+            }
+            // An empty match splits only between two characters
+            if m.start() >= len || m.end() == p {
+                return m.start() < len;
+            }
+            parts.push(Some(p..m.start()));
+            parts.extend(m.captures.iter().cloned());
+            p = m.end();
+            parts.len() < limit
+        });
+        if !whole {
+            parts.push(Some(p..len));
+        }
+        parts.truncate(limit);
+        let parts = parts.into_iter().map(|g| g.map_or(JsValue::UNDEFINED, |g| slice(strings, s, g))).collect();
+        return array(heap, parts);
+    }
+    let mut ranges: Vec<Range<usize>> = Vec::new();
+    let mut end = 0;
+    re.each_match(text, 0, |m| {
+        // Sticky matches have to follow each other; after an empty one the search moved on by a character
+        if re.sticky && m.start() != end && !(ranges.last().map_or(false, |l| l.is_empty()) && m.start() == next_char(text, end, re)) {
+            return false;
+        }
+        end = m.end();
+        ranges.push(m.range());
+        re.global
+    });
+    if mode == 0 {
+        if ranges.is_empty() {
+            return JsValue::NULL;
+        }
+        let found = ranges.into_iter().map(|g| slice(strings, s, g)).collect();
+        return array(heap, found);
+    }
+    if ranges.is_empty() {
+        return JsValue::from_str(s);
+    }
+    let replacement = args.get(3).and_then(|v| v.as_str()).map(|r| strings.get(r));
+    let out = match (text, replacement) {
+        (JsString::Latin1(t), Some(JsString::Latin1(r))) => {
+            let mut out: Vec<u8> = Vec::with_capacity(len);
+            let mut from = 0;
+            for g in ranges {
+                out.extend_from_slice(&t[from..g.start]);
+                out.extend_from_slice(r);
+                from = g.end;
+            }
+            out.extend_from_slice(&t[from..]);
+            JsString::Latin1(out)
+        }
+        _ => {
+            let (t, r) = (text.to_utf16(), replacement.map_or(Vec::new(), |r| r.to_utf16()));
+            let mut out: Vec<u16> = Vec::with_capacity(len);
+            let mut from = 0;
+            for g in ranges {
+                out.extend_from_slice(&t[from..g.start]);
+                out.extend_from_slice(&r);
+                from = g.end;
+            }
+            out.extend_from_slice(&t[from..]);
+            JsString::from_utf16(&out)
+        }
+    };
+    JsValue::from_str(strings.intern_js(out))
+}
+
+fn next_char(text: &JsString, i: usize, re: &JsRegExp) -> usize {
+    let pair = (re.unicode || re.unicode_sets)
+        && text.code_unit_at(i).map_or(false, is_lead)
+        && text.code_unit_at(i + 1).map_or(false, is_trail);
+    i + if pair { 2 } else { 1 }
+}

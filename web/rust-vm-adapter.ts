@@ -15,6 +15,7 @@ export const VM_STATUS = {
     THROWN: 3,
     COMPILE_REQUEST: 4,
     DEBUGGER_PAUSE: 5,
+    TIME_REQUEST: 6,
     ERROR: -1,
 } as const
 
@@ -59,6 +60,7 @@ export interface RustVmExports {
     vm_put_extra_word(handle: number, idx: number, word: number): void
     vm_prepare_extra(handle: number, end: number): number
     vm_set_program_source(handle: number, progId: number, srcLen: number, spanCount: number): void
+    vm_seed_random(handle: number, seed: bigint): void
     vm_step(handle: number, fuel: number): number
     vm_drain_microtasks(handle: number, fuel: number): number
     vm_result_bits(handle: number): bigint
@@ -182,6 +184,7 @@ export class RustVmSession {
         this.exp = instance.exports as unknown as RustVmExports
         this.handle = this.exp.vm_new()
         this.compileFn = compileFn
+        this.exp.vm_seed_random(this.handle, crypto.getRandomValues(new BigUint64Array(1))[0])
     }
 
     dispose(): void {
@@ -482,6 +485,10 @@ export class RustVmSession {
     step(fuel: number): VmStepStatus {
         while (true) {
             const st = this.exp.vm_step(this.handle, fuel) as VmStepStatus
+            if (st === VM_STATUS.TIME_REQUEST) {
+                this.exp.vm_host_return_f64(this.handle, Date.now())
+                continue
+            }
             if (st === VM_STATUS.HOST_CALL) {
                 this.handleHostCall()
                 if (this.hostYieldCheck?.()) {
@@ -500,6 +507,10 @@ export class RustVmSession {
     drainMicrotasks(fuel: number): VmStepStatus {
         while (true) {
             const st = this.exp.vm_drain_microtasks(this.handle, fuel) as VmStepStatus
+            if (st === VM_STATUS.TIME_REQUEST) {
+                this.exp.vm_host_return_f64(this.handle, Date.now())
+                continue
+            }
             if (st === VM_STATUS.HOST_CALL) {
                 this.handleHostCall()
                 continue

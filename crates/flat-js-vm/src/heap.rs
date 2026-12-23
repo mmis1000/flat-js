@@ -146,6 +146,16 @@ impl JsString {
         }
     }
 
+    /// The array index this string is the canonical form of.
+    pub fn array_index(&self) -> Option<usize> {
+        let JsString::Latin1(b) = self else { return None };
+        if b.is_empty() || b.len() > 10 || (b[0] == b'0' && b.len() > 1) || !b.iter().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        let n = b.iter().fold(0u64, |n, &c| n * 10 + (c - b'0') as u64);
+        (n < u32::MAX as u64).then_some(n as usize)
+    }
+
     pub fn to_utf16(&self) -> Vec<u16> {
         match self {
             JsString::Latin1(b) => b.iter().map(|&c| c as u16).collect(),
@@ -402,6 +412,55 @@ impl StringPool {
         let hash = hash_units(bytes.iter().map(|&b| b as u16));
         let found = self.find(hash, bytes.len(), |_, r| matches!(self.get(r), JsString::Latin1(b) if b == bytes));
         found.unwrap_or_else(|| self.insert(StringEntry::flat(JsString::Latin1(bytes.to_vec()), hash)))
+    }
+
+    /// The decimal form of `n`.
+    pub fn intern_int(&mut self, n: i32) -> StrRef {
+        let mut buf = [0u8; 11];
+        let mut at = buf.len();
+        let mut rest = n.unsigned_abs();
+        loop {
+            at -= 1;
+            buf[at] = b'0' + (rest % 10) as u8;
+            rest /= 10;
+            if rest == 0 {
+                break;
+            }
+        }
+        if n < 0 {
+            at -= 1;
+            buf[at] = b'-';
+        }
+        let bytes = &buf[at..];
+        let hash = hash_units(bytes.iter().map(|&b| b as u16));
+        let found = self.find(hash, bytes.len(), |_, r| matches!(self.get(r), JsString::Latin1(b) if b == bytes));
+        found.unwrap_or_else(|| self.insert(StringEntry::flat(JsString::Latin1(bytes.to_vec()), hash)))
+    }
+
+    /// The one-unit string `unit`, if it is in the pool.
+    pub fn find_unit(&self, unit: u16) -> Option<StrRef> {
+        let one = JsString::from_utf16(&[unit]);
+        self.find(hash_units(core::iter::once(unit)), 1, |_, r| *self.get(r) == one)
+    }
+
+    pub fn intern_js(&mut self, s: JsString) -> StrRef {
+        match s {
+            JsString::Latin1(b) => {
+                let hash = hash_units(b.iter().map(|&b| b as u16));
+                let found = self.find(hash, b.len(), |_, r| matches!(self.get(r), JsString::Latin1(x) if *x == b));
+                found.unwrap_or_else(|| self.insert(StringEntry::flat(JsString::Latin1(b), hash)))
+            }
+            JsString::Utf16(u) => self.intern_utf16(&u),
+        }
+    }
+
+    /// Code units `start..end` of `s`.
+    pub fn slice(&mut self, s: StrRef, start: usize, end: usize) -> StrRef {
+        let part = match self.get(s) {
+            JsString::Latin1(b) => JsString::Latin1(b[start..end].to_vec()),
+            JsString::Utf16(u) => JsString::Utf16(u[start..end].to_vec()),
+        };
+        self.intern_js(part)
     }
 
     /// Intern `a + b`, which must not be longer than `MAX_STRING_LEN`.
@@ -969,12 +1028,20 @@ pub struct JsObject {
     pub props: PropList,
     pub extensible: bool,
     pub is_error: bool,
+    /// Which internal slots this ordinary object carries (`CLS_*`).
+    pub cls: u8,
     pub primitive: Option<JsValue>,
     /// ES262 10.4.4 Mapped Arguments exotic object: `(param_env, [(PropKey, env_slot)])`.
     pub mapped_args: Option<Box<(GcRef, Vec<(PropKey, usize)>)>>,
     /// ES262 10.4.6 Module Namespace exotic object: `(export_name, target_env, target_name)`.
     pub module_ns: Option<Box<Vec<(StrRef, GcRef, StrRef)>>>,
 }
+
+pub const CLS_NONE: u8 = 0;
+pub const CLS_DATE: u8 = 1;
+pub const CLS_WEAKREF: u8 = 2;
+pub const CLS_FIN_REG: u8 = 3;
+pub const CLS_ARGUMENTS: u8 = 4;
 
 impl JsObject {
     pub fn new(proto: Option<GcRef>) -> Self {
@@ -983,6 +1050,7 @@ impl JsObject {
             props: Vec::new(),
             extensible: true,
             is_error: false,
+            cls: CLS_NONE,
             primitive: None,
             mapped_args: None,
             module_ns: None,
@@ -995,6 +1063,7 @@ impl JsObject {
             props: Vec::new(),
             extensible: true,
             is_error: false,
+            cls: CLS_NONE,
             primitive: Some(primitive),
             mapped_args: None,
             module_ns: None,
@@ -1076,6 +1145,34 @@ pub struct JsFn {
 }
 
 /// Leaf native Rust builtin function.
+/// An argument is an object, a symbol or a BigInt.
+pub const FB_ARG_OBJ: u16 = 1;
+/// `this` is anything but a string, a number or a boolean.
+pub const FB_THIS_OBJ: u16 = 2;
+/// `this` is not an extensible array whose only own properties are its elements.
+pub const FB_THIS_NOT_ARRAY: u16 = 4;
+/// Constructor argument 0 is not a plain array that untouched builtins would read as is.
+pub const FB_CTOR_ITERABLE: u16 = 8;
+/// An element of the `this` array is an object or a symbol.
+pub const FB_ELEM_OBJ: u16 = 16;
+/// Argument 1 (respectively 2) is an object other than an array.
+pub const FB_LIST_1: u16 = 32;
+pub const FB_LIST_2: u16 = 64;
+/// The `this` array has a hole, which reads through to the prototype.
+pub const FB_HOLES: u16 = 128;
+/// `this` is not an object.
+pub const FB_THIS_PRIM: u16 = 256;
+/// A BigInt argument needs no conversion.
+pub const FB_BIGINT_OK: u16 = 512;
+/// The result depends on the current time: `new Date()`, or `Date` called as a function.
+pub const FB_NOW: u16 = 1024;
+/// `this` is a promise whose species constructor may not be the intrinsic one.
+pub const FB_SPECIES: u16 = 2048;
+/// `this` is not a function whose `name` and `length` are plain data
+pub const FB_BIND: u16 = 4096;
+/// The first argument is not an object.
+pub const FB_ARG0_PRIM: u16 = 8192;
+
 #[derive(Clone)]
 pub struct JsNativeFn {
     pub id: u16,
@@ -1084,20 +1181,80 @@ pub struct JsNativeFn {
     pub length: u32,
     pub proto: Option<GcRef>,
     pub props: Option<Box<PropList>>,
+    /// JS version to run instead when a call matches `fb_mode` (`FB_*`). The native code cannot
+    /// run user code, so it only handles operands that convert without any.
+    pub fallback: Option<GcRef>,
+    pub fb_mode: u16,
 }
 
 /// ES262 `Map` (insertion-ordered SameValueZero key-value store).
 pub struct JsMap {
+    /// While an iterator may still be on the map, deleted entries stay with an `EMPTY` key.
     pub entries: Vec<(JsValue, JsValue)>,
     pub proto: Option<GcRef>,
     pub props: Option<Box<PropList>>,
+    /// Number of deleted entries still in `entries`.
+    pub dead: usize,
+    /// Upper bound on the number of unfinished iterators.
+    pub iters: usize,
 }
 
 /// ES262 `Set` (insertion-ordered SameValueZero value store).
 pub struct JsSet {
+    /// While an iterator may still be on the set, deleted entries stay as `EMPTY`.
     pub entries: Vec<JsValue>,
     pub proto: Option<GcRef>,
     pub props: Option<Box<PropList>>,
+    pub dead: usize,
+    pub iters: usize,
+}
+
+impl JsMap {
+    pub fn new(proto: Option<GcRef>) -> Self {
+        Self { entries: Vec::new(), proto, props: None, dead: 0, iters: 0 }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len() - self.dead
+    }
+
+    pub fn live(&self) -> impl Iterator<Item = (JsValue, JsValue)> + '_ {
+        self.entries.iter().copied().filter(|(k, _)| !k.is_empty())
+    }
+
+    pub fn clear(&mut self) {
+        if self.iters == 0 {
+            self.entries.clear();
+            self.dead = 0;
+        } else {
+            self.entries.fill((JsValue::EMPTY, JsValue::UNDEFINED));
+            self.dead = self.entries.len();
+        }
+    }
+}
+
+impl JsSet {
+    pub fn new(proto: Option<GcRef>) -> Self {
+        Self { entries: Vec::new(), proto, props: None, dead: 0, iters: 0 }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len() - self.dead
+    }
+
+    pub fn live(&self) -> impl Iterator<Item = JsValue> + '_ {
+        self.entries.iter().copied().filter(|v| !v.is_empty())
+    }
+
+    pub fn clear(&mut self) {
+        if self.iters == 0 {
+            self.entries.clear();
+            self.dead = 0;
+        } else {
+            self.entries.fill(JsValue::EMPTY);
+            self.dead = self.entries.len();
+        }
+    }
 }
 
 /// Ephemeron `WeakMap`: entries are retained only while their key `GcRef` is reachable.
@@ -1188,6 +1345,8 @@ impl JsWeakMap {
 pub struct JsArrayBuffer {
     pub data: Vec<u8>,
     pub max_byte_length: Option<usize>,
+    /// `SharedArrayBuffer`
+    pub shared: bool,
     pub detached: bool,
     pub proto: Option<GcRef>,
 }
@@ -1284,8 +1443,8 @@ pub enum JsIterKind {
     MapKeys(GcRef),
     MapValues(GcRef),
     Set(GcRef),
+    SetEntries(GcRef),
     Custom(GcRef, JsValue),
-    AsyncFromSync(GcRef),
 }
 
 pub struct JsIterator {
@@ -1293,6 +1452,23 @@ pub struct JsIterator {
     pub index: usize,
     pub done: bool,
     pub proto: Option<GcRef>,
+}
+
+impl JsIterator {
+    /// The `Map` or `Set` this iterator walks, if it is still on it.
+    pub fn collection(&self) -> Option<GcRef> {
+        if self.done {
+            return None;
+        }
+        match self.kind {
+            JsIterKind::Map(r)
+            | JsIterKind::MapKeys(r)
+            | JsIterKind::MapValues(r)
+            | JsIterKind::Set(r)
+            | JsIterKind::SetEntries(r) => Some(r),
+            _ => None,
+        }
+    }
 }
 
 pub const GEN_SUSPENDED_START: u8 = 0;
@@ -1343,11 +1519,6 @@ pub const PROMISE_PENDING: u8 = 0;
 pub const PROMISE_FULFILLED: u8 = 1;
 pub const PROMISE_REJECTED: u8 = 2;
 
-pub const COMB_ALL: u8 = 0;
-pub const COMB_ALL_SETTLED: u8 = 1;
-pub const COMB_RACE: u8 = 2;
-pub const COMB_ANY: u8 = 3;
-
 #[derive(Copy, Clone, Debug)]
 pub enum PromiseReaction {
     Then {
@@ -1363,25 +1534,9 @@ pub enum PromiseReaction {
         thenable: GcRef,
         then_fn: GcRef,
     },
-    Combinator {
-        combinator: GcRef,
-        index: usize,
-    },
     AsyncGenDrain {
         gen_ref: GcRef,
     },
-    AsyncFromSyncWrap {
-        result_p: GcRef,
-        done: bool,
-    },
-}
-
-pub struct JsPromiseCombinator {
-    pub kind: u8,
-    pub target_promise: GcRef,
-    pub results: Vec<JsValue>,
-    pub remaining: usize,
-    pub settled: bool,
 }
 
 pub struct JsPromise {
@@ -1393,10 +1548,12 @@ pub struct JsPromise {
 }
 
 /// Internal resolve/reject callable passed to `new Promise((resolve, reject) => ...)`.
-#[derive(Copy, Clone, Debug)]
 pub struct JsPromiseResolver {
     pub promise: GcRef,
     pub is_reject: bool,
+    /// The other function of the pair; the first call to either of them counts
+    pub partner: Option<GcRef>,
+    pub called: bool,
     pub proto: Option<GcRef>,
 }
 
@@ -1476,89 +1633,7 @@ pub struct JsBoundFn {
     pub props: Option<Box<PropList>>,
 }
 
-/// ECMAScript `RegExp` backed by pure-Rust `regress::Regex` (freed automatically by GC sweep Drop).
-pub struct JsRegExp {
-    pub regex: regress::Regex,
-    pub source: StrRef,
-    pub flags: StrRef,
-    pub last_index: usize,
-    pub global: bool,
-    pub sticky: bool,
-    pub ignore_case: bool,
-    pub multiline: bool,
-    pub dot_all: bool,
-    pub unicode: bool,
-    pub proto: Option<GcRef>,
-    pub props: Option<Box<PropList>>,
-}
-
-impl JsRegExp {
-    pub fn compile(
-        source_str: &str,
-        flags_str: &str,
-        strings: &mut StringPool,
-        proto: Option<GcRef>,
-    ) -> Result<Self, String> {
-        let mut flags = regress::Flags::default();
-        let (mut global, mut sticky, mut icase, mut multiline, mut dot_all, mut unicode, mut has_indices, mut unicode_sets) =
-            (false, false, false, false, false, false, false, false);
-        for ch in flags_str.chars() {
-            match ch {
-                'd' if !has_indices => has_indices = true,
-                'g' if !global => global = true,
-                'i' if !icase => { icase = true; flags.icase = true; }
-                'm' if !multiline => { multiline = true; flags.multiline = true; }
-                's' if !dot_all => { dot_all = true; flags.dot_all = true; }
-                'u' if !unicode => { unicode = true; flags.unicode = true; }
-                'v' if !unicode_sets => { unicode_sets = true; flags.unicode_sets = true; }
-                'y' if !sticky => sticky = true,
-                _ => return Err(format!("Invalid regular expression flags: '{flags_str}'")),
-            }
-        }
-        if unicode && unicode_sets {
-            return Err(format!("Invalid regular expression flags: '{flags_str}'"));
-        }
-        let pattern = if source_str.is_empty() { "(?:)" } else { source_str };
-        let regex = regress::Regex::with_flags(pattern, flags)
-            .map_err(|e| format!("Invalid regular expression: {e}"))?;
-        let src_ref = strings.intern_str(if source_str.is_empty() { "(?:)" } else { source_str });
-        let mut canon_flags = String::with_capacity(8);
-        if has_indices { canon_flags.push('d'); }
-        if global { canon_flags.push('g'); }
-        if icase { canon_flags.push('i'); }
-        if multiline { canon_flags.push('m'); }
-        if dot_all { canon_flags.push('s'); }
-        if unicode { canon_flags.push('u'); }
-        if unicode_sets { canon_flags.push('v'); }
-        if sticky { canon_flags.push('y'); }
-        let flg_ref = strings.intern_str(&canon_flags);
-        let li_key = strings.intern_str("lastIndex");
-        let mut props = Vec::with_capacity(1);
-        prop_list_define(
-            &mut props,
-            PropKey::Str(li_key),
-            PropDesc {
-                kind: PropKind::Data { value: JsValue::from_i32(0), writable: true },
-                enumerable: false,
-                configurable: false,
-            },
-        );
-        Ok(Self {
-            regex,
-            source: src_ref,
-            flags: flg_ref,
-            last_index: 0,
-            global,
-            sticky,
-            ignore_case: icase,
-            multiline,
-            dot_all,
-            unicode,
-            proto,
-            props: Some(Box::new(props)),
-        })
-    }
-}
+pub use crate::regexp::JsRegExp;
 
 pub enum HeapObj {
     Env(JsEnv),
@@ -1579,7 +1654,6 @@ pub enum HeapObj {
     Generator(JsGenerator),
     Promise(JsPromise),
     PromiseResolver(JsPromiseResolver),
-    PromiseCombinator(JsPromiseCombinator),
     Proxy(JsProxy),
     ProxyRevoker(GcRef),
     PrivateBrand(JsPrivateBrand),
@@ -1678,8 +1752,6 @@ impl Tracer<'_> {
                 self.obj(thenable);
                 self.obj(then_fn);
             }
-            PromiseReaction::Combinator { combinator, .. } => self.obj(combinator),
-            PromiseReaction::AsyncFromSyncWrap { result_p, .. } => self.obj(result_p),
         }
     }
 
@@ -1736,6 +1808,7 @@ impl Tracer<'_> {
             HeapObj::NativeFn(f) => {
                 self.str(f.name);
                 self.opt(f.proto);
+                self.opt(f.fallback);
                 self.opt_props(&f.props);
             }
             HeapObj::BoundFn(bf) => {
@@ -1792,7 +1865,8 @@ impl Tracer<'_> {
                     | JsIterKind::MapKeys(a)
                     | JsIterKind::MapValues(a)
                     | JsIterKind::Set(a)
-                    | JsIterKind::AsyncFromSync(a) => self.obj(*a),
+                    | JsIterKind::SetEntries(a)
+                    => self.obj(*a),
                     JsIterKind::Keys(target, names) => {
                         self.opt(*target);
                         for &n in names {
@@ -1836,12 +1910,9 @@ impl Tracer<'_> {
                 }
             }
             HeapObj::PromiseResolver(pr) => {
+                self.opt(pr.partner);
                 self.obj(pr.promise);
                 self.opt(pr.proto);
-            }
-            HeapObj::PromiseCombinator(pc) => {
-                self.obj(pc.target_promise);
-                self.vals(&pc.results);
             }
             HeapObj::Proxy(px) => {
                 self.obj(px.target);
@@ -1879,6 +1950,14 @@ impl Tracer<'_> {
 pub(crate) struct HeapSlot {
     obj: Option<HeapObj>,
     marked: bool,
+    /// For kinds without fields of their own for this
+    ext: Option<Box<SlotExt>>,
+}
+
+#[derive(Default)]
+struct SlotExt {
+    non_extensible: bool,
+    props: PropList,
 }
 
 impl HeapSlot {
@@ -1900,6 +1979,10 @@ pub struct Heap {
     pub alloc_realm_id: u16,
     /// While set, safepoints never collect. Used when live VM state is parked in Rust locals.
     pub(crate) gc_suspended: bool,
+    /// SplitMix64 state behind `Math.random`; the host seeds it with `vm_seed_random`.
+    pub(crate) random_state: u64,
+    /// `length` and `name` of the functions passed to a promise executor
+    pub resolver_props: PropList,
 }
 
 impl Heap {
@@ -1914,7 +1997,19 @@ impl Heap {
             weak_maps: Vec::new(),
             alloc_realm_id: 0,
             gc_suspended: false,
+            random_state: 0,
+            resolver_props: Vec::new(),
         }
+    }
+
+    /// Next `Math.random` value in [0, 1).
+    pub(crate) fn next_random(&mut self) -> f64 {
+        self.random_state = self.random_state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.random_state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        (z >> 11) as f64 / (1u64 << 53) as f64
     }
 
     pub fn reset(&mut self) {
@@ -1960,6 +2055,15 @@ impl Heap {
         match &mut obj {
             HeapObj::Fn(f) => f.realm_id = self.alloc_realm_id,
             HeapObj::NativeFn(nf) => nf.realm_id = self.alloc_realm_id,
+            HeapObj::Iterator(it) => {
+                if let Some(r) = it.collection() {
+                    match self.get_mut(r) {
+                        HeapObj::Map(m) => m.iters += 1,
+                        HeapObj::Set(s) => s.iters += 1,
+                        _ => {}
+                    }
+                }
+            }
             _ => {}
         }
         self.live_count += 1;
@@ -1967,14 +2071,105 @@ impl Heap {
             let slot = &mut self.slots[idx as usize];
             slot.obj = Some(obj);
             slot.marked = false;
+            slot.ext = None;
             GcRef(idx)
         } else {
             let idx = self.slots.len() as u32;
             self.slots.push(HeapSlot {
                 obj: Some(obj),
                 marked: false,
+                ext: None,
             });
             GcRef(idx)
+        }
+    }
+
+    /// An iterator over the map or set `r` finished or was collected.
+    pub fn release_collection_iter(&mut self, r: GcRef) {
+        match self.slots[r.0 as usize].obj.as_mut() {
+            Some(HeapObj::Map(m)) => {
+                m.iters = m.iters.saturating_sub(1);
+                if m.iters == 0 && m.dead > 0 {
+                    m.entries.retain(|(k, _)| !k.is_empty());
+                    m.dead = 0;
+                }
+            }
+            Some(HeapObj::Set(s)) => {
+                s.iters = s.iters.saturating_sub(1);
+                if s.iters == 0 && s.dead > 0 {
+                    s.entries.retain(|v| !v.is_empty());
+                    s.dead = 0;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Delete entry `idx` of the map or set `r` without making its iterators skip an entry.
+    pub fn delete_collection_entry(&mut self, r: GcRef, idx: usize) {
+        let slots = self.slots.len();
+        let (dead, len) = match self.get_mut(r) {
+            HeapObj::Map(m) if m.iters == 0 => {
+                m.entries.remove(idx);
+                return;
+            }
+            HeapObj::Set(s) if s.iters == 0 => {
+                s.entries.remove(idx);
+                return;
+            }
+            HeapObj::Map(m) => {
+                m.entries[idx] = (JsValue::EMPTY, JsValue::UNDEFINED);
+                m.dead += 1;
+                (m.dead, m.entries.len())
+            }
+            HeapObj::Set(s) => {
+                s.entries[idx] = JsValue::EMPTY;
+                s.dead += 1;
+                (s.dead, s.entries.len())
+            }
+            _ => return,
+        };
+        // Abandoned iterators keep `iters` up until the next collection. Compacting walks the whole
+        // heap, so wait until the deleted entries are worth it.
+        if dead > 64 && dead * 2 > len && dead > slots / 16 {
+            self.compact_collection(r);
+        }
+    }
+
+    #[cold]
+    fn compact_collection(&mut self, r: GcRef) {
+        let mut live_before = Vec::new();
+        let mut live = 0usize;
+        let mut count = |empty: bool| {
+            live_before.push(live);
+            live += !empty as usize;
+        };
+        match self.get(r) {
+            HeapObj::Map(m) => m.entries.iter().for_each(|(k, _)| count(k.is_empty())),
+            HeapObj::Set(s) => s.entries.iter().for_each(|v| count(v.is_empty())),
+            _ => return,
+        }
+        let mut iters = 0;
+        for slot in &mut self.slots {
+            if let Some(HeapObj::Iterator(it)) = slot.obj.as_mut() {
+                if it.collection() == Some(r) {
+                    iters += 1;
+                    it.index = live_before.get(it.index).copied().unwrap_or(live);
+                }
+            }
+        }
+        match self.get_mut(r) {
+            HeapObj::Map(m) => {
+                m.entries.retain(|(k, _)| !k.is_empty());
+                m.dead = 0;
+                m.iters = iters;
+            }
+            HeapObj::Set(s) => {
+                s.entries.retain(|v| !v.is_empty());
+                s.dead = 0;
+                s.iters = iters;
+            }
+            _ => {}
         }
     }
 
@@ -1984,7 +2179,7 @@ impl Heap {
         } else {
             self.free_list.push(self.slots.len() as u32);
         }
-        self.slots.push(HeapSlot { obj, marked: false });
+        self.slots.push(HeapSlot { obj, marked: false, ext: None });
     }
 
     #[inline(always)]
@@ -2121,11 +2316,23 @@ impl Heap {
             HeapObj::Set(s) => s.props.as_deref(),
             HeapObj::WeakMap(w) => w.props.as_deref(),
             HeapObj::Promise(p) => p.props.as_deref(),
+            HeapObj::ArrayBuffer(_) | HeapObj::Iterator(_) | HeapObj::Generator(_) | HeapObj::AutoAccessorFn(_) => {
+                self.slots[r.0 as usize].ext.as_ref().map(|e| &e.props)
+            }
+            HeapObj::PromiseResolver(_) => {
+                Some(self.slots[r.0 as usize].ext.as_ref().map_or(&self.resolver_props, |e| &e.props))
+            }
             _ => None,
         }
     }
 
     pub fn own_props_mut(&mut self, r: GcRef) -> Option<&mut PropList> {
+        if matches!(
+            self.get(r),
+            HeapObj::ArrayBuffer(_) | HeapObj::Iterator(_) | HeapObj::Generator(_) | HeapObj::AutoAccessorFn(_) | HeapObj::PromiseResolver(_)
+        ) {
+            return Some(&mut self.slot_ext(r).props);
+        }
         match self.get_mut(r) {
             HeapObj::Object(o) => Some(&mut o.props),
             HeapObj::Array(a) => Some(a.props.get_or_insert_with(|| Box::new(Vec::new()))),
@@ -2141,6 +2348,99 @@ impl Heap {
             HeapObj::Promise(p) => Some(p.props.get_or_insert_with(|| Box::new(Vec::new()))),
             _ => None,
         }
+    }
+
+    pub fn is_extensible(&self, r: GcRef) -> bool {
+        match self.get(r) {
+            HeapObj::Object(o) => o.extensible,
+            HeapObj::Array(a) => a.extensible,
+            _ => !self.slots[r.0 as usize].ext.as_ref().map_or(false, |e| e.non_extensible),
+        }
+    }
+
+    /// False for a typed array whose length can change, which must stay extensible
+    pub fn is_fixed_length(&self, r: GcRef) -> bool {
+        let HeapObj::TypedArray(t) = self.get(r) else { return true };
+        let HeapObj::ArrayBuffer(b) = self.get(t.buffer) else { return true };
+        !t.length_tracking && (b.shared || b.max_byte_length.is_none())
+    }
+
+    pub fn prevent_extensions(&mut self, r: GcRef) {
+        match self.get_mut(r) {
+            HeapObj::Object(o) => o.extensible = false,
+            HeapObj::Array(a) => a.extensible = false,
+            _ => self.slot_ext(r).non_extensible = true,
+        }
+    }
+
+    pub fn array_len(&self, r: GcRef) -> usize {
+        match self.get(r) {
+            HeapObj::Array(a) => a.elements.len(),
+            _ => 0,
+        }
+    }
+
+    fn slot_ext(&mut self, r: GcRef) -> &mut SlotExt {
+        // The functions of a promise share their initial properties
+        let shared = match self.get(r) {
+            HeapObj::PromiseResolver(_) if self.slots[r.0 as usize].ext.is_none() => self.resolver_props.clone(),
+            _ => Vec::new(),
+        };
+        self.slots[r.0 as usize].ext.get_or_insert_with(|| Box::new(SlotExt { non_extensible: false, props: shared }))
+    }
+
+    /// State that the per-object snapshot records leave out: (object, extensible, properties)
+    pub(crate) fn extra_state(&self) -> Vec<(GcRef, bool, PropList)> {
+        let mut out = Vec::new();
+        for (i, s) in self.slots.iter().enumerate() {
+            let r = GcRef(i as u32);
+            match &s.obj {
+                Some(HeapObj::Array(a)) if !a.extensible => out.push((r, false, Vec::new())),
+                Some(_) => {
+                    if let Some(e) = &s.ext {
+                        out.push((r, !e.non_extensible, e.props.clone()));
+                    }
+                }
+                None => {}
+            }
+        }
+        out
+    }
+
+    pub(crate) fn restore_extra_state(&mut self, r: GcRef, extensible: bool, props: PropList) {
+        if !props.is_empty() {
+            self.slot_ext(r).props = props;
+        }
+        if !extensible {
+            self.prevent_extensions(r);
+        }
+    }
+
+    pub fn array_len_writable(&self, a: &JsArray, length: StrRef) -> bool {
+        a.props
+            .as_deref()
+            .and_then(|p| prop_list_get(p, PropKey::Str(length)))
+            .map_or(true, |d| !matches!(d.kind, PropKind::Data { writable: false, .. }))
+    }
+
+    /// ArraySetLength: false when a non-configurable element stopped the array from shrinking further.
+    pub fn set_array_len(&mut self, r: GcRef, new_len: usize, strings: &StringPool) -> bool {
+        let HeapObj::Array(a) = self.get_mut(r) else { return true };
+        let mut len = new_len;
+        if let Some(props) = a.props.as_mut().filter(|_| new_len < a.elements.len()) {
+            let index = |k: &PropKey| match k {
+                PropKey::Str(s) => strings.get(*s).array_index(),
+                _ => None,
+            };
+            for (k, d) in props.iter() {
+                if let Some(i) = index(k).filter(|&i| i >= len && !d.configurable) {
+                    len = i + 1;
+                }
+            }
+            props.retain(|(k, _)| index(k).map_or(true, |i| i < len));
+        }
+        a.elements.resize(len, JsValue::EMPTY);
+        len == new_len
     }
 
     pub fn define_own_prop(&mut self, r: GcRef, key: PropKey, desc: PropDesc) {
@@ -2166,7 +2466,11 @@ impl Heap {
         let mut child_refs: Vec<GcRef> = Vec::new();
         while let Some(r) = self.mark_stack.pop() {
             if let Some(obj) = self.slots[r.0 as usize].obj.as_ref() {
-                Tracer { refs: &mut child_refs, strings: &mut *strings }.children(obj);
+                let mut tracer = Tracer { refs: &mut child_refs, strings: &mut *strings };
+                tracer.children(obj);
+                if let Some(ext) = &self.slots[r.0 as usize].ext {
+                    tracer.props(&ext.props);
+                }
                 if let HeapObj::WeakMap(_) = obj {
                     self.weak_maps.push(r);
                 }
@@ -2244,16 +2548,24 @@ impl Heap {
 
         // Sweep: drop unmarked objects (running Rust Drop finalizers immediately).
         let mut live = 0usize;
+        let mut dead_iters = Vec::new();
         for (i, slot) in self.slots.iter_mut().enumerate() {
             if slot.obj.is_some() {
                 if slot.marked {
                     slot.marked = false;
                     live += 1;
                 } else {
+                    if let Some(HeapObj::Iterator(it)) = &slot.obj {
+                        dead_iters.extend(it.collection());
+                    }
                     slot.obj = None;
+                    slot.ext = None;
                     self.free_list.push(i as u32);
                 }
             }
+        }
+        for r in dead_iters {
+            self.release_collection_iter(r);
         }
         self.live_count = live;
         self.gc_threshold = (live * 2).max(live + 8192);

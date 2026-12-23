@@ -75,11 +75,12 @@ impl JsBigInt {
     }
 
     pub fn parse_str(s: &str) -> Option<Self> {
-        let mut t = s.trim();
+        let mut t = crate::value::js_trim(s);
         if t.is_empty() {
             return Some(Self::zero());
         }
         let mut neg = false;
+        let signed = t.starts_with(['-', '+']);
         if let Some(r) = t.strip_prefix('-') {
             neg = true;
             t = r;
@@ -95,7 +96,7 @@ impl JsBigInt {
         } else {
             (10u32, t)
         };
-        if digits.is_empty() {
+        if digits.is_empty() || (signed && radix != 10) {
             return None;
         }
         let mut acc = Self::zero();
@@ -107,7 +108,7 @@ impl JsBigInt {
         Some(acc)
     }
 
-    fn mul_u32_add(&mut self, mul: u32, add: u32) {
+    pub(crate) fn mul_u32_add(&mut self, mul: u32, add: u32) {
         let mut carry = add as u64;
         for limb in &mut self.limbs {
             let prod = (*limb as u64) * (mul as u64) + carry;
@@ -156,12 +157,53 @@ impl JsBigInt {
         self.to_radix_string(10)
     }
 
+    /// Nearest `f64`, ties to even.
     pub fn to_f64(&self) -> f64 {
-        let mut acc = 0.0f64;
-        for &limb in self.limbs.iter().rev() {
-            acc = acc * 4294967296.0 + (limb as f64);
+        let Some(&top) = self.limbs.last() else { return 0.0 };
+        let bits = self.limbs.len() * 32 - top.leading_zeros() as usize;
+        let bit = |i: usize| (self.limbs[i / 32] >> (i % 32)) & 1 == 1;
+        let mag = if bits <= 64 {
+            self.limbs.iter().rev().fold(0u64, |acc, &l| (acc << 32) | l as u64) as f64
+        } else if bits > 1024 {
+            f64::INFINITY
+        } else {
+            // 53 significant bits, then the rounding bit, then the sticky rest
+            let low = bits - 53;
+            let mut m = (low..bits).rev().fold(0u64, |acc, i| (acc << 1) | bit(i) as u64);
+            if bit(low - 1) && (m & 1 == 1 || (0..low - 1).any(bit)) {
+                m += 1;
+            }
+            m as f64 * 2f64.powi(low as i32)
+        };
+        if self.neg { -mag } else { mag }
+    }
+
+    /// Whether the magnitude needs at most `bits` bits.
+    pub fn fits_bits(&self, bits: u64) -> bool {
+        match self.limbs.last() {
+            None => true,
+            Some(top) => self.limbs.len() as u64 * 32 - top.leading_zeros() as u64 <= bits,
         }
-        if self.neg { -acc } else { acc }
+    }
+
+    /// ES262 BigInt.asUintN / BigInt.asIntN; `None` if the result would be too large to store.
+    pub fn wrap_bits(&self, bits: u64, signed: bool) -> Option<Self> {
+        if bits == 0 {
+            return Some(Self::zero());
+        }
+        if self.fits_bits(bits - 1) && (signed || !self.neg) {
+            return Some(self.clone());
+        }
+        if !self.neg && !signed && self.fits_bits(bits) {
+            return Some(self.clone());
+        }
+        if bits > 1 << 30 {
+            return None;
+        }
+        let one = Self::from_u64(1);
+        let modulus = one.shl_bits(bits as usize);
+        let low = self.bitand(&modulus.sub(&one));
+        Some(if signed && !low.fits_bits(bits - 1) { low.sub(&modulus) } else { low })
     }
 
     pub fn to_i64_wrapping(&self) -> i64 {

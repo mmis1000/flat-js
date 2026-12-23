@@ -426,9 +426,47 @@ pub fn js_number_to_string(n: f64) -> String {
     out
 }
 
+/// ES262 WhiteSpace and LineTerminator
+pub fn is_js_space(c: char) -> bool {
+    matches!(c, '\t'..='\r' | ' ' | '\u{A0}' | '\u{1680}' | '\u{2000}'..='\u{200A}' | '\u{2028}' | '\u{2029}' | '\u{202F}' | '\u{205F}' | '\u{3000}' | '\u{FEFF}')
+}
+
+pub fn js_trim(s: &str) -> &str {
+    s.trim_matches(is_js_space)
+}
+
+/// ES262 Number::exponentiate
+pub fn js_pow(base: f64, exp: f64) -> f64 {
+    if exp.is_nan() || (base.abs() == 1.0 && exp.is_infinite()) {
+        f64::NAN
+    } else {
+        base.powf(exp)
+    }
+}
+
+fn parse_radix_digits(digits: &str, radix: u32) -> f64 {
+    if digits.is_empty() {
+        return f64::NAN;
+    }
+    let mut big = crate::bigint::JsBigInt::zero();
+    let mut small = 0u64;
+    for c in digits.chars() {
+        let Some(d) = c.to_digit(radix) else { return f64::NAN };
+        if big.is_zero() && small >> 58 == 0 {
+            small = small * radix as u64 + d as u64;
+        } else {
+            if big.is_zero() {
+                big = crate::bigint::JsBigInt::from_u64(small);
+            }
+            big.mul_u32_add(radix, d);
+        }
+    }
+    if big.is_zero() { small as f64 } else { big.to_f64() }
+}
+
 /// Parse a JS string to `f64` per ES262 `StringNumericLiteral`.
 pub fn js_string_to_number(s: &str) -> f64 {
-    let t = s.trim();
+    let t = js_trim(s);
     if t.is_empty() {
         return 0.0;
     }
@@ -439,13 +477,13 @@ pub fn js_string_to_number(s: &str) -> f64 {
         return f64::NEG_INFINITY;
     }
     if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
-        return u64::from_str_radix(hex, 16).map_or(f64::NAN, |v| v as f64);
+        return parse_radix_digits(hex, 16);
     }
     if let Some(bin) = t.strip_prefix("0b").or_else(|| t.strip_prefix("0B")) {
-        return u64::from_str_radix(bin, 2).map_or(f64::NAN, |v| v as f64);
+        return parse_radix_digits(bin, 2);
     }
     if let Some(oct) = t.strip_prefix("0o").or_else(|| t.strip_prefix("0O")) {
-        return u64::from_str_radix(oct, 8).map_or(f64::NAN, |v| v as f64);
+        return parse_radix_digits(oct, 8);
     }
     if t.bytes().any(|b| matches!(b, b'i' | b'I' | b'n' | b'N')) {
         return f64::NAN;

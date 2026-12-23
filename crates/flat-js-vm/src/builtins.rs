@@ -2,6 +2,7 @@
 
 use crate::bigint::JsBigInt;
 use crate::heap::{
+    CLS_ARGUMENTS, CLS_DATE, CLS_FIN_REG, CLS_NONE, CLS_WEAKREF,
     prop_list_define, prop_list_delete, prop_list_get, prop_list_set_data, Heap, HeapObj, JsArray,
     JsArrayBuffer, JsBoundFn, JsDataView, JsIterKind, JsIterator, JsMap, JsNativeFn, JsObject,
     JsRegExp, JsSet, JsTypedArray, JsWeakMap, PropDesc, PropKey, PropKind, StringPool, SymbolTable,
@@ -10,7 +11,7 @@ use crate::heap::{
     SYM_SPECIES, SYM_SPLIT, SYM_TO_PRIMITIVE, SYM_TO_STRING_TAG, SYM_UNSCOPABLES,
 };
 use crate::value::{
-    js_number_to_string, js_string_to_number, to_int32_f64, to_uint32_f64, GcRef, JsValue, StrRef,
+    js_number_to_string, js_pow, js_string_to_number, to_int32_f64, to_uint32_f64, GcRef, JsValue, StrRef,
 };
 
 #[derive(Copy, Clone, Debug)]
@@ -53,7 +54,8 @@ pub struct WellKnownStrings {
     pub str_object_object: StrRef,
     pub str_comma: StrRef,
     pub special_in_class_init: StrRef,
-    pub arguments_tag: StrRef,
+    pub set: StrRef,
+    pub add: StrRef,
     pub callee: StrRef,
 }
 
@@ -98,7 +100,8 @@ impl WellKnownStrings {
             str_object_object: strings.intern_str("[object Object]"),
             str_comma: strings.intern_str(","),
             special_in_class_init: strings.intern_str("[inClassInit]"),
-            arguments_tag: strings.intern_str("Arguments"),
+            set: strings.intern_str("set"),
+            add: strings.intern_str("add"),
             callee: strings.intern_str("callee"),
         }
     }
@@ -155,6 +158,10 @@ pub struct Realm {
     pub temp_zdt_proto: GcRef,
     pub iterator_proto: GcRef,
     pub array_iterator_proto: GcRef,
+    pub map_iterator_proto: GcRef,
+    pub set_iterator_proto: GcRef,
+    pub string_iterator_proto: GcRef,
+    pub fin_reg_proto: GcRef,
     pub async_iterator_proto: GcRef,
     pub generator_proto: GcRef,
     pub async_generator_proto: GcRef,
@@ -218,6 +225,10 @@ impl Realm {
             self.temp_zdt_proto,
             self.iterator_proto,
             self.array_iterator_proto,
+            self.map_iterator_proto,
+            self.set_iterator_proto,
+            self.string_iterator_proto,
+            self.fin_reg_proto,
             self.async_iterator_proto,
             self.generator_proto,
             self.async_generator_proto,
@@ -280,11 +291,9 @@ pub const B_GEN_NEXT: u16 = 178;
 pub const B_GEN_RETURN: u16 = 179;
 pub const B_GEN_THROW: u16 = 180;
 pub const B_REGEXP_CTOR: u16 = 181;
-pub const B_REGEXP_TEST: u16 = 182;
-pub const B_REGEXP_EXEC: u16 = 183;
-pub const B_REGEXP_TO_STRING: u16 = 184;
-pub const B_STRING_MATCH: u16 = 185;
-pub const B_STRING_SEARCH: u16 = 186;
+pub const B_VM_REGEXP_FLAGS: u16 = 182;
+pub const B_VM_REGEXP_MATCH: u16 = 183;
+pub const B_VM_REGEXP_SCAN: u16 = 185;
 pub const B_REFLECT_HAS: u16 = 187;
 pub const B_REFLECT_DELETE: u16 = 188;
 pub const B_REFLECT_OWN_KEYS: u16 = 189;
@@ -347,7 +356,6 @@ pub const B_STRING_TRIM: u16 = 71;
 pub const B_STRING_TO_LOWER: u16 = 72;
 pub const B_STRING_TO_UPPER: u16 = 73;
 pub const B_STRING_REPEAT: u16 = 74;
-pub const B_STRING_REPLACE: u16 = 75;
 
 pub const B_NUMBER_CTOR: u16 = 80;
 pub const B_NUMBER_IS_NAN: u16 = 81;
@@ -417,16 +425,19 @@ pub const B_BIGINT64_ARRAY_CTOR: u16 = 191;
 pub const B_BIGUINT64_ARRAY_CTOR: u16 = 192;
 
 pub const B_PROMISE_CTOR: u16 = 193;
-pub const B_PROMISE_RESOLVE: u16 = 194;
-pub const B_PROMISE_REJECT: u16 = 195;
 pub const B_PROMISE_THEN: u16 = 196;
-pub const B_PROMISE_CATCH: u16 = 197;
-pub const B_PROMISE_FINALLY: u16 = 198;
-pub const B_PROMISE_WITH_RESOLVERS: u16 = 199;
-pub const B_PROMISE_ALL: u16 = 200;
-pub const B_PROMISE_ALL_SETTLED: u16 = 201;
-pub const B_PROMISE_RACE: u16 = 202;
-pub const B_PROMISE_ANY: u16 = 203;
+pub const B_VM_PROMISE_THEN: u16 = 199;
+pub const B_VM_CREATE_DATA: u16 = 200;
+pub const B_VM_KEYS_ITERATOR: u16 = 201;
+pub const B_VM_BIND: u16 = 202;
+pub const B_DATE_TO_STRING: u16 = 203;
+pub const B_VM_TA_INFO: u16 = 473;
+pub const B_ASYNC_GEN_NEXT: u16 = 474;
+pub const B_ASYNC_GEN_RETURN: u16 = 475;
+pub const B_ASYNC_GEN_THROW: u16 = 476;
+pub const B_VM_CALL: u16 = 477;
+pub const B_DATE_TO_DATE_STRING: u16 = 471;
+pub const B_DATE_TO_TIME_STRING: u16 = 472;
 
 pub const B_DATE_NOW: u16 = 204;
 pub const B_DATE_UTC: u16 = 205;
@@ -613,10 +624,7 @@ pub const B_INTL_SEG_SEGMENT: u16 = 384;
 pub const B_INTL_DUR_CTOR: u16 = 385;
 pub const B_INTL_DUR_FORMAT: u16 = 386;
 pub const B_INTL_RESOLVED_OPTIONS: u16 = 387;
-pub const B_TEMP_NOW_INSTANT: u16 = 388;
 pub const B_TEMP_NOW_TZ: u16 = 389;
-pub const B_TEMP_NOW_PLAIN_DATE: u16 = 390;
-pub const B_TEMP_NOW_PLAIN_TIME: u16 = 391;
 pub const B_TEMP_INSTANT_CTOR: u16 = 392;
 pub const B_TEMP_INSTANT_FROM_MS: u16 = 393;
 pub const B_TEMP_DURATION_CTOR: u16 = 394;
@@ -684,6 +692,20 @@ pub const B_VM_IS_MODULE_NS: u16 = 454;
 pub const B_VM_MOD_INFO: u16 = 455;
 pub const B_VM_MOD_SET_STATUS: u16 = 456;
 pub const B_VM_EXEC_MOD_BODY: u16 = 457;
+pub const B_VM_SET_FALLBACK: u16 = 458;
+pub const B_VM_REALM_PROTO: u16 = 459;
+pub const B_NUMBER_VALUE_OF: u16 = 460;
+pub const B_BOOL_VALUE_OF: u16 = 461;
+pub const B_MAP_ITER_NEXT: u16 = 462;
+pub const B_SET_ITER_NEXT: u16 = 463;
+pub const B_STRING_ITER_NEXT: u16 = 464;
+pub const B_SET_ENTRIES: u16 = 465;
+pub const B_VM_BUILTIN_TAG: u16 = 466;
+pub const B_VM_IS_CONSTRUCTOR: u16 = 388;
+pub const B_VM_SLOT_OF: u16 = 467;
+pub const B_SAB_GROWABLE_GET: u16 = 468;
+pub const B_SAB_MAX_BYTE_LENGTH_GET: u16 = 469;
+pub const B_AB_TRANSFER_FIXED: u16 = 470;
 
 pub fn is_native_constructor(id: u16) -> bool {
     matches!(
@@ -782,6 +804,8 @@ fn make_native_fn(
         length,
         proto: Some(function_proto),
         props: Some(Box::new(props)),
+        fallback: None,
+        fb_mode: 0,
     }))
 }
 
@@ -885,25 +909,14 @@ pub fn init_realm(
     // Promise & Promise.prototype
     let promise_ctor = make_native_fn(heap, strings, function_proto, B_PROMISE_CTOR, "Promise", 1);
     wire_ctor(heap, wk, promise_ctor, promise_proto);
-    def_method(heap, strings, function_proto, promise_ctor, "resolve", B_PROMISE_RESOLVE, 1);
-    def_method(heap, strings, function_proto, promise_ctor, "reject", B_PROMISE_REJECT, 1);
-    def_method(heap, strings, function_proto, promise_ctor, "withResolvers", B_PROMISE_WITH_RESOLVERS, 0);
-    def_method(heap, strings, function_proto, promise_ctor, "all", B_PROMISE_ALL, 1);
-    def_method(heap, strings, function_proto, promise_ctor, "allSettled", B_PROMISE_ALL_SETTLED, 1);
-    def_method(heap, strings, function_proto, promise_ctor, "race", B_PROMISE_RACE, 1);
-    def_method(heap, strings, function_proto, promise_ctor, "any", B_PROMISE_ANY, 1);
     def_method(heap, strings, function_proto, promise_proto, "then", B_PROMISE_THEN, 2);
-    def_method(heap, strings, function_proto, promise_proto, "catch", B_PROMISE_CATCH, 1);
-    def_method(heap, strings, function_proto, promise_proto, "finally", B_PROMISE_FINALLY, 1);
+
     let s_promise_tag = strings.intern_str("Promise");
     heap.define_own_prop(promise_proto, PropKey::Sym(SYM_TO_STRING_TAG), PropDesc::readonly(JsValue::from_str(s_promise_tag), false, true));
 
     // RegExp & RegExp.prototype
     let regexp_ctor = make_native_fn(heap, strings, function_proto, B_REGEXP_CTOR, "RegExp", 2);
     wire_ctor(heap, wk, regexp_ctor, regexp_proto);
-    def_method(heap, strings, function_proto, regexp_proto, "test", B_REGEXP_TEST, 1);
-    def_method(heap, strings, function_proto, regexp_proto, "exec", B_REGEXP_EXEC, 1);
-    def_method(heap, strings, function_proto, regexp_proto, "toString", B_REGEXP_TO_STRING, 0);
     def_getter(heap, strings, function_proto, regexp_proto, "source", B_RE_SOURCE_GET);
     def_getter(heap, strings, function_proto, regexp_proto, "flags", B_RE_FLAGS_GET);
     def_getter(heap, strings, function_proto, regexp_proto, "hasIndices", B_RE_HAS_INDICES_GET);
@@ -944,11 +957,22 @@ pub fn init_realm(
     def_method(heap, strings, function_proto, iterator_proto, "toArray", B_ITERATOR_TO_ARRAY, 0);
     let iter_self_fn = make_native_fn(heap, strings, function_proto, B_ITER_SELF, "[Symbol.iterator]", 0);
     heap.define_own_prop(iterator_proto, PropKey::Sym(SYM_ITERATOR), PropDesc::method(JsValue::from_obj(iter_self_fn), false));
-    heap.define_own_prop(iterator_proto, PropKey::Sym(SYM_ASYNC_ITERATOR), PropDesc::method(JsValue::from_obj(iter_self_fn), false));
     def_method(heap, strings, function_proto, array_iterator_proto, "next", B_ITER_NEXT, 0);
     let arr_iter_tag = strings.intern_str("Array Iterator");
     heap.define_own_prop(array_iterator_proto, PropKey::Sym(SYM_TO_STRING_TAG), PropDesc::readonly(JsValue::from_str(arr_iter_tag), false, true));
     def_method(heap, strings, function_proto, iterator_proto, "next", B_ITER_NEXT, 0);
+    let [map_iterator_proto, set_iterator_proto, string_iterator_proto] = [
+        ("Map Iterator", B_MAP_ITER_NEXT),
+        ("Set Iterator", B_SET_ITER_NEXT),
+        ("String Iterator", B_STRING_ITER_NEXT),
+    ]
+    .map(|(tag, next_id)| {
+        let p = heap.alloc(HeapObj::Object(JsObject::new(Some(iterator_proto))));
+        def_method(heap, strings, function_proto, p, "next", next_id, 0);
+        let ts = strings.intern_str(tag);
+        heap.define_own_prop(p, PropKey::Sym(SYM_TO_STRING_TAG), PropDesc::readonly(JsValue::from_str(ts), false, true));
+        p
+    });
     def_method(heap, strings, function_proto, generator_proto, "next", B_GEN_NEXT, 1);
     def_method(heap, strings, function_proto, generator_proto, "return", B_GEN_RETURN, 1);
     def_method(heap, strings, function_proto, generator_proto, "throw", B_GEN_THROW, 1);
@@ -1039,9 +1063,9 @@ pub fn init_realm(
     heap.define_own_str_prop(async_generator_proto, wk.constructor, PropDesc::readonly(JsValue::from_obj(async_generator_function_proto), false, true));
     let s_async_gen = strings.intern_str("AsyncGenerator");
     heap.define_own_prop(async_generator_proto, PropKey::Sym(SYM_TO_STRING_TAG), PropDesc::readonly(JsValue::from_str(s_async_gen), false, true));
-    def_method(heap, strings, function_proto, async_generator_proto, "next", B_GEN_NEXT, 1);
-    def_method(heap, strings, function_proto, async_generator_proto, "return", B_GEN_RETURN, 1);
-    def_method(heap, strings, function_proto, async_generator_proto, "throw", B_GEN_THROW, 1);
+    def_method(heap, strings, function_proto, async_generator_proto, "next", B_ASYNC_GEN_NEXT, 1);
+    def_method(heap, strings, function_proto, async_generator_proto, "return", B_ASYNC_GEN_RETURN, 1);
+    def_method(heap, strings, function_proto, async_generator_proto, "throw", B_ASYNC_GEN_THROW, 1);
     let async_iter_self = make_native_fn(heap, strings, function_proto, B_ITER_SELF, "[Symbol.asyncIterator]", 0);
     heap.define_own_prop(async_iterator_proto, PropKey::Sym(SYM_ASYNC_ITERATOR), PropDesc::method(JsValue::from_obj(async_iter_self), false));
 
@@ -1171,10 +1195,7 @@ pub fn init_realm(
         ("toLowerCase", B_STRING_TO_LOWER, 0),
         ("toUpperCase", B_STRING_TO_UPPER, 0),
         ("repeat", B_STRING_REPEAT, 1),
-        ("replace", B_STRING_REPLACE, 2),
         ("replaceAll", B_STRING_REPLACE_ALL, 2),
-        ("match", B_STRING_MATCH, 1),
-        ("search", B_STRING_SEARCH, 1),
         ("localeCompare", B_STRING_LOCALE_COMPARE, 1),
         ("normalize", B_STRING_NORMALIZE, 0),
         ("valueOf", B_PRIMITIVE_VALUE_OF, 0),
@@ -1204,7 +1225,7 @@ pub fn init_realm(
     def_method(heap, strings, function_proto, number_proto, "toPrecision", B_NUMBER_TO_PRECISION, 1);
     def_method(heap, strings, function_proto, number_proto, "toString", B_NUMBER_TO_STRING, 1);
     def_method(heap, strings, function_proto, number_proto, "toLocaleString", B_NUMBER_TO_STRING, 0);
-    def_method(heap, strings, function_proto, number_proto, "valueOf", B_PRIMITIVE_VALUE_OF, 0);
+    def_method(heap, strings, function_proto, number_proto, "valueOf", B_NUMBER_VALUE_OF, 0);
     for (k, v) in [
         ("MAX_SAFE_INTEGER", 9007199254740991.0),
         ("MIN_SAFE_INTEGER", -9007199254740991.0),
@@ -1221,7 +1242,7 @@ pub fn init_realm(
 
     let boolean_ctor = make_native_fn(heap, strings, function_proto, B_BOOLEAN_CTOR, "Boolean", 1);
     wire_ctor(heap, wk, boolean_ctor, boolean_proto);
-    def_method(heap, strings, function_proto, boolean_proto, "valueOf", B_PRIMITIVE_VALUE_OF, 0);
+    def_method(heap, strings, function_proto, boolean_proto, "valueOf", B_BOOL_VALUE_OF, 0);
     def_method(heap, strings, function_proto, boolean_proto, "toString", B_BOOL_PROTO_TO_STRING, 0);
 
     // Date (minimal spec-compliant timestamp wrapper)
@@ -1236,7 +1257,9 @@ pub fn init_realm(
     def_method(heap, strings, function_proto, date_proto, "toISOString", B_DATE_TO_ISO_STRING, 0);
     def_method(heap, strings, function_proto, date_proto, "toJSON", B_DATE_TO_ISO_STRING, 1);
     def_method(heap, strings, function_proto, date_proto, "toUTCString", B_DATE_TO_UTC_STRING, 0);
-    def_method(heap, strings, function_proto, date_proto, "toString", B_DATE_TO_UTC_STRING, 0);
+    def_method(heap, strings, function_proto, date_proto, "toString", B_DATE_TO_STRING, 0);
+    def_method(heap, strings, function_proto, date_proto, "toDateString", B_DATE_TO_DATE_STRING, 0);
+    def_method(heap, strings, function_proto, date_proto, "toTimeString", B_DATE_TO_TIME_STRING, 0);
     def_method(heap, strings, function_proto, date_proto, "toLocaleString", B_DATE_TO_UTC_STRING, 0);
     def_method(heap, strings, function_proto, date_proto, "getUTCFullYear", B_DATE_GET_YEAR, 0);
     def_method(heap, strings, function_proto, date_proto, "getFullYear", B_DATE_GET_YEAR, 0);
@@ -1368,6 +1391,7 @@ pub fn init_realm(
     def_method(heap, strings, function_proto, set_proto, "isSubsetOf", B_SET_IS_SUBSET, 1);
     def_method(heap, strings, function_proto, set_proto, "isSupersetOf", B_SET_IS_SUPERSET, 1);
     def_method(heap, strings, function_proto, set_proto, "isDisjointFrom", B_SET_IS_DISJOINT, 1);
+    def_method(heap, strings, function_proto, set_proto, "entries", B_SET_ENTRIES, 0);
     let set_iter_fn = make_native_fn(heap, strings, function_proto, B_SET_ITER, "values", 0);
     heap.define_own_prop(set_proto, PropKey::Sym(SYM_ITERATOR), PropDesc::method(JsValue::from_obj(set_iter_fn), false));
     let k_values = strings.intern_str("values");
@@ -1418,7 +1442,7 @@ pub fn init_realm(
     def_method(heap, strings, function_proto, array_buffer_proto, "resize", B_AB_RESIZE, 1);
     def_method(heap, strings, function_proto, array_buffer_proto, "slice", B_AB_SLICE, 2);
     def_method(heap, strings, function_proto, array_buffer_proto, "transfer", B_AB_TRANSFER, 0);
-    def_method(heap, strings, function_proto, array_buffer_proto, "transferToFixedLength", B_AB_TRANSFER, 0);
+    def_method(heap, strings, function_proto, array_buffer_proto, "transferToFixedLength", B_AB_TRANSFER_FIXED, 0);
     let s_ab_tag = strings.intern_str("ArrayBuffer");
     heap.define_own_prop(array_buffer_proto, PropKey::Sym(SYM_TO_STRING_TAG), PropDesc::readonly(JsValue::from_str(s_ab_tag), false, true));
 
@@ -1426,8 +1450,8 @@ pub fn init_realm(
     let sab_ctor = make_native_fn(heap, strings, function_proto, B_SAB_CTOR, "SharedArrayBuffer", 1);
     wire_ctor(heap, wk, sab_ctor, sab_proto);
     def_getter(heap, strings, function_proto, sab_proto, "byteLength", B_SAB_BYTE_LENGTH_GET);
-    def_getter(heap, strings, function_proto, sab_proto, "growable", B_AB_RESIZABLE_GET);
-    def_getter(heap, strings, function_proto, sab_proto, "maxByteLength", B_AB_MAX_BYTE_LENGTH_GET);
+    def_getter(heap, strings, function_proto, sab_proto, "growable", B_SAB_GROWABLE_GET);
+    def_getter(heap, strings, function_proto, sab_proto, "maxByteLength", B_SAB_MAX_BYTE_LENGTH_GET);
     def_method(heap, strings, function_proto, sab_proto, "grow", B_SAB_GROW, 1);
     def_method(heap, strings, function_proto, sab_proto, "slice", B_SAB_SLICE, 2);
     let s_sab_tag = strings.intern_str("SharedArrayBuffer");
@@ -1615,10 +1639,7 @@ pub fn init_realm(
     heap.define_own_prop(temporal_obj, PropKey::Sym(SYM_TO_STRING_TAG), PropDesc::readonly(JsValue::from_str(temp_tag), false, true));
 
     let temp_now_obj = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
-    def_method(heap, strings, function_proto, temp_now_obj, "instant", B_TEMP_NOW_INSTANT, 0);
     def_method(heap, strings, function_proto, temp_now_obj, "timeZoneId", B_TEMP_NOW_TZ, 0);
-    def_method(heap, strings, function_proto, temp_now_obj, "plainDateISO", B_TEMP_NOW_PLAIN_DATE, 0);
-    def_method(heap, strings, function_proto, temp_now_obj, "plainTimeISO", B_TEMP_NOW_PLAIN_TIME, 0);
     let k_now = strings.intern_str("Now");
     heap.define_own_str_prop(temporal_obj, k_now, PropDesc::method(JsValue::from_obj(temp_now_obj), false));
 
@@ -1849,6 +1870,10 @@ pub fn init_realm(
         temp_zdt_proto,
         iterator_proto,
         array_iterator_proto,
+        map_iterator_proto,
+        set_iterator_proto,
+        string_iterator_proto,
+        fin_reg_proto,
         async_iterator_proto,
         generator_proto,
         async_generator_proto,
@@ -1861,6 +1886,28 @@ pub fn init_realm(
         date_proto,
         throw_type_error,
     }
+}
+
+/// Whether a prototype chain certainly has no property with an integer name
+fn no_inherited_indices(heap: &Heap, strings: &StringPool, start: Option<GcRef>) -> bool {
+    use crate::heap::JsString;
+    let mut cur = start;
+    for _ in 0..64 {
+        let Some(r) = cur else { return true };
+        let HeapObj::Object(o) = heap.get(r) else { return false };
+        let is_index = |k: &PropKey| match k {
+            PropKey::Str(s) => match strings.get(*s) {
+                JsString::Latin1(b) => b.first().map_or(false, |c| c.is_ascii_digit()),
+                JsString::Utf16(_) => false,
+            },
+            PropKey::Sym(_) => false,
+        };
+        if o.primitive.is_some() || o.props.iter().any(|(k, _)| is_index(k)) {
+            return false;
+        }
+        cur = o.proto;
+    }
+    false
 }
 
 fn lookup_data_prop_chain(heap: &Heap, start: GcRef, key: PropKey) -> Option<JsValue> {
@@ -1892,8 +1939,7 @@ pub fn value_to_string(
         return v.as_str_unchecked();
     }
     if v.is_int32() {
-        let s = v.as_i32_unchecked().to_string();
-        return strings.intern_str(&s);
+        return strings.intern_int(v.as_i32_unchecked());
     }
     if v.is_f64() {
         let s = js_number_to_string(v.as_f64_unchecked());
@@ -2050,15 +2096,12 @@ pub fn call_leaf_builtin(
             | B_STRING_TO_LOWER
             | B_STRING_TO_UPPER
             | B_STRING_REPEAT
-            | B_STRING_REPLACE
             | B_STRING_REPLACE_ALL
             | B_STRING_PAD_START
             | B_STRING_PAD_END
             | B_STRING_CODE_POINT_AT
             | B_STRING_AT
             | B_STRING_CONCAT
-            | B_STRING_MATCH
-            | B_STRING_SEARCH
             | B_STRING_NORMALIZE
             | B_STRING_LOCALE_COMPARE
     ) && this_val.is_nullish()
@@ -2079,7 +2122,7 @@ pub fn call_leaf_builtin(
         B_GLOBAL_PARSE_FLOAT => {
             let sr = value_to_string(arg(0), heap, strings, wk);
             let s = strings.get(sr).to_rust_string();
-            let t = s.trim_start();
+            let t = s.trim_start_matches(crate::value::is_js_space);
             // Parse longest valid numeric prefix
             let mut end = 0;
             let bytes = t.as_bytes();
@@ -2125,7 +2168,7 @@ pub fn call_leaf_builtin(
         B_GLOBAL_PARSE_INT => {
             let sr = value_to_string(arg(0), heap, strings, wk);
             let s = strings.get(sr).to_rust_string();
-            let mut t = s.trim_start();
+            let mut t = s.trim_start_matches(crate::value::is_js_space);
             let mut sign = 1.0f64;
             if let Some(rest) = t.strip_prefix('-') {
                 sign = -1.0;
@@ -2214,37 +2257,20 @@ pub fn call_leaf_builtin(
             }
         }
         B_OBJECT_PROTO_VALUE_OF => Ok(this_val),
-        B_PRIMITIVE_VALUE_OF => {
-            if let Some(r) = this_val.as_obj() {
-                if let HeapObj::Object(o) = heap.get(r) {
-                    if let Some(pv) = o.primitive {
-                        return Ok(pv);
-                    }
-                }
+        B_PRIMITIVE_VALUE_OF | B_STRING_PROTO_TO_STRING | B_NUMBER_VALUE_OF | B_BOOL_VALUE_OF | B_BOOL_PROTO_TO_STRING => {
+            let pv = match this_val.as_obj().map(|r| heap.get(r)) {
+                Some(HeapObj::Object(o)) if o.cls == CLS_NONE => o.primitive.unwrap_or(JsValue::UNDEFINED),
+                _ => this_val,
+            };
+            let (ok, name) = match id {
+                B_NUMBER_VALUE_OF => (pv.is_number(), "Number"),
+                B_BOOL_VALUE_OF | B_BOOL_PROTO_TO_STRING => (pv.is_bool(), "Boolean"),
+                _ => (pv.is_str(), "String"),
+            };
+            if !ok {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", &format!("Receiver is not a {name}")));
             }
-            Ok(this_val)
-        }
-        B_STRING_PROTO_TO_STRING => {
-            let pv = if let Some(r) = this_val.as_obj() {
-                match heap.get(r) {
-                    HeapObj::Object(o) => o.primitive.unwrap_or(this_val),
-                    _ => this_val,
-                }
-            } else {
-                this_val
-            };
-            Ok(JsValue::from_str(value_to_string(pv, heap, strings, wk)))
-        }
-        B_BOOL_PROTO_TO_STRING => {
-            let pv = if let Some(r) = this_val.as_obj() {
-                match heap.get(r) {
-                    HeapObj::Object(o) => o.primitive.unwrap_or(this_val),
-                    _ => this_val,
-                }
-            } else {
-                this_val
-            };
-            Ok(JsValue::from_str(value_to_string(pv, heap, strings, wk)))
+            Ok(if id == B_BOOL_PROTO_TO_STRING { JsValue::from_str(value_to_string(pv, heap, strings, wk)) } else { pv })
         }
         B_FN_PROTO_TO_STRING => {
             let s = if let Some(r) = this_val.as_obj() {
@@ -2321,9 +2347,8 @@ pub fn call_leaf_builtin(
             Ok(JsValue::from_obj(bf))
         }
         B_DATE_CTOR => {
-            let ms = if args.is_empty() {
-                0.0
-            } else if args.len() == 1 {
+            // `new Date()` is a JS fallback, which asks the host for the time
+            let ms = if args.len() == 1 {
                 if let Some(sr) = arg(0).as_str() {
                     let s = strings.get(sr).to_rust_string();
                     parse_date_string(&s)
@@ -2333,12 +2358,10 @@ pub fn call_leaf_builtin(
             } else {
                 make_date_from_args(args, strings)
             };
-            Ok(JsValue::from_obj(heap.alloc(HeapObj::Object(JsObject::new_boxed(
-                Some(realm.date_proto),
-                JsValue::from_number(ms),
-            )))))
+            let mut obj = JsObject::new_boxed(Some(realm.date_proto), JsValue::from_number(ms));
+            obj.cls = CLS_DATE;
+            Ok(JsValue::from_obj(heap.alloc(HeapObj::Object(obj))))
         }
-        B_DATE_NOW => Ok(JsValue::from_number(0.0)),
         B_DATE_UTC => Ok(JsValue::from_number(make_date_from_args(args, strings))),
         B_DATE_PARSE => {
             let sr = value_to_string(arg(0), heap, strings, wk);
@@ -2353,7 +2376,7 @@ pub fn call_leaf_builtin(
             let ms = time_clip(value_to_f64(arg(0), strings));
             if let Some(r) = this_val.as_obj() {
                 if let HeapObj::Object(o) = heap.get_mut(r) {
-                    if o.primitive.is_some() {
+                    if o.cls == CLS_DATE {
                         o.primitive = Some(JsValue::from_number(ms));
                         return Ok(JsValue::from_number(ms));
                     }
@@ -2400,15 +2423,22 @@ pub fn call_leaf_builtin(
             let s = format!("{}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z", ystr, m + 1, d, h, min, sec, milli);
             Ok(JsValue::from_str(strings.intern_str(&s)))
         }
-        B_DATE_TO_UTC_STRING => {
+        B_DATE_TO_UTC_STRING | B_DATE_TO_STRING | B_DATE_TO_DATE_STRING | B_DATE_TO_TIME_STRING => {
             let ms = date_this_ms(this_val, heap, strings, wk, realm)?;
             if !ms.is_finite() {
                 return Ok(JsValue::from_str(strings.intern_str("Invalid Date")));
             }
             let (y, m, d, dow, h, min, sec, _) = split_utc_ms(ms);
-            const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-            const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-            let s = format!("{}, {:02} {} {:04} {:02}:{:02}:{:02} GMT", DAYS[dow as usize], d, MONTHS[m as usize], y, h, min, sec);
+            let (day, month) = (DATE_DAYS[dow as usize], DATE_MONTHS[m as usize]);
+            let year = if y < 0 { format!("-{:04}", -y) } else { format!("{y:04}") };
+            let time = format!("{h:02}:{min:02}:{sec:02} GMT");
+            const ZONE: &str = "+0000 (Coordinated Universal Time)";
+            let s = match id {
+                B_DATE_TO_UTC_STRING => format!("{day}, {d:02} {month} {year} {time}"),
+                B_DATE_TO_DATE_STRING => format!("{day} {month} {d:02} {year}"),
+                B_DATE_TO_TIME_STRING => format!("{time}{ZONE}"),
+                _ => format!("{day} {month} {d:02} {year} {time}{ZONE}"),
+            };
             Ok(JsValue::from_str(strings.intern_str(&s)))
         }
         B_OBJECT_KEYS | B_OBJECT_VALUES | B_OBJECT_ENTRIES => {
@@ -2417,6 +2447,18 @@ pub fn call_leaf_builtin(
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot convert undefined or null to object"));
             }
             let mut out = JsArray::new(Some(realm.array_proto));
+            if id != B_OBJECT_KEYS {
+                // Getters and exotic objects are read by the JS side
+                let data = |p: &crate::heap::PropList| p.iter().all(|(_, d)| matches!(d.kind, PropKind::Data { .. }));
+                let plain = match target.as_obj().map(|r| heap.get(r)) {
+                    Some(HeapObj::Object(o)) => o.mapped_args.is_none() && o.module_ns.is_none() && o.primitive.is_none() && data(&o.props),
+                    Some(HeapObj::Array(a)) => a.props.is_none(),
+                    _ => false,
+                };
+                if !plain {
+                    return Ok(JsValue::UNDEFINED);
+                }
+            }
             if target.is_str() {
                 let units = strings.get(target.as_str_unchecked()).to_utf16();
                 for (i, &u) in units.iter().enumerate() {
@@ -2617,12 +2659,7 @@ pub fn call_leaf_builtin(
                 if cur_proto == new_proto {
                     return Ok(target);
                 }
-                let blocked = match heap.get(r) {
-                    HeapObj::Object(o) => !o.extensible,
-                    HeapObj::Array(a) => !a.extensible,
-                    _ => false,
-                };
-                if blocked {
+                if !heap.is_extensible(r) || r == realm.object_proto {
                     return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Object is not extensible"));
                 }
                 // Cycle check
@@ -2668,9 +2705,6 @@ pub fn call_leaf_builtin(
                     }
                     HeapObj::Fn(f) => {
                         f.props.as_deref().map_or(false, |p| prop_list_get(p, key).is_some())
-                    }
-                    HeapObj::PromiseResolver(_) => {
-                        key == PropKey::Str(wk.length) || key == PropKey::Str(wk.name)
                     }
                     _ => heap.own_props(r).map_or(false, |p| prop_list_get(p, key).is_some()),
                 }
@@ -2736,7 +2770,7 @@ pub fn call_leaf_builtin(
                             PropDesc::readonly(JsValue::from_number(len as f64), false, false),
                         );
                     }
-                    _ => {}
+                    _ => return Ok(JsValue::UNDEFINED),
                 }
             }
             Ok(target)
@@ -2862,12 +2896,11 @@ pub fn call_leaf_builtin(
                 if !cur_writable && ((has_w && writable) || (has_val && final_len != cur_len)) {
                     return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot redefine property: length"));
                 }
-                if has_val && final_len <= 1_000_000 {
-                    if let HeapObj::Array(a) = heap.get_mut(tr) {
-                        a.elements.resize(final_len, JsValue::EMPTY);
-                    }
-                }
+                let shrunk = !has_val || final_len > 1_000_000 || heap.set_array_len(tr, final_len, strings);
                 let new_w = if has_w { writable } else { cur_writable };
+                if !shrunk {
+                    final_len = heap.array_len(tr);
+                }
                 if !new_w || final_len > 1_000_000 {
                     heap.define_own_prop(
                         tr,
@@ -2878,6 +2911,9 @@ pub fn call_leaf_builtin(
                             configurable: false,
                         },
                     );
+                }
+                if !shrunk {
+                    return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot delete property of array"));
                 }
                 return Ok(target);
             }
@@ -2964,10 +3000,14 @@ pub fn call_leaf_builtin(
                 if tr == realm.throw_type_error {
                     return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot define property, object is not extensible"));
                 }
-                if let HeapObj::Object(o) = heap.get(tr) {
-                    if !o.extensible {
-                        return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot define property, object is not extensible"));
+                let beyond_fixed_len = match heap.get(tr) {
+                    HeapObj::Array(a) => {
+                        array_idx_opt.map_or(false, |i| i >= a.elements.len()) && !heap.array_len_writable(a, wk.length)
                     }
+                    _ => false,
+                };
+                if beyond_fixed_len || !heap.is_extensible(tr) {
+                    return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot define property, object is not extensible"));
                 }
                 if is_accessor {
                     PropDesc { kind: PropKind::Accessor { get: get_fn, set: set_fn }, enumerable, configurable }
@@ -3139,13 +3179,6 @@ pub fn call_leaf_builtin(
                             } else { None }
                         } else { None }
                     }
-                    HeapObj::PromiseResolver(_) => {
-                        if key == PropKey::Str(wk.length) {
-                            Some(PropDesc::readonly(JsValue::from_i32(1), false, true))
-                        } else if key == PropKey::Str(wk.name) {
-                            Some(PropDesc::readonly(JsValue::from_str(wk.empty), false, true))
-                        } else { None }
-                    }
                     _ => None,
                 }
             };
@@ -3193,11 +3226,6 @@ pub fn call_leaf_builtin(
                         }
                     }
                     str_keys.push((wk.length, ()));
-                } else if matches!(heap.get(r), HeapObj::PromiseResolver(_)) {
-                    str_keys.push((wk.length, ()));
-                    str_keys.push((wk.empty, ()));
-                    str_keys.pop();
-                    str_keys.push((wk.name, ()));
                 }
                 if let Some(props) = heap.own_props(r).cloned() {
                     for (k, _) in props {
@@ -3236,11 +3264,10 @@ pub fn call_leaf_builtin(
         B_OBJECT_PREVENT_EXT => {
             let target = arg(0);
             if let Some(r) = target.as_obj() {
-                match heap.get_mut(r) {
-                    HeapObj::Object(o) => o.extensible = false,
-                    HeapObj::Array(a) => a.extensible = false,
-                    _ => {}
+                if !heap.is_fixed_length(r) {
+                    return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot prevent extensions of a typed array that can change its length"));
                 }
+                heap.prevent_extensions(r);
             }
             Ok(target)
         }
@@ -3249,13 +3276,14 @@ pub fn call_leaf_builtin(
                 if r == realm.throw_type_error {
                     return false;
                 }
-                match heap.get(r) {
-                    HeapObj::Object(o) => o.extensible,
-                    HeapObj::Array(a) => a.extensible,
-                    _ => true,
-                }
+                heap.is_extensible(r)
             });
             Ok(JsValue::from_bool(ext))
+        }
+        B_OBJECT_IS_FROZEN | B_OBJECT_IS_SEALED
+            if arg(0).as_obj().map_or(false, |r| !matches!(heap.get(r), HeapObj::Object(_) | HeapObj::Array(_))) =>
+        {
+            Ok(JsValue::UNDEFINED)
         }
         B_OBJECT_IS_FROZEN => {
             if let Some(r) = arg(0).as_obj() {
@@ -3357,7 +3385,7 @@ pub fn call_leaf_builtin(
                             }
                         }
                     }
-                    _ => {}
+                    _ => return Ok(JsValue::UNDEFINED),
                 }
             }
             Ok(target)
@@ -3478,7 +3506,7 @@ pub fn call_leaf_builtin(
                             _ => None,
                         }
                     }).collect(),
-                    HeapObj::Map(m) => m.entries.clone(),
+                    HeapObj::Map(m) => m.live().collect(),
                     _ => Vec::new(),
                 };
                 for (k, v) in pairs {
@@ -3512,7 +3540,21 @@ pub fn call_leaf_builtin(
             } else {
                 PropKey::Str(value_to_string(key_v, heap, strings, wk))
             };
-            let en = heap.own_props(this_r).and_then(|p| prop_list_get(p, key)).map_or(false, |d| d.enumerable);
+            let en = match heap.own_props(this_r).and_then(|p| prop_list_get(p, key)) {
+                Some(d) => d.enumerable,
+                None => {
+                    let index = match key {
+                        PropKey::Str(s) => strings.get(s).array_index(),
+                        PropKey::Sym(_) => None,
+                    };
+                    index.map_or(false, |i| match heap.get(this_r) {
+                        HeapObj::Array(a) => a.elements.get(i).map_or(false, |v| !v.is_empty()),
+                        HeapObj::TypedArray(t) => i < t.effective_length(heap).unwrap_or(0),
+                        HeapObj::Object(o) => o.primitive.and_then(|p| p.as_str()).map_or(false, |s| i < strings.len_of(s)),
+                        _ => false,
+                    })
+                }
+            };
             Ok(JsValue::from_bool(en))
         }
         B_REFLECT_SET_PROTO => {
@@ -3531,12 +3573,7 @@ pub fn call_leaf_builtin(
             if cur_proto == new_proto {
                 return Ok(JsValue::TRUE);
             }
-            let blocked = match heap.get(tr) {
-                HeapObj::Object(o) => !o.extensible,
-                HeapObj::Array(a) => !a.extensible,
-                _ => false,
-            };
-            if blocked {
+            if !heap.is_extensible(tr) || tr == realm.object_proto {
                 return Ok(JsValue::FALSE);
             }
             let mut walk = new_proto;
@@ -3555,10 +3592,11 @@ pub fn call_leaf_builtin(
             let Some(tr) = arg(0).as_obj() else {
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Reflect.preventExtensions called on non-object"));
             };
-            if let HeapObj::Object(o) = heap.get_mut(tr) {
-                o.extensible = false;
+            let fixed = heap.is_fixed_length(tr);
+            if fixed {
+                heap.prevent_extensions(tr);
             }
-            Ok(JsValue::TRUE)
+            Ok(JsValue::from_bool(fixed))
         }
         B_REFLECT_DEFINE_PROP => {
             let Some(tr) = arg(0).as_obj() else {
@@ -3820,7 +3858,7 @@ pub fn call_leaf_builtin(
                 if !f.is_finite() || f.fract() != 0.0 {
                     return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "The number cannot be converted to a BigInt because it is not an integer"));
                 }
-                JsBigInt::from_i64(f as i64)
+                JsBigInt::from_finite_integer_f64(f)
             } else if v.is_bool() {
                 JsBigInt::from_i64(v.as_bool_unchecked() as i64)
             } else if v.is_str() {
@@ -3835,13 +3873,13 @@ pub fn call_leaf_builtin(
             Ok(JsValue::from_bigint(heap.alloc(HeapObj::BigInt(bi))))
         }
         B_BIGINT_TO_STRING => {
-            let Some(br) = this_val.as_bigint() else {
-                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "BigInt.prototype.toString requires a BigInt"));
+            let Some(br) = call_leaf_builtin(B_BIGINT_VALUE_OF, this_val, &[], heap, strings, symbols, wk, realm)?.as_bigint() else {
+                unreachable!()
             };
-            let radix = if args.is_empty() || arg(0).is_undefined() {
+            let radix = if arg(0).is_undefined() {
                 10
             } else {
-                value_to_f64(arg(0), strings) as u32
+                to_number_checked(arg(0), heap, strings, wk, realm)? as u32
             };
             if !(2..=36).contains(&radix) {
                 return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "toString() radix argument must be between 2 and 36"));
@@ -3856,103 +3894,124 @@ pub fn call_leaf_builtin(
             // Handled via dynamic compilation trampoline when available; fallback returns no-op function.
             Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Function constructor requires host compiler"))
         }
-        B_OBJECT_PROTO_TO_STRING => {
-            let tag = if this_val.is_undefined() {
-                "[object Undefined]"
-            } else if this_val.is_null() {
-                "[object Null]"
-            } else if this_val.is_bool() {
-                "[object Boolean]"
-            } else if this_val.is_number() {
-                "[object Number]"
-            } else if this_val.is_str() {
-                "[object String]"
-            } else if this_val.is_sym() {
-                "[object Symbol]"
-            } else if this_val.is_bigint() {
-                "[object BigInt]"
-            } else if let Some(r) = this_val.as_obj() {
-                if let Some(tag_v) = lookup_data_prop_chain(heap, r, PropKey::Sym(SYM_TO_STRING_TAG)) {
-                    if tag_v.is_str() {
-                        let ts = format!("[object {}]", strings.get(tag_v.as_str_unchecked()).to_rust_string());
-                        return Ok(JsValue::from_str(strings.intern_str(&ts)));
-                    }
-                }
-                match heap.get(r) {
-                    HeapObj::Object(o) => {
-                        if o.proto == Some(realm.date_proto) {
-                            "[object Date]"
-                        } else if !matches!(
-                            r,
-                            x if x == realm.type_error_proto
-                                || x == realm.reference_error_proto
-                                || x == realm.range_error_proto
-                                || x == realm.syntax_error_proto
-                                || x == realm.eval_error_proto
-                                || x == realm.uri_error_proto
-                                || x == realm.aggregate_error_proto
-                                || x == realm.suppressed_error_proto
-                        ) && matches!(
-                            o.proto,
-                            Some(p) if p == realm.error_proto
-                                || p == realm.type_error_proto
-                                || p == realm.reference_error_proto
-                                || p == realm.range_error_proto
-                                || p == realm.syntax_error_proto
-                                || p == realm.eval_error_proto
-                                || p == realm.uri_error_proto
-                                || p == realm.aggregate_error_proto
-                                || p == realm.suppressed_error_proto
-                        ) {
-                            "[object Error]"
-                        } else if matches!(
-                            o.proto,
-                            Some(p) if p == realm.boolean_proto
-                                || p == realm.number_proto
-                                || p == realm.string_proto
-                                || p == realm.symbol_proto
-                                || p == realm.bigint_proto
-                        ) {
-                            match o.primitive {
-                                Some(pv) if pv.is_bool() => "[object Boolean]",
-                                Some(pv) if pv.is_number() => "[object Number]",
-                                Some(pv) if pv.is_str() => "[object String]",
-                                Some(pv) if pv.is_sym() => "[object Symbol]",
-                                Some(pv) if pv.is_bigint() => "[object BigInt]",
-                                _ => "[object Object]",
-                            }
-                        } else {
-                            "[object Object]"
-                        }
-                    }
-                    HeapObj::Array(_) => "[object Array]",
-                    HeapObj::Fn(_) | HeapObj::NativeFn(_) | HeapObj::BoundFn(_) | HeapObj::PromiseResolver(_) => "[object Function]",
-                    HeapObj::Map(_) => "[object Map]",
-                    HeapObj::Set(_) => "[object Set]",
-                    HeapObj::WeakMap(_) => "[object WeakMap]",
-                    HeapObj::ArrayBuffer(_) => "[object ArrayBuffer]",
-                    HeapObj::RegExp(_) => "[object RegExp]",
-                    HeapObj::TypedArray(t) => match t.kind {
-                        TypedArrayKind::Int8 => "[object Int8Array]",
-                        TypedArrayKind::Uint8 => "[object Uint8Array]",
-                        TypedArrayKind::Uint8Clamped => "[object Uint8ClampedArray]",
-                        TypedArrayKind::Int16 => "[object Int16Array]",
-                        TypedArrayKind::Uint16 => "[object Uint16Array]",
-                        TypedArrayKind::Int32 => "[object Int32Array]",
-                        TypedArrayKind::Uint32 => "[object Uint32Array]",
-                        TypedArrayKind::Float32 => "[object Float32Array]",
-                        TypedArrayKind::Float64 => "[object Float64Array]",
-                        TypedArrayKind::BigInt64 => "[object BigInt64Array]",
-                        TypedArrayKind::BigUint64 => "[object BigUint64Array]",
-                    },
-                    _ => "[object Object]",
-                }
+        // Overridden in JS, which reads @@toStringTag and calls `B_VM_BUILTIN_TAG` for the rest
+        B_OBJECT_PROTO_TO_STRING => Ok(JsValue::from_str(wk.str_object_object)),
+        B_VM_BUILTIN_TAG => {
+            let Some(r) = arg(0).as_obj() else { return Ok(JsValue::UNDEFINED) };
+            let tag = if array_through_proxies(r, heap, strings, wk, realm)? {
+                "Array"
             } else {
-                "[object Object]"
+                match heap.get(r) {
+                    HeapObj::Object(o) if o.is_error => "Error",
+                    HeapObj::Object(o) => match (o.cls, o.primitive) {
+                        (CLS_DATE, _) => "Date",
+                        (CLS_ARGUMENTS, _) => "Arguments",
+                        (CLS_NONE, Some(pv)) if pv.is_bool() => "Boolean",
+                        (CLS_NONE, Some(pv)) if pv.is_number() => "Number",
+                        (CLS_NONE, Some(pv)) if pv.is_str() => "String",
+                        _ => "Object",
+                    },
+                    HeapObj::RegExp(_) => "RegExp",
+                    _ if is_callable_heap(r, heap) => "Function",
+                    _ => "Object",
+                }
             };
             Ok(JsValue::from_str(strings.intern_str(tag)))
         }
-
+        B_VM_BIND => {
+            // bind(target, arguments); the caller defines `name` and `length`
+            let Some(target) = arg(0).as_obj() else { return Ok(JsValue::UNDEFINED) };
+            let list = arg(1).as_obj().and_then(|r| heap.own_props(r).cloned()).unwrap_or_default();
+            let n = arg(1).as_obj().and_then(|r| lookup_data_prop_chain(heap, r, PropKey::Str(wk.length)));
+            let mut items = Vec::new();
+            for i in 0..n.map_or(0, |v| v.to_i32_fast().max(0)) {
+                let k = PropKey::Str(strings.intern_str(&i.to_string()));
+                items.push(match prop_list_get(&list, k).map(|d| d.kind) {
+                    Some(PropKind::Data { value, .. }) => value,
+                    _ => JsValue::UNDEFINED,
+                });
+            }
+            let bound_this = items.first().copied().unwrap_or(JsValue::UNDEFINED);
+            let bound_args = items.get(1..).unwrap_or(&[]).to_vec();
+            let proto = heap.proto_of(target);
+            Ok(JsValue::from_obj(heap.alloc(HeapObj::BoundFn(JsBoundFn { target, bound_this, bound_args, proto, props: None }))))
+        }
+        B_VM_KEYS_ITERATOR => {
+            let keys = match arg(0).as_obj().map(|r| heap.get(r)) {
+                Some(HeapObj::Array(a)) => a.elements.iter().filter_map(|v| v.as_str()).collect(),
+                _ => Vec::new(),
+            };
+            Ok(JsValue::from_obj(heap.alloc(HeapObj::Iterator(JsIterator {
+                kind: JsIterKind::Keys(None, keys),
+                index: 0,
+                done: false,
+                proto: Some(realm.array_iterator_proto),
+            }))))
+        }
+        B_VM_CREATE_DATA => {
+            // CreateDataProperty for the common cases; false when the caller has to do it
+            let Some(r) = arg(0).as_obj() else { return Ok(JsValue::FALSE) };
+            let (k, v) = (arg(1), arg(2));
+            let key = if k.is_str() {
+                PropKey::Str(k.as_str_unchecked())
+            } else if k.is_sym() {
+                PropKey::Sym(k.as_sym_unchecked())
+            } else if k.is_int32() {
+                if let HeapObj::Array(a) = heap.get_mut(r) {
+                    let i = k.as_i32_unchecked();
+                    if a.extensible && a.props.is_none() && i >= 0 && i as usize <= a.elements.len() {
+                        if i as usize == a.elements.len() { a.elements.push(v) } else { a.elements[i as usize] = v }
+                        return Ok(JsValue::TRUE);
+                    }
+                }
+                return Ok(JsValue::FALSE);
+            } else {
+                return Ok(JsValue::FALSE);
+            };
+            if let HeapObj::Object(o) = heap.get_mut(r) {
+                if o.extensible && o.module_ns.is_none() && r != realm.global_obj && prop_list_get(&o.props, key).is_none() {
+                    prop_list_define(&mut o.props, key, PropDesc::data(v));
+                    return Ok(JsValue::TRUE);
+                }
+            }
+            Ok(JsValue::FALSE)
+        }
+        B_VM_SLOT_OF => {
+            let Some(r) = arg(0).as_obj() else { return Ok(JsValue::UNDEFINED) };
+            let slot = match heap.get(r) {
+                HeapObj::Map(_) => "Map",
+                HeapObj::Set(_) => "Set",
+                HeapObj::RegExp(_) => "RegExp",
+                HeapObj::Promise(_) => "Promise",
+                HeapObj::DataView(_) => "DataView",
+                HeapObj::TypedArray(_) => "TypedArray",
+                HeapObj::ArrayBuffer(ab) => if ab.shared { "SharedArrayBuffer" } else { "ArrayBuffer" },
+                HeapObj::Proxy(_) => "Proxy",
+                HeapObj::Array(_) => "Array",
+                HeapObj::Object(o) => match (o.cls, o.primitive) {
+                    (CLS_DATE, _) => "Date",
+                    (CLS_WEAKREF, _) => "WeakRef",
+                    (CLS_FIN_REG, _) => "FinalizationRegistry",
+                    (CLS_ARGUMENTS, _) => "Arguments",
+                    (_, Some(pv)) if pv.is_bool() => "Boolean",
+                    (_, Some(pv)) if pv.is_number() => "Number",
+                    (_, Some(pv)) if pv.is_str() => "String",
+                    (_, Some(pv)) if pv.is_bigint() => "BigInt",
+                    (_, Some(pv)) if pv.is_sym() => "Symbol",
+                    _ => return Ok(JsValue::UNDEFINED),
+                },
+                _ => return Ok(JsValue::UNDEFINED),
+            };
+            Ok(JsValue::from_str(strings.intern_str(slot)))
+        }
+        B_VM_SET_FALLBACK => {
+            let fb = arg(1).as_obj();
+            if let Some(HeapObj::NativeFn(nf)) = arg(0).as_obj().map(|r| heap.get_mut(r)) {
+                nf.fallback = fb;
+                nf.fb_mode = arg(2).to_i32_fast() as u16;
+            }
+            Ok(JsValue::UNDEFINED)
+        }
         B_ERROR_PROTO_TO_STRING => {
             let Some(r) = this_val.as_obj() else {
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Error.prototype.toString requires that 'this' be an Object"));
@@ -4003,7 +4062,10 @@ pub fn call_leaf_builtin(
             Ok(JsValue::from_obj(heap.alloc(HeapObj::Array(arr))))
         }
         B_ARRAY_IS_ARRAY => {
-            let is_arr = arg(0).as_obj().map_or(false, |r| matches!(heap.get(r), HeapObj::Array(_)));
+            let is_arr = match arg(0).as_obj() {
+                Some(r) => array_through_proxies(r, heap, strings, wk, realm)?,
+                None => false,
+            };
             Ok(JsValue::from_bool(is_arr))
         }
         B_ARRAY_OF => {
@@ -4271,118 +4333,63 @@ pub fn call_leaf_builtin(
             if s > e { core::mem::swap(&mut s, &mut e); }
             Ok(JsValue::from_str(strings.intern_utf16(&units[s..e])))
         }
-        B_STRING_INDEX_OF => {
+        B_STRING_INDEX_OF | B_STRING_INCLUDES | B_STRING_STARTS_WITH | B_STRING_ENDS_WITH => {
             let sr = value_to_string(this_val, heap, strings, wk);
             let needle_sr = value_to_string(arg(0), heap, strings, wk);
-            let hay = strings.get(sr).to_rust_string();
-            let needle = strings.get(needle_sr).to_rust_string();
-            let from = if args.len() >= 2 {
-                (value_to_f64(arg(1), strings).max(0.0) as usize).min(hay.len())
-            } else { 0 };
-            let res = hay.get(from..).and_then(|sub| sub.find(&needle)).map_or(-1, |p| (from + p) as i32);
-            Ok(JsValue::from_i32(res))
-        }
-        B_STRING_INCLUDES => {
-            let sr = value_to_string(this_val, heap, strings, wk);
-            let needle_sr = value_to_string(arg(0), heap, strings, wk);
-            let hay = strings.get(sr).to_rust_string();
-            let needle = strings.get(needle_sr).to_rust_string();
-            Ok(JsValue::from_bool(hay.contains(&needle)))
-        }
-        B_STRING_STARTS_WITH => {
-            let sr = value_to_string(this_val, heap, strings, wk);
-            let needle_sr = value_to_string(arg(0), heap, strings, wk);
-            let hay = strings.get(sr).to_rust_string();
-            let needle = strings.get(needle_sr).to_rust_string();
-            Ok(JsValue::from_bool(hay.starts_with(&needle)))
-        }
-        B_STRING_ENDS_WITH => {
-            let sr = value_to_string(this_val, heap, strings, wk);
-            let needle_sr = value_to_string(arg(0), heap, strings, wk);
-            let hay = strings.get(sr).to_rust_string();
-            let needle = strings.get(needle_sr).to_rust_string();
-            Ok(JsValue::from_bool(hay.ends_with(&needle)))
+            let (hay, needle) = (strings.get(sr), strings.get(needle_sr));
+            let default = if id == B_STRING_ENDS_WITH { hay.len() } else { 0 };
+            let pos = if arg(1).is_undefined() { default } else { clamp_index(value_to_f64(arg(1), strings), hay.len()) };
+            let matches_at = |p: usize| {
+                p + needle.len() <= hay.len() && (0..needle.len()).all(|i| hay.code_unit_at(p + i) == needle.code_unit_at(i))
+            };
+            Ok(match id {
+                B_STRING_INDEX_OF => JsValue::from_i32(find_units(hay, needle, pos).map_or(-1, |i| i as i32)),
+                B_STRING_INCLUDES => JsValue::from_bool(find_units(hay, needle, pos).is_some()),
+                B_STRING_STARTS_WITH => JsValue::from_bool(matches_at(pos)),
+                _ => JsValue::from_bool(pos.checked_sub(needle.len()).map_or(false, matches_at)),
+            })
         }
         B_STRING_SPLIT => {
+            // (separator string, limit), already converted by the JS side
             let sr = value_to_string(this_val, heap, strings, wk);
-            let hay = strings.get(sr).to_rust_string();
-            let limit = if args.len() >= 2 && !arg(1).is_undefined() {
-                (to_int32_f64(value_to_f64(arg(1), strings)) as u32) as usize
+            let sep_sr = value_to_string(arg(0), heap, strings, wk);
+            let limit = if arg(1).is_undefined() { usize::MAX } else { value_to_f64(arg(1), strings) as usize };
+            let (len, sep_len) = (strings.len_of(sr), strings.len_of(sep_sr));
+            let mut cuts: Vec<(usize, usize)> = Vec::new();
+            if sep_len == 0 {
+                cuts.extend((0..len.min(limit)).map(|i| (i, i + 1)));
             } else {
-                usize::MAX
-            };
-            let mut arr = JsArray::new(Some(realm.array_proto));
-            if limit == 0 {
-                return Ok(JsValue::from_obj(heap.alloc(HeapObj::Array(arr))));
-            }
-            if args.is_empty() || arg(0).is_undefined() {
-                arr.elements.push(JsValue::from_str(sr));
-            } else if let Some(rr) = arg(0).as_obj() {
-                if matches!(heap.get(rr), HeapObj::RegExp(_)) {
-                    let parts: Vec<Option<String>> = match heap.get(rr) {
-                        HeapObj::RegExp(re) => {
-                            let mut out = Vec::new();
-                            let mut last = 0usize;
-                            for m in re.regex.find_iter(&hay) {
-                                let r = m.range();
-                                if r.start == r.end && r.end == last && !out.is_empty() {
-                                    continue;
-                                }
-                                out.push(Some(hay[last..r.start].to_string()));
-                                for cap in m.captures.iter() {
-                                    out.push(cap.as_ref().map(|cr| hay[cr.clone()].to_string()));
-                                }
-                                last = r.end;
-                                if out.len() >= limit { break; }
-                            }
-                            if out.len() < limit {
-                                out.push(Some(hay[last..].to_string()));
-                            }
-                            out.truncate(limit);
-                            out
-                        }
-                        _ => Vec::new(),
-                    };
-                    for p in parts {
-                        match p {
-                            Some(s) => arr.elements.push(JsValue::from_str(strings.intern_str(&s))),
-                            None => arr.elements.push(JsValue::UNDEFINED),
-                        }
-                    }
-                    return Ok(JsValue::from_obj(heap.alloc(HeapObj::Array(arr))));
-                }
-                let sep_sr = value_to_string(arg(0), heap, strings, wk);
-                let sep = strings.get(sep_sr).to_rust_string();
-                if sep.is_empty() {
-                    for ch in hay.chars().take(limit) {
-                        let mut buf = [0u8; 4];
-                        arr.elements.push(JsValue::from_str(strings.intern_str(ch.encode_utf8(&mut buf))));
-                    }
-                } else {
-                    for part in hay.split(&sep).take(limit) {
-                        arr.elements.push(JsValue::from_str(strings.intern_str(part)));
-                    }
-                }
-            } else {
-                let sep_sr = value_to_string(arg(0), heap, strings, wk);
-                let sep = strings.get(sep_sr).to_rust_string();
-                if sep.is_empty() {
-                    for ch in hay.chars().take(limit) {
-                        let mut buf = [0u8; 4];
-                        arr.elements.push(JsValue::from_str(strings.intern_str(ch.encode_utf8(&mut buf))));
-                    }
-                } else {
-                    for part in hay.split(&sep).take(limit) {
-                        arr.elements.push(JsValue::from_str(strings.intern_str(part)));
+                let mut from = 0;
+                while cuts.len() < limit {
+                    let at = find_units(strings.get(sr), strings.get(sep_sr), from);
+                    cuts.push((from, at.unwrap_or(len)));
+                    match at {
+                        Some(at) => from = at + sep_len,
+                        None => break,
                     }
                 }
             }
-            Ok(JsValue::from_obj(heap.alloc(HeapObj::Array(arr))))
+            let parts = cuts.into_iter().map(|(a, b)| JsValue::from_str(strings.slice(sr, a, b))).collect();
+            Ok(JsValue::from_obj(heap.alloc(HeapObj::Array(JsArray::from_vec(parts, Some(realm.array_proto))))))
         }
-        B_STRING_TRIM => {
+        B_STRING_TRIM | B_STRING_TRIM_START | B_STRING_TRIM_END => {
             let sr = value_to_string(this_val, heap, strings, wk);
-            let trimmed = strings.get(sr).to_rust_string().trim().to_string();
-            Ok(JsValue::from_str(strings.intern_str(&trimmed)))
+            let s = strings.get(sr);
+            let is_space = |i: usize| {
+                s.code_unit_at(i).and_then(|u| char::from_u32(u as u32)).map_or(false, crate::value::is_js_space)
+            };
+            let (mut start, mut end) = (0, s.len());
+            if id != B_STRING_TRIM_END {
+                while start < end && is_space(start) { start += 1; }
+            }
+            if id != B_STRING_TRIM_START {
+                while end > start && is_space(end - 1) { end -= 1; }
+            }
+            if end - start == s.len() {
+                return Ok(JsValue::from_str(sr));
+            }
+            let units: Vec<u16> = (start..end).filter_map(|i| s.code_unit_at(i)).collect();
+            Ok(JsValue::from_str(strings.intern_utf16(&units)))
         }
         B_STRING_TO_LOWER => {
             let sr = value_to_string(this_val, heap, strings, wk);
@@ -4414,159 +4421,21 @@ pub fn call_leaf_builtin(
             let s = base.repeat(count as usize);
             Ok(JsValue::from_str(strings.intern_str(&s)))
         }
-        B_STRING_REPLACE => {
-            let sr = value_to_string(this_val, heap, strings, wk);
-            let hay = strings.get(sr).to_rust_string();
-            let repl_sr = value_to_string(arg(1), heap, strings, wk);
-            let repl = strings.get(repl_sr).to_rust_string();
-            if let Some(rr) = arg(0).as_obj() {
-                if let HeapObj::RegExp(re) = heap.get(rr) {
-                    let is_global = re.global;
-                    let mut out = String::new();
-                    let mut last_end = 0;
-                    if is_global {
-                        for m in re.regex.find_iter(&hay) {
-                            out.push_str(&hay[last_end..m.range().start]);
-                            out.push_str(&repl);
-                            last_end = m.range().end;
-                        }
-                        out.push_str(&hay[last_end..]);
-                    } else if let Some(m) = re.regex.find(&hay) {
-                        out.push_str(&hay[..m.range().start]);
-                        out.push_str(&repl);
-                        out.push_str(&hay[m.range().end..]);
-                    } else {
-                        out = hay;
-                    }
-                    if is_global {
-                        if let HeapObj::RegExp(re_mut) = heap.get_mut(rr) {
-                            re_mut.last_index = 0;
-                        }
-                    }
-                    return Ok(JsValue::from_str(strings.intern_str(&out)));
-                }
-            }
-            let find_sr = value_to_string(arg(0), heap, strings, wk);
-            let find = strings.get(find_sr).to_rust_string();
-            let out = hay.replacen(&find, &repl, 1);
-            Ok(JsValue::from_str(strings.intern_str(&out)))
-        }
-        B_STRING_MATCH => {
-            let sr = value_to_string(this_val, heap, strings, wk);
-            let hay = strings.get(sr).to_rust_string();
-            let re_ref = if let Some(rr) = arg(0).as_obj() {
-                if matches!(heap.get(rr), HeapObj::RegExp(_)) {
-                    rr
-                } else {
-                    let pat_sr = value_to_string(arg(0), heap, strings, wk);
-                    let pat = strings.get(pat_sr).to_rust_string();
-                    let re = JsRegExp::compile(&pat, "", strings, Some(realm.regexp_proto))
-                        .map_err(|e| make_error_obj(heap, strings, wk, realm.syntax_error_proto, "SyntaxError", &e))?;
-                    heap.alloc(HeapObj::RegExp(re))
-                }
-            } else {
-                let pat = if arg(0).is_undefined() { String::new() } else {
-                    let pat_sr = value_to_string(arg(0), heap, strings, wk);
-                    strings.get(pat_sr).to_rust_string()
-                };
-                let re = JsRegExp::compile(&pat, "", strings, Some(realm.regexp_proto))
-                    .map_err(|e| make_error_obj(heap, strings, wk, realm.syntax_error_proto, "SyntaxError", &e))?;
-                heap.alloc(HeapObj::RegExp(re))
-            };
-            let is_global = match heap.get(re_ref) {
-                HeapObj::RegExp(re) => re.global,
-                _ => false,
-            };
-            if is_global {
-                let matches: Vec<String> = match heap.get(re_ref) {
-                    HeapObj::RegExp(re) => re.regex.find_iter(&hay).map(|m| hay[m.range()].to_string()).collect(),
-                    _ => Vec::new(),
-                };
-                if matches.is_empty() {
-                    Ok(JsValue::NULL)
-                } else {
-                    let mut arr = JsArray::new(Some(realm.array_proto));
-                    for m in matches {
-                        arr.elements.push(JsValue::from_str(strings.intern_str(&m)));
-                    }
-                    Ok(JsValue::from_obj(heap.alloc(HeapObj::Array(arr))))
-                }
-            } else {
-                regexp_exec_impl(re_ref, &hay, heap, strings, wk, realm)
-            }
-        }
-        B_STRING_SEARCH => {
-            let sr = value_to_string(this_val, heap, strings, wk);
-            let hay = strings.get(sr).to_rust_string();
-            let pos = if let Some(rr) = arg(0).as_obj() {
-                if let HeapObj::RegExp(re) = heap.get(rr) {
-                    re.regex.find(&hay).map_or(-1, |m| m.range().start as i32)
-                } else { -1 }
-            } else {
-                let pat = if arg(0).is_undefined() { String::new() } else {
-                    let pat_sr = value_to_string(arg(0), heap, strings, wk);
-                    strings.get(pat_sr).to_rust_string()
-                };
-                let re = JsRegExp::compile(&pat, "", strings, Some(realm.regexp_proto))
-                    .map_err(|e| make_error_obj(heap, strings, wk, realm.syntax_error_proto, "SyntaxError", &e))?;
-                re.regex.find(&hay).map_or(-1, |m| m.range().start as i32)
-            };
-            Ok(JsValue::from_i32(pos))
-        }
         B_REGEXP_CTOR => {
-            let pat = if arg(0).is_undefined() {
-                String::new()
-            } else if let Some(rr) = arg(0).as_obj() {
-                if let HeapObj::RegExp(re) = heap.get(rr) {
-                    strings.get(re.source).to_rust_string()
-                } else {
-                    let sr = value_to_string(arg(0), heap, strings, wk);
-                    strings.get(sr).to_rust_string()
-                }
-            } else {
-                let sr = value_to_string(arg(0), heap, strings, wk);
-                strings.get(sr).to_rust_string()
-            };
-            let flg = if args.len() < 2 || arg(1).is_undefined() {
-                if let Some(rr) = arg(0).as_obj() {
-                    if let HeapObj::RegExp(re) = heap.get(rr) {
-                        strings.get(re.flags).to_rust_string()
-                    } else { String::new() }
-                } else { String::new() }
-            } else {
-                let sr = value_to_string(arg(1), heap, strings, wk);
-                strings.get(sr).to_rust_string()
-            };
-            let re = JsRegExp::compile(&pat, &flg, strings, Some(realm.regexp_proto))
+            // (pattern string, flags string), already converted by the JS side
+            let text = |v: JsValue, strings: &StringPool| v.as_str().map(|s| strings.get(s).clone());
+            let pattern = text(arg(0), strings).map_or(Vec::new(), |s| s.to_utf16());
+            let flags = text(arg(1), strings).map_or(String::new(), |s| s.to_rust_string());
+            let re = JsRegExp::compile(&pattern, &flags, strings, Some(realm.regexp_proto))
                 .map_err(|e| make_error_obj(heap, strings, wk, realm.syntax_error_proto, "SyntaxError", &e))?;
             Ok(JsValue::from_obj(heap.alloc(HeapObj::RegExp(re))))
         }
-        B_REGEXP_TEST => {
-            let Some(rr) = this_val.as_obj() else {
-                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "RegExp.prototype.test requires a RegExp"));
-            };
-            let sr = value_to_string(arg(0), heap, strings, wk);
-            let hay = strings.get(sr).to_rust_string();
-            let res = regexp_exec_impl(rr, &hay, heap, strings, wk, realm)?;
-            Ok(JsValue::from_bool(!res.is_null()))
-        }
-        B_REGEXP_EXEC => {
-            let Some(rr) = this_val.as_obj() else {
-                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "RegExp.prototype.exec requires a RegExp"));
-            };
-            let sr = value_to_string(arg(0), heap, strings, wk);
-            let hay = strings.get(sr).to_rust_string();
-            regexp_exec_impl(rr, &hay, heap, strings, wk, realm)
-        }
-        B_REGEXP_TO_STRING => {
-            if let Some(rr) = this_val.as_obj() {
-                if let HeapObj::RegExp(re) = heap.get(rr) {
-                    let s = format!("/{}/{}", strings.get(re.source).to_rust_string(), strings.get(re.flags).to_rust_string());
-                    return Ok(JsValue::from_str(strings.intern_str(&s)));
-                }
-            }
-            Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "RegExp.prototype.toString requires a RegExp"))
-        }
+        B_VM_REGEXP_FLAGS => Ok(match arg(0).as_obj().map(|r| heap.get(r)) {
+            Some(HeapObj::RegExp(re)) => JsValue::from_str(re.flags),
+            _ => JsValue::UNDEFINED,
+        }),
+        B_VM_REGEXP_MATCH => crate::regexp::regexp_match(args, heap, strings, wk, realm),
+        B_VM_REGEXP_SCAN => Ok(crate::regexp::regexp_scan(args, heap, strings, realm)),
         B_REFLECT_HAS => {
             let Some(r) = arg(0).as_obj() else {
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Reflect.has called on non-object"));
@@ -4600,6 +4469,17 @@ pub fn call_leaf_builtin(
                 if let Some(mns) = &o.module_ns {
                     if let PropKey::Str(ksr) = key {
                         return Ok(JsValue::from_bool(!mns.iter().any(|(en, _, _)| *en == ksr)));
+                    }
+                }
+            }
+            if key == PropKey::Str(wk.length) && matches!(heap.get(r), HeapObj::Array(_)) {
+                return Ok(JsValue::FALSE);
+            }
+            if let (PropKey::Str(s), HeapObj::Array(a)) = (key, heap.get_mut(r)) {
+                if let Some(v) = strings.get(s).array_index().and_then(|i| a.elements.get_mut(i)) {
+                    if !v.is_empty() {
+                        *v = JsValue::EMPTY;
+                        return Ok(JsValue::TRUE);
                     }
                 }
             }
@@ -4730,10 +4610,10 @@ pub fn call_leaf_builtin(
             if !(0.0..=100.0).contains(&di) {
                 return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "toFixed() digits argument must be between 0 and 100"));
             }
-            if !n.is_finite() {
+            if !(n.abs() < 1e21) {
                 return Ok(JsValue::from_str(strings.intern_str(&js_number_to_string(n))));
             }
-            let s = format!("{:.*}", di as usize, n);
+            let s = format_fixed(n, di as usize);
             Ok(JsValue::from_str(strings.intern_str(&s)))
         }
         B_NUMBER_TO_EXPONENTIAL => {
@@ -4742,7 +4622,7 @@ pub fn call_leaf_builtin(
                 if !n.is_finite() {
                     return Ok(JsValue::from_str(strings.intern_str(&js_number_to_string(n))));
                 }
-                let s = format!("{:e}", n).replace("e", "e+").replace("e+-", "e-");
+                let s = format!("{:e}", if n == 0.0 { 0.0 } else { n }).replace("e", "e+").replace("e+-", "e-");
                 return Ok(JsValue::from_str(strings.intern_str(&s)));
             }
             let df = to_number_checked(arg(0), heap, strings, wk, realm)?;
@@ -4753,7 +4633,8 @@ pub fn call_leaf_builtin(
             if !(0.0..=100.0).contains(&di) {
                 return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "toExponential() argument must be between 0 and 100"));
             }
-            let s = format!("{:.*e}", di as usize, n).replace("e", "e+").replace("e+-", "e-");
+            let (digits, e) = round_to_digits(n.abs(), di as usize + 1);
+            let s = format!("{}{}", if n < 0.0 { "-" } else { "" }, exponential(&digits, e));
             Ok(JsValue::from_str(strings.intern_str(&s)))
         }
         B_NUMBER_TO_PRECISION => {
@@ -4769,7 +4650,18 @@ pub fn call_leaf_builtin(
             if !(1.0..=100.0).contains(&pi) {
                 return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "toPrecision() argument must be between 1 and 100"));
             }
-            let s = format!("{:.*}", (pi as usize).saturating_sub(1), n);
+            let p = pi as usize;
+            let (digits, e) = round_to_digits(n.abs(), p);
+            let body = if e < -6 || e >= p as i32 {
+                exponential(&digits, e)
+            } else if e < 0 {
+                format!("0.{}{digits}", "0".repeat((-e - 1) as usize))
+            } else if e as usize + 1 == p {
+                digits
+            } else {
+                format!("{}.{}", &digits[..e as usize + 1], &digits[e as usize + 1..])
+            };
+            let s = format!("{}{body}", if n < 0.0 { "-" } else { "" });
             Ok(JsValue::from_str(strings.intern_str(&s)))
         }
         B_NUMBER_TO_STRING => {
@@ -4825,6 +4717,7 @@ pub fn call_leaf_builtin(
                 else if v.is_f64() { let d = v.as_f64_unchecked(); d != 0.0 && !d.is_nan() }
                 else if v.is_nullish() { false }
                 else if v.is_str() { !strings.is_empty(v.as_str_unchecked()) }
+                else if let Some(HeapObj::BigInt(big)) = v.as_obj().or_else(|| v.as_bigint()).map(|r| heap.get(r)) { !big.is_zero() }
                 else { true };
             Ok(JsValue::from_bool(b))
         }
@@ -4835,12 +4728,17 @@ pub fn call_leaf_builtin(
         B_MATH_CEIL => Ok(JsValue::from_number(value_to_f64(arg(0), strings).ceil())),
         B_MATH_ROUND => {
             let x = value_to_f64(arg(0), strings);
-            let r = if x.is_nan() || x.is_infinite() || x == 0.0 { x } else { (x + 0.5).floor() };
+            let r = if x.fract() == 0.0 || !x.is_finite() {
+                x
+            } else {
+                let f = x.floor();
+                (if x - f >= 0.5 { f + 1.0 } else { f }).copysign(x)
+            };
             Ok(JsValue::from_number(r))
         }
         B_MATH_TRUNC => Ok(JsValue::from_number(value_to_f64(arg(0), strings).trunc())),
         B_MATH_SQRT => Ok(JsValue::from_number(value_to_f64(arg(0), strings).sqrt())),
-        B_MATH_POW => Ok(JsValue::from_number(value_to_f64(arg(0), strings).powf(value_to_f64(arg(1), strings)))),
+        B_MATH_POW => Ok(JsValue::from_number(js_pow(value_to_f64(arg(0), strings), value_to_f64(arg(1), strings)))),
         B_MATH_SIN => Ok(JsValue::from_number(value_to_f64(arg(0), strings).sin())),
         B_MATH_COS => Ok(JsValue::from_number(value_to_f64(arg(0), strings).cos())),
         B_MATH_TAN => Ok(JsValue::from_number(value_to_f64(arg(0), strings).tan())),
@@ -4851,45 +4749,38 @@ pub fn call_leaf_builtin(
             };
             let items: Vec<JsValue> = match heap.get(r) {
                 HeapObj::Array(a) => a.elements.clone(),
-                HeapObj::Set(s) => s.entries.clone(),
+                HeapObj::Set(s) => s.live().collect(),
                 _ => return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Math.sumPrecise requires an iterable")),
             };
             let mut nan = false;
             let mut pinf = false;
             let mut ninf = false;
             let mut all_neg_zero = true;
-            let mut partials: Vec<f64> = Vec::new();
+            let mut finite = Vec::with_capacity(items.len());
             for v in items {
                 if !v.is_number() {
                     return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Math.sumPrecise: element is not a number"));
                 }
                 let x = v.to_f64();
-                if x.is_nan() { nan = true; continue; }
-                if x == f64::INFINITY { pinf = true; continue; }
-                if x == f64::NEG_INFINITY { ninf = true; continue; }
-                if !(x == 0.0 && x.is_sign_negative()) { all_neg_zero = false; }
-                let mut x = x;
-                let mut i = 0;
-                for j in 0..partials.len() {
-                    let mut y = partials[j];
-                    if x.abs() < y.abs() { core::mem::swap(&mut x, &mut y); }
-                    let hi = x + y;
-                    let lo = y - (hi - x);
-                    if lo != 0.0 { partials[i] = lo; i += 1; }
-                    x = hi;
+                nan |= x.is_nan();
+                pinf |= x == f64::INFINITY;
+                ninf |= x == f64::NEG_INFINITY;
+                all_neg_zero &= x == 0.0 && x.is_sign_negative();
+                if x.is_finite() {
+                    finite.push(x);
                 }
-                partials.truncate(i);
-                partials.push(x);
             }
-            if nan || (pinf && ninf) { return Ok(JsValue::NAN); }
-            if pinf { return Ok(JsValue::from_f64(f64::INFINITY)); }
-            if ninf { return Ok(JsValue::from_f64(f64::NEG_INFINITY)); }
-            if partials.is_empty() {
-                return Ok(JsValue::from_f64(if all_neg_zero { -0.0 } else { 0.0 }));
-            }
-            let mut total = 0.0;
-            for p in partials.iter().rev() { total += *p; }
-            Ok(JsValue::from_number(total))
+            Ok(JsValue::from_number(if nan || (pinf && ninf) {
+                f64::NAN
+            } else if pinf {
+                f64::INFINITY
+            } else if ninf {
+                f64::NEG_INFINITY
+            } else if all_neg_zero {
+                -0.0
+            } else {
+                sum_exact(&finite)
+            }))
         }
         B_MATH_ACOSH => Ok(JsValue::from_number(value_to_f64(arg(0), strings).acosh())),
         B_MATH_ASIN => Ok(JsValue::from_number(value_to_f64(arg(0), strings).asin())),
@@ -4903,15 +4794,25 @@ pub fn call_leaf_builtin(
         B_MATH_FROUND => Ok(JsValue::from_number((value_to_f64(arg(0), strings) as f32) as f64)),
         B_MATH_HYPOT => {
             let mut sum_sq = 0.0_f64;
+            let mut largest = 0.0_f64;
             let mut has_inf = false;
             let mut has_nan = false;
             for &a in args {
                 let x = value_to_f64(a, strings);
                 if x.is_infinite() { has_inf = true; }
                 else if x.is_nan() { has_nan = true; }
-                else { sum_sq += x * x; }
+                else { largest = largest.max(x.abs()); }
             }
-            let res = if has_inf { f64::INFINITY } else if has_nan { f64::NAN } else { sum_sq.sqrt() };
+            // Scale so that squaring neither overflows nor underflows
+            if largest > 0.0 {
+                let scale = 2f64.powi((largest.log2().floor() as i32).clamp(-1000, 1000));
+                for &a in args {
+                    let x = value_to_f64(a, strings) / scale;
+                    sum_sq += x * x;
+                }
+                sum_sq = sum_sq.sqrt() * scale;
+            }
+            let res = if has_inf { f64::INFINITY } else if has_nan { f64::NAN } else { sum_sq };
             Ok(JsValue::from_number(res))
         }
         B_MATH_LOG => Ok(JsValue::from_number(value_to_f64(arg(0), strings).ln())),
@@ -4921,7 +4822,7 @@ pub fn call_leaf_builtin(
         B_MATH_SINH => Ok(JsValue::from_number(value_to_f64(arg(0), strings).sinh())),
         B_MATH_TANH => Ok(JsValue::from_number(value_to_f64(arg(0), strings).tanh())),
         B_MATH_EXP => Ok(JsValue::from_number(value_to_f64(arg(0), strings).exp())),
-        B_MATH_RANDOM => Ok(JsValue::from_f64(0.5)),
+        B_MATH_RANDOM => Ok(JsValue::from_f64(heap.next_random())),
         B_MATH_SIGN => {
             let x = value_to_f64(arg(0), strings);
             let r = if x.is_nan() || x == 0.0 { x } else if x > 0.0 { 1.0 } else { -1.0 };
@@ -4970,9 +4871,9 @@ pub fn call_leaf_builtin(
             } else if let Some(r) = src.as_obj() {
                 match heap.get(r) {
                     HeapObj::Array(a) => elems = a.elements.clone(),
-                    HeapObj::Set(s) => elems = s.entries.clone(),
+                    HeapObj::Set(s) => elems = s.live().collect(),
                     HeapObj::Map(m) => {
-                        let pairs = m.entries.clone();
+                        let pairs: Vec<_> = m.live().collect();
                         for (k, v) in pairs {
                             let pair = heap.alloc(HeapObj::Array(JsArray::from_vec(vec![k, v], Some(realm.array_proto))));
                             elems.push(JsValue::from_obj(pair));
@@ -5178,27 +5079,23 @@ pub fn call_leaf_builtin(
         }
         B_STRING_CONCAT => {
             let sr = value_to_string(this_val, heap, strings, wk);
-            let mut out = strings.get(sr).to_rust_string();
+            let mut out = strings.get(sr).to_utf16();
             for &a in args {
                 let asr = value_to_string(a, heap, strings, wk);
-                out.push_str(&strings.get(asr).to_rust_string());
+                out.extend(strings.get(asr).to_utf16());
             }
-            Ok(JsValue::from_str(strings.intern_str(&out)))
+            Ok(JsValue::from_str(strings.intern_utf16(&out)))
         }
         B_STRING_LAST_INDEX_OF => {
             let sr = value_to_string(this_val, heap, strings, wk);
-            let hay = strings.get(sr).to_rust_string();
             let nsr = value_to_string(arg(0), heap, strings, wk);
-            let needle = strings.get(nsr).to_rust_string();
-            let pos = if args.len() >= 2 && !arg(1).is_undefined() {
-                let f = value_to_f64(arg(1), strings);
-                if f.is_nan() { hay.len() } else { f.max(0.0).min(hay.len() as f64) as usize }
-            } else { hay.len() };
-            let limit = (pos + needle.len()).min(hay.len());
-            let mut bound = limit;
-            while bound > 0 && !hay.is_char_boundary(bound) { bound -= 1; }
-            let idx = hay[..bound].rfind(&needle).map_or(-1, |i| i as i32);
-            Ok(JsValue::from_i32(idx))
+            let pf = if arg(1).is_undefined() { f64::NAN } else { value_to_f64(arg(1), strings) };
+            let (hay, needle) = (strings.get(sr).to_utf16(), strings.get(nsr).to_utf16());
+            let idx = hay.len().checked_sub(needle.len()).and_then(|last| {
+                let from = if pf.is_nan() { last } else { clamp_index(pf, last) };
+                (0..=from).rev().find(|&i| hay[i..i + needle.len()] == needle[..])
+            });
+            Ok(JsValue::from_i32(idx.map_or(-1, |i| i as i32)))
         }
         B_STRING_NORMALIZE => {
             use unicode_normalization::UnicodeNormalization;
@@ -5279,20 +5176,15 @@ pub fn call_leaf_builtin(
             let out = hay.replace(&needle, &rep);
             Ok(JsValue::from_str(strings.intern_str(&out)))
         }
-        B_STRING_TRIM_START => {
-            let sr = value_to_string(this_val, heap, strings, wk);
-            let s = strings.get(sr).to_rust_string();
-            Ok(JsValue::from_str(strings.intern_str(s.trim_start())))
-        }
-        B_STRING_TRIM_END => {
-            let sr = value_to_string(this_val, heap, strings, wk);
-            let s = strings.get(sr).to_rust_string();
-            Ok(JsValue::from_str(strings.intern_str(s.trim_end())))
-        }
         B_STRING_LOCALE_COMPARE => {
             let a = value_to_string(this_val, heap, strings, wk);
             let b = value_to_string(arg(0), heap, strings, wk);
-            let ord = strings.get(a).cmp_utf16(strings.get(b));
+            let ord = {
+                use unicode_normalization::UnicodeNormalization;
+                let (a, b) = (strings.get(a).to_rust_string(), strings.get(b).to_rust_string());
+                // Canonically equivalent strings compare equal
+                if a.is_ascii() && b.is_ascii() { a.cmp(&b) } else { a.nfc().cmp(b.nfc()) }
+            };
             let res = match ord { core::cmp::Ordering::Less => -1, core::cmp::Ordering::Equal => 0, core::cmp::Ordering::Greater => 1 };
             Ok(JsValue::from_i32(res))
         }
@@ -5359,12 +5251,8 @@ pub fn call_leaf_builtin(
                             return None;
                         }
                         let (h1, h2) = (units[pos + 1], units[pos + 2]);
-                        if h1 > 127 || h2 > 127 {
-                            return None;
-                        }
-                        let s2 = [h1 as u8, h2 as u8];
-                        let hex = core::str::from_utf8(&s2).ok()?;
-                        u8::from_str_radix(hex, 16).ok()
+                        let digit = |h: u16| char::from_u32(h as u32).and_then(|c| c.to_digit(16));
+                        Some((digit(h1)? * 16 + digit(h2)?) as u8)
                     };
                     let Some(b0) = parse_hex_byte(i) else {
                         return Err(make_error_obj(heap, strings, wk, realm.uri_error_proto, "URIError", "URI malformed"));
@@ -5416,47 +5304,42 @@ pub fn call_leaf_builtin(
             if !valid {
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Invalid value used as weak ref target"));
             }
-            let obj = JsObject::new_boxed(Some(realm.weakref_proto), target);
+            let mut obj = JsObject::new_boxed(Some(realm.weakref_proto), target);
+            obj.cls = CLS_WEAKREF;
             Ok(JsValue::from_obj(heap.alloc(HeapObj::Object(obj))))
         }
         B_WEAKREF_DEREF => {
             if let Some(r) = this_val.as_obj() {
                 if let HeapObj::Object(o) = heap.get(r) {
-                    if let Some(pv) = o.primitive {
+                    if let (CLS_WEAKREF, Some(pv)) = (o.cls, o.primitive) {
                         return Ok(pv);
                     }
                 }
             }
-            Ok(JsValue::UNDEFINED)
+            Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "WeakRef.prototype.deref called on incompatible receiver"))
         }
         B_BIGINT_AS_INT_N | B_BIGINT_AS_UINT_N => {
+            if arg(0).is_bigint() {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot convert a BigInt value to a number"));
+            }
             let bits_f = value_to_f64(arg(0), strings);
-            if !bits_f.is_finite() || bits_f < 0.0 {
+            let bits_f = if bits_f.is_nan() { 0.0 } else { bits_f.trunc() };
+            if !(0.0..=9007199254740991.0).contains(&bits_f) {
                 return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Invalid bits argument"));
             }
-            let bits = bits_f.trunc() as u64;
-            let Some(br) = arg(1).as_bigint() else {
+            let v = if arg(1).is_number() {
+                None
+            } else {
+                call_leaf_builtin(B_BIGINT_CTOR, JsValue::UNDEFINED, &[arg(1)], heap, strings, symbols, wk, realm)?.as_bigint()
+            };
+            let Some(br) = v else {
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot convert to BigInt"));
             };
-            let val_i128 = match heap.get(br) {
-                HeapObj::BigInt(bi) => bi.to_f64() as i128,
-                _ => 0,
-            };
-            let res = if bits == 0 {
-                JsBigInt::zero()
-            } else if bits < 128 {
-                let mask = (1u128 << bits) - 1;
-                let u = (val_i128 as u128) & mask;
-                if id == B_BIGINT_AS_INT_N && (u & (1u128 << (bits - 1))) != 0 {
-                    let signed = (u as i128) - (1i128 << bits);
-                    JsBigInt::from_i64(signed as i64)
-                } else {
-                    JsBigInt::from_u64(u as u64)
-                }
-            } else {
-                match heap.get(br) { HeapObj::BigInt(bi) => bi.clone(), _ => JsBigInt::zero() }
-            };
-            Ok(JsValue::from_bigint(heap.alloc(HeapObj::BigInt(res))))
+            let HeapObj::BigInt(big) = heap.get(br) else { unreachable!() };
+            match big.wrap_bits(bits_f as u64, id == B_BIGINT_AS_INT_N) {
+                Some(res) => Ok(JsValue::from_bigint(heap.alloc(HeapObj::BigInt(res)))),
+                None => Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Maximum BigInt size exceeded")),
+            }
         }
 
         // --- Errors ---
@@ -5548,7 +5431,7 @@ pub fn call_leaf_builtin(
                             }
                             out
                         }
-                        HeapObj::Map(m) => m.entries.clone(),
+                        HeapObj::Map(m) => m.live().collect(),
                         HeapObj::Iterator(_) => {
                             let mut out = Vec::new();
                             let k0 = PropKey::Str(strings.intern_str("0"));
@@ -5573,6 +5456,7 @@ pub fn call_leaf_builtin(
                         _ => Vec::new(),
                     };
                     for (k, v) in pairs {
+                        let k = canonical_key(k);
                         if let Some(e) = entries.iter_mut().find(|(ek, _)| same_value_zero_heap(*ek, k, heap)) {
                             e.1 = v;
                         } else {
@@ -5581,7 +5465,7 @@ pub fn call_leaf_builtin(
                     }
                 }
             }
-            Ok(JsValue::from_obj(heap.alloc(HeapObj::Map(JsMap { entries, proto: Some(realm.map_proto), props: None }))))
+            Ok(JsValue::from_obj(heap.alloc(HeapObj::Map(JsMap { entries, ..JsMap::new(Some(realm.map_proto)) }))))
         }
         B_MAP_GET => {
             let Some(r) = this_val.as_obj() else {
@@ -5603,7 +5487,7 @@ pub fn call_leaf_builtin(
             if !matches!(heap.get(r), HeapObj::Map(_)) {
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Method Map.prototype.set called on incompatible receiver"));
             }
-            let k = arg(0);
+            let k = canonical_key(arg(0));
             let v = arg(1);
             let pos = if let HeapObj::Map(m) = heap.get(r) {
                 m.entries.iter().position(|&(ek, _)| same_value_zero_heap(ek, k, heap))
@@ -5639,7 +5523,7 @@ pub fn call_leaf_builtin(
                 m.entries.iter().position(|&(ek, _)| same_value_zero_heap(ek, k, heap))
             } else { None };
             if let Some(idx) = pos {
-                if let HeapObj::Map(m) = heap.get_mut(r) { m.entries.remove(idx); }
+                heap.delete_collection_entry(r, idx);
                 return Ok(JsValue::TRUE);
             }
             Ok(JsValue::FALSE)
@@ -5651,7 +5535,7 @@ pub fn call_leaf_builtin(
             let HeapObj::Map(m) = heap.get_mut(r) else {
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Method Map.prototype.clear called on incompatible receiver"));
             };
-            m.entries.clear();
+            m.clear();
             Ok(JsValue::UNDEFINED)
         }
 
@@ -5672,7 +5556,7 @@ pub fn call_leaf_builtin(
                 } else if let Some(ir) = arg(0).as_obj() {
                     let vals: Vec<JsValue> = match heap.get(ir) {
                         HeapObj::Array(a) => a.elements.clone(),
-                        HeapObj::Set(s) => s.entries.clone(),
+                        HeapObj::Set(s) => s.live().collect(),
                         HeapObj::Iterator(_) => {
                             let mut out = Vec::new();
                             while let Some((done, v)) = advance_builtin_iterator(ir, heap, strings, realm) {
@@ -5684,13 +5568,14 @@ pub fn call_leaf_builtin(
                         _ => Vec::new(),
                     };
                     for v in vals {
+                        let v = canonical_key(v);
                         if !entries.iter().any(|&ev| same_value_zero_heap(ev, v, heap)) {
                             entries.push(v);
                         }
                     }
                 }
             }
-            Ok(JsValue::from_obj(heap.alloc(HeapObj::Set(JsSet { entries, proto: Some(realm.set_proto), props: None }))))
+            Ok(JsValue::from_obj(heap.alloc(HeapObj::Set(JsSet { entries, ..JsSet::new(Some(realm.set_proto)) }))))
         }
         B_SET_ADD => {
             let Some(r) = this_val.as_obj() else {
@@ -5699,7 +5584,7 @@ pub fn call_leaf_builtin(
             if !matches!(heap.get(r), HeapObj::Set(_)) {
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Method Set.prototype.add called on incompatible receiver"));
             }
-            let v = arg(0);
+            let v = canonical_key(arg(0));
             let exists = if let HeapObj::Set(s) = heap.get(r) {
                 s.entries.iter().any(|&ev| same_value_zero_heap(ev, v, heap))
             } else { false };
@@ -5730,7 +5615,7 @@ pub fn call_leaf_builtin(
                 s.entries.iter().position(|&ev| same_value_zero_heap(ev, v, heap))
             } else { None };
             if let Some(idx) = pos {
-                if let HeapObj::Set(s) = heap.get_mut(r) { s.entries.remove(idx); }
+                heap.delete_collection_entry(r, idx);
                 return Ok(JsValue::TRUE);
             }
             Ok(JsValue::FALSE)
@@ -5741,14 +5626,14 @@ pub fn call_leaf_builtin(
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Method Set.prototype called on incompatible receiver"));
             };
             let lhs: Vec<JsValue> = match heap.get(r) {
-                HeapObj::Set(s) => s.entries.clone(),
+                HeapObj::Set(s) => s.live().collect(),
                 _ => return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Method Set.prototype called on incompatible receiver")),
             };
             let Some(or) = arg(0).as_obj() else {
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Set method argument must be an object"));
             };
             let rhs: Vec<JsValue> = match heap.get(or) {
-                HeapObj::Set(s) => s.entries.clone(),
+                HeapObj::Set(s) => s.live().collect(),
                 _ => return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Set method argument must be a Set-like object")),
             };
             match id {
@@ -5757,22 +5642,22 @@ pub fn call_leaf_builtin(
                     for v in rhs {
                         if !out.iter().any(|&ev| same_value_zero_heap(ev, v, heap)) { out.push(v); }
                     }
-                    Ok(JsValue::from_obj(heap.alloc(HeapObj::Set(JsSet { entries: out, proto: Some(realm.set_proto), props: None }))))
+                    Ok(JsValue::from_obj(heap.alloc(HeapObj::Set(JsSet { entries: out, ..JsSet::new(Some(realm.set_proto)) }))))
                 }
                 B_SET_INTERSECTION => {
                     let out: Vec<JsValue> = lhs.into_iter().filter(|&v| rhs.iter().any(|&rv| same_value_zero_heap(v, rv, heap))).collect();
-                    Ok(JsValue::from_obj(heap.alloc(HeapObj::Set(JsSet { entries: out, proto: Some(realm.set_proto), props: None }))))
+                    Ok(JsValue::from_obj(heap.alloc(HeapObj::Set(JsSet { entries: out, ..JsSet::new(Some(realm.set_proto)) }))))
                 }
                 B_SET_DIFFERENCE => {
                     let out: Vec<JsValue> = lhs.into_iter().filter(|&v| !rhs.iter().any(|&rv| same_value_zero_heap(v, rv, heap))).collect();
-                    Ok(JsValue::from_obj(heap.alloc(HeapObj::Set(JsSet { entries: out, proto: Some(realm.set_proto), props: None }))))
+                    Ok(JsValue::from_obj(heap.alloc(HeapObj::Set(JsSet { entries: out, ..JsSet::new(Some(realm.set_proto)) }))))
                 }
                 B_SET_SYM_DIFF => {
                     let mut out: Vec<JsValue> = lhs.iter().copied().filter(|&v| !rhs.iter().any(|&rv| same_value_zero_heap(v, rv, heap))).collect();
                     for v in rhs {
                         if !lhs.iter().any(|&lv| same_value_zero_heap(v, lv, heap)) { out.push(v); }
                     }
-                    Ok(JsValue::from_obj(heap.alloc(HeapObj::Set(JsSet { entries: out, proto: Some(realm.set_proto), props: None }))))
+                    Ok(JsValue::from_obj(heap.alloc(HeapObj::Set(JsSet { entries: out, ..JsSet::new(Some(realm.set_proto)) }))))
                 }
                 B_SET_IS_SUBSET => {
                     Ok(JsValue::from_bool(lhs.iter().all(|&v| rhs.iter().any(|&rv| same_value_zero_heap(v, rv, heap)))))
@@ -5844,11 +5729,10 @@ pub fn call_leaf_builtin(
             Ok(JsValue::FALSE)
         }
         B_SET_CLEAR => {
-            if let Some(r) = this_val.as_obj() {
-                if let HeapObj::Set(s) = heap.get_mut(r) {
-                    s.entries.clear();
-                }
-            }
+            let Some(HeapObj::Set(s)) = this_val.as_obj().map(|r| heap.get_mut(r)) else {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Method Set.prototype.clear called on incompatible receiver"));
+            };
+            s.clear();
             Ok(JsValue::UNDEFINED)
         }
 
@@ -5995,30 +5879,26 @@ pub fn call_leaf_builtin(
                     }
                 }
             }
-            let proto = if id == B_SAB_CTOR { realm.sab_proto } else { realm.array_buffer_proto };
+            let shared = id == B_SAB_CTOR;
+            let proto = if shared { realm.sab_proto } else { realm.array_buffer_proto };
             Ok(JsValue::from_obj(heap.alloc(HeapObj::ArrayBuffer(JsArrayBuffer {
                 data: vec![0u8; len],
                 max_byte_length,
+                shared,
                 detached: false,
                 proto: Some(proto),
             }))))
         }
-        B_AB_RESIZABLE_GET => {
-            if let Some(r) = this_val.as_obj() {
-                if let HeapObj::ArrayBuffer(ab) = heap.get(r) {
-                    return Ok(JsValue::from_bool(ab.max_byte_length.is_some()));
-                }
+        B_AB_RESIZABLE_GET | B_SAB_GROWABLE_GET | B_AB_MAX_BYTE_LENGTH_GET | B_SAB_MAX_BYTE_LENGTH_GET => {
+            let want_shared = matches!(id, B_SAB_GROWABLE_GET | B_SAB_MAX_BYTE_LENGTH_GET);
+            match this_val.as_obj().map(|r| heap.get(r)) {
+                Some(HeapObj::ArrayBuffer(ab)) if ab.shared == want_shared => Ok(match id {
+                    B_AB_RESIZABLE_GET | B_SAB_GROWABLE_GET => JsValue::from_bool(ab.max_byte_length.is_some()),
+                    _ if ab.detached => JsValue::ZERO,
+                    _ => JsValue::from_number(ab.max_byte_length.unwrap_or(ab.data.len()) as f64),
+                }),
+                _ => Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Buffer accessor called on incompatible receiver")),
             }
-            Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "ArrayBuffer.prototype.resizable called on incompatible receiver"))
-        }
-        B_AB_MAX_BYTE_LENGTH_GET => {
-            if let Some(r) = this_val.as_obj() {
-                if let HeapObj::ArrayBuffer(ab) = heap.get(r) {
-                    let v = if ab.detached { 0 } else { ab.max_byte_length.unwrap_or(ab.data.len()) };
-                    return Ok(JsValue::from_number(v as f64));
-                }
-            }
-            Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "ArrayBuffer.prototype.maxByteLength called on incompatible receiver"))
         }
         B_AB_RESIZE | B_SAB_GROW => {
             let is_sab_method = id == B_SAB_GROW;
@@ -6026,7 +5906,7 @@ pub fn call_leaf_builtin(
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "ArrayBuffer.prototype.resize called on incompatible receiver"));
             };
             let (detached, max_opt) = match heap.get(r) {
-                HeapObj::ArrayBuffer(ab) if (ab.proto == Some(realm.sab_proto)) == is_sab_method => (ab.detached, ab.max_byte_length),
+                HeapObj::ArrayBuffer(ab) if (ab.shared) == is_sab_method => (ab.detached, ab.max_byte_length),
                 _ => return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "ArrayBuffer.prototype.resize called on incompatible receiver")),
             };
             let Some(max_len) = max_opt else {
@@ -6053,34 +5933,45 @@ pub fn call_leaf_builtin(
         B_AB_DETACHED_GET => {
             if let Some(r) = this_val.as_obj() {
                 if let HeapObj::ArrayBuffer(ab) = heap.get(r) {
-                    return Ok(JsValue::from_bool(ab.detached));
+                    if !ab.shared {
+                        return Ok(JsValue::from_bool(ab.detached));
+                    }
                 }
             }
             Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "get ArrayBuffer.prototype.detached called on incompatible receiver"))
         }
-        B_AB_TRANSFER => {
-            let Some(r) = this_val.as_obj() else {
-                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "ArrayBuffer.prototype.transfer called on incompatible receiver"));
-            };
-            let new_len_opt = if !args.is_empty() && !arg(0).is_undefined() {
-                Some(value_to_f64(arg(0), strings).max(0.0) as usize)
-            } else { None };
-            let mut data = match heap.get_mut(r) {
-                HeapObj::ArrayBuffer(ab) => {
-                    if ab.detached {
-                        return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot transfer a detached ArrayBuffer"));
-                    }
-                    ab.detached = true;
-                    core::mem::take(&mut ab.data)
-                }
+        B_AB_TRANSFER | B_AB_TRANSFER_FIXED => {
+            let r = match this_val.as_obj() {
+                Some(r) if matches!(heap.get(r), HeapObj::ArrayBuffer(ab) if !ab.shared) => r,
                 _ => return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "ArrayBuffer.prototype.transfer called on incompatible receiver")),
             };
-            if let Some(nl) = new_len_opt {
-                data.resize(nl, 0);
+            let new_len = if arg(0).is_undefined() {
+                None
+            } else {
+                let n = to_number_checked(arg(0), heap, strings, wk, realm)?;
+                let n = if n.is_nan() { 0.0 } else { n.trunc() };
+                if !(0.0..=64.0 * 1024.0 * 1024.0).contains(&n) {
+                    return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Invalid array buffer length"));
+                }
+                Some(n as usize)
+            };
+            let HeapObj::ArrayBuffer(ab) = heap.get(r) else { unreachable!() };
+            if ab.detached {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot transfer a detached ArrayBuffer"));
             }
+            let max_byte_length = if id == B_AB_TRANSFER { ab.max_byte_length } else { None };
+            let new_len = new_len.unwrap_or(ab.data.len());
+            if max_byte_length.map_or(false, |m| new_len > m) {
+                return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Invalid array buffer length"));
+            }
+            let HeapObj::ArrayBuffer(ab) = heap.get_mut(r) else { unreachable!() };
+            ab.detached = true;
+            let mut data = core::mem::take(&mut ab.data);
+            data.resize(new_len, 0);
             Ok(JsValue::from_obj(heap.alloc(HeapObj::ArrayBuffer(JsArrayBuffer {
                 data,
-                max_byte_length: None,
+                max_byte_length,
+                shared: false,
                 detached: false,
                 proto: Some(realm.array_buffer_proto),
             }))))
@@ -6095,7 +5986,7 @@ pub fn call_leaf_builtin(
             let is_sab = id == B_SAB_BYTE_LENGTH_GET;
             if let Some(r) = this_val.as_obj() {
                 if let HeapObj::ArrayBuffer(ab) = heap.get(r) {
-                    if (ab.proto == Some(realm.sab_proto)) == is_sab {
+                    if (ab.shared) == is_sab {
                         return Ok(JsValue::from_i32(ab.data.len() as i32));
                     }
                 }
@@ -6110,7 +6001,7 @@ pub fn call_leaf_builtin(
             let HeapObj::ArrayBuffer(ab) = heap.get(r) else {
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "slice called on incompatible receiver"));
             };
-            if (ab.proto == Some(realm.sab_proto)) != is_sab {
+            if (ab.shared) != is_sab {
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "slice called on incompatible receiver"));
             }
             let len = ab.data.len() as i64;
@@ -6129,12 +6020,12 @@ pub fn call_leaf_builtin(
                     lookup_data_prop_chain(heap, sp, PropKey::Str(wk.prototype)).and_then(|p| p.as_obj())
                 })
                 .unwrap_or(default_proto);
-            Ok(JsValue::from_obj(heap.alloc(HeapObj::ArrayBuffer(JsArrayBuffer { data, max_byte_length: None, detached: false, proto: Some(out_proto) }))))
+            Ok(JsValue::from_obj(heap.alloc(HeapObj::ArrayBuffer(JsArrayBuffer { data, max_byte_length: None, shared: is_sab, detached: false, proto: Some(out_proto) }))))
         }
         B_MAP_SIZE_GET => {
             if let Some(r) = this_val.as_obj() {
                 if let HeapObj::Map(m) = heap.get(r) {
-                    return Ok(JsValue::from_i32(m.entries.len() as i32));
+                    return Ok(JsValue::from_i32(m.len() as i32));
                 }
             }
             Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Method get Map.prototype.size called on incompatible receiver"))
@@ -6142,7 +6033,7 @@ pub fn call_leaf_builtin(
         B_SET_SIZE_GET => {
             if let Some(r) = this_val.as_obj() {
                 if let HeapObj::Set(s) = heap.get(r) {
-                    return Ok(JsValue::from_i32(s.entries.len() as i32));
+                    return Ok(JsValue::from_i32(s.len() as i32));
                 }
             }
             Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Method get Set.prototype.size called on incompatible receiver"))
@@ -6158,17 +6049,16 @@ pub fn call_leaf_builtin(
                     });
                 }
                 if let HeapObj::RegExp(re) = heap.get(r) {
-                    let flags_str = strings.get(re.flags).to_rust_string();
                     return Ok(match id {
                         B_RE_SOURCE_GET => JsValue::from_str(re.source),
                         B_RE_FLAGS_GET => JsValue::from_str(re.flags),
-                        B_RE_HAS_INDICES_GET => JsValue::from_bool(flags_str.contains('d')),
+                        B_RE_HAS_INDICES_GET => JsValue::from_bool(re.has_indices),
                         B_RE_GLOBAL_GET => JsValue::from_bool(re.global),
                         B_RE_ICASE_GET => JsValue::from_bool(re.ignore_case),
                         B_RE_MULTILINE_GET => JsValue::from_bool(re.multiline),
                         B_RE_DOTALL_GET => JsValue::from_bool(re.dot_all),
                         B_RE_UNICODE_GET => JsValue::from_bool(re.unicode),
-                        B_RE_UNICODE_SETS_GET => JsValue::from_bool(flags_str.contains('v')),
+                        B_RE_UNICODE_SETS_GET => JsValue::from_bool(re.unicode_sets),
                         _ => JsValue::from_bool(re.sticky),
                     });
                 }
@@ -6189,6 +6079,16 @@ pub fn call_leaf_builtin(
                 }
             }
             Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "TypedArray.prototype getter called on incompatible receiver"))
+        }
+        // (typedArray, what): 0 length or -1 when out of bounds, 1 byte offset, 2 is length-tracking, 3 holds BigInts
+        B_VM_TA_INFO => {
+            let Some(HeapObj::TypedArray(t)) = arg(0).as_obj().map(|r| heap.get(r)) else { return Ok(JsValue::UNDEFINED) };
+            Ok(match value_to_f64(arg(1), strings) as i32 {
+                0 => t.effective_length(heap).map_or(JsValue::from_i32(-1), |n| JsValue::from_i32(n as i32)),
+                1 => JsValue::from_i32(t.byte_offset as i32),
+                2 => JsValue::from_bool(t.length_tracking),
+                _ => JsValue::from_bool(matches!(t.kind, TypedArrayKind::BigInt64 | TypedArrayKind::BigUint64)),
+            })
         }
         B_VM_VALIDATE_TA => {
             if let Some(r) = arg(0).as_obj() {
@@ -6253,39 +6153,19 @@ pub fn call_leaf_builtin(
             if let Some(r) = arg(0).as_obj() {
                 if let HeapObj::Array(arr) = heap.get(r) {
                     if arr.props.is_none() && start >= 0.0 {
-                        // Verify prototype chain has no Proxy and no digit-prefixed properties
-                        let mut safe = true;
-                        let mut cur = arr.proto;
-                        let mut depth = 0;
-                        while let Some(pr) = cur {
-                            depth += 1;
-                            if depth > 64 { safe = false; break; }
-                            match heap.get(pr) {
-                                HeapObj::Object(po) => {
-                                    if po.props.iter().any(|(k, _)| matches!(k, PropKey::Str(sr) if match strings.get(*sr) {
-                                        crate::heap::JsString::Latin1(b) => b.first().map_or(false, |c| c.is_ascii_digit()),
-                                        crate::heap::JsString::Utf16(u) => u.first().map_or(false, |&c| c >= b'0' as u16 && c <= b'9' as u16),
-                                    })) {
-                                        safe = false;
-                                        break;
-                                    }
-                                    cur = po.proto;
-                                }
-                                _ => { safe = false; break; }
-                            }
-                        }
+                        let safe = no_inherited_indices(heap, strings, arr.proto);
                         if safe {
                             let start_u = start as usize;
                             let end_u = (len_f as usize).min(arr.elements.len());
                             if start_u >= end_u {
-                                return Ok(JsValue::from_f64(len_f));
+                                return Ok(JsValue::from_number(len_f));
                             }
                             for i in start_u..end_u {
                                 if !arr.elements[i].is_empty() {
-                                    return Ok(JsValue::from_f64(i as f64));
+                                    return Ok(JsValue::from_number(i as f64));
                                 }
                             }
-                            return Ok(JsValue::from_f64(len_f));
+                            return Ok(JsValue::from_number(len_f));
                         }
                     }
                 }
@@ -6297,26 +6177,7 @@ pub fn call_leaf_builtin(
             if let Some(r) = arg(0).as_obj() {
                 if let HeapObj::Array(arr) = heap.get(r) {
                     if arr.props.is_none() && start >= 0.0 {
-                        let mut safe = true;
-                        let mut cur = arr.proto;
-                        let mut depth = 0;
-                        while let Some(pr) = cur {
-                            depth += 1;
-                            if depth > 64 { safe = false; break; }
-                            match heap.get(pr) {
-                                HeapObj::Object(po) => {
-                                    if po.props.iter().any(|(k, _)| matches!(k, PropKey::Str(sr) if match strings.get(*sr) {
-                                        crate::heap::JsString::Latin1(b) => b.first().map_or(false, |c| c.is_ascii_digit()),
-                                        crate::heap::JsString::Utf16(u) => u.first().map_or(false, |&c| c >= b'0' as u16 && c <= b'9' as u16),
-                                    })) {
-                                        safe = false;
-                                        break;
-                                    }
-                                    cur = po.proto;
-                                }
-                                _ => { safe = false; break; }
-                            }
-                        }
+                        let safe = no_inherited_indices(heap, strings, arr.proto);
                         if safe {
                             if arr.elements.is_empty() {
                                 return Ok(JsValue::from_i32(-1));
@@ -6324,7 +6185,7 @@ pub fn call_leaf_builtin(
                             let mut i = (start as usize).min(arr.elements.len() - 1);
                             loop {
                                 if !arr.elements[i].is_empty() {
-                                    return Ok(JsValue::from_f64(i as f64));
+                                    return Ok(JsValue::from_number(i as f64));
                                 }
                                 if i == 0 {
                                     return Ok(JsValue::from_i32(-1));
@@ -6371,7 +6232,7 @@ pub fn call_leaf_builtin(
                     }
                     _ => vec![0u8; new_len * esize],
                 };
-                let new_buf = heap.alloc(HeapObj::ArrayBuffer(JsArrayBuffer { data: bytes, max_byte_length: None, detached: false, proto: Some(realm.array_buffer_proto) }));
+                let new_buf = heap.alloc(HeapObj::ArrayBuffer(JsArrayBuffer { data: bytes, max_byte_length: None, shared: false, detached: false, proto: Some(realm.array_buffer_proto) }));
                 Ok(JsValue::from_obj(heap.alloc(HeapObj::TypedArray(JsTypedArray {
                     buffer: new_buf,
                     kind,
@@ -6746,6 +6607,7 @@ pub fn call_leaf_builtin(
                         let buf = heap.alloc(HeapObj::ArrayBuffer(JsArrayBuffer {
                             data,
                             max_byte_length: None,
+                            shared: false,
                             detached: false,
                             proto: Some(realm.array_buffer_proto),
                         }));
@@ -6760,14 +6622,20 @@ pub fn call_leaf_builtin(
                         }))));
                     }
                     HeapObj::TypedArray(src) => {
-                        let (sbuf, skind, sbo, slen) = (src.buffer, src.kind, src.byte_offset, src.length);
+                        let (sbuf, skind, sbo) = (src.buffer, src.kind, src.byte_offset);
+                        let slen = src.effective_length(heap).unwrap_or(0);
                         let sesize = skind.elem_size();
                         let sdata = match heap.get(sbuf) {
                             HeapObj::ArrayBuffer(ab) if !ab.detached => ab.data.clone(),
                             _ => Vec::new(),
                         };
                         let mut data = vec![0u8; slen * esize];
-                        for i in 0..slen {
+                        let is_big = |k: TypedArrayKind| matches!(k, TypedArrayKind::BigInt64 | TypedArrayKind::BigUint64);
+                        let same_bytes = kind as u8 == skind as u8 || (is_big(kind) && is_big(skind));
+                        if same_bytes && sbo + slen * esize <= sdata.len() {
+                            data.copy_from_slice(&sdata[sbo..sbo + slen * esize]);
+                        }
+                        for i in 0..if same_bytes { 0 } else { slen } {
                             let soff = sbo + i * sesize;
                             if soff + sesize > sdata.len() { break; }
                             let f: f64 = match skind {
@@ -6802,6 +6670,7 @@ pub fn call_leaf_builtin(
                         let buf = heap.alloc(HeapObj::ArrayBuffer(JsArrayBuffer {
                             data,
                             max_byte_length: None,
+                            shared: false,
                             detached: false,
                             proto: Some(realm.array_buffer_proto),
                         }));
@@ -6818,10 +6687,17 @@ pub fn call_leaf_builtin(
                     _ => {}
                 }
             }
-            let length = value_to_f64(arg(0), strings).max(0.0) as usize;
+            let length = value_to_f64(arg(0), strings).max(0.0);
+            let mut data: Vec<u8> = Vec::new();
+            if length > (1u32 << 30) as f64 || data.try_reserve_exact(length as usize * esize).is_err() {
+                return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Array buffer allocation failed"));
+            }
+            let length = length as usize;
+            data.resize(length * esize, 0);
             let buf = heap.alloc(HeapObj::ArrayBuffer(JsArrayBuffer {
-                data: vec![0u8; length * esize],
+                data,
                 max_byte_length: None,
+                shared: false,
                 detached: false,
                 proto: Some(realm.array_buffer_proto),
             }));
@@ -7072,10 +6948,20 @@ pub fn call_leaf_builtin(
             Ok(JsValue::from_i32(if id == B_ATOMICS_STORE { v } else { old_i32 }))
         }
         B_FIN_REG_CTOR => {
-            if !arg(0).is_obj() {
-                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "FinalizationRegistry cleanup callback must be callable"));
+            let mut callee = arg(0).as_obj();
+            while let Some(HeapObj::Proxy(p)) = callee.map(|r| heap.get(r)) {
+                callee = Some(p.target);
             }
-            Ok(JsValue::from_obj(heap.alloc(HeapObj::Object(JsObject::new(Some(realm.object_proto))))))
+            let callable = matches!(
+                callee.map(|r| heap.get(r)),
+                Some(HeapObj::Fn(_) | HeapObj::NativeFn(_) | HeapObj::BoundFn(_) | HeapObj::PromiseResolver(_) | HeapObj::AutoAccessorFn(_))
+            );
+            if !callable {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "FinalizationRegistry: cleanup must be callable"));
+            }
+            let mut obj = JsObject::new(Some(realm.fin_reg_proto));
+            obj.cls = CLS_FIN_REG;
+            Ok(JsValue::from_obj(heap.alloc(HeapObj::Object(obj))))
         }
         B_FIN_REG_NOOP => Ok(JsValue::UNDEFINED),
 
@@ -7169,17 +7055,14 @@ pub fn call_leaf_builtin(
                 kind: JsIterKind::String(sr),
                 index: 0,
                 done: false,
-                proto: Some(realm.array_iterator_proto),
+                proto: Some(realm.string_iterator_proto),
             }))))
         }
         B_INTL_DUR_FORMAT => Ok(JsValue::from_str(wk.empty)),
 
         // --- Temporal (ES2026) ---
         B_TEMP_VALUE_OF => crate::temporal::temporal_value_of_err(heap, strings, wk, realm),
-        B_TEMP_NOW_INSTANT => Ok(crate::temporal::temporal_instant_from_ms(0.0, realm.temp_instant_proto, heap, strings)),
         B_TEMP_NOW_TZ => Ok(JsValue::from_str(strings.intern_str("UTC"))),
-        B_TEMP_NOW_PLAIN_DATE => crate::temporal::make_plain_date(1970, 1, 1, "iso8601", realm.temp_plain_date_proto, heap, strings, wk, realm),
-        B_TEMP_NOW_PLAIN_TIME => crate::temporal::make_plain_time(0, 0, 0, 0, 0, 0, realm.temp_plain_time_proto, heap, strings, wk, realm),
         B_TEMP_INSTANT_CTOR => {
             let Some(br) = arg(0).as_bigint() else {
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Temporal.Instant requires a BigInt epochNanoseconds"));
@@ -7445,29 +7328,21 @@ pub fn call_leaf_builtin(
             }
             Ok(val)
         }
-        B_JSON_STRINGIFY => {
-            let mut out = String::new();
-            if json_stringify_val(arg(0), heap, strings, &mut out) {
-                Ok(JsValue::from_str(strings.intern_str(&out)))
-            } else {
-                Ok(JsValue::UNDEFINED)
-            }
-        }
+        B_JSON_STRINGIFY => Ok(match json_stringify_val(arg(0), strings) {
+            Some(out) => JsValue::from_str(strings.intern_utf16(&out)),
+            None => JsValue::UNDEFINED,
+        }),
+        // Argument 1 asks for the node tree instead of the bare value
         B_JSON_PARSE => {
             let sr = value_to_string(arg(0), heap, strings, wk);
-            let s = strings.get(sr).to_rust_string();
-            let mut parser = JsonParser { bytes: s.as_bytes(), pos: 0 };
-            match parser.parse_value(heap, strings, realm) {
-                Ok(v) => {
-                    parser.skip_ws();
-                    if parser.pos != parser.bytes.len() {
-                        Err(make_error_obj(heap, strings, wk, realm.syntax_error_proto, "SyntaxError", "Unexpected token in JSON"))
-                    } else {
-                        Ok(v)
-                    }
-                }
-                Err(msg) => Err(make_error_obj(heap, strings, wk, realm.syntax_error_proto, "SyntaxError", msg)),
-            }
+            let units = strings.get(sr).to_utf16();
+            let track = arg(1) == JsValue::TRUE;
+            let mut parser = JsonParser { units: &units, pos: 0, track };
+            let res = parser.parse_value(heap, strings, realm).and_then(|(v, node)| {
+                parser.skip_ws();
+                if parser.pos == units.len() { Ok(if track { node } else { v }) } else { Err("Unexpected token in JSON") }
+            });
+            res.map_err(|msg| make_error_obj(heap, strings, wk, realm.syntax_error_proto, "SyntaxError", msg))
         }
 
         B_ITER_SELF => Ok(this_val),
@@ -7493,35 +7368,25 @@ pub fn call_leaf_builtin(
                 kind: JsIterKind::String(sr),
                 index: 0,
                 done: false,
-                proto: Some(realm.array_iterator_proto),
+                proto: Some(realm.string_iterator_proto),
             }))))
         }
-        B_MAP_ITER | B_MAP_KEYS | B_MAP_VALUES => {
-            let Some(mr) = this_val.as_obj() else {
-                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Map iterator requires a Map"));
+        B_MAP_ITER | B_MAP_KEYS | B_MAP_VALUES | B_SET_ITER | B_SET_ENTRIES => {
+            let is_map = !matches!(id, B_SET_ITER | B_SET_ENTRIES);
+            let r = match this_val.as_obj() {
+                Some(r) if is_map && matches!(heap.get(r), HeapObj::Map(_)) => r,
+                Some(r) if !is_map && matches!(heap.get(r), HeapObj::Set(_)) => r,
+                _ => return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Collection iterator requires a Map or Set receiver")),
             };
             let kind = match id {
-                B_MAP_KEYS => JsIterKind::MapKeys(mr),
-                B_MAP_VALUES => JsIterKind::MapValues(mr),
-                _ => JsIterKind::Map(mr),
+                B_MAP_KEYS => JsIterKind::MapKeys(r),
+                B_MAP_VALUES => JsIterKind::MapValues(r),
+                B_MAP_ITER => JsIterKind::Map(r),
+                B_SET_ENTRIES => JsIterKind::SetEntries(r),
+                _ => JsIterKind::Set(r),
             };
-            Ok(JsValue::from_obj(heap.alloc(HeapObj::Iterator(JsIterator {
-                kind,
-                index: 0,
-                done: false,
-                proto: Some(realm.array_iterator_proto),
-            }))))
-        }
-        B_SET_ITER => {
-            let Some(sr) = this_val.as_obj() else {
-                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Set iterator requires a Set"));
-            };
-            Ok(JsValue::from_obj(heap.alloc(HeapObj::Iterator(JsIterator {
-                kind: JsIterKind::Set(sr),
-                index: 0,
-                done: false,
-                proto: Some(realm.array_iterator_proto),
-            }))))
+            let proto = Some(if is_map { realm.map_iterator_proto } else { realm.set_iterator_proto });
+            Ok(JsValue::from_obj(heap.alloc(HeapObj::Iterator(JsIterator { kind, index: 0, done: false, proto }))))
         }
         B_ITER_NEXT => {
             let (done, val) = if let Some(ir) = this_val.as_obj() {
@@ -7565,10 +7430,7 @@ pub fn advance_builtin_iterator(
         Array(GcRef),
         ArrayKeys(GcRef),
         ArrayEntries(GcRef),
-        Set(GcRef),
-        Map(GcRef),
-        MapKeys(GcRef),
-        MapValues(GcRef),
+        Collection(GcRef),
     }
     let action = match heap.get(ir) {
         HeapObj::Iterator(it) => match &it.kind {
@@ -7637,11 +7499,12 @@ pub fn advance_builtin_iterator(
             JsIterKind::Array(ar) => Action::Array(*ar),
             JsIterKind::ArrayKeys(ar) => Action::ArrayKeys(*ar),
             JsIterKind::ArrayEntries(ar) => Action::ArrayEntries(*ar),
-            JsIterKind::Set(sr) => Action::Set(*sr),
-            JsIterKind::Map(mr) => Action::Map(*mr),
-            JsIterKind::MapKeys(mr) => Action::MapKeys(*mr),
-            JsIterKind::MapValues(mr) => Action::MapValues(*mr),
-            JsIterKind::Custom(_, _) | JsIterKind::AsyncFromSync(_) => return None,
+            JsIterKind::Set(r)
+            | JsIterKind::SetEntries(r)
+            | JsIterKind::Map(r)
+            | JsIterKind::MapKeys(r)
+            | JsIterKind::MapValues(r) => Action::Collection(*r),
+            JsIterKind::Custom(_, _) => return None,
         },
         _ => Action::Done,
     };
@@ -7738,37 +7601,31 @@ pub fn advance_builtin_iterator(
                 }
             }
         }
-        Action::Set(sr) => match heap.get(sr) {
-            HeapObj::Set(s) if idx < s.entries.len() => (false, s.entries[idx]),
-            _ => (true, JsValue::UNDEFINED),
-        },
-        Action::Map(mr) => {
-            let pair = match heap.get(mr) {
-                HeapObj::Map(m) => m.entries.get(idx).copied(),
+        Action::Collection(cr) => {
+            // Skip entries deleted since the last step
+            let found = match heap.get(cr) {
+                HeapObj::Map(m) => (idx..m.entries.len()).find(|&i| !m.entries[i].0.is_empty()).map(|i| (i, m.entries[i])),
+                HeapObj::Set(s) => (idx..s.entries.len()).find(|&i| !s.entries[i].is_empty()).map(|i| (i, (s.entries[i], s.entries[i]))),
                 _ => None,
             };
-            if let Some((k, v)) = pair {
-                let mut arr = JsArray::new(Some(realm.array_proto));
-                arr.elements.push(k);
-                arr.elements.push(v);
-                (false, JsValue::from_obj(heap.alloc(HeapObj::Array(arr))))
-            } else {
-                (true, JsValue::UNDEFINED)
+            match found {
+                None => {
+                    heap.release_collection_iter(cr);
+                    (true, JsValue::UNDEFINED)
+                }
+                Some((i, (k, v))) => {
+                    let HeapObj::Iterator(it) = heap.get_mut(ir) else { unreachable!() };
+                    it.index = i + 1;
+                    match it.kind {
+                        JsIterKind::Set(_) | JsIterKind::MapKeys(_) => (false, k),
+                        JsIterKind::MapValues(_) => (false, v),
+                        _ => {
+                            let pair = JsArray::from_vec(vec![k, v], Some(realm.array_proto));
+                            (false, JsValue::from_obj(heap.alloc(HeapObj::Array(pair))))
+                        }
+                    }
+                }
             }
-        }
-        Action::MapKeys(mr) => match heap.get(mr) {
-            HeapObj::Map(m) => match m.entries.get(idx) {
-                Some(&(k, _)) => (false, k),
-                None => (true, JsValue::UNDEFINED),
-            },
-            _ => (true, JsValue::UNDEFINED),
-        },
-        Action::MapValues(mr) => match heap.get(mr) {
-            HeapObj::Map(m) => match m.entries.get(idx) {
-                Some(&(_, v)) => (false, v),
-                None => (true, JsValue::UNDEFINED),
-            },
-            _ => (true, JsValue::UNDEFINED),
         }
     };
     if res.0 {
@@ -7779,408 +7636,208 @@ pub fn advance_builtin_iterator(
     Some(res)
 }
 
-fn regexp_exec_impl(
-    re_ref: GcRef,
-    hay: &str,
-    heap: &mut Heap,
-    strings: &mut StringPool,
-    wk: &WellKnownStrings,
-    realm: &Realm,
-) -> Result<JsValue, JsValue> {
-    let (global, sticky, last_idx, has_indices, unicode) = match heap.get(re_ref) {
-        HeapObj::RegExp(re) => {
-            let fs = strings.get(re.flags).to_rust_string();
-            (re.global, re.sticky, re.last_index, fs.contains('d'), re.unicode || fs.contains('v'))
-        }
-        _ => return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Expected RegExp")),
-    };
-    let start_pos = if global || sticky { last_idx } else { 0 };
-    type FoundMatch = (usize, usize, Vec<Option<(String, usize, usize)>>, Vec<(String, Option<(String, usize, usize)>)>);
-    let found: Option<FoundMatch> = if !unicode && !hay.is_ascii() {
-        let u16_units: Vec<u16> = hay.encode_utf16().collect();
-        if start_pos > u16_units.len() {
-            if global || sticky {
-                sync_regexp_last_index(heap, strings, re_ref, 0);
-            }
-            return Ok(JsValue::NULL);
-        }
-        let slice_to_str = |r: core::ops::Range<usize>| String::from_utf16_lossy(&u16_units[r]);
-        match heap.get(re_ref) {
-            HeapObj::RegExp(re) => re.regex.find_from_ucs2(&u16_units, start_pos).next().and_then(|m| {
-                let r = m.range();
-                if sticky && r.start != start_pos {
-                    return None;
-                }
-                let mut groups = Vec::with_capacity(1 + m.captures.len());
-                groups.push(Some((slice_to_str(r.clone()), r.start, r.end)));
-                for g in &m.captures {
-                    groups.push(g.as_ref().map(|gr| (slice_to_str(gr.clone()), gr.start, gr.end)));
-                }
-                let mut named = Vec::new();
-                for (n, gr_opt) in m.named_groups() {
-                    named.push((
-                        n.to_string(),
-                        gr_opt.map(|gr| (slice_to_str(gr.clone()), gr.start, gr.end)),
-                    ));
-                }
-                Some((r.start, r.end, groups, named))
-            }),
-            _ => None,
-        }
-    } else {
-        if start_pos > hay.len() {
-            if global || sticky {
-                sync_regexp_last_index(heap, strings, re_ref, 0);
-            }
-            return Ok(JsValue::NULL);
-        }
-        let byte_to_u16 = |b: usize| -> usize {
-            if hay.is_ascii() { b } else { hay[..b].encode_utf16().count() }
-        };
-        match heap.get(re_ref) {
-            HeapObj::RegExp(re) => re.regex.find_from(hay, start_pos).next().and_then(|m| {
-                let r = m.range();
-                if sticky && r.start != start_pos {
-                    return None;
-                }
-                let mut groups = Vec::with_capacity(1 + m.captures.len());
-                groups.push(Some((hay[r.clone()].to_string(), byte_to_u16(r.start), byte_to_u16(r.end))));
-                for g in &m.captures {
-                    groups.push(g.as_ref().map(|gr| (hay[gr.clone()].to_string(), byte_to_u16(gr.start), byte_to_u16(gr.end))));
-                }
-                let mut named = Vec::new();
-                for (n, gr_opt) in m.named_groups() {
-                    named.push((
-                        n.to_string(),
-                        gr_opt.map(|gr| (hay[gr.clone()].to_string(), byte_to_u16(gr.start), byte_to_u16(gr.end))),
-                    ));
-                }
-                Some((byte_to_u16(r.start), byte_to_u16(r.end), groups, named))
-            }),
-            _ => None,
-        }
-    };
-    match found {
-        Some((start, end, groups, named)) => {
-            if global || sticky {
-                sync_regexp_last_index(heap, strings, re_ref, end);
-            }
-            let mut arr = JsArray::new(Some(realm.array_proto));
-            let mut idx_arr_opt = if has_indices { Some(JsArray::new(Some(realm.array_proto))) } else { None };
-            for g in &groups {
-                match g {
-                    Some((s, s16, e16)) => {
-                        arr.elements.push(JsValue::from_str(strings.intern_str(s)));
-                        if let Some(ia) = idx_arr_opt.as_mut() {
-                            let mut pair = JsArray::new(Some(realm.array_proto));
-                            pair.elements.push(JsValue::from_i32(*s16 as i32));
-                            pair.elements.push(JsValue::from_i32(*e16 as i32));
-                            let pr = heap.alloc(HeapObj::Array(pair));
-                            ia.elements.push(JsValue::from_obj(pr));
-                        }
-                    }
-                    None => {
-                        arr.elements.push(JsValue::UNDEFINED);
-                        if let Some(ia) = idx_arr_opt.as_mut() {
-                            ia.elements.push(JsValue::UNDEFINED);
-                        }
-                    }
-                }
-            }
-            let arr_ref = heap.alloc(HeapObj::Array(arr));
-            let k_idx = strings.intern_str("index");
-            let k_inp = strings.intern_str("input");
-            let k_groups = strings.intern_str("groups");
-            let inp_sr = strings.intern_str(hay);
-            heap.define_own_str_prop(arr_ref, k_idx, PropDesc::data(JsValue::from_i32(start as i32)));
-            heap.define_own_str_prop(arr_ref, k_inp, PropDesc::data(JsValue::from_str(inp_sr)));
-            if !named.is_empty() {
-                let mut gobj = JsObject::new(None);
-                for (n, v) in &named {
-                    let nk = strings.intern_str(n);
-                    let nv = match v {
-                        Some((s, _, _)) => JsValue::from_str(strings.intern_str(s)),
-                        None => JsValue::UNDEFINED,
-                    };
-                    prop_list_define(&mut gobj.props, PropKey::Str(nk), PropDesc::data(nv));
-                }
-                let gr = heap.alloc(HeapObj::Object(gobj));
-                heap.define_own_str_prop(arr_ref, k_groups, PropDesc::data(JsValue::from_obj(gr)));
-            } else {
-                heap.define_own_str_prop(arr_ref, k_groups, PropDesc::data(JsValue::UNDEFINED));
-            }
-            if let Some(ia) = idx_arr_opt {
-                let ia_ref = heap.alloc(HeapObj::Array(ia));
-                if !named.is_empty() {
-                    let mut igobj = JsObject::new(None);
-                    for (n, v) in &named {
-                        let nk = strings.intern_str(n);
-                        let nv = match v {
-                            Some((_, s16, e16)) => {
-                                let mut pair = JsArray::new(Some(realm.array_proto));
-                                pair.elements.push(JsValue::from_i32(*s16 as i32));
-                                pair.elements.push(JsValue::from_i32(*e16 as i32));
-                                JsValue::from_obj(heap.alloc(HeapObj::Array(pair)))
-                            }
-                            None => JsValue::UNDEFINED,
-                        };
-                        prop_list_define(&mut igobj.props, PropKey::Str(nk), PropDesc::data(nv));
-                    }
-                    let igr = heap.alloc(HeapObj::Object(igobj));
-                    heap.define_own_str_prop(ia_ref, k_groups, PropDesc::data(JsValue::from_obj(igr)));
-                } else {
-                    heap.define_own_str_prop(ia_ref, k_groups, PropDesc::data(JsValue::UNDEFINED));
-                }
-                let k_indices = strings.intern_str("indices");
-                heap.define_own_str_prop(arr_ref, k_indices, PropDesc::data(JsValue::from_obj(ia_ref)));
-            }
-            Ok(JsValue::from_obj(arr_ref))
-        }
-        None => {
-            if global || sticky {
-                sync_regexp_last_index(heap, strings, re_ref, 0);
-            }
-            Ok(JsValue::NULL)
-        }
-    }
-}
-
-fn sync_regexp_last_index(heap: &mut Heap, strings: &mut StringPool, re_ref: GcRef, new_li: usize) {
-    let li_key = PropKey::Str(strings.intern_str("lastIndex"));
-    if let HeapObj::RegExp(re) = heap.get_mut(re_ref) {
-        re.last_index = new_li;
-        if let Some(props) = re.props.as_mut() {
-            if let Some(d) = crate::heap::prop_list_get_mut(props, li_key) {
-                if let PropKind::Data { ref mut value, .. } = d.kind {
-                    *value = JsValue::from_i32(new_li as i32);
-                }
-            }
-        }
-    }
-}
-
-fn json_stringify_val(v: JsValue, heap: &Heap, strings: &StringPool, out: &mut String) -> bool {
-    if v.is_null() {
-        out.push_str("null");
-        true
+/// JSON text of a primitive; the JS side walks objects.
+fn json_stringify_val(v: JsValue, strings: &StringPool) -> Option<Vec<u16>> {
+    let text = if v.is_null() {
+        "null".to_string()
     } else if v.is_bool() {
-        out.push_str(if v.as_bool_unchecked() { "true" } else { "false" });
-        true
-    } else if v.is_int32() {
-        out.push_str(&v.as_i32_unchecked().to_string());
-        true
-    } else if v.is_f64() {
-        let f = v.as_f64_unchecked();
-        if f.is_finite() {
-            out.push_str(&js_number_to_string(f));
-        } else {
-            out.push_str("null");
-        }
-        true
-    } else if v.is_str() {
-        json_escape_str(&strings.get(v.as_str_unchecked()).to_rust_string(), out);
-        true
-    } else if let Some(r) = v.as_obj() {
-        match heap.get(r) {
-            HeapObj::Array(arr) => {
-                out.push('[');
-                for (i, &el) in arr.elements.iter().enumerate() {
-                    if i > 0 { out.push(','); }
-                    if !json_stringify_val(el, heap, strings, out) {
-                        out.push_str("null");
-                    }
-                }
-                out.push(']');
-                true
-            }
-            HeapObj::Object(o) => {
-                out.push('{');
-                let mut first = true;
-                for (k, d) in &o.props {
-                    if !d.enumerable { continue; }
-                    let PropKey::Str(sr) = k else { continue; };
-                    if let PropKind::Data { value, .. } = d.kind {
-                        let mut tmp = String::new();
-                        if json_stringify_val(value, heap, strings, &mut tmp) {
-                            if !first { out.push(','); }
-                            first = false;
-                            json_escape_str(&strings.get(*sr).to_rust_string(), out);
-                            out.push(':');
-                            out.push_str(&tmp);
-                        }
-                    }
-                }
-                out.push('}');
-                true
-            }
-            _ => false,
-        }
+        v.as_bool_unchecked().to_string()
+    } else if v.is_number() {
+        let f = v.to_f64();
+        if f.is_finite() { js_number_to_string(f) } else { "null".to_string() }
+    } else if let Some(sr) = v.as_str() {
+        let mut out = Vec::new();
+        json_escape_str(strings.get(sr), &mut out);
+        return Some(out);
     } else {
-        false
-    }
+        return None;
+    };
+    Some(text.encode_utf16().collect())
 }
 
-fn json_escape_str(s: &str, out: &mut String) {
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
+fn json_escape_str(s: &crate::heap::JsString, out: &mut Vec<u16>) {
+    let units = s.to_utf16();
+    out.push(b'"' as u16);
+    for (i, &u) in units.iter().enumerate() {
+        let lone_surrogate = match u {
+            0xD800..=0xDBFF => !matches!(units.get(i + 1), Some(0xDC00..=0xDFFF)),
+            0xDC00..=0xDFFF => i == 0 || !matches!(units[i - 1], 0xD800..=0xDBFF),
+            _ => false,
+        };
+        let short = match u {
+            0x22 => b'"',
+            0x5C => b'\\',
+            0x08 => b'b',
+            0x09 => b't',
+            0x0A => b'n',
+            0x0C => b'f',
+            0x0D => b'r',
+            _ => 0,
+        };
+        if short != 0 {
+            out.extend([b'\\' as u16, short as u16]);
+        } else if u < 0x20 || lone_surrogate {
+            out.extend(format!("\\u{u:04x}").encode_utf16());
+        } else {
+            out.push(u);
         }
     }
-    out.push('"');
+    out.push(b'"' as u16);
 }
 
 struct JsonParser<'a> {
-    bytes: &'a [u8],
+    units: &'a [u16],
     pos: usize,
+    /// Also build a tree of `[value, source text or children]` nodes for `JSON.parse` revivers.
+    track: bool,
 }
 
 impl<'a> JsonParser<'a> {
     fn skip_ws(&mut self) {
-        while self.pos < self.bytes.len() && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\n' | b'\r') {
+        while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
             self.pos += 1;
         }
     }
 
+    /// The current code unit, with every non-ASCII one mapped to 0xFF.
     fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.pos).copied()
+        self.units.get(self.pos).map(|&u| if u < 0x80 { u as u8 } else { 0xFF })
     }
 
-    fn parse_value(&mut self, heap: &mut Heap, strings: &mut StringPool, realm: &Realm) -> Result<JsValue, &'static str> {
+    fn eat(&mut self, b: u8) -> bool {
+        let hit = self.peek() == Some(b);
+        self.pos += hit as usize;
+        hit
+    }
+
+    fn digits(&mut self) -> Result<(), &'static str> {
+        let start = self.pos;
+        while matches!(self.peek(), Some(b'0'..=b'9')) {
+            self.pos += 1;
+        }
+        if self.pos == start { Err("Invalid number") } else { Ok(()) }
+    }
+
+    fn node(&self, value: JsValue, rest: JsValue, heap: &mut Heap) -> JsValue {
+        JsValue::from_obj(heap.alloc(HeapObj::Array(JsArray::from_vec(vec![value, rest], None))))
+    }
+
+    /// Returns the value and, if `track` is set, its node.
+    fn parse_value(&mut self, heap: &mut Heap, strings: &mut StringPool, realm: &Realm) -> Result<(JsValue, JsValue), &'static str> {
         self.skip_ws();
-        match self.peek() {
-            Some(b'n') => {
-                if self.bytes[self.pos..].starts_with(b"null") { self.pos += 4; Ok(JsValue::NULL) }
-                else { Err("Unexpected token") }
-            }
-            Some(b't') => {
-                if self.bytes[self.pos..].starts_with(b"true") { self.pos += 4; Ok(JsValue::TRUE) }
-                else { Err("Unexpected token") }
-            }
-            Some(b'f') => {
-                if self.bytes[self.pos..].starts_with(b"false") { self.pos += 5; Ok(JsValue::FALSE) }
-                else { Err("Unexpected token") }
+        let start = self.pos;
+        let value = match self.peek() {
+            Some(c @ (b'n' | b't' | b'f')) => {
+                let (word, value) = match c {
+                    b'n' => ("null", JsValue::NULL),
+                    b't' => ("true", JsValue::TRUE),
+                    _ => ("false", JsValue::FALSE),
+                };
+                if !word.bytes().all(|b| self.eat(b)) {
+                    return Err("Unexpected token");
+                }
+                value
             }
             Some(b'"') => {
                 let s = self.parse_string()?;
-                Ok(JsValue::from_str(strings.intern_str(&s)))
+                JsValue::from_str(strings.intern_utf16(&s))
             }
             Some(b'[') => {
                 self.pos += 1;
-                let mut elems = Vec::new();
+                let mut arr = JsArray::new(Some(realm.array_proto));
+                let mut nodes = JsArray::new(None);
                 self.skip_ws();
-                if self.peek() == Some(b']') {
-                    self.pos += 1;
-                } else {
+                if !self.eat(b']') {
                     loop {
-                        elems.push(self.parse_value(heap, strings, realm)?);
+                        let (v, node) = self.parse_value(heap, strings, realm)?;
+                        arr.elements.push(v);
+                        if self.track { nodes.elements.push(node); }
                         self.skip_ws();
-                        match self.peek() {
-                            Some(b',') => { self.pos += 1; }
-                            Some(b']') => { self.pos += 1; break; }
-                            _ => return Err("Expected ',' or ']'"),
-                        }
+                        if self.eat(b']') { break; }
+                        if !self.eat(b',') { return Err("Expected ',' or ']'"); }
                     }
                 }
-                let mut arr = JsArray::new(Some(realm.array_proto));
-                arr.elements = elems;
-                Ok(JsValue::from_obj(heap.alloc(HeapObj::Array(arr))))
+                let value = JsValue::from_obj(heap.alloc(HeapObj::Array(arr)));
+                if !self.track { return Ok((value, JsValue::UNDEFINED)); }
+                let nodes = JsValue::from_obj(heap.alloc(HeapObj::Array(nodes)));
+                return Ok((value, self.node(value, nodes, heap)));
             }
             Some(b'{') => {
                 self.pos += 1;
                 let mut obj = JsObject::new(Some(realm.object_proto));
+                let mut nodes = JsObject::new(None);
                 self.skip_ws();
-                if self.peek() == Some(b'}') {
-                    self.pos += 1;
-                } else {
+                if !self.eat(b'}') {
                     loop {
                         self.skip_ws();
                         if self.peek() != Some(b'"') { return Err("Expected string key"); }
                         let k = self.parse_string()?;
                         self.skip_ws();
-                        if self.peek() != Some(b':') { return Err("Expected ':'"); }
-                        self.pos += 1;
-                        let v = self.parse_value(heap, strings, realm)?;
-                        let ks = strings.intern_str(&k);
+                        if !self.eat(b':') { return Err("Expected ':'"); }
+                        let (v, node) = self.parse_value(heap, strings, realm)?;
+                        let ks = strings.intern_utf16(&k);
                         prop_list_set_data(&mut obj.props, PropKey::Str(ks), v);
+                        if self.track { prop_list_set_data(&mut nodes.props, PropKey::Str(ks), node); }
                         self.skip_ws();
-                        match self.peek() {
-                            Some(b',') => { self.pos += 1; }
-                            Some(b'}') => { self.pos += 1; break; }
-                            _ => return Err("Expected ',' or '}'"),
-                        }
+                        if self.eat(b'}') { break; }
+                        if !self.eat(b',') { return Err("Expected ',' or '}'"); }
                     }
                 }
-                Ok(JsValue::from_obj(heap.alloc(HeapObj::Object(obj))))
+                let value = JsValue::from_obj(heap.alloc(HeapObj::Object(obj)));
+                if !self.track { return Ok((value, JsValue::UNDEFINED)); }
+                let nodes = JsValue::from_obj(heap.alloc(HeapObj::Object(nodes)));
+                return Ok((value, self.node(value, nodes, heap)));
             }
             Some(b'-' | b'0'..=b'9') => {
-                let start = self.pos;
-                if self.peek() == Some(b'-') { self.pos += 1; }
-                while matches!(self.peek(), Some(b'0'..=b'9')) { self.pos += 1; }
-                if self.peek() == Some(b'.') {
-                    self.pos += 1;
-                    while matches!(self.peek(), Some(b'0'..=b'9')) { self.pos += 1; }
+                self.eat(b'-');
+                if !self.eat(b'0') { self.digits()?; }
+                if self.eat(b'.') { self.digits()?; }
+                if self.eat(b'e') || self.eat(b'E') {
+                    if !self.eat(b'+') { self.eat(b'-'); }
+                    self.digits()?;
                 }
-                if matches!(self.peek(), Some(b'e' | b'E')) {
-                    self.pos += 1;
-                    if matches!(self.peek(), Some(b'+' | b'-')) { self.pos += 1; }
-                    while matches!(self.peek(), Some(b'0'..=b'9')) { self.pos += 1; }
-                }
-                let s = core::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| "Invalid UTF-8")?;
-                let n = s.parse::<f64>().map_err(|_| "Invalid number")?;
-                Ok(JsValue::from_number(n))
+                let s: String = self.units[start..self.pos].iter().map(|&u| u as u8 as char).collect();
+                JsValue::from_number(s.parse::<f64>().map_err(|_| "Invalid number")?)
             }
-            _ => Err("Unexpected end of JSON input"),
-        }
+            None => return Err("Unexpected end of JSON input"),
+            _ => return Err("Unexpected token in JSON"),
+        };
+        if !self.track { return Ok((value, JsValue::UNDEFINED)); }
+        let source = JsValue::from_str(strings.intern_utf16(&self.units[start..self.pos]));
+        Ok((value, self.node(value, source, heap)))
     }
 
-    fn parse_string(&mut self) -> Result<String, &'static str> {
+    fn parse_string(&mut self) -> Result<Vec<u16>, &'static str> {
         self.pos += 1; // skip '"'
-        let mut out = String::new();
-        while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
+        let mut out = Vec::new();
+        while let Some(&u) = self.units.get(self.pos) {
             self.pos += 1;
-            if b == b'"' {
-                return Ok(out);
-            }
-            if b == b'\\' {
-                if self.pos >= self.bytes.len() { return Err("Unterminated escape"); }
-                let esc = self.bytes[self.pos];
-                self.pos += 1;
-                match esc {
-                    b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
-                    b'/' => out.push('/'),
-                    b'b' => out.push('\u{0008}'),
-                    b'f' => out.push('\u{000C}'),
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
-                    b'u' => {
-                        if self.pos + 4 > self.bytes.len() { return Err("Invalid unicode escape"); }
-                        let hex = core::str::from_utf8(&self.bytes[self.pos..self.pos + 4]).map_err(|_| "Invalid hex")?;
-                        let code = u32::from_str_radix(hex, 16).map_err(|_| "Invalid hex")?;
-                        self.pos += 4;
-                        if let Some(c) = char::from_u32(code) { out.push(c); }
-                    }
-                    _ => return Err("Invalid escape sequence"),
+            match u {
+                0x22 => return Ok(out),
+                0..=0x1F => return Err("Bad control character in string literal in JSON"),
+                0x5C => {
+                    let esc = self.peek().ok_or("Unterminated escape")?;
+                    self.pos += 1;
+                    out.push(match esc {
+                        b'"' | b'\\' | b'/' => esc as u16,
+                        b'b' => 8,
+                        b'f' => 12,
+                        b'n' => 10,
+                        b'r' => 13,
+                        b't' => 9,
+                        b'u' => {
+                            let mut code = 0u32;
+                            for _ in 0..4 {
+                                let d = self.peek().and_then(|c| (c as char).to_digit(16)).ok_or("Invalid unicode escape")?;
+                                self.pos += 1;
+                                code = code * 16 + d;
+                            }
+                            code as u16
+                        }
+                        _ => return Err("Invalid escape sequence"),
+                    });
                 }
-            } else {
-                let start = self.pos - 1;
-                if b < 0x80 {
-                    out.push(b as char);
-                } else {
-                    let s = core::str::from_utf8(&self.bytes[start..]).map_err(|_| "Invalid UTF-8")?;
-                    let ch = s.chars().next().ok_or("Invalid UTF-8")?;
-                    out.push(ch);
-                    self.pos = start + ch.len_utf8();
-                }
+                _ => out.push(u),
             }
         }
         Err("Unterminated string")
@@ -8241,7 +7898,7 @@ fn f64_to_f16_f64(x: f64) -> f64 {
     if x < 0.0 { -res } else { res }
 }
 
-fn time_clip(t: f64) -> f64 {
+pub(crate) fn time_clip(t: f64) -> f64 {
     if !t.is_finite() || t.abs() > 8.64e15 {
         return f64::NAN;
     }
@@ -8258,7 +7915,7 @@ fn date_this_ms(
 ) -> Result<f64, JsValue> {
     if let Some(r) = this_val.as_obj() {
         if let HeapObj::Object(o) = heap.get(r) {
-            if let Some(pv) = o.primitive {
+            if let (CLS_DATE, Some(pv)) = (o.cls, o.primitive) {
                 return Ok(pv.to_f64());
             }
         }
@@ -8325,9 +7982,78 @@ fn make_date_from_args(args: &[JsValue], strings: &StringPool) -> f64 {
     time_clip(day * 86_400_000.0 + time)
 }
 
+const DATE_DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const DATE_MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
 fn parse_date_string(s: &str) -> f64 {
     let s = s.trim();
-    if s.is_empty() { return f64::NAN; }
+    if s.is_empty() || !s.is_ascii() { return f64::NAN; }
+    let t = parse_iso_date(s);
+    if t.is_nan() { parse_text_date(s).unwrap_or(f64::NAN) } else { t }
+}
+
+/// The formats of `toString` and `toUTCString`, and close relatives: `[Tue] Nov 14 2023 [22:13[:20]] [GMT[+0000]] [(zone)]`,
+/// `[Tue,] 14 Nov 2023 …` and `11/14/2023 …`
+fn parse_text_date(s: &str) -> Option<f64> {
+    let s = s.split('(').next().unwrap_or("");
+    let (mut month, mut day, mut year) = (None::<i64>, None::<i64>, None::<i64>);
+    let (mut time, mut offset) = (None::<i64>, None::<i64>);
+    let zone = |text: &str| -> Option<i64> {
+        let digits: String = text[1..].chars().filter(|c| *c != ':').collect();
+        if digits.len() != 4 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let v: i64 = digits.parse().ok()?;
+        let minutes = v / 100 * 60 + v % 100;
+        Some(if text.starts_with('-') { -minutes } else { minutes })
+    };
+    let number = |text: &str| -> Option<i64> {
+        if text.is_empty() || text.len() > 6 || !text.bytes().all(|b| b.is_ascii_digit()) { return None; }
+        text.parse().ok()
+    };
+    for token in s.split(|c: char| c.is_ascii_whitespace() || c == ',').filter(|t| !t.is_empty()) {
+        let first = token.as_bytes()[0];
+        if token.contains(':') && first.is_ascii_digit() {
+            let mut parts = token.split(':').map(number);
+            let (h, m, sec) = (parts.next()??, parts.next()??, parts.next().unwrap_or(Some(0))?);
+            if time.is_some() || h > 23 || m > 59 || sec > 59 || parts.next().is_some() { return None; }
+            time = Some(h * 3600 + m * 60 + sec);
+        } else if first.is_ascii_alphabetic() {
+            let name = token.get(..3)?;
+            let find = |list: &[&str]| list.iter().position(|n| n.eq_ignore_ascii_case(name));
+            if name.eq_ignore_ascii_case("GMT") || name.eq_ignore_ascii_case("UTC") {
+                offset = Some(if token.len() > 3 { zone(&token[3..])? } else { 0 });
+            } else if let Some(i) = find(&DATE_MONTHS).filter(|_| month.is_none()) {
+                month = Some(i as i64 + 1);
+            } else if day.is_some() || month.is_some() || find(&DATE_DAYS).is_none() {
+                return None;
+            }
+        } else if token.contains('/') {
+            let mut parts = token.split('/').map(number);
+            if month.is_some() || day.is_some() { return None; }
+            (month, day, year) = (Some(parts.next()??), Some(parts.next()??), Some(parts.next()??));
+            if parts.next().is_some() { return None; }
+        } else if matches!(first, b'+' | b'-') {
+            match year {
+                None if day.is_some() => year = Some(number(&token[1..])? * if first == b'-' { -1 } else { 1 }),
+                Some(_) if time.is_some() => offset = Some(zone(token)?),
+                _ => return None,
+            }
+        } else if day.is_none() {
+            day = Some(number(token)?);
+        } else if year.is_none() {
+            year = Some(number(token)?);
+        } else {
+            return None;
+        }
+    }
+    let (month, day, year) = (month?, day?, year?);
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) { return None; }
+    let secs = time.unwrap_or(0) - offset.unwrap_or(0) * 60;
+    Some(time_clip(days_from_civil(year, month, day) as f64 * 86_400_000.0 + secs as f64 * 1000.0))
+}
+
+fn parse_iso_date(s: &str) -> f64 {
     // Parse ISO 8601: YYYY[-MM[-DD]][THH:mm[:ss[.sss]][Z|±HH:mm]]
     let bytes = s.as_bytes();
     let mut pos = 0usize;
@@ -8335,6 +8061,7 @@ fn parse_date_string(s: &str) -> f64 {
     let y_digits = if pos == 1 { 6 } else { 4 };
     if bytes.len() < pos + y_digits { return f64::NAN; }
     let Ok(y_abs) = s[pos..pos + y_digits].parse::<i64>() else { return f64::NAN; };
+    if sign < 0 && y_abs == 0 { return f64::NAN; }
     let year = sign * y_abs;
     pos += y_digits;
     let mut month = 1i64;
@@ -8435,7 +8162,7 @@ fn this_number_value(
     if let Some(r) = this_val.as_obj() {
         if let HeapObj::Object(o) = heap.get(r) {
             if let Some(pv) = o.primitive {
-                if pv.is_number() {
+                if pv.is_number() && o.cls != CLS_DATE {
                     return Ok(pv.to_f64());
                 }
             }
@@ -8465,6 +8192,11 @@ pub(crate) fn strict_eq_heap(a: JsValue, b: JsValue, heap: &Heap) -> bool {
     false
 }
 
+/// ES262 24.5.1 CanonicalizeKeyedCollectionKey: -0 becomes +0.
+fn canonical_key(v: JsValue) -> JsValue {
+    if v.is_f64() && v.as_f64_unchecked() == 0.0 { JsValue::ZERO } else { v }
+}
+
 pub(crate) fn same_value_zero_heap(a: JsValue, b: JsValue, heap: &Heap) -> bool {
     if same_value_zero(a, b) {
         return true;
@@ -8475,6 +8207,184 @@ pub(crate) fn same_value_zero_heap(a: JsValue, b: JsValue, heap: &Heap) -> bool 
         }
     }
     false
+}
+
+/// Add one unit in the last place of a decimal string such as "9.99".
+fn increment_decimal(s: &mut Vec<u8>) {
+    for b in s.iter_mut().rev() {
+        match *b {
+            b'.' => {}
+            b'9' => *b = b'0',
+            _ => {
+                *b += 1;
+                return;
+            }
+        }
+    }
+    s.insert(0, b'1');
+}
+
+/// `n` with `digits` fraction digits. Rust rounds an exact tie to even, JS away from zero.
+fn format_fixed(n: f64, digits: usize) -> String {
+    let a = n.abs();
+    let mut s = format!("{:.*}", digits, a).into_bytes();
+    let longer = format!("{:.*}", digits + 1, a);
+    // `a` has at most digits + 1 decimals exactly when it has at most that many binary ones
+    let exact = (a * 2f64.powi(digits as i32 + 1)).fract() == 0.0;
+    if exact && longer.ends_with('5') {
+        s = longer.into_bytes();
+        s.pop();
+        if s.last() == Some(&b'.') {
+            s.pop();
+        }
+        increment_decimal(&mut s);
+    }
+    if n < 0.0 {
+        s.insert(0, b'-');
+    }
+    String::from_utf8(s).unwrap()
+}
+
+/// The first `count` significant digits of `a` >= 0 (ties away from zero) and the decimal exponent.
+fn round_to_digits(a: f64, count: usize) -> (String, i32) {
+    let split = |s: String| {
+        let (m, e) = s.split_once('e').unwrap();
+        (m.replace('.', ""), e.parse::<i32>().unwrap())
+    };
+    let (longer, e) = split(format!("{:.*e}", count, a));
+    if longer.ends_with('5') {
+        // 800 digits hold every f64 exactly
+        let (exact, _) = split(format!("{:.800e}", a));
+        if exact.as_bytes()[count] == b'5' && exact.as_bytes()[count + 1..].iter().all(|&b| b == b'0') {
+            let mut d = longer.into_bytes();
+            d.pop();
+            let carried = d.iter().all(|&b| b == b'9');
+            increment_decimal(&mut d);
+            d.truncate(count);
+            return (String::from_utf8(d).unwrap(), e + carried as i32);
+        }
+    }
+    split(format!("{:.*e}", count - 1, a))
+}
+
+fn exponential(digits: &str, e: i32) -> String {
+    let (first, rest) = digits.split_at(1);
+    let sign = if e < 0 { '-' } else { '+' };
+    let dot = if rest.is_empty() { "" } else { "." };
+    format!("{first}{dot}{rest}e{sign}{}", e.abs())
+}
+
+/// ES262 21.3.2.34 Math.sumPrecise over finite numbers: exact sum, rounded once.
+fn sum_exact(items: &[f64]) -> f64 {
+    // Fixed point with 32 bits per limb; limb 0 starts at 2^-1074
+    let mut limbs = [0i64; 70];
+    for (n, &x) in items.iter().enumerate() {
+        let bits = x.to_bits();
+        let exp = ((bits >> 52) & 0x7FF) as usize;
+        let frac = bits & 0x000F_FFFF_FFFF_FFFF;
+        let (m, shift) = if exp == 0 { (frac, 0) } else { (frac | 1 << 52, exp - 1) };
+        let wide = (m as u128) << (shift % 32);
+        for i in 0..3 {
+            let part = (wide >> (32 * i)) as u32 as i64;
+            limbs[shift / 32 + i] += if x.is_sign_negative() { -part } else { part };
+        }
+        if n % (1 << 30) == (1 << 30) - 1 {
+            carry_limbs(&mut limbs);
+        }
+    }
+    carry_limbs(&mut limbs);
+    let neg = limbs[69] < 0;
+    if neg {
+        limbs.iter_mut().for_each(|l| *l = -*l);
+        carry_limbs(&mut limbs);
+    }
+    let bit = |i: usize| (limbs[i / 32] >> (i % 32)) & 1 == 1;
+    let Some(top) = (0..70 * 32).rev().find(|&i| bit(i)) else { return 0.0 };
+    let mag = if top <= 52 {
+        f64::from_bits((limbs[0] | limbs[1] << 32) as u64)
+    } else {
+        let low = top - 52;
+        let mut m = (low..=top).rev().fold(0u64, |acc, i| (acc << 1) | bit(i) as u64);
+        if bit(low - 1) && (m & 1 == 1 || (0..low - 1).any(bit)) {
+            m += 1;
+        }
+        // The implicit leading bit of `m` adds one to the exponent field
+        let out = ((low as u64) << 52) + m;
+        if out >= 0x7FF << 52 { f64::INFINITY } else { f64::from_bits(out) }
+    };
+    if neg { -mag } else { mag }
+}
+
+fn carry_limbs(limbs: &mut [i64; 70]) {
+    for i in 0..69 {
+        let carry = limbs[i] >> 32;
+        limbs[i] -= carry << 32;
+        limbs[i + 1] += carry;
+    }
+}
+
+/// First position at or after `from` where `needle` occurs in `hay`, in code units.
+fn find_units(hay: &crate::heap::JsString, needle: &crate::heap::JsString, from: usize) -> Option<usize> {
+    use crate::heap::JsString::{Latin1, Utf16};
+    fn find<T: PartialEq + Copy>(h: &[T], n: &[T], from: usize) -> Option<usize> {
+        let Some(&first) = n.first() else { return (from <= h.len()).then_some(from) };
+        let last = h.len().checked_sub(n.len())?;
+        let mut i = from;
+        while i <= last {
+            i += h[i..=last].iter().position(|&c| c == first)?;
+            if h[i..i + n.len()] == *n {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+    match (hay, needle) {
+        (Latin1(h), Latin1(n)) => find(h, n, from),
+        (Utf16(h), Utf16(n)) => find(h, n, from),
+        _ => find(&hay.to_utf16(), &needle.to_utf16(), from),
+    }
+}
+
+/// `clamp(ToIntegerOrInfinity(v), 0, len)` for a number that is already converted
+fn clamp_index(f: f64, len: usize) -> usize {
+    // A float-to-int cast saturates and maps NaN to 0
+    (f as usize).min(len)
+}
+
+/// ES262 7.2.2 IsArray
+fn array_through_proxies(
+    mut r: GcRef,
+    heap: &mut Heap,
+    strings: &mut StringPool,
+    wk: &WellKnownStrings,
+    realm: &Realm,
+) -> Result<bool, JsValue> {
+    loop {
+        match heap.get(r) {
+            HeapObj::Array(_) => return Ok(true),
+            HeapObj::Proxy(px) if px.handler.is_none() => {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot perform 'IsArray' on a proxy that has been revoked"));
+            }
+            HeapObj::Proxy(px) => r = px.target,
+            _ => return Ok(false),
+        }
+    }
+}
+
+fn is_callable_heap(mut r: GcRef, heap: &Heap) -> bool {
+    loop {
+        match heap.get(r) {
+            HeapObj::Fn(_)
+            | HeapObj::NativeFn(_)
+            | HeapObj::BoundFn(_)
+            | HeapObj::PromiseResolver(_)
+            | HeapObj::AutoAccessorFn(_)
+            | HeapObj::ProxyRevoker(_) => return true,
+            HeapObj::Proxy(px) => r = px.target,
+            _ => return false,
+        }
+    }
 }
 
 fn parse_array_index_str(s: &str) -> Option<u32> {
@@ -8648,6 +8558,8 @@ pub fn make_stdlib_internals(
     def_method(heap, strings, function_proto, obj, "defineAccessor", B_VM_DEFINE_ACCESSOR, 4);
     def_method(heap, strings, function_proto, obj, "defineRootHook", B_VM_DEFINE_ROOT_HOOK, 2);
     def_method(heap, strings, function_proto, obj, "validateTA", B_VM_VALIDATE_TA, 1);
+    def_method(heap, strings, function_proto, obj, "taInfo", B_VM_TA_INFO, 2);
+    def_method(heap, strings, function_proto, obj, "call", B_VM_CALL, 2);
     def_method(heap, strings, function_proto, obj, "proxyInfo", B_VM_PROXY_INFO, 1);
     def_method(heap, strings, function_proto, obj, "isError", B_VM_IS_ERROR, 1);
     def_method(heap, strings, function_proto, obj, "isModuleNs", B_VM_IS_MODULE_NS, 1);
@@ -8658,5 +8570,17 @@ pub fn make_stdlib_internals(
     def_method(heap, strings, function_proto, obj, "nextPresentIndex", B_VM_NEXT_PRESENT_INDEX, 3);
     def_method(heap, strings, function_proto, obj, "prevPresentIndex", B_VM_PREV_PRESENT_INDEX, 2);
     def_method(heap, strings, function_proto, obj, "boundTarget", B_VM_BOUND_TARGET, 1);
+    def_method(heap, strings, function_proto, obj, "setFallback", B_VM_SET_FALLBACK, 3);
+    def_method(heap, strings, function_proto, obj, "realmProto", B_VM_REALM_PROTO, 2);
+    def_method(heap, strings, function_proto, obj, "builtinTag", B_VM_BUILTIN_TAG, 1);
+    def_method(heap, strings, function_proto, obj, "slotOf", B_VM_SLOT_OF, 1);
+    def_method(heap, strings, function_proto, obj, "createData", B_VM_CREATE_DATA, 3);
+    def_method(heap, strings, function_proto, obj, "keysIterator", B_VM_KEYS_ITERATOR, 1);
+    def_method(heap, strings, function_proto, obj, "bind", B_VM_BIND, 2);
+    def_method(heap, strings, function_proto, obj, "promiseThen", B_VM_PROMISE_THEN, 3);
+    def_method(heap, strings, function_proto, obj, "regexpFlags", B_VM_REGEXP_FLAGS, 1);
+    def_method(heap, strings, function_proto, obj, "regexpMatch", B_VM_REGEXP_MATCH, 3);
+    def_method(heap, strings, function_proto, obj, "regexpScan", B_VM_REGEXP_SCAN, 4);
+    def_method(heap, strings, function_proto, obj, "isConstructor", B_VM_IS_CONSTRUCTOR, 1);
     obj
 }
