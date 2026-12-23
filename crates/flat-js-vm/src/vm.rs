@@ -826,45 +826,7 @@ impl Vm {
         if end < 8 { return; }
         let code = words.to_vec();
         let negative_zero = vec![false; end];
-        let mut pool = vec![JsValue::UNDEFINED; end];
-        let decode_at = |i: usize| -> i32 {
-            let iu = i as u32;
-            let x = iu.wrapping_mul(0x9e37_79b9) ^ (iu >> 1) ^ (iu << 3);
-            (code[i] as u32 ^ x ^ (x >> 15) ^ (x << 15)) as i32
-        };
-        let mut p = (code[7] & 0x7fff_ffff) as usize;
-        let mut utf16_buf: Vec<u16> = Vec::new();
-        while p < end {
-            let tag = decode_at(p);
-            let len = decode_at(p + 1) as usize;
-            let val = match tag {
-                1 => JsValue::from_bool(decode_at(p + 2) != 0),
-                2 => {
-                    let lo = decode_at(p + 2) as u32 as u64;
-                    let hi = decode_at(p + 3) as u32 as u64;
-                    JsValue::from_number(f64::from_bits((hi << 32) | lo))
-                }
-                3 => {
-                    utf16_buf.clear();
-                    for j in 0..len {
-                        utf16_buf.push(decode_at(p + 2 + j) as u16);
-                    }
-                    JsValue::from_str(self.strings.intern_utf16(&utf16_buf))
-                }
-                4 => {
-                    let mut text = String::with_capacity(len);
-                    for j in 0..len {
-                        text.push((decode_at(p + 2 + j) as u8) as char);
-                    }
-                    let bi = JsBigInt::parse_str(&text).unwrap_or_else(JsBigInt::zero);
-                    JsValue::from_bigint(self.heap.alloc(HeapObj::BigInt(bi)))
-                }
-                _ => return,
-            };
-            pool[p] = val;
-            p += 2 + len;
-        }
-        if p != end { return; }
+        let pool = vec![JsValue::EMPTY; end];
         let internals = crate::builtins::make_stdlib_internals(
             &mut self.heap,
             &mut self.strings,
@@ -1383,10 +1345,80 @@ impl Vm {
     }
 
     #[inline(always)]
-    fn decode(&self, i: usize) -> i32 {
+    fn literal_pool_word_mask(i: usize) -> u32 {
+        // Matches JS `(i * 0x9e3779b9 | 0) ^ (i >>> 1) ^ (i << 3)` including f64 rounding when `i * 0x9e3779b9 >= 2^53`.
+        let prod_f64 = (i as f64) * (0x9e37_79b9_u32 as f64);
+        let prod_u32 = (prod_f64 as i64) as u32;
         let iu = i as u32;
-        let x = iu.wrapping_mul(0x9e37_79b9) ^ (iu >> 1) ^ (iu << 3);
-        (self.code[i] as u32 ^ x ^ (x >> 15) ^ (x << 15)) as i32
+        let x = prod_u32 ^ (iu >> 1) ^ (iu << 3);
+        x ^ (x >> 15) ^ (x << 15)
+    }
+
+    fn decode_pool_literal(&mut self, prog_id: usize, pos: usize) -> JsValue {
+        let decode_word = |code: &[i32], i: usize| -> i32 {
+            (code[i] as u32 ^ Self::literal_pool_word_mask(i)) as i32
+        };
+        let (tag, len) = if prog_id == 0 {
+            (decode_word(&self.code, pos), decode_word(&self.code, pos + 1) as usize)
+        } else {
+            let ep = &self.extra_programs[prog_id - 1];
+            (decode_word(&ep.code, pos), decode_word(&ep.code, pos + 1) as usize)
+        };
+        let val = match tag {
+            1 => {
+                let w = if prog_id == 0 {
+                    decode_word(&self.code, pos + 2)
+                } else {
+                    decode_word(&self.extra_programs[prog_id - 1].code, pos + 2)
+                };
+                JsValue::from_bool(w != 0)
+            }
+            2 => {
+                let (lo, hi) = if prog_id == 0 {
+                    (decode_word(&self.code, pos + 2) as u32 as u64, decode_word(&self.code, pos + 3) as u32 as u64)
+                } else {
+                    let ep = &self.extra_programs[prog_id - 1];
+                    (decode_word(&ep.code, pos + 2) as u32 as u64, decode_word(&ep.code, pos + 3) as u32 as u64)
+                };
+                JsValue::from_number(f64::from_bits((hi << 32) | lo))
+            }
+            3 => {
+                let mut utf16_buf: Vec<u16> = Vec::with_capacity(len);
+                if prog_id == 0 {
+                    for j in 0..len {
+                        utf16_buf.push(decode_word(&self.code, pos + 2 + j) as u16);
+                    }
+                } else {
+                    let ep = &self.extra_programs[prog_id - 1];
+                    for j in 0..len {
+                        utf16_buf.push(decode_word(&ep.code, pos + 2 + j) as u16);
+                    }
+                }
+                JsValue::from_str(self.strings.intern_utf16(&utf16_buf))
+            }
+            4 => {
+                let mut text = String::with_capacity(len);
+                if prog_id == 0 {
+                    for j in 0..len {
+                        text.push((decode_word(&self.code, pos + 2 + j) as u8) as char);
+                    }
+                } else {
+                    let ep = &self.extra_programs[prog_id - 1];
+                    for j in 0..len {
+                        text.push((decode_word(&ep.code, pos + 2 + j) as u8) as char);
+                    }
+                }
+                let bi = JsBigInt::parse_str(&text).unwrap_or_else(JsBigInt::zero);
+                JsValue::from_bigint(self.heap.alloc(HeapObj::BigInt(bi)))
+            }
+            _ => JsValue::UNDEFINED,
+        };
+        if prog_id == 0 {
+            self.pool[pos] = val;
+        } else {
+            self.extra_programs[prog_id - 1].pool[pos] = val;
+        }
+        val
     }
 
     pub fn prepare(&mut self, end: usize) -> Result<(), VmError> {
@@ -1395,45 +1427,7 @@ impl Vm {
         }
         self.code_len = end;
         self.pool.clear();
-        self.pool.resize(end, JsValue::UNDEFINED);
-
-        let mut p = (self.code[7] & 0x7fff_ffff) as usize;
-        let mut utf16_buf: Vec<u16> = Vec::new();
-        while p < end {
-            let tag = self.decode(p);
-            let len = self.decode(p + 1) as usize;
-            let val = match tag {
-                1 => JsValue::from_bool(self.decode(p + 2) != 0),
-                2 => {
-                    let lo = self.decode(p + 2) as u32 as u64;
-                    let hi = self.decode(p + 3) as u32 as u64;
-                    JsValue::from_number(f64::from_bits((hi << 32) | lo))
-                }
-                3 => {
-                    utf16_buf.clear();
-                    utf16_buf.reserve(len);
-                    for j in 0..len {
-                        utf16_buf.push(self.decode(p + 2 + j) as u16);
-                    }
-                    let s = self.strings.intern_utf16(&utf16_buf);
-                    JsValue::from_str(s)
-                }
-                4 => {
-                    let mut text = String::with_capacity(len);
-                    for j in 0..len {
-                        text.push((self.decode(p + 2 + j) as u8) as char);
-                    }
-                    let bi = JsBigInt::parse_str(&text).unwrap_or_else(JsBigInt::zero);
-                    JsValue::from_bigint(self.heap.alloc(HeapObj::BigInt(bi)))
-                }
-                other => return Err(VmError::UnsupportedLiteral(other)),
-            };
-            self.pool[p] = val;
-            p += 2 + len;
-        }
-        if p != end {
-            return Err(VmError::InvalidProgram);
-        }
+        self.pool.resize(end, JsValue::EMPTY);
         self.reset_execution();
         Ok(())
     }
@@ -1453,47 +1447,7 @@ impl Vm {
         }
         let code = core::mem::take(&mut self.staging_extra_code);
         let negative_zero = core::mem::take(&mut self.staging_extra_neg_zero);
-        let mut pool = vec![JsValue::UNDEFINED; end];
-        let decode_at = |i: usize| -> i32 {
-            let iu = i as u32;
-            let x = iu.wrapping_mul(0x9e37_79b9) ^ (iu >> 1) ^ (iu << 3);
-            (code[i] as u32 ^ x ^ (x >> 15) ^ (x << 15)) as i32
-        };
-        let mut p = (code[7] & 0x7fff_ffff) as usize;
-        let mut utf16_buf: Vec<u16> = Vec::new();
-        while p < end {
-            let tag = decode_at(p);
-            let len = decode_at(p + 1) as usize;
-            let val = match tag {
-                1 => JsValue::from_bool(decode_at(p + 2) != 0),
-                2 => {
-                    let lo = decode_at(p + 2) as u32 as u64;
-                    let hi = decode_at(p + 3) as u32 as u64;
-                    JsValue::from_number(f64::from_bits((hi << 32) | lo))
-                }
-                3 => {
-                    utf16_buf.clear();
-                    for j in 0..len {
-                        utf16_buf.push(decode_at(p + 2 + j) as u16);
-                    }
-                    JsValue::from_str(self.strings.intern_utf16(&utf16_buf))
-                }
-                4 => {
-                    let mut text = String::with_capacity(len);
-                    for j in 0..len {
-                        text.push((decode_at(p + 2 + j) as u8) as char);
-                    }
-                    let bi = JsBigInt::parse_str(&text).unwrap_or_else(JsBigInt::zero);
-                    JsValue::from_bigint(self.heap.alloc(HeapObj::BigInt(bi)))
-                }
-                other => return Err(VmError::UnsupportedLiteral(other)),
-            };
-            pool[p] = val;
-            p += 2 + len;
-        }
-        if p != end {
-            return Err(VmError::InvalidProgram);
-        }
+        let pool = vec![JsValue::EMPTY; end];
         self.extra_programs.push(CompiledProgram { code, negative_zero, pool, source_utf16: Vec::new(), fn_spans: Vec::new() });
         let new_prog_id = self.extra_programs.len();
         self.sp = 0;
@@ -1551,47 +1505,7 @@ impl Vm {
         }
         let code = pending.staging_code;
         let negative_zero = pending.staging_neg_zero;
-        let mut pool = vec![JsValue::UNDEFINED; end];
-        let decode_at = |i: usize| -> i32 {
-            let iu = i as u32;
-            let x = iu.wrapping_mul(0x9e37_79b9) ^ (iu >> 1) ^ (iu << 3);
-            (code[i] as u32 ^ x ^ (x >> 15) ^ (x << 15)) as i32
-        };
-        let mut p = (code[7] & 0x7fff_ffff) as usize;
-        let mut utf16_buf: Vec<u16> = Vec::new();
-        while p < end {
-            let tag = decode_at(p);
-            let len = decode_at(p + 1) as usize;
-            let val = match tag {
-                1 => JsValue::from_bool(decode_at(p + 2) != 0),
-                2 => {
-                    let lo = decode_at(p + 2) as u32 as u64;
-                    let hi = decode_at(p + 3) as u32 as u64;
-                    JsValue::from_number(f64::from_bits((hi << 32) | lo))
-                }
-                3 => {
-                    utf16_buf.clear();
-                    for j in 0..len {
-                        utf16_buf.push(decode_at(p + 2 + j) as u16);
-                    }
-                    JsValue::from_str(self.strings.intern_utf16(&utf16_buf))
-                }
-                4 => {
-                    let mut text = String::with_capacity(len);
-                    for j in 0..len {
-                        text.push((decode_at(p + 2 + j) as u8) as char);
-                    }
-                    let bi = JsBigInt::parse_str(&text).unwrap_or_else(JsBigInt::zero);
-                    JsValue::from_bigint(self.heap.alloc(HeapObj::BigInt(bi)))
-                }
-                other => return Err(VmError::UnsupportedLiteral(other)),
-            };
-            pool[p] = val;
-            p += 2 + len;
-        }
-        if p != end {
-            return Err(VmError::InvalidProgram);
-        }
+        let pool = vec![JsValue::EMPTY; end];
         self.extra_programs.push(CompiledProgram { code, negative_zero, pool, source_utf16: Vec::new(), fn_spans: Vec::new() });
         let new_prog_id = self.extra_programs.len();
 
@@ -2407,13 +2321,34 @@ impl Vm {
     /// may need to be invoked by the dispatch loop.
     fn get_property_or_env(&mut self, target: JsValue, key: JsValue) -> Result<PropGet, JsValue> {
         if target.is_nullish() {
+            let tname = if target.is_null() { "null" } else { "undefined" };
+            let kname = if let Some(sr) = key.as_str() {
+                self.strings.get(sr).to_rust_string()
+            } else if key.is_int32() {
+                key.as_i32_unchecked().to_string()
+            } else if key.is_sym() {
+                let sid = key.as_sym_unchecked();
+                format!("Symbol({})", self.symbols.description(sid).map(|s| self.strings.get(s).to_rust_string()).unwrap_or_default())
+            } else if key.is_undefined() {
+                String::from("undefined")
+            } else if key.is_null() {
+                String::from("null")
+            } else {
+                format!("bits=0x{:x}", key.0)
+            };
+            let cname = self.callee.as_obj().and_then(|r| match self.heap.get(r) {
+                HeapObj::Fn(f) => Some(self.strings.get(f.name).to_rust_string()),
+                HeapObj::NativeFn(nf) => Some(self.strings.get(nf.name).to_rust_string()),
+                _ => None,
+            }).unwrap_or_default();
+            let msg = format!("Cannot read properties of {tname} (reading '{kname}') at pc={} fn={cname}", self.pc);
             return Err(make_error_obj(
                 &mut self.heap,
                 &mut self.strings,
                 &self.wk,
                 self.realm.type_error_proto,
                 "TypeError",
-                "Cannot read properties of null or undefined",
+                &msg,
             ));
         }
         if let Some(br) = key.as_obj() {
@@ -4252,11 +4187,13 @@ impl Vm {
                         }
                     }
                     _ => {
-                        if let HeapObj::Array(dst) = self.heap.get_mut(sc.dst_arr) {
-                            dst.elements.push(ret_val);
+                        if let Err(err) = self.push_spread_dst(sc.dst_arr, ret_val) {
+                            self.restore_array_spread_caller(&sc);
+                            if !self.throw_value(err) { self.last_error = err; }
+                        } else {
+                            sc.stage = 1;
+                            self.drive_array_spread(sc);
                         }
-                        sc.stage = 1;
-                        self.drive_array_spread(sc);
                     }
                 }
             }
@@ -5459,6 +5396,68 @@ impl Vm {
         }
     }
 
+    fn push_spread_dst(&mut self, dst: GcRef, val: JsValue) -> Result<(), JsValue> {
+        match self.heap.get(dst) {
+            HeapObj::Array(_) => {
+                if let HeapObj::Array(a) = self.heap.get_mut(dst) {
+                    a.elements.push(val);
+                }
+                Ok(())
+            }
+            HeapObj::Set(_) => {
+                let exists = if let HeapObj::Set(s) = self.heap.get(dst) {
+                    s.entries.iter().any(|&ev| crate::builtins::same_value_zero_heap(ev, val, &self.heap))
+                } else {
+                    false
+                };
+                if !exists {
+                    if let HeapObj::Set(s) = self.heap.get_mut(dst) {
+                        s.entries.push(val);
+                    }
+                }
+                Ok(())
+            }
+            HeapObj::Map(_) => {
+                let Some(er) = val.as_obj() else {
+                    return Err(make_error_obj(
+                        &mut self.heap, &mut self.strings, &self.wk,
+                        self.realm.type_error_proto, "TypeError", "Iterator value is not an entry object",
+                    ));
+                };
+                let (k, v) = match self.heap.get(er) {
+                    HeapObj::Array(pa) => (pa.get(0), pa.get(1)),
+                    _ => {
+                        let k0 = JsValue::from_str(self.strings.intern_str("0"));
+                        let k1 = JsValue::from_str(self.strings.intern_str("1"));
+                        let v0 = match self.get_property_or_env(val, k0)? {
+                            PropGet::Value(x) => x,
+                            _ => JsValue::UNDEFINED,
+                        };
+                        let v1 = match self.get_property_or_env(val, k1)? {
+                            PropGet::Value(x) => x,
+                            _ => JsValue::UNDEFINED,
+                        };
+                        (v0, v1)
+                    }
+                };
+                let pos = if let HeapObj::Map(m) = self.heap.get(dst) {
+                    m.entries.iter().position(|&(ek, _)| crate::builtins::same_value_zero_heap(ek, k, &self.heap))
+                } else {
+                    None
+                };
+                if let HeapObj::Map(m) = self.heap.get_mut(dst) {
+                    if let Some(idx) = pos {
+                        m.entries[idx].1 = v;
+                    } else {
+                        m.entries.push((k, v));
+                    }
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
     fn restore_array_spread_caller(&mut self, sc: &ArraySpreadCont) {
         self.prog_id = sc.caller_prog_id;
         self.pc = sc.next_pc;
@@ -6155,8 +6154,10 @@ impl Vm {
         let step_res = sc.step_res;
         match self.get_property_or_env(step_res, JsValue::from_str(self.wk.value)) {
             Ok(PropGet::Value(val)) => {
-                if let HeapObj::Array(dst) = self.heap.get_mut(sc.dst_arr) {
-                    dst.elements.push(val);
+                if let Err(err) = self.push_spread_dst(sc.dst_arr, val) {
+                    self.restore_array_spread_caller(&sc);
+                    if !self.throw_value(err) { self.last_error = err; }
+                    return;
                 }
                 sc.stage = 1;
                 self.drive_array_spread(sc);
@@ -6176,8 +6177,10 @@ impl Vm {
                     }
                     CallOutcome::Returned => {
                         let val = self.stack[slot];
-                        if let HeapObj::Array(dst) = self.heap.get_mut(sc.dst_arr) {
-                            dst.elements.push(val);
+                        if let Err(err) = self.push_spread_dst(sc.dst_arr, val) {
+                            self.restore_array_spread_caller(&sc);
+                            if !self.throw_value(err) { self.last_error = err; }
+                            return;
                         }
                         sc.stage = 1;
                         self.drive_array_spread(sc);
@@ -6194,8 +6197,10 @@ impl Vm {
                 if !self.throw_value(err) { self.last_error = err; }
             }
             _ => {
-                if let HeapObj::Array(dst) = self.heap.get_mut(sc.dst_arr) {
-                    dst.elements.push(JsValue::UNDEFINED);
+                if let Err(err) = self.push_spread_dst(sc.dst_arr, JsValue::UNDEFINED) {
+                    self.restore_array_spread_caller(&sc);
+                    if !self.throw_value(err) { self.last_error = err; }
+                    return;
                 }
                 sc.stage = 1;
                 self.drive_array_spread(sc);
@@ -6385,8 +6390,10 @@ impl Vm {
                             self.restore_array_spread_caller(&sc);
                             return;
                         }
-                        if let HeapObj::Array(dst) = self.heap.get_mut(sc.dst_arr) {
-                            dst.elements.push(val);
+                        if let Err(err) = self.push_spread_dst(sc.dst_arr, val) {
+                            self.restore_array_spread_caller(&sc);
+                            if !self.throw_value(err) { self.last_error = err; }
+                            return;
                         }
                         continue;
                     }
@@ -7123,13 +7130,20 @@ impl Vm {
             JsValue::UNDEFINED
         };
         let Some(cr) = callee_val.as_obj() else {
+            let fn_name = self.callee.as_obj().and_then(|r| match self.heap.get(r) {
+                HeapObj::Fn(f) => Some(self.strings.get(f.name).to_rust_string()),
+                HeapObj::NativeFn(nf) => Some(self.strings.get(nf.name).to_rust_string()),
+                _ => None,
+            }).unwrap_or_default();
+            let val_s = self.format_value(callee_val);
+            let msg = format!("Value is not a function (got {}) at pc={} fn={}", val_s, self.pc, fn_name);
             let err = make_error_obj(
                 &mut self.heap,
                 &mut self.strings,
                 &self.wk,
                 self.realm.type_error_proto,
                 "TypeError",
-                "Value is not a function",
+                &msg,
             );
             return CallOutcome::Throw(err);
         };
@@ -7611,13 +7625,19 @@ impl Vm {
                 outcome
             }
             Dispatch::NotCallable => {
+                let fn_name = self.callee.as_obj().and_then(|r| match self.heap.get(r) {
+                    HeapObj::Fn(f) => Some(self.strings.get(f.name).to_rust_string()),
+                    HeapObj::NativeFn(nf) => Some(self.strings.get(nf.name).to_rust_string()),
+                    _ => None,
+                }).unwrap_or_default();
+                let msg = format!("Value is not a function (object) at pc={} fn={}", self.pc, fn_name);
                 let err = make_error_obj(
                     &mut self.heap,
                     &mut self.strings,
                     &self.wk,
                     self.realm.type_error_proto,
                     "TypeError",
-                    "Value is not a function",
+                    &msg,
                 );
                 CallOutcome::Throw(err)
             }
@@ -8063,6 +8083,103 @@ impl Vm {
                         | B_PROMISE_ANY
                 ) {
                     return self.handle_promise_builtin(id, this_val, arg_start, arg_count, ret_dst);
+                }
+
+                // Map / Set constructor with arbitrary JS iterable (generators, custom [Symbol.iterator])
+                if matches!(id, crate::builtins::B_MAP_CTOR | crate::builtins::B_SET_CTOR) && arg_count >= 1 {
+                    let iterable = self.stack[arg_start];
+                    if let Some(ir) = iterable.as_obj() {
+                        let fast_path = matches!(
+                            self.heap.get(ir),
+                            HeapObj::Array(_) | HeapObj::Set(_) | HeapObj::Map(_) | HeapObj::Iterator(_)
+                        );
+                        if !fast_path {
+                            let dst_ref = if id == crate::builtins::B_SET_CTOR {
+                                self.heap.alloc(HeapObj::Set(crate::heap::JsSet {
+                                    entries: Vec::new(),
+                                    proto: Some(self.realm.set_proto),
+                                    props: None,
+                                }))
+                            } else {
+                                self.heap.alloc(HeapObj::Map(crate::heap::JsMap {
+                                    entries: Vec::new(),
+                                    proto: Some(self.realm.map_proto),
+                                    props: None,
+                                }))
+                            };
+                            self.ensure_stack(ret_dst + 4);
+                            self.stack[ret_dst] = JsValue::from_obj(dst_ref);
+                            let saved_flen = self.frames.len();
+                            let saved_glen = self.gen_callers.len();
+                            let saved_pc = self.pc;
+                            let sc = ArraySpreadCont {
+                                dst_arr: dst_ref,
+                                iterable,
+                                iter_obj: JsValue::UNDEFINED,
+                                step_res: JsValue::UNDEFINED,
+                                stage: 0,
+                                slot: ret_dst + 2,
+                                next_pc: saved_pc,
+                                saved_sp: ret_dst + 1,
+                                caller_prog_id: self.prog_id,
+                                caller_scope: self.scope,
+                                caller_arg_base: self.arg_base,
+                                caller_arg_count: self.arg_count,
+                                caller_is_top_level: self.is_top_level,
+                                caller_is_eval: self.is_eval,
+                                caller_this_val: self.this_val,
+                                caller_callee: self.callee,
+                                caller_invoke_type: self.invoke_type,
+                                caller_strict: self.strict,
+                                caller_try_base: self.try_base,
+                            };
+                            match self.get_property_or_env(iterable, JsValue::from_sym(SYM_ITERATOR)) {
+                                Ok(PropGet::Value(im)) => {
+                                    self.start_array_spread_with_method(sc, im);
+                                }
+                                Ok(PropGet::Getter(getter, recv)) => {
+                                    let slot = sc.slot;
+                                    self.sp = slot;
+                                    let mut sc4 = sc;
+                                    sc4.stage = 4;
+                                    let f0 = self.frames.len();
+                                    let g0 = self.gen_callers.len();
+                                    match self.invoke_callable(JsValue::from_obj(getter), recv, slot, 0, slot, INVOKE_APPLY, false) {
+                                        CallOutcome::EnteredFrame => {
+                                            let cidx = self.continuations.len();
+                                            self.continuations.push(NativeContinuation::ArraySpread(sc4));
+                                            self.attach_continuation(f0, g0, cidx);
+                                        }
+                                        CallOutcome::Returned => {
+                                            let im = self.stack[slot];
+                                            self.start_array_spread_with_method(sc4, im);
+                                        }
+                                        CallOutcome::Throw(err) => {
+                                            return CallOutcome::Throw(err);
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                Err(err) => return CallOutcome::Throw(err),
+                                _ => {
+                                    return CallOutcome::Throw(make_error_obj(
+                                        &mut self.heap, &mut self.strings, &self.wk,
+                                        self.realm.type_error_proto, "TypeError", "Value is not iterable",
+                                    ));
+                                }
+                            }
+                            if !self.last_error.is_undefined() {
+                                let err = self.last_error;
+                                self.last_error = JsValue::UNDEFINED;
+                                return CallOutcome::Throw(err);
+                            }
+                            if self.frames.len() > saved_flen || self.gen_callers.len() > saved_glen || self.pc != saved_pc {
+                                return CallOutcome::EnteredFrame;
+                            }
+                            self.sp = ret_dst + 1;
+                            return CallOutcome::Returned;
+                        }
+                    }
                 }
 
                 // Generator.prototype.next / return / throw
@@ -10435,19 +10552,31 @@ impl Vm {
                                 JsValue::from_i32(word)
                             }
                         } else {
-                            self.pool[(word & 0x7fff_ffff) as usize]
+                            let pos = (word & 0x7fff_ffff) as usize;
+                            let cached = self.pool[pos];
+                            if !cached.is_empty() {
+                                cached
+                            } else {
+                                self.decode_pool_literal(0, pos)
+                            }
                         }
                     } else {
-                        let ep = &self.extra_programs[self.prog_id - 1];
-                        let word = ep.code[pc];
+                        let pid = self.prog_id;
+                        let word = self.extra_programs[pid - 1].code[pc];
                         if word >= 0 {
-                            if word == 0 && ep.negative_zero[pc] {
+                            if word == 0 && self.extra_programs[pid - 1].negative_zero[pc] {
                                 JsValue::from_f64(-0.0)
                             } else {
                                 JsValue::from_i32(word)
                             }
                         } else {
-                            ep.pool[(word & 0x7fff_ffff) as usize]
+                            let pos = (word & 0x7fff_ffff) as usize;
+                            let cached = self.extra_programs[pid - 1].pool[pos];
+                            if !cached.is_empty() {
+                                cached
+                            } else {
+                                self.decode_pool_literal(pid, pos)
+                            }
                         }
                     };
                     pc += 1;
@@ -10515,6 +10644,14 @@ impl Vm {
                     self.strict = strict;
 
                     self.pop_names_and_flags(&mut sp);
+                    sp -= 1;
+                    let rest_idx = self.stack[sp].to_i32_fast();
+                    sp -= 1;
+                    let has_param_exprs = self.is_truthy(self.stack[sp]);
+                    sp -= 1;
+                    let simple_param_list = self.is_truthy(self.stack[sp]);
+                    sp -= 1;
+                    let param_count = self.stack[sp].to_i32_fast();
                     maybe_gc!();
                     let is_global_script = scope == self.root_env && ((self.is_top_level && !self.is_eval) || self.is_script_eval);
                     let new_scope = if is_global_script {
@@ -10813,30 +10950,32 @@ impl Vm {
                                 &lex_flags,
                             )))
                         } else {
+                            let parent_for_binding = if !self.is_eval && has_param_exprs {
+                                let mut act = JsEnv::new(Some(scope), &[]);
+                                act.env_kind = ENV_VAR;
+                                self.heap.alloc(HeapObj::Env(act))
+                            } else {
+                                scope
+                            };
                             let mut env = JsEnv::new_with_flags(
-                                Some(scope),
+                                Some(parent_for_binding),
                                 &self.name_scratch,
                                 &self.flag_scratch,
                             );
                             if self.is_eval && strict {
                                 env.env_kind = ENV_VAR;
+                            } else if !self.is_eval && fn_type >= 3 {
+                                env.env_kind = if has_param_exprs { ENV_PARAM } else { ENV_VAR };
                             }
                             self.heap.alloc(HeapObj::Env(env))
                         }
                     };
+                    let activation_scope = if !is_global_script && !self.is_eval && has_param_exprs {
+                        self.heap.get_env(new_scope).parent.unwrap_or(new_scope)
+                    } else {
+                        new_scope
+                    };
                     scope = new_scope;
-
-                    sp -= 1;
-                    let rest_idx = self.stack[sp].to_i32_fast();
-                    sp -= 1;
-                    let has_param_exprs = self.is_truthy(self.stack[sp]);
-                    sp -= 1;
-                    let simple_param_list = self.is_truthy(self.stack[sp]);
-                    sp -= 1;
-                    let param_count = self.stack[sp].to_i32_fast();
-                    if !is_global_script && !self.is_eval && fn_type >= 3 {
-                        self.heap.get_env_mut(scope).env_kind = if has_param_exprs { ENV_PARAM } else { ENV_VAR };
-                    }
 
                     let arg_base = self.arg_base;
                     let arg_count = self.arg_count;
@@ -10993,7 +11132,7 @@ impl Vm {
                                 );
                             }
                             let args_ref = self.heap.alloc(HeapObj::Object(args_obj));
-                            self.heap.get_env_mut(scope).push_binding(args_key, JsValue::from_obj(args_ref), 0);
+                            self.heap.get_env_mut(activation_scope).push_binding(args_key, JsValue::from_obj(args_ref), 0);
                         }
                         let super_home_val = self.callee.as_obj().and_then(|r| match self.heap.get(r) {
                             HeapObj::Fn(f) => f.home_object,
@@ -11005,7 +11144,7 @@ impl Vm {
                         });
                         let k_ici = self.strings.intern_str("[inClassInit]");
                         let super_home_key = self.wk.special_super_home;
-                        let env = self.heap.get_env_mut(scope);
+                        let env = self.heap.get_env_mut(activation_scope);
                         let init_this = if fn_type == FN_TYPE_DERIVED_CTOR {
                             JsValue::EMPTY
                         } else {
@@ -11757,11 +11896,20 @@ impl Vm {
                     } else {
                         self.realm.function_proto
                     };
+                    let synth_key = self.strings.intern_str("[syntheticScope]");
+                    let mut capture_scope = scope;
+                    while let Some(p) = self.heap.get_env(capture_scope).parent {
+                        if self.heap.get_env(capture_scope).resolve_index(synth_key).is_some() {
+                            capture_scope = p;
+                        } else {
+                            break;
+                        }
+                    }
                     let fn_ref = self.heap.alloc(HeapObj::Fn(JsFn {
                         prog_id: self.prog_id,
                         entry,
                         body_offset,
-                        capture: scope,
+                        capture: capture_scope,
                         fn_type,
                         is_builtin,
                         in_class_init: false,

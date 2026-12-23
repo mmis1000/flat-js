@@ -217,28 +217,31 @@ export function createCodegenContext(
     function collectPreservedRuntimeBindingNames() {
         const map = new Map<ts.Node, Set<string>>()
 
-        const visit = (current: ts.Node) => {
+        const visit = (current: ts.Node, inNestedFunction: boolean) => {
             if (current !== root && functions.has(current as VariableRoot)) {
-                if (ts.isFunctionDeclaration(current) && current.name) {
+                if (!inNestedFunction && ts.isFunctionDeclaration(current) && current.name) {
                     preserveRuntimeNameEverywhere(map, current.name.text)
                 }
+                current.forEachChild((child) => visit(child, true))
                 return
             }
 
-            if (ts.isVariableDeclaration(current) && !ts.isIdentifier(current.name)) {
-                preserveVariableNames(map, current.name)
-            }
+            if (!inNestedFunction) {
+                if (ts.isVariableDeclaration(current) && !ts.isIdentifier(current.name)) {
+                    preserveVariableNames(map, current.name)
+                }
 
-            if (ts.isFunctionDeclaration(current) && current.name) {
-                preserveRuntimeNameEverywhere(map, current.name.text)
-            }
+                if (ts.isFunctionDeclaration(current) && current.name) {
+                    preserveRuntimeNameEverywhere(map, current.name.text)
+                }
 
-            if (ts.isClassDeclaration(current) && current.name) {
-                preserveRuntimeNameEverywhere(map, current.name.text)
-            }
+                if (ts.isClassDeclaration(current) && current.name) {
+                    preserveRuntimeNameEverywhere(map, current.name.text)
+                }
 
-            if (ts.isCatchClause(current) && current.variableDeclaration != null) {
-                preserveVariableNames(map, current.variableDeclaration.name)
+                if (ts.isCatchClause(current) && current.variableDeclaration != null) {
+                    preserveVariableNames(map, current.variableDeclaration.name)
+                }
             }
 
             if (ts.isBinaryExpression(current)) {
@@ -267,10 +270,10 @@ export function createCodegenContext(
                 preserveAssignmentTargetNames(map, current.expression)
             }
 
-            current.forEachChild(visit)
+            current.forEachChild((child) => visit(child, inNestedFunction))
         }
 
-        visit(root)
+        visit(root, false)
         return map
     }
 

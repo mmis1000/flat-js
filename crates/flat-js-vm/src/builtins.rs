@@ -669,6 +669,8 @@ pub const B_VM_BOUND_TARGET: u16 = 447;
 pub const B_SAB_BYTE_LENGTH_GET: u16 = 448;
 pub const B_SAB_SLICE: u16 = 449;
 pub const B_SAB_GROW: u16 = 450;
+pub const B_MAP_KEYS: u16 = 451;
+pub const B_MAP_VALUES: u16 = 452;
 
 pub fn is_native_constructor(id: u16) -> bool {
     matches!(
@@ -1327,6 +1329,8 @@ pub fn init_realm(
     heap.define_own_prop(map_proto, PropKey::Sym(SYM_ITERATOR), PropDesc::method(JsValue::from_obj(map_iter_fn), false));
     let k_entries = strings.intern_str("entries");
     heap.define_own_str_prop(map_proto, k_entries, PropDesc::method(JsValue::from_obj(map_iter_fn), false));
+    def_method(heap, strings, function_proto, map_proto, "keys", B_MAP_KEYS, 0);
+    def_method(heap, strings, function_proto, map_proto, "values", B_MAP_VALUES, 0);
     let s_map_tag = strings.intern_str("Map");
     heap.define_own_prop(map_proto, PropKey::Sym(SYM_TO_STRING_TAG), PropDesc::readonly(JsValue::from_str(s_map_tag), false, true));
 
@@ -3844,7 +3848,7 @@ pub fn call_leaf_builtin(
                         let el = arr.elements[i];
                         if el.is_empty() {
                             saw_empty = true;
-                        } else if JsValue::strict_eq(el, search) {
+                        } else if strict_eq_heap(el, search, heap) {
                             return Ok(JsValue::from_i32(i as i32));
                         }
                     }
@@ -3866,7 +3870,9 @@ pub fn call_leaf_builtin(
                         0
                     };
                     for i in from..arr.elements.len() {
-                        if same_value_zero(arr.elements[i], search) {
+                        let el = arr.elements[i];
+                        let v = if el.is_empty() { JsValue::UNDEFINED } else { el };
+                        if same_value_zero_heap(v, search, heap) {
                             return Ok(JsValue::TRUE);
                         }
                     }
@@ -4787,7 +4793,8 @@ pub fn call_leaf_builtin(
                     let needle = arg(0);
                     let mut idx = from;
                     while idx >= 0 {
-                        if JsValue::strict_eq(a.elements[idx as usize], needle) {
+                        let el = a.elements[idx as usize];
+                        if !el.is_empty() && strict_eq_heap(el, needle, heap) {
                             return Ok(JsValue::from_i32(idx as i32));
                         }
                         idx -= 1;
@@ -5219,6 +5226,27 @@ pub fn call_leaf_builtin(
                             out
                         }
                         HeapObj::Map(m) => m.entries.clone(),
+                        HeapObj::Iterator(_) => {
+                            let mut out = Vec::new();
+                            let k0 = PropKey::Str(strings.intern_str("0"));
+                            let k1 = PropKey::Str(strings.intern_str("1"));
+                            while let Some((done, el)) = advance_builtin_iterator(ir, heap, strings, realm) {
+                                if done { break; }
+                                let Some(er) = el.as_obj() else {
+                                    return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Iterator value is not an entry object"));
+                                };
+                                let pair = match heap.get(er) {
+                                    HeapObj::Array(pa) => (pa.get(0), pa.get(1)),
+                                    _ => {
+                                        let v0 = lookup_data_prop_chain(heap, er, k0).unwrap_or(JsValue::UNDEFINED);
+                                        let v1 = lookup_data_prop_chain(heap, er, k1).unwrap_or(JsValue::UNDEFINED);
+                                        (v0, v1)
+                                    }
+                                };
+                                out.push(pair);
+                            }
+                            out
+                        }
                         _ => Vec::new(),
                     };
                     for (k, v) in pairs {
@@ -5230,7 +5258,7 @@ pub fn call_leaf_builtin(
                     }
                 }
             }
-            Ok(JsValue::from_obj(heap.alloc(HeapObj::Map(JsMap { entries, proto: Some(realm.map_proto) }))))
+            Ok(JsValue::from_obj(heap.alloc(HeapObj::Map(JsMap { entries, proto: Some(realm.map_proto), props: None }))))
         }
         B_MAP_GET => {
             let Some(r) = this_val.as_obj() else {
@@ -5322,6 +5350,14 @@ pub fn call_leaf_builtin(
                     let vals: Vec<JsValue> = match heap.get(ir) {
                         HeapObj::Array(a) => a.elements.clone(),
                         HeapObj::Set(s) => s.entries.clone(),
+                        HeapObj::Iterator(_) => {
+                            let mut out = Vec::new();
+                            while let Some((done, v)) = advance_builtin_iterator(ir, heap, strings, realm) {
+                                if done { break; }
+                                out.push(v);
+                            }
+                            out
+                        }
                         _ => Vec::new(),
                     };
                     for v in vals {
@@ -5331,7 +5367,7 @@ pub fn call_leaf_builtin(
                     }
                 }
             }
-            Ok(JsValue::from_obj(heap.alloc(HeapObj::Set(JsSet { entries, proto: Some(realm.set_proto) }))))
+            Ok(JsValue::from_obj(heap.alloc(HeapObj::Set(JsSet { entries, proto: Some(realm.set_proto), props: None }))))
         }
         B_SET_ADD => {
             let Some(r) = this_val.as_obj() else {
@@ -5398,22 +5434,22 @@ pub fn call_leaf_builtin(
                     for v in rhs {
                         if !out.iter().any(|&ev| same_value_zero_heap(ev, v, heap)) { out.push(v); }
                     }
-                    Ok(JsValue::from_obj(heap.alloc(HeapObj::Set(JsSet { entries: out, proto: Some(realm.set_proto) }))))
+                    Ok(JsValue::from_obj(heap.alloc(HeapObj::Set(JsSet { entries: out, proto: Some(realm.set_proto), props: None }))))
                 }
                 B_SET_INTERSECTION => {
                     let out: Vec<JsValue> = lhs.into_iter().filter(|&v| rhs.iter().any(|&rv| same_value_zero_heap(v, rv, heap))).collect();
-                    Ok(JsValue::from_obj(heap.alloc(HeapObj::Set(JsSet { entries: out, proto: Some(realm.set_proto) }))))
+                    Ok(JsValue::from_obj(heap.alloc(HeapObj::Set(JsSet { entries: out, proto: Some(realm.set_proto), props: None }))))
                 }
                 B_SET_DIFFERENCE => {
                     let out: Vec<JsValue> = lhs.into_iter().filter(|&v| !rhs.iter().any(|&rv| same_value_zero_heap(v, rv, heap))).collect();
-                    Ok(JsValue::from_obj(heap.alloc(HeapObj::Set(JsSet { entries: out, proto: Some(realm.set_proto) }))))
+                    Ok(JsValue::from_obj(heap.alloc(HeapObj::Set(JsSet { entries: out, proto: Some(realm.set_proto), props: None }))))
                 }
                 B_SET_SYM_DIFF => {
                     let mut out: Vec<JsValue> = lhs.iter().copied().filter(|&v| !rhs.iter().any(|&rv| same_value_zero_heap(v, rv, heap))).collect();
                     for v in rhs {
                         if !lhs.iter().any(|&lv| same_value_zero_heap(v, lv, heap)) { out.push(v); }
                     }
-                    Ok(JsValue::from_obj(heap.alloc(HeapObj::Set(JsSet { entries: out, proto: Some(realm.set_proto) }))))
+                    Ok(JsValue::from_obj(heap.alloc(HeapObj::Set(JsSet { entries: out, proto: Some(realm.set_proto), props: None }))))
                 }
                 B_SET_IS_SUBSET => {
                     Ok(JsValue::from_bool(lhs.iter().all(|&v| rhs.iter().any(|&rv| same_value_zero_heap(v, rv, heap)))))
@@ -7121,12 +7157,17 @@ pub fn call_leaf_builtin(
                 proto: Some(realm.array_iterator_proto),
             }))))
         }
-        B_MAP_ITER => {
+        B_MAP_ITER | B_MAP_KEYS | B_MAP_VALUES => {
             let Some(mr) = this_val.as_obj() else {
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Map iterator requires a Map"));
             };
+            let kind = match id {
+                B_MAP_KEYS => JsIterKind::MapKeys(mr),
+                B_MAP_VALUES => JsIterKind::MapValues(mr),
+                _ => JsIterKind::Map(mr),
+            };
             Ok(JsValue::from_obj(heap.alloc(HeapObj::Iterator(JsIterator {
-                kind: JsIterKind::Map(mr),
+                kind,
                 index: 0,
                 done: false,
                 proto: Some(realm.array_iterator_proto),
@@ -7187,6 +7228,8 @@ pub fn advance_builtin_iterator(
         ArrayEntries(GcRef),
         Set(GcRef),
         Map(GcRef),
+        MapKeys(GcRef),
+        MapValues(GcRef),
     }
     let action = match heap.get(ir) {
         HeapObj::Iterator(it) => match &it.kind {
@@ -7199,6 +7242,8 @@ pub fn advance_builtin_iterator(
             JsIterKind::ArrayEntries(ar) => Action::ArrayEntries(*ar),
             JsIterKind::Set(sr) => Action::Set(*sr),
             JsIterKind::Map(mr) => Action::Map(*mr),
+            JsIterKind::MapKeys(mr) => Action::MapKeys(*mr),
+            JsIterKind::MapValues(mr) => Action::MapValues(*mr),
         },
         _ => Action::Done,
     };
@@ -7307,6 +7352,20 @@ pub fn advance_builtin_iterator(
             } else {
                 (true, JsValue::UNDEFINED)
             }
+        }
+        Action::MapKeys(mr) => match heap.get(mr) {
+            HeapObj::Map(m) => match m.entries.get(idx) {
+                Some(&(k, _)) => (false, k),
+                None => (true, JsValue::UNDEFINED),
+            },
+            _ => (true, JsValue::UNDEFINED),
+        },
+        Action::MapValues(mr) => match heap.get(mr) {
+            HeapObj::Map(m) => match m.entries.get(idx) {
+                Some(&(_, v)) => (false, v),
+                None => (true, JsValue::UNDEFINED),
+            },
+            _ => (true, JsValue::UNDEFINED),
         }
     };
     if res.0 {
@@ -7981,7 +8040,19 @@ fn same_value_heap(a: JsValue, b: JsValue, heap: &Heap) -> bool {
     same_value_zero_heap(a, b, heap)
 }
 
-fn same_value_zero_heap(a: JsValue, b: JsValue, heap: &Heap) -> bool {
+pub(crate) fn strict_eq_heap(a: JsValue, b: JsValue, heap: &Heap) -> bool {
+    if JsValue::strict_eq(a, b) {
+        return true;
+    }
+    if let (Some(ar), Some(br)) = (a.as_bigint(), b.as_bigint()) {
+        if let (HeapObj::BigInt(ba), HeapObj::BigInt(bb)) = (heap.get(ar), heap.get(br)) {
+            return ba == bb;
+        }
+    }
+    false
+}
+
+pub(crate) fn same_value_zero_heap(a: JsValue, b: JsValue, heap: &Heap) -> bool {
     if same_value_zero(a, b) {
         return true;
     }

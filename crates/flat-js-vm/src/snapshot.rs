@@ -246,12 +246,14 @@ impl Vm {
                     w.opt_ref(m.proto);
                     w.u32(m.entries.len() as u32);
                     for &(k, v) in &m.entries { w.val(k); w.val(v); }
+                    w.opt_props(&m.props);
                 }
                 Some(HeapObj::Set(s)) => {
                     w.u8(7);
                     w.opt_ref(s.proto);
                     w.u32(s.entries.len() as u32);
                     for &v in &s.entries { w.val(v); }
+                    w.opt_props(&s.props);
                 }
                 Some(HeapObj::WeakMap(wm)) => {
                     w.u8(8);
@@ -260,6 +262,7 @@ impl Vm {
                     for &(k, v) in &wm.entries { w.u32(k.0); w.val(v); }
                     w.u32(wm.sym_entries.len() as u32);
                     for &(k, v) in &wm.sym_entries { w.u32(k); w.val(v); }
+                    w.opt_props(&wm.props);
                 }
                 Some(HeapObj::ArrayBuffer(ab)) => {
                     w.u8(9);
@@ -299,6 +302,8 @@ impl Vm {
                         JsIterKind::Set(r) => { w.u8(4); w.u32(r.0); }
                         JsIterKind::ArrayKeys(r) => { w.u8(5); w.u32(r.0); }
                         JsIterKind::ArrayEntries(r) => { w.u8(6); w.u32(r.0); }
+                        JsIterKind::MapKeys(r) => { w.u8(7); w.u32(r.0); }
+                        JsIterKind::MapValues(r) => { w.u8(8); w.u32(r.0); }
                     }
                 }
                 Some(HeapObj::Generator(g)) => {
@@ -591,14 +596,16 @@ impl Vm {
                     let len = r.u32()? as usize;
                     let mut entries = Vec::with_capacity(len);
                     for _ in 0..len { entries.push((r.val()?, r.val()?)); }
-                    Some(HeapObj::Map(JsMap { entries, proto }))
+                    let props = r.opt_props()?;
+                    Some(HeapObj::Map(JsMap { entries, proto, props }))
                 }
                 7 => {
                     let proto = r.opt_ref()?;
                     let len = r.u32()? as usize;
                     let mut entries = Vec::with_capacity(len);
                     for _ in 0..len { entries.push(r.val()?); }
-                    Some(HeapObj::Set(JsSet { entries, proto }))
+                    let props = r.opt_props()?;
+                    Some(HeapObj::Set(JsSet { entries, proto, props }))
                 }
                 8 => {
                     let proto = r.opt_ref()?;
@@ -608,7 +615,8 @@ impl Vm {
                     let slen = r.u32()? as usize;
                     let mut sym_entries = Vec::with_capacity(slen);
                     for _ in 0..slen { sym_entries.push((r.u32()?, r.val()?)); }
-                    Some(HeapObj::WeakMap(JsWeakMap { entries, sym_entries, proto }))
+                    let props = r.opt_props()?;
+                    Some(HeapObj::WeakMap(JsWeakMap { entries, sym_entries, proto, props }))
                 }
                 9 => {
                     let proto = r.opt_ref()?;
@@ -659,6 +667,8 @@ impl Vm {
                         4 => JsIterKind::Set(GcRef(r.u32()?)),
                         5 => JsIterKind::ArrayKeys(GcRef(r.u32()?)),
                         6 => JsIterKind::ArrayEntries(GcRef(r.u32()?)),
+                        7 => JsIterKind::MapKeys(GcRef(r.u32()?)),
+                        8 => JsIterKind::MapValues(GcRef(r.u32()?)),
                         _ => return Err(VmError::SnapshotError),
                     };
                     Some(HeapObj::Iterator(JsIterator { kind, index, done, proto }))

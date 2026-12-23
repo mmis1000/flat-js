@@ -660,12 +660,14 @@ pub struct JsNativeFn {
 pub struct JsMap {
     pub entries: Vec<(JsValue, JsValue)>,
     pub proto: Option<GcRef>,
+    pub props: Option<Box<PropList>>,
 }
 
 /// ES262 `Set` (insertion-ordered SameValueZero value store).
 pub struct JsSet {
     pub entries: Vec<JsValue>,
     pub proto: Option<GcRef>,
+    pub props: Option<Box<PropList>>,
 }
 
 /// Ephemeron `WeakMap`: entries are retained only while their key `GcRef` is reachable.
@@ -674,6 +676,7 @@ pub struct JsWeakMap {
     pub entries: Vec<(GcRef, JsValue)>,
     pub sym_entries: Vec<(u32, JsValue)>,
     pub proto: Option<GcRef>,
+    pub props: Option<Box<PropList>>,
 }
 
 impl JsWeakMap {
@@ -682,6 +685,7 @@ impl JsWeakMap {
             entries: Vec::new(),
             sym_entries: Vec::new(),
             proto,
+            props: None,
         }
     }
 
@@ -847,6 +851,8 @@ pub enum JsIterKind {
     ArrayEntries(GcRef),
     String(StrRef),
     Map(GcRef),
+    MapKeys(GcRef),
+    MapValues(GcRef),
     Set(GcRef),
 }
 
@@ -1357,6 +1363,9 @@ impl Heap {
             HeapObj::NativeFn(f) => f.props.as_deref(),
             HeapObj::BoundFn(f) => f.props.as_deref(),
             HeapObj::RegExp(re) => re.props.as_deref(),
+            HeapObj::Map(m) => m.props.as_deref(),
+            HeapObj::Set(s) => s.props.as_deref(),
+            HeapObj::WeakMap(w) => w.props.as_deref(),
             _ => None,
         }
     }
@@ -1371,6 +1380,9 @@ impl Heap {
             HeapObj::NativeFn(f) => Some(f.props.get_or_insert_with(|| Box::new(Vec::new()))),
             HeapObj::BoundFn(f) => Some(f.props.get_or_insert_with(|| Box::new(Vec::new()))),
             HeapObj::RegExp(re) => Some(re.props.get_or_insert_with(|| Box::new(Vec::new()))),
+            HeapObj::Map(m) => Some(m.props.get_or_insert_with(|| Box::new(Vec::new()))),
+            HeapObj::Set(s) => Some(s.props.get_or_insert_with(|| Box::new(Vec::new()))),
+            HeapObj::WeakMap(w) => Some(w.props.get_or_insert_with(|| Box::new(Vec::new()))),
             _ => None,
         }
     }
@@ -1566,11 +1578,24 @@ impl Heap {
                         child_refs.push(p);
                     }
                     for &(k, v) in &m.entries {
-                        if let Some(cr) = k.as_obj() {
+                        if let Some(cr) = k.as_gc_ref() {
                             child_refs.push(cr);
                         }
-                        if let Some(cr) = v.as_obj() {
+                        if let Some(cr) = v.as_gc_ref() {
                             child_refs.push(cr);
+                        }
+                    }
+                    if let Some(props) = &m.props {
+                        for (_, d) in props.iter() {
+                            match d.kind {
+                                PropKind::Data { value, .. } => {
+                                    if let Some(cr) = value.as_gc_ref() { child_refs.push(cr); }
+                                }
+                                PropKind::Accessor { get, set } => {
+                                    if let Some(g) = get { child_refs.push(g); }
+                                    if let Some(s) = set { child_refs.push(s); }
+                                }
+                            }
                         }
                     }
                 }
@@ -1579,8 +1604,21 @@ impl Heap {
                         child_refs.push(p);
                     }
                     for &v in &s.entries {
-                        if let Some(cr) = v.as_obj() {
+                        if let Some(cr) = v.as_gc_ref() {
                             child_refs.push(cr);
+                        }
+                    }
+                    if let Some(props) = &s.props {
+                        for (_, d) in props.iter() {
+                            match d.kind {
+                                PropKind::Data { value, .. } => {
+                                    if let Some(cr) = value.as_gc_ref() { child_refs.push(cr); }
+                                }
+                                PropKind::Accessor { get, set } => {
+                                    if let Some(g) = get { child_refs.push(g); }
+                                    if let Some(s) = set { child_refs.push(s); }
+                                }
+                            }
                         }
                     }
                 }
@@ -1591,6 +1629,19 @@ impl Heap {
                     for &(_, v) in &w.sym_entries {
                         if let Some(cr) = v.as_gc_ref() {
                             child_refs.push(cr);
+                        }
+                    }
+                    if let Some(props) = &w.props {
+                        for (_, d) in props.iter() {
+                            match d.kind {
+                                PropKind::Data { value, .. } => {
+                                    if let Some(cr) = value.as_gc_ref() { child_refs.push(cr); }
+                                }
+                                PropKind::Accessor { get, set } => {
+                                    if let Some(g) = get { child_refs.push(g); }
+                                    if let Some(s) = set { child_refs.push(s); }
+                                }
+                            }
                         }
                     }
                     self.weak_maps.push(r);
@@ -1649,6 +1700,8 @@ impl Heap {
                         | JsIterKind::ArrayKeys(a)
                         | JsIterKind::ArrayEntries(a)
                         | JsIterKind::Map(a)
+                        | JsIterKind::MapKeys(a)
+                        | JsIterKind::MapValues(a)
                         | JsIterKind::Set(a) => {
                             child_refs.push(a);
                         }
