@@ -291,8 +291,9 @@ impl Vm {
                     w.bool(it.done);
                     w.opt_ref(it.proto);
                     match &it.kind {
-                        JsIterKind::Keys(ks) => {
+                        JsIterKind::Keys(target_opt, ks) => {
                             w.u8(0);
+                            w.opt_ref(*target_opt);
                             w.u32(ks.len() as u32);
                             for &k in ks { w.u32(k.0); }
                         }
@@ -658,10 +659,11 @@ impl Vm {
                     let proto = r.opt_ref()?;
                     let kind = match r.u8()? {
                         0 => {
+                            let target_opt = r.opt_ref()?;
                             let len = r.u32()? as usize;
                             let mut ks = Vec::with_capacity(len);
                             for _ in 0..len { ks.push(StrRef(r.u32()?)); }
-                            JsIterKind::Keys(ks)
+                            JsIterKind::Keys(target_opt, ks)
                         }
                         1 => JsIterKind::Array(GcRef(r.u32()?)),
                         2 => JsIterKind::String(StrRef(r.u32()?)),

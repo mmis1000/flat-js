@@ -671,6 +671,7 @@ pub const B_SAB_SLICE: u16 = 449;
 pub const B_SAB_GROW: u16 = 450;
 pub const B_MAP_KEYS: u16 = 451;
 pub const B_MAP_VALUES: u16 = 452;
+pub const B_ERROR_PROTO_TO_STRING: u16 = 453;
 
 pub fn is_native_constructor(id: u16) -> bool {
     matches!(
@@ -956,6 +957,7 @@ pub fn init_realm(
         heap.define_own_str_prop(p, wk.name, PropDesc::method(JsValue::from_str(ns), false));
         heap.define_own_str_prop(p, wk.message, PropDesc::method(JsValue::from_str(wk.empty), false));
     }
+    def_method(heap, strings, function_proto, error_proto, "toString", B_ERROR_PROTO_TO_STRING, 0);
 
     // Object.prototype & Object
     def_method(heap, strings, function_proto, object_proto, "hasOwnProperty", B_OBJECT_PROTO_HAS_OWN, 1);
@@ -3936,6 +3938,36 @@ pub fn call_leaf_builtin(
                 "[object Object]"
             };
             Ok(JsValue::from_str(strings.intern_str(tag)))
+        }
+
+        B_ERROR_PROTO_TO_STRING => {
+            let Some(r) = this_val.as_obj() else {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Error.prototype.toString requires that 'this' be an Object"));
+            };
+            let name_str = match lookup_data_prop_chain(heap, r, PropKey::Str(wk.name)) {
+                None => "Error".to_string(),
+                Some(v) if v.is_undefined() => "Error".to_string(),
+                Some(v) => {
+                    let s = value_to_string(v, heap, strings, wk);
+                    strings.get(s).to_rust_string()
+                }
+            };
+            let msg_str = match lookup_data_prop_chain(heap, r, PropKey::Str(wk.message)) {
+                None => String::new(),
+                Some(v) if v.is_undefined() => String::new(),
+                Some(v) => {
+                    let s = value_to_string(v, heap, strings, wk);
+                    strings.get(s).to_rust_string()
+                }
+            };
+            let out = if name_str.is_empty() {
+                msg_str
+            } else if msg_str.is_empty() {
+                name_str
+            } else {
+                format!("{name_str}: {msg_str}")
+            };
+            Ok(JsValue::from_str(strings.intern_str(&out)))
         }
 
         // --- Array ---
@@ -7508,7 +7540,7 @@ pub fn advance_builtin_iterator(
     };
     enum Action {
         Done,
-        Val(JsValue),
+        KeyAt(usize, StrRef),
         Str(StrRef),
         Array(GcRef),
         ArrayKeys(GcRef),
@@ -7520,8 +7552,66 @@ pub fn advance_builtin_iterator(
     }
     let action = match heap.get(ir) {
         HeapObj::Iterator(it) => match &it.kind {
-            JsIterKind::Keys(ks) => {
-                if idx < ks.len() { Action::Val(JsValue::from_str(ks[idx])) } else { Action::Done }
+            JsIterKind::Keys(target_opt, ks) => {
+                let mut cur_i = idx;
+                let mut found = None;
+                while cur_i < ks.len() {
+                    let k = ks[cur_i];
+                    let still_enum = if let Some(mut tr) = *target_opt {
+                        let pk = PropKey::Str(k);
+                        let k_idx = strings.get(k).to_rust_string().parse::<usize>().ok();
+                        let mut exists = false;
+                        for _ in 0..64 {
+                            match heap.get(tr) {
+                                HeapObj::Array(arr) => {
+                                    if let Some(ai) = k_idx {
+                                        if ai < arr.elements.len() && !arr.elements[ai].is_empty() {
+                                            exists = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                HeapObj::TypedArray(ta) => {
+                                    if let Some(ai) = k_idx {
+                                        if ai < ta.effective_length(heap).unwrap_or(0) {
+                                            exists = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                HeapObj::Object(o) => {
+                                    if let (Some(ai), Some(pv)) = (k_idx, o.primitive) {
+                                        if pv.is_str() && ai < strings.get(pv.as_str_unchecked()).len() {
+                                            exists = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                            if let Some(d) = heap.own_props(tr).and_then(|ps| ps.iter().find(|(k, _)| *k == pk).map(|(_, d)| d)) {
+                                exists = d.enumerable;
+                                break;
+                            }
+                            match heap.proto_of(tr) {
+                                Some(next) => tr = next,
+                                None => break,
+                            }
+                        }
+                        exists
+                    } else {
+                        true
+                    };
+                    if still_enum {
+                        found = Some((cur_i, k));
+                        break;
+                    }
+                    cur_i += 1;
+                }
+                match found {
+                    Some((fi, k)) => Action::KeyAt(fi, k),
+                    None => Action::Done,
+                }
             }
             JsIterKind::String(sr) => Action::Str(*sr),
             JsIterKind::Array(ar) => Action::Array(*ar),
@@ -7536,7 +7626,12 @@ pub fn advance_builtin_iterator(
     };
     let res = match action {
         Action::Done => (true, JsValue::UNDEFINED),
-        Action::Val(v) => (false, v),
+        Action::KeyAt(fi, k) => {
+            if let HeapObj::Iterator(it) = heap.get_mut(ir) {
+                it.index = fi + 1;
+            }
+            return Some((false, JsValue::from_str(k)));
+        }
         Action::Str(sr) => {
             if let Some(u) = strings.get(sr).code_unit_at(idx) {
                 if (0xD800..=0xDBFF).contains(&u) {

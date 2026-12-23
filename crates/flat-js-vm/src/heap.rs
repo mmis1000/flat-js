@@ -870,7 +870,7 @@ impl JsDataView {
 
 /// Built-in iterator state for `for..in`, `for..of`, arrays, strings, maps, sets.
 pub enum JsIterKind {
-    Keys(Vec<StrRef>),
+    Keys(Option<GcRef>, Vec<StrRef>),
     Array(GcRef),
     ArrayKeys(GcRef),
     ArrayEntries(GcRef),
@@ -1750,7 +1750,10 @@ impl Heap {
                         | JsIterKind::Set(a) => {
                             child_refs.push(a);
                         }
-                        JsIterKind::Keys(_) | JsIterKind::String(_) => {}
+                        JsIterKind::Keys(target_opt, _) => {
+                            if let Some(t) = target_opt { child_refs.push(t); }
+                        }
+                        JsIterKind::String(_) => {}
                     }
                 }
                 Some(HeapObj::Generator(g)) => {

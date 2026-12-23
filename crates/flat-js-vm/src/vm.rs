@@ -13513,9 +13513,17 @@ impl Vm {
                 // 64: GetPropertyIterator (for..in)
                 64 => {
                     let target = self.stack[sp - 1];
-                    let mut keys = Vec::new();
+                    let mut keys: Vec<StrRef> = Vec::new();
+                    let mut seen: Vec<StrRef> = Vec::new();
                     let mut mns_tdz_err: Option<StrRef> = None;
-                    if let Some(mut cur) = target.as_obj() {
+                    if target.is_str() {
+                        let slen = self.strings.get(target.as_str_unchecked()).len();
+                        for i in 0..slen {
+                            let ks = self.strings.intern_str(&i.to_string());
+                            seen.push(ks);
+                            keys.push(ks);
+                        }
+                    } else if let Some(mut cur) = target.as_obj() {
                         for _ in 0..64 {
                             if let HeapObj::Object(o) = self.heap.get(cur) {
                                 if let Some(mns) = &o.module_ns {
@@ -13533,13 +13541,44 @@ impl Vm {
                             if mns_tdz_err.is_some() {
                                 break;
                             }
+                            let mut idx_keys: Vec<(u32, StrRef)> = Vec::new();
+                            let mut str_keys: Vec<StrRef> = Vec::new();
                             match self.heap.get(cur) {
                                 HeapObj::Array(arr) => {
-                                    for i in 0..arr.elements.len() {
-                                        if arr.elements[i].is_empty() { continue; }
+                                    let alen = arr.elements.len();
+                                    let present: Vec<u32> = (0..alen)
+                                        .filter(|&i| !arr.elements[i].is_empty())
+                                        .map(|i| i as u32)
+                                        .collect();
+                                    for i in present {
                                         let ks = self.strings.intern_str(&i.to_string());
-                                        if !keys.contains(&ks) {
-                                            keys.push(ks);
+                                        if !seen.contains(&ks) {
+                                            seen.push(ks);
+                                            idx_keys.push((i, ks));
+                                        }
+                                    }
+                                }
+                                HeapObj::TypedArray(ta) => {
+                                    let live_len = ta.effective_length(&self.heap).unwrap_or(0);
+                                    for i in 0..live_len {
+                                        let ks = self.strings.intern_str(&i.to_string());
+                                        if !seen.contains(&ks) {
+                                            seen.push(ks);
+                                            idx_keys.push((i as u32, ks));
+                                        }
+                                    }
+                                }
+                                HeapObj::Object(o) => {
+                                    if let Some(pv) = o.primitive {
+                                        if pv.is_str() {
+                                            let slen = self.strings.get(pv.as_str_unchecked()).len();
+                                            for i in 0..slen {
+                                                let ks = self.strings.intern_str(&i.to_string());
+                                                if !seen.contains(&ks) {
+                                                    seen.push(ks);
+                                                    idx_keys.push((i as u32, ks));
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -13547,19 +13586,37 @@ impl Vm {
                             }
                             let is_mns = matches!(self.heap.get(cur), HeapObj::Object(o) if o.module_ns.is_some());
                             if let Some(props) = self.heap.own_props(cur) {
-                                let mut own_str_keys: Vec<StrRef> = Vec::new();
                                 for (k, d) in props {
                                     if let PropKey::Str(sr) = k {
-                                        if d.enumerable && !keys.contains(sr) {
-                                            own_str_keys.push(*sr);
+                                        if seen.contains(sr) {
+                                            continue;
                                         }
+                                        seen.push(*sr);
+                                        if !d.enumerable {
+                                            continue;
+                                        }
+                                        if !is_mns {
+                                            let s = self.strings.get(*sr).to_rust_string();
+                                            if let Ok(n) = s.parse::<u32>() {
+                                                if n < u32::MAX && n.to_string() == s {
+                                                    idx_keys.push((n, *sr));
+                                                    continue;
+                                                }
+                                            }
+                                        }
+                                        str_keys.push(*sr);
                                     }
                                 }
-                                if is_mns {
-                                    own_str_keys.sort_by(|a, b| self.strings.get(*a).to_utf16().cmp(&self.strings.get(*b).to_utf16()));
-                                }
-                                keys.extend(own_str_keys);
                             }
+                            if is_mns {
+                                str_keys.sort_by(|a, b| self.strings.get(*a).to_utf16().cmp(&self.strings.get(*b).to_utf16()));
+                            } else {
+                                idx_keys.sort_by_key(|&(n, _)| n);
+                                for (_, ks) in idx_keys {
+                                    keys.push(ks);
+                                }
+                            }
+                            keys.extend(str_keys);
                             match self.heap.proto_of(cur) {
                                 Some(next) => cur = next,
                                 None => break,
@@ -13579,7 +13636,7 @@ impl Vm {
                         handle_throw!(err);
                     }
                     let it = self.heap.alloc(HeapObj::Iterator(JsIterator {
-                        kind: JsIterKind::Keys(keys),
+                        kind: JsIterKind::Keys(target.as_obj(), keys),
                         index: 0,
                         done: false,
                         proto: Some(self.realm.array_iterator_proto),
