@@ -400,6 +400,23 @@ export default defineComponent({
             if (!section) return true
             return section.info.internals[pc] ?? true
         },
+        resolveVisiblePos(progId: number, pc: number): [number, number, number, number] | undefined {
+            const section = this.progMap.get(progId)
+            if (!section) return undefined
+            const exact = section.info.sourceMap[pc]
+            if (exact && !section.info.internals[pc]) return exact
+            for (let i = Math.min(pc, section.info.sourceMap.length - 1); i >= 0; i--) {
+                if (section.info.sourceMap[i] && !section.info.internals[i]) {
+                    return section.info.sourceMap[i]
+                }
+            }
+            for (let i = Math.max(0, pc); i < section.info.sourceMap.length; i++) {
+                if (section.info.sourceMap[i] && !section.info.internals[i]) {
+                    return section.info.sourceMap[i]
+                }
+            }
+            return undefined
+        },
         mapSourcePos(progId: number, pos: [number, number, number, number] | undefined): { file: string; range: [number, number, number, number] } | null {
             if (!pos) return null
             const section = this.progMap.get(progId)
@@ -456,25 +473,18 @@ export default defineComponent({
                 this.highlights = []
                 return
             }
-            const frames = session.getFrames()
-            this.debugFrames = frames
-            if (this.selectedFrameIndex >= frames.length) {
-                this.selectedFrameIndex = 0
+            const allFrames = session.getFrames()
+            const userFrames = allFrames.filter(f => this.progMap.has(f.progId))
+            this.debugFrames = userFrames
+            let activeFrame = userFrames.find(f => f.index === this.selectedFrameIndex)
+            if (!activeFrame) {
+                activeFrame = userFrames[0]
+                this.selectedFrameIndex = activeFrame ? activeFrame.index : 0
             }
             this.debugScopes = session.getScopes(this.selectedFrameIndex)
-            const activeFrame = frames[this.selectedFrameIndex]
             const progId = activeFrame ? activeFrame.progId : session.getCurrentProgId()
             const pc = activeFrame ? activeFrame.pc : session.getCurrentPc()
-            let pos = this.getPosAtPc(progId, pc)
-            const section = this.progMap.get(progId)
-            if (section && (!pos || this.isInternalAtPc(progId, pc)) && activeFrame && !activeFrame.active) {
-                for (let i = Math.min(pc, section.info.sourceMap.length - 1); i >= 0; i--) {
-                    if (section.info.sourceMap[i] && !section.info.internals[i]) {
-                        pos = section.info.sourceMap[i]
-                        break
-                    }
-                }
-            }
+            const pos = this.resolveVisiblePos(progId, pc)
             const mapped = this.mapSourcePos(progId, pos)
             if (mapped) {
                 if (this.active !== mapped.file) {
@@ -639,12 +649,15 @@ export default defineComponent({
         },
         advanceToNextVisibleUserCode(): boolean {
             const session = this.session
+            const sim = this.sim
             if (!session) return false
             while (true) {
                 const progId = session.getCurrentProgId()
                 const pc = session.getCurrentPc()
                 if (this.getPosAtPc(progId, pc) && !this.isInternalAtPc(progId, pc)) return true
+                if (sim?.vmBarrierBlocksExecution()) return true
                 const st = session.step(1)
+                if (sim?.vmBarrierBlocksExecution()) return true
                 if (st === VM_STATUS.DONE) {
                     if (this.advanceModuleOnDone(session)) continue
                     return false
@@ -652,9 +665,11 @@ export default defineComponent({
                 if (st === VM_STATUS.THROWN) {
                     const cur = this.moduleOrder[this.moduleIndex]
                     if (cur) session.moduleMarkFinished(cur.vmModId, true)
+                    this.result += `Uncaught: ${session.formatError()}\n`
                     return false
                 }
                 if (st === VM_STATUS.ERROR) {
+                    this.result += `VM Error: ${session.formatVmError()}\n`
                     return false
                 }
                 if (st === VM_STATUS.DEBUGGER_PAUSE) {
@@ -694,10 +709,12 @@ export default defineComponent({
                 }
             }
 
-            const startProgId = session.getCurrentProgId()
-            const startPc = session.getCurrentPc()
-            const startPos = this.getPosAtPc(startProgId, startPc)
-            const startDepth = session.getFrameCount()
+            const allFrames = session.getFrames()
+            const topUserFrame = allFrames.find(f => this.progMap.has(f.progId))
+            const startProgId = topUserFrame ? topUserFrame.progId : session.getCurrentProgId()
+            const startPc = topUserFrame ? topUserFrame.pc : session.getCurrentPc()
+            const startPos = this.resolveVisiblePos(startProgId, startPc)
+            const startDepth = topUserFrame ? topUserFrame.stackIndex + 1 : session.getFrameCount()
             let done = false
 
             while (true) {
@@ -756,7 +773,7 @@ export default defineComponent({
                 this.scoreHistory.push(sim.view.tick)
                 this.releaseVmExecution()
             } else {
-                this.selectedFrameIndex = 0
+                this.selectedFrameIndex = -1
                 this.syncDebuggerPanels()
                 this.revealDebugHighlight()
             }
@@ -772,8 +789,9 @@ export default defineComponent({
                 return
             }
 
-            let prevProgId = session.getCurrentProgId()
-            let prevPos = this.getPosAtPc(prevProgId, session.getCurrentPc())
+            const initialUserFrame = session.getFrames().find(f => this.progMap.has(f.progId))
+            let prevProgId = initialUserFrame ? initialUserFrame.progId : session.getCurrentProgId()
+            let prevPos = this.resolveVisiblePos(prevProgId, initialUserFrame ? initialUserFrame.pc : session.getCurrentPc())
             const ignoredLines = new Set<string>(
                 resumedFromPause ? this.getBreakpointLinesInPos(prevProgId, prevPos) : []
             )
@@ -938,7 +956,15 @@ export default defineComponent({
         },
         pause() {
             this.state = 'paused'
-            this.selectedFrameIndex = 0
+            if (this.session && !this.sim?.vmBarrierBlocksExecution()) {
+                if (!this.advanceToNextVisibleUserCode()) {
+                    this.state = 'idle'
+                    if (this.sim) this.scoreHistory.push(this.sim.view.tick)
+                    this.releaseVmExecution()
+                    return
+                }
+            }
+            this.selectedFrameIndex = -1
             this.syncDebuggerPanels()
             this.revealDebugHighlight()
         },
