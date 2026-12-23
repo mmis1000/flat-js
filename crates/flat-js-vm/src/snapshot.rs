@@ -5,18 +5,17 @@
 //! into a compact byte buffer that can be restored identically at any safepoint.
 
 use crate::bigint::JsBigInt;
-use crate::builtins::WellKnownStrings;
 use crate::heap::{
     HeapObj, JsArray, JsArrayBuffer, JsBoundFn, JsEnv, JsFn, JsGenerator, JsIterKind, JsIterator,
-    JsMap, JsNativeFn, JsObject, JsRegExp, JsSet, JsString, JsSuperRef, JsTypedArray, JsWeakMap,
+    JsMap, JsNativeFn, JsObject, JsRegExp, JsSet, JsString, StringSlot, JsSuperRef, JsTypedArray, JsWeakMap,
     PropDesc, PropKey, PropKind, PropList, TypedArrayKind,
 };
 use crate::value::{GcRef, JsValue, StrRef};
 use crate::vm::{ArrayCallbackFrame, CallFrame, FrameType, NativeContinuation, ResolveKind, TryFrame, TryState, Vm, VmError};
 
 const MAGIC: [u8; 4] = *b"FJVM";
-/// Version 2 added freed string-pool slots; version 1 snapshots remain readable.
-const VERSION: u32 = 2;
+/// Bump on every layout change. Snapshots are only readable by the version that wrote them.
+const VERSION: u32 = 3;
 
 struct Writer {
     buf: Vec<u8>,
@@ -154,18 +153,28 @@ impl Vm {
         w.u32(slots.len() as u32);
         for s in slots {
             match s {
-                None => w.u8(2),
-                Some(JsString::Latin1(bytes)) => {
+                StringSlot::Free => w.u8(2),
+                StringSlot::Text(JsString::Latin1(bytes)) => {
                     w.u8(0);
                     w.u32(bytes.len() as u32);
                     w.buf.extend_from_slice(bytes);
                 }
-                Some(JsString::Utf16(units)) => {
+                StringSlot::Text(JsString::Utf16(units)) => {
                     w.u8(1);
                     w.u32(units.len() as u32);
                     for &u in units {
                         w.u16(u);
                     }
+                }
+                // Not flattened: each piece of a long rope is a rope of nearly the same length.
+                StringSlot::Rope { halves: (a, b), hash, len, depth, wide } => {
+                    w.u8(3);
+                    w.u32(a.0);
+                    w.u32(b.0);
+                    w.u64(hash);
+                    w.u32(len);
+                    w.u32(depth);
+                    w.bool(wide);
                 }
             }
         }
@@ -475,7 +484,7 @@ impl Vm {
     /// Restore a VM from a binary snapshot produced by `Vm::snapshot`.
     pub fn restore(bytes: &[u8]) -> Result<Self, VmError> {
         let mut r = Reader::new(bytes);
-        if r.take(4)? != MAGIC || !(1..=VERSION).contains(&r.u32()?) {
+        if r.take(4)? != MAGIC || r.u32()? != VERSION {
             return Err(VmError::SnapshotError);
         }
 
@@ -507,25 +516,26 @@ impl Vm {
             match r.u8()? {
                 0 => {
                     let n = r.u32()? as usize;
-                    vm.strings.push_slot(Some(JsString::Latin1(r.take(n)?.to_vec())));
+                    vm.strings.push_slot(StringSlot::Text(JsString::Latin1(r.take(n)?.to_vec())));
                 }
                 1 => {
                     let n = r.u32()? as usize;
                     let mut units = Vec::with_capacity(n);
                     for _ in 0..n { units.push(r.u16()?); }
-                    vm.strings.push_slot(Some(JsString::Utf16(units)));
+                    vm.strings.push_slot(StringSlot::Text(JsString::Utf16(units)));
                 }
-                2 => vm.strings.push_slot(None),
+                2 => vm.strings.push_slot(StringSlot::Free),
+                3 => {
+                    let halves = (StrRef(r.u32()?), StrRef(r.u32()?));
+                    let hash = r.u64()?;
+                    let (len, depth, wide) = (r.u32()?, r.u32()?, r.bool()?);
+                    vm.strings.push_slot(StringSlot::Rope { halves, hash, len, depth, wide });
+                }
                 _ => return Err(VmError::SnapshotError),
             }
         }
-
-        // Snapshots from builds with fewer well-known strings order the pool differently.
-        let wk = WellKnownStrings::new(&mut vm.strings);
-        if wk != vm.wk {
-            // They may lie past the permanent prefix, where string GC would free them.
-            vm.strings.pin_all();
-            vm.wk = wk;
+        if !vm.strings.ropes_are_valid() {
+            return Err(VmError::SnapshotError);
         }
 
         // 3. Heap arena slots

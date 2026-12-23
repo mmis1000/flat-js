@@ -2,6 +2,7 @@
 //! ephemeron (`WeakMap`) fixpoint tracing, full JS objects/prototypes/accessors,
 //! and WTF-16 / Latin-1 interned strings.
 
+use std::cell::{Cell, OnceCell};
 use std::collections::HashMap;
 
 use crate::bigint::JsBigInt;
@@ -165,6 +166,17 @@ impl JsString {
         }
     }
 
+    /// Whether `part` occurs at code unit `at`, which must leave room for it.
+    fn has_at(&self, at: usize, part: &Self) -> bool {
+        match (self, part) {
+            (JsString::Latin1(w), JsString::Latin1(p)) => w[at..at + p.len()] == p[..],
+            (JsString::Utf16(w), JsString::Utf16(p)) => w[at..at + p.len()] == p[..],
+            (JsString::Utf16(w), JsString::Latin1(p)) => w[at..].iter().zip(p).all(|(&x, &y)| x == y as u16),
+            // A canonical `Utf16` part has a unit that no `Latin1` string contains.
+            (JsString::Latin1(_), JsString::Utf16(_)) => false,
+        }
+    }
+
     pub fn cmp_utf16(&self, other: &Self) -> core::cmp::Ordering {
         let len = self.len().min(other.len());
         for i in 0..len {
@@ -183,6 +195,12 @@ const NIL: u32 = u32::MAX;
 /// Bookkeeping bytes charged per string so many tiny strings also build GC pressure.
 const STRING_OVERHEAD: usize = 48;
 const MIN_STRING_GC_BYTES: usize = 8 * 1024 * 1024;
+/// Longest string a program may build, in UTF-16 code units (the same limit as V8).
+pub const MAX_STRING_LEN: usize = 0x1fff_ffe8;
+/// Shorter concatenation results are copied right away.
+const MIN_ROPE_LEN: usize = 64;
+/// Ropes at least this deep may be flattened early; see `StringPool::concat`.
+const MAX_ROPE_DEPTH: u32 = 1024;
 
 /// Polynomial hash over UTF-16 code units, wrapping mod 2^64. It composes under
 /// concatenation (`hash(a + b) == hash(a) * MUL^len(b) + hash(b)`), so `a + b` is
@@ -198,14 +216,65 @@ fn hash_concat(a: u64, b: u64, b_len: usize) -> u64 {
 }
 
 struct StringEntry {
-    s: JsString,
+    /// The text; unset for a rope that nobody has read yet.
+    text: OnceCell<JsString>,
+    /// The two strings this one was concatenated from. Always set while `text` is unset, and
+    /// dropped by the first GC after that, so the halves are live whenever this is `Some`.
+    halves: Option<(StrRef, StrRef)>,
     hash: u64,
+    /// Length in UTF-16 code units.
+    len: u32,
     /// Next entry in the same hash bucket.
     next: u32,
+    /// Longest path to a string with text; 0 for one that never was a rope.
+    depth: u32,
+    /// Whether the text is `JsString::Utf16`.
+    wide: bool,
     live: bool,
 }
 
+impl StringEntry {
+    fn flat(s: JsString, hash: u64) -> Self {
+        Self {
+            halves: None,
+            hash,
+            len: s.len() as u32,
+            next: NIL,
+            depth: 0,
+            wide: matches!(s, JsString::Utf16(_)),
+            live: true,
+            text: OnceCell::from(s),
+        }
+    }
+
+    /// The halves of a rope whose text is still unset.
+    #[inline(always)]
+    fn unread_halves(&self) -> Option<(StrRef, StrRef)> {
+        if self.text.get().is_some() { None } else { self.halves }
+    }
+
+    /// Bytes charged to GC pressure.
+    fn cost(&self) -> usize {
+        STRING_OVERHEAD + self.text.get().map_or(0, |_| self.text_bytes())
+    }
+
+    fn text_bytes(&self) -> usize {
+        (self.len as usize) << self.wide as u32
+    }
+}
+
+/// One pool slot as stored in a snapshot.
+pub(crate) enum StringSlot<S> {
+    Free,
+    Text(S),
+    Rope { halves: (StrRef, StrRef), hash: u64, len: u32, depth: u32, wide: bool },
+}
+
 /// Interned string pool. Identical strings map to the same `StrRef(u32)` so `===` is O(1).
+///
+/// A long concatenation is stored as a rope: its hash and length follow from its halves, so it
+/// is interned without copying anything, and `get` builds the text on first use. Nothing
+/// outside the pool can tell a rope from any other string.
 ///
 /// Strings are garbage collected together with the object heap: `Heap::collect` marks every
 /// reachable `StrRef` and then calls `sweep`. A `StrRef` held only in a Rust local is not a
@@ -217,8 +286,11 @@ pub struct StringPool {
     buckets: Vec<u32>,
     free_list: Vec<u32>,
     live_count: usize,
-    live_bytes: usize,
+    /// A `Cell` because reading a rope allocates its text.
+    live_bytes: Cell<usize>,
     gc_threshold: usize,
+    /// Scratch space for `mark`.
+    mark_stack: Vec<StrRef>,
     /// Entries below this index are permanent (well-known names and symbol descriptions).
     pinned: usize,
 }
@@ -231,8 +303,9 @@ impl Default for StringPool {
             buckets: vec![NIL; 1024],
             free_list: Vec::new(),
             live_count: 0,
-            live_bytes: 0,
+            live_bytes: Cell::new(0),
             gc_threshold: MIN_STRING_GC_BYTES,
+            mark_stack: Vec::new(),
             pinned: 0,
         }
     }
@@ -261,12 +334,13 @@ impl StringPool {
         (h >> 32) as usize & (self.buckets.len() - 1)
     }
 
+    /// Find a string by hash and length; `eq` confirms the text.
     #[inline]
-    fn find(&self, hash: u64, eq: impl Fn(&JsString) -> bool) -> Option<StrRef> {
+    fn find(&self, hash: u64, len: usize, eq: impl Fn(&StringEntry, StrRef) -> bool) -> Option<StrRef> {
         let mut i = self.buckets[self.bucket_of(hash)];
         while i != NIL {
             let e = &self.entries[i as usize];
-            if e.hash == hash && eq(&e.s) {
+            if e.hash == hash && e.len as usize == len && eq(e, StrRef(i)) {
                 return Some(StrRef(i));
             }
             i = e.next;
@@ -289,10 +363,9 @@ impl StringPool {
         }
     }
 
-    fn insert(&mut self, s: JsString, hash: u64) -> StrRef {
+    fn insert(&mut self, entry: StringEntry) -> StrRef {
         self.live_count += 1;
-        self.live_bytes += Self::cost(&s);
-        let entry = StringEntry { s, hash, next: NIL, live: true };
+        *self.live_bytes.get_mut() += entry.cost();
         let i = if let Some(i) = self.free_list.pop() {
             self.entries[i as usize] = entry;
             i
@@ -310,24 +383,14 @@ impl StringPool {
         StrRef(i)
     }
 
-    fn cost(s: &JsString) -> usize {
-        STRING_OVERHEAD
-            + match s {
-                JsString::Latin1(b) => b.len(),
-                JsString::Utf16(u) => u.len() * 2,
-            }
-    }
-
     pub fn intern_utf16(&mut self, units: &[u16]) -> StrRef {
         let hash = hash_units(units.iter().copied());
         // `JsString` is canonical: `Utf16` is only used when some unit is above 0xFF.
-        let found = self.find(hash, |s| match s {
-            JsString::Latin1(b) => {
-                b.len() == units.len() && b.iter().zip(units).all(|(&x, &y)| x as u16 == y)
-            }
+        let found = self.find(hash, units.len(), |_, r| match self.get(r) {
+            JsString::Latin1(b) => b.iter().zip(units).all(|(&x, &y)| x as u16 == y),
             JsString::Utf16(u) => u == units,
         });
-        found.unwrap_or_else(|| self.insert(JsString::from_utf16(units), hash))
+        found.unwrap_or_else(|| self.insert(StringEntry::flat(JsString::from_utf16(units), hash)))
     }
 
     pub fn intern_str(&mut self, s: &str) -> StrRef {
@@ -337,47 +400,134 @@ impl StringPool {
         }
         let bytes = s.as_bytes();
         let hash = hash_units(bytes.iter().map(|&b| b as u16));
-        let found = self.find(hash, |s| matches!(s, JsString::Latin1(b) if b == bytes));
-        found.unwrap_or_else(|| self.insert(JsString::Latin1(bytes.to_vec()), hash))
+        let found = self.find(hash, bytes.len(), |_, r| matches!(self.get(r), JsString::Latin1(b) if b == bytes));
+        found.unwrap_or_else(|| self.insert(StringEntry::flat(JsString::Latin1(bytes.to_vec()), hash)))
     }
 
+    /// Intern `a + b`, which must not be longer than `MAX_STRING_LEN`.
     pub fn concat(&mut self, a: StrRef, b: StrRef) -> StrRef {
-        let (ea, eb) = (&self.entries[a.0 as usize], &self.entries[b.0 as usize]);
-        if ea.s.is_empty() {
+        let (ea, eb) = (self.entry(a), self.entry(b));
+        if ea.len == 0 {
             return b;
         }
-        if eb.s.is_empty() {
+        if eb.len == 0 {
             return a;
         }
-        let hash = hash_concat(ea.hash, eb.hash, eb.s.len());
-        let js = match (&ea.s, &eb.s) {
-            (JsString::Latin1(la), JsString::Latin1(lb)) => JsString::Latin1([&la[..], &lb[..]].concat()),
-            // At least one operand has a unit above 0xFF, so the result stays canonical.
-            (sa, sb) => {
-                let mut out = Vec::with_capacity(sa.len() + sb.len());
-                for s in [sa, sb] {
-                    match s {
-                        JsString::Latin1(l) => out.extend(l.iter().map(|&c| c as u16)),
-                        JsString::Utf16(u) => out.extend_from_slice(u),
-                    }
-                }
-                JsString::Utf16(out)
-            }
+        let len = ea.len as usize + eb.len as usize;
+        assert!(len <= MAX_STRING_LEN, "string too long");
+        let hash = hash_concat(ea.hash, eb.hash, eb.len as usize);
+        // The same concatenation is recognized without reading a possibly unread text.
+        let found = self.find(hash, len, |e, r| e.halves == Some((a, b)) || self.is_concat(r, a, b));
+        if let Some(r) = found {
+            return r;
+        }
+        let path = |e: &StringEntry| if e.text.get().is_some() { 0 } else { e.depth };
+        let depth = 1 + path(ea).max(path(eb));
+        let mut entry = StringEntry {
+            text: OnceCell::new(),
+            halves: Some((a, b)),
+            hash,
+            len: len as u32,
+            next: NIL,
+            depth,
+            wide: ea.wide || eb.wide,
+            live: true,
         };
-        self.find(hash, |s| *s == js).unwrap_or_else(|| self.insert(js, hash))
+        if len < MIN_ROPE_LEN {
+            entry.text = OnceCell::from(self.build(&entry));
+            entry.halves = None;
+        }
+        let r = self.insert(entry);
+        // Flatten a rope of many tiny pieces, so that GC can free them and walks stay short.
+        // Waiting for depth to reach a share of the length keeps the total copying linear.
+        if len >= MIN_ROPE_LEN && depth >= MAX_ROPE_DEPTH.max(len as u32 / 8) {
+            self.get(r);
+        }
+        r
+    }
+
+    /// Whether `whole`, which has the right length, reads `a + b`.
+    ///
+    /// Text built here is kept: a loop that grows the same string in another way comes back
+    /// with the next longer one, which is then one copy away instead of a walk over all pieces.
+    fn is_concat(&self, whole: StrRef, a: StrRef, b: StrRef) -> bool {
+        let (w, a, b) = (self.get(whole), self.get(a), self.get(b));
+        w.has_at(0, a) && w.has_at(a.len(), b)
+    }
+
+    /// Join the pieces of a rope into its text.
+    fn build(&self, rope: &StringEntry) -> JsString {
+        fn fill<T: Copy + Default>(
+            pool: &StringPool,
+            rope: &StringEntry,
+            write: impl Fn(&JsString, &mut [T]),
+        ) -> Vec<T> {
+            let mut out = vec![T::default(); rope.len as usize];
+            let mut end = out.len();
+            // Back to front: the usual left-deep rope then needs no more than two pending pieces.
+            let (a, b) = rope.halves.expect("string without text");
+            let mut pending = vec![a, b];
+            while let Some(r) = pending.pop() {
+                let e = pool.entry(r);
+                if let Some(s) = e.text.get() {
+                    let start = end - s.len();
+                    write(s, &mut out[start..end]);
+                    end = start;
+                } else {
+                    let (a, b) = e.halves.expect("string without text");
+                    pending.extend([a, b]);
+                }
+            }
+            out
+        }
+        if rope.wide {
+            JsString::Utf16(fill(self, rope, |s, out| match s {
+                JsString::Latin1(b) => out.iter_mut().zip(b).for_each(|(o, &c)| *o = c as u16),
+                JsString::Utf16(u) => out.copy_from_slice(u),
+            }))
+        } else {
+            JsString::Latin1(fill(self, rope, |s, out| match s {
+                JsString::Latin1(b) => out.copy_from_slice(b),
+                JsString::Utf16(_) => unreachable!("wide piece in a narrow rope"),
+            }))
+        }
     }
 
     #[inline(always)]
-    pub fn get(&self, r: StrRef) -> &JsString {
+    fn entry(&self, r: StrRef) -> &StringEntry {
         let e = &self.entries[r.0 as usize];
         #[cfg(any(test, debug_assertions, feature = "gc-stress"))]
         assert!(e.live, "dangling StrRef");
-        &e.s
+        e
+    }
+
+    /// The text of a string. Use `len_of` or `is_empty` if only the length matters: this
+    /// has to build the text of a rope.
+    #[inline(always)]
+    pub fn get(&self, r: StrRef) -> &JsString {
+        let e = self.entry(r);
+        match e.text.get() {
+            Some(s) => s,
+            None => self.flatten(e),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn flatten<'a>(&'a self, e: &'a StringEntry) -> &'a JsString {
+        self.live_bytes.set(self.live_bytes.get() + e.text_bytes());
+        e.text.get_or_init(|| self.build(e))
+    }
+
+    /// Length in UTF-16 code units.
+    #[inline(always)]
+    pub fn len_of(&self, r: StrRef) -> usize {
+        self.entry(r).len as usize
     }
 
     #[inline(always)]
     pub fn is_empty(&self, r: StrRef) -> bool {
-        self.get(r).is_empty()
+        self.len_of(r) == 0
     }
 
     /// Number of live strings.
@@ -386,52 +536,102 @@ impl StringPool {
     }
 
     pub fn live_bytes(&self) -> usize {
-        self.live_bytes
+        self.live_bytes.get()
     }
 
     #[inline(always)]
     pub fn should_collect(&self) -> bool {
-        self.live_bytes >= self.gc_threshold
+        self.live_bytes.get() >= self.gc_threshold
     }
 
-    /// Every slot in index order; `None` for a freed one.
-    pub(crate) fn slots(&self) -> impl ExactSizeIterator<Item = Option<&JsString>> {
-        self.entries.iter().map(|e| e.live.then_some(&e.s))
+    /// Every slot in index order.
+    pub(crate) fn slots(&self) -> impl ExactSizeIterator<Item = StringSlot<&JsString>> {
+        self.entries.iter().map(|e| match (e.live, e.text.get(), e.halves) {
+            (false, ..) => StringSlot::Free,
+            (true, Some(s), _) => StringSlot::Text(s),
+            (true, None, halves) => StringSlot::Rope {
+                halves: halves.expect("string without text"),
+                hash: e.hash,
+                len: e.len,
+                depth: e.depth,
+                wide: e.wide,
+            },
+        })
     }
 
-    /// Append a slot at the next index, to rebuild a pool in exact index order.
-    pub(crate) fn push_slot(&mut self, s: Option<JsString>) {
-        match s {
-            Some(s) => {
+    /// Append a slot at the next index, to rebuild a pool in exact index order. Once all slots
+    /// are in place, `ropes_are_valid` must hold before anything else uses the pool.
+    pub(crate) fn push_slot(&mut self, slot: StringSlot<JsString>) {
+        let entry = match slot {
+            StringSlot::Text(s) => {
                 let hash = match &s {
                     JsString::Latin1(b) => hash_units(b.iter().map(|&c| c as u16)),
                     JsString::Utf16(u) => hash_units(u.iter().copied()),
                 };
-                let free = core::mem::take(&mut self.free_list);
-                self.insert(s, hash);
-                self.free_list = free;
+                StringEntry::flat(s, hash)
             }
-            None => {
+            StringSlot::Rope { halves, hash, len, depth, wide } => StringEntry {
+                text: OnceCell::new(),
+                halves: Some(halves),
+                hash,
+                len,
+                next: NIL,
+                depth,
+                wide,
+                live: true,
+            },
+            StringSlot::Free => {
                 self.free_list.push(self.entries.len() as u32);
-                self.entries.push(StringEntry {
-                    s: JsString::Latin1(Vec::new()),
-                    hash: 0,
-                    next: NIL,
-                    live: false,
-                });
+                self.entries.push(StringEntry { live: false, ..StringEntry::flat(JsString::Latin1(Vec::new()), 0) });
                 self.marks.push(false);
+                return;
             }
-        }
+        };
+        let free = core::mem::take(&mut self.free_list);
+        self.insert(entry);
+        self.free_list = free;
+    }
+
+    /// Whether every rope agrees with its halves. Both are shorter than the rope, so a pool
+    /// that passes has no cycles.
+    pub(crate) fn ropes_are_valid(&self) -> bool {
+        self.entries.iter().filter(|e| e.live).all(|e| {
+            let Some((a, b)) = e.unread_halves() else { return true };
+            let half = |r: StrRef| self.entries.get(r.0 as usize).filter(|h| h.live && h.len > 0);
+            let (Some(a), Some(b)) = (half(a), half(b)) else { return false };
+            e.len as usize <= MAX_STRING_LEN
+                && a.len as u64 + b.len as u64 == e.len as u64
+                && (a.wide || b.wide) == e.wide
+                && hash_concat(a.hash, b.hash, b.len as usize) == e.hash
+        })
     }
 
     #[inline(always)]
     pub(crate) fn mark(&mut self, r: StrRef) {
         // Deleted `Env` bindings use the out-of-range `StrRef(u32::MAX)`.
         if let Some(m) = self.marks.get_mut(r.0 as usize) {
-            #[cfg(any(test, debug_assertions, feature = "gc-stress"))]
-            assert!(self.entries[r.0 as usize].live, "marking a dangling StrRef");
-            *m = true;
+            if !*m {
+                *m = true;
+                if let Some(halves) = self.entry(r).unread_halves() {
+                    self.mark_halves(halves);
+                }
+            }
         }
+    }
+
+    /// Mark everything an unread rope is made of. Ropes can be deep, so this must not recurse.
+    #[inline(never)]
+    fn mark_halves(&mut self, (a, b): (StrRef, StrRef)) {
+        let mut stack = core::mem::take(&mut self.mark_stack);
+        stack.extend([a, b]);
+        while let Some(r) = stack.pop() {
+            if !core::mem::replace(&mut self.marks[r.0 as usize], true) {
+                if let Some((a, b)) = self.entry(r).unread_halves() {
+                    stack.extend([a, b]);
+                }
+            }
+        }
+        self.mark_stack = stack;
     }
 
     /// Free every unmarked string and clear the marks.
@@ -441,20 +641,22 @@ impl StringPool {
             let e = &mut self.entries[i];
             if e.live && !*mark && i >= self.pinned {
                 self.live_count -= 1;
-                self.live_bytes -= Self::cost(&e.s);
-                e.live = false;
-                e.s = JsString::Latin1(Vec::new());
+                *self.live_bytes.get_mut() -= e.cost();
+                *e = StringEntry { live: false, ..StringEntry::flat(JsString::Latin1(Vec::new()), 0) };
                 // The stress build never reuses a slot, so a stale `StrRef` always asserts.
                 #[cfg(not(feature = "gc-stress"))]
                 self.free_list.push(i as u32);
                 freed = true;
+            } else if e.text.get().is_some() {
+                // The halves were not marked, so they may be gone.
+                e.halves = None;
             }
             *mark = false;
         }
         if freed {
             self.relink_all();
         }
-        self.gc_threshold = (self.live_bytes * 2).max(MIN_STRING_GC_BYTES);
+        self.gc_threshold = (self.live_bytes.get() * 2).max(MIN_STRING_GC_BYTES);
     }
 }
 

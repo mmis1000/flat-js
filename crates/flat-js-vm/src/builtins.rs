@@ -13,7 +13,7 @@ use crate::value::{
     js_number_to_string, js_string_to_number, to_int32_f64, to_uint32_f64, GcRef, JsValue, StrRef,
 };
 
-#[derive(Copy, Clone, Debug, PartialEq)]
+#[derive(Copy, Clone, Debug)]
 pub struct WellKnownStrings {
     pub empty: StrRef,
     pub length: StrRef,
@@ -1945,8 +1945,8 @@ pub fn value_to_string(
                     } else if let Some(cv) = lookup_data_prop_chain(heap, r, PropKey::Str(wk.constructor)) {
                         if let Some(cr) = cv.as_obj() {
                             match heap.get(cr) {
-                                HeapObj::Fn(f) if !strings.get(f.name).is_empty() => strings.get(f.name).to_rust_string(),
-                                HeapObj::NativeFn(nf) if !strings.get(nf.name).is_empty() => strings.get(nf.name).to_rust_string(),
+                                HeapObj::Fn(f) if !strings.is_empty(f.name) => strings.get(f.name).to_rust_string(),
+                                HeapObj::NativeFn(nf) if !strings.is_empty(nf.name) => strings.get(nf.name).to_rust_string(),
                                 _ => "Error".to_string(),
                             }
                         } else {
@@ -4640,7 +4640,7 @@ pub fn call_leaf_builtin(
                 HeapObj::Object(o) => {
                     if let Some(bp) = o.primitive {
                         if let Some(sr) = bp.as_str() {
-                            let len = strings.get(sr).len();
+                            let len = strings.len_of(sr);
                             for i in 0..len {
                                 str_keys.push((strings.intern_str(&i.to_string()), ()));
                             }

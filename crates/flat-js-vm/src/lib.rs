@@ -916,6 +916,56 @@ mod tests {
     }
 
     #[test]
+    fn ropes_intern_like_any_other_string() {
+        let mut pool = StringPool::new();
+        let long = "x".repeat(100);
+        for (l, r) in [(&long[..], "tail"), ("head", &long[..]), (&long, "\u{4e2d}"), ("\u{4e2d}", &long), (&long, "\u{e9}")] {
+            let text = format!("{l}{r}");
+            let (a, b) = (pool.intern_str(l), pool.intern_str(r));
+            let bytes = pool.live_bytes();
+            let rope = pool.concat(a, b);
+            assert!(pool.live_bytes() - bytes < 100, "the text must not be copied yet");
+            assert_eq!(pool.len_of(rope), text.encode_utf16().count());
+            assert_eq!(pool.concat(a, b), rope);
+            // The same text split elsewhere, joined while the rope is still unread.
+            let units: Vec<u16> = text.encode_utf16().collect();
+            let (c, d) = (pool.intern_utf16(&units[..50]), pool.intern_utf16(&units[50..]));
+            assert_eq!(pool.concat(c, d), rope);
+            assert_eq!(pool.intern_str(&text), rope);
+            assert_eq!(pool.get(rope).to_rust_string(), text);
+        }
+    }
+
+    #[test]
+    fn gc_keeps_the_pieces_of_unread_ropes_only() {
+        let mut heap = Heap::new();
+        let mut pool = StringPool::new();
+        let mut collect = |pool: &mut StringPool, s| {
+            let holder = heap.alloc(HeapObj::Array(JsArray::new(None)));
+            if let HeapObj::Array(a) = heap.get_mut(holder) {
+                a.elements.push(JsValue::from_str(s));
+            }
+            heap.collect(pool, &[holder]);
+        };
+        // Deep on both sides, and far too deep for a recursive walk.
+        let mut s = pool.intern_str(&"-".repeat(1_000_000));
+        let (l, r) = (pool.intern_str("l"), pool.intern_str("r"));
+        for _ in 0..50_000 {
+            s = pool.concat(l, s);
+            s = pool.concat(s, r);
+        }
+        collect(&mut pool, s);
+        assert!(pool.len() > 50_000);
+        let want = format!("{}{}{}", "l".repeat(50_000), "-".repeat(1_000_000), "r".repeat(50_000));
+        assert!(pool.get(s).to_rust_string() == want);
+        // Once read, a rope no longer needs its pieces.
+        collect(&mut pool, s);
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool.live_bytes(), 1_100_000 + 48);
+        assert!(pool.get(s).to_rust_string() == want);
+    }
+
+    #[test]
     fn gc_sweeps_strings_but_keeps_every_reachable_kind() {
         let mut heap = Heap::new();
         let mut pool = StringPool::new();

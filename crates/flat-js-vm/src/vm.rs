@@ -24,7 +24,7 @@ use crate::heap::{
     ENV_PARAM, ENV_VAR, Heap, HeapObj, JsArray,
     JsAutoAccessorFn, JsEnv, JsFn, JsGenerator, JsIterKind, JsIterator, JsObject, JsPrivateBrand,
     JsPromise, JsPromiseCombinator, JsPromiseResolver, JsProxy, JsRegExp, JsSuperRef,
-    PromiseReaction, PropDesc, PropKey, PropKind, StringPool, SymbolTable, Tracer, TypedArrayKind,
+    PromiseReaction, PropDesc, PropKey, PropKind, StringPool, SymbolTable, Tracer, TypedArrayKind, MAX_STRING_LEN,
     COMB_ALL, COMB_ALL_SETTLED, COMB_ANY, COMB_RACE, GEN_COMPLETED, GEN_EXECUTING,
     GEN_RESUME_NEXT, GEN_RESUME_RETURN, GEN_RESUME_THROW, GEN_SUSPENDED_START,
     GEN_SUSPENDED_YIELD, PROMISE_FULFILLED, PROMISE_PENDING, PROMISE_REJECTED, SLOT_FN_NAME,
@@ -2879,7 +2879,7 @@ impl Vm {
             }
             let k = self.to_property_key(key);
             if k == PropKey::Str(self.wk.length) {
-                return Ok(PropGet::Value(JsValue::from_i32(self.strings.get(sr).len() as i32)));
+                return Ok(PropGet::Value(JsValue::from_i32(self.strings.len_of(sr) as i32)));
             }
             if let Some(d) = self.lookup_proto_prop(Some(self.realm.string_proto), k) {
                 return Ok(self.desc_to_prop_get(d, target));
@@ -8728,7 +8728,7 @@ impl Vm {
             HeapObj::Object(o) => {
                 if let Some(pv) = o.primitive {
                     if let Some(sr) = pv.as_str() {
-                        return self.strings.get(sr).len();
+                        return self.strings.len_of(sr);
                     }
                 }
             }
@@ -12754,6 +12754,16 @@ impl Vm {
             }
             let sa = value_to_string(a, &self.heap, &mut self.strings, &self.wk);
             let sb = value_to_string(b, &self.heap, &mut self.strings, &self.wk);
+            if self.strings.len_of(sa) + self.strings.len_of(sb) > MAX_STRING_LEN {
+                return Err(make_error_obj(
+                    &mut self.heap,
+                    &mut self.strings,
+                    &self.wk,
+                    self.realm.range_error_proto,
+                    "RangeError",
+                    "Invalid string length",
+                ));
+            }
             return Ok(JsValue::from_str(self.strings.concat(sa, sb)));
         }
         if a.is_bigint() || b.is_bigint() {
@@ -17031,7 +17041,7 @@ impl Vm {
                         HeapObj::Object(o) if o.primitive.and_then(|pv| pv.as_str()).is_some() => {
                             let sr = o.primitive.unwrap().as_str().unwrap();
                             if let Some(idx) = self.parse_array_index(left) {
-                                if idx < self.strings.get(sr).len() {
+                                if idx < self.strings.len_of(sr) {
                                     true
                                 } else {
                                     let k = self.to_property_key(left);

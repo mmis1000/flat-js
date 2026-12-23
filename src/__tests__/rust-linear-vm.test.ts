@@ -914,6 +914,73 @@ describe('Rust linear-memory Wasm VM conformance', () => {
         }
     })
 
+    test('long concatenations behave like any other string', () => {
+        expectSameAsNode(`
+            const x = "x".repeat(100), y = "y".repeat(100), out = [];
+            const s = x + y, t = "x".repeat(99) + ("x" + y);
+            out.push(s === t, s == t, Object.is(s, t), s === x + y, s === y + x, s.length, s !== t + "z", (x + "").length);
+            out.push({ [s]: 1 }[t], new Map([[t, 2]]).get(s), new Set([s, t, x + y]).size, [s].indexOf(t), t in { [s]: 0 });
+            switch (t) { case y: out.push("no"); break; case s: out.push("yes") }
+            out.push(/x{3}y{3}/.exec(x + y).index, (x + y).charCodeAt(150), (x + y)[99], (x + y).slice(95, 105), x + "a" < x + "b", (x + y).split("xy").length);
+            out.push(!!(x + y), typeof (x + y), JSON.stringify(x + y).length, encodeURIComponent(x + "\\u4e2d").length, [...(x + "\\ud83d" + "\\ude00")].length);
+            const wide = x + "\\u4e2d" + y; out.push(wide.length, wide.charCodeAt(100), wide === "x".repeat(100) + ("\\u4e2d" + y));
+            let app = "", pre = "", same = "", mid = "";
+            for (let i = 0; i < 5000; i++) { const c = String.fromCharCode(97 + i % 26); app += c; pre = c + pre; mid = i % 2 ? mid + c : c + mid }
+            for (let i = 0; i < 5000; i++) same += String.fromCharCode(97 + i % 26);
+            out.push(app === same, app === [...pre].reverse().join(""), app, pre, mid);
+            let twice = "ab"; for (let i = 0; i < 12; i++) twice += twice; out.push(twice.length, twice === "ab".repeat(4096));
+            out.join("|")
+        `)
+    })
+
+    test('growing a string past the engine limit throws a RangeError', () => {
+        expect(evalRustVm(`
+            let s = "abcdefgh", n = 0, e;
+            try { for (;;) { s += s; n++ } } catch (x) { e = x }
+            [n, s.length, e instanceof RangeError, e.message].join()
+        `)).toBe('25,268435456,true,Invalid string length')
+    })
+
+    test('building a long string takes linear time in either direction', () => {
+        const sess = new RustVmSession()
+        try {
+            const before = sess.exp.memory.buffer.byteLength
+            sess.loadSource(`
+                let a = "", p = "";
+                for (let i = 0; i < 200000; i++) { a += "ab"; p = "ba" + p }
+                [a === p, a.length, a.charCodeAt(399999), p.charCodeAt(399999)].join()
+            `)
+            const start = performance.now()
+            expect(sess.runToCompletion()).toBe('false,400000,98,97')
+            // Copying on every step would move 80 GB.
+            expect(performance.now() - start).toBeLessThan(8000)
+            expect(sess.exp.memory.buffer.byteLength - before).toBeLessThan(128 * 1024 * 1024)
+        } finally {
+            sess.dispose()
+        }
+    })
+
+    test('a snapshot keeps unread ropes compact and intact', () => {
+        const sess = new RustVmSession()
+        let restored: RustVmSession | undefined
+        try {
+            sess.loadSource(`
+                let s = "\\u4e2d"; for (let i = 0; i < 20000; i++) s = i % 3 ? s + "ab" : "cd" + s;
+                s.length + s.slice(13000, 13400) + s.slice(-5)
+            `)
+            expect(sess.step(200_000)).toBe(RUST_VM_STATUS_YIELD_FUEL)
+            const snapshot = sess.snapshot()
+            expect(snapshot.byteLength).toBeLessThan(8 * 1024 * 1024)
+            restored = RustVmSession.restore(snapshot)
+            const expected = sess.runToCompletion()
+            expect(String(expected).startsWith('40001cd')).toBe(true)
+            expect(restored.runToCompletion()).toBe(expected)
+        } finally {
+            restored?.dispose()
+            sess.dispose()
+        }
+    })
+
     test('strings reachable from every kind of holder survive string GC', () => {
         // Each holder keeps strings built at runtime while the churn forces several collections.
         const source = `
