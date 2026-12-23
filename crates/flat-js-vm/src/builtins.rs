@@ -3917,6 +3917,19 @@ pub fn call_leaf_builtin(
                     HeapObj::WeakMap(_) => "[object WeakMap]",
                     HeapObj::ArrayBuffer(_) => "[object ArrayBuffer]",
                     HeapObj::RegExp(_) => "[object RegExp]",
+                    HeapObj::TypedArray(t) => match t.kind {
+                        TypedArrayKind::Int8 => "[object Int8Array]",
+                        TypedArrayKind::Uint8 => "[object Uint8Array]",
+                        TypedArrayKind::Uint8Clamped => "[object Uint8ClampedArray]",
+                        TypedArrayKind::Int16 => "[object Int16Array]",
+                        TypedArrayKind::Uint16 => "[object Uint16Array]",
+                        TypedArrayKind::Int32 => "[object Int32Array]",
+                        TypedArrayKind::Uint32 => "[object Uint32Array]",
+                        TypedArrayKind::Float32 => "[object Float32Array]",
+                        TypedArrayKind::Float64 => "[object Float64Array]",
+                        TypedArrayKind::BigInt64 => "[object BigInt64Array]",
+                        TypedArrayKind::BigUint64 => "[object BigUint64Array]",
+                    },
                     _ => "[object Object]",
                 }
             } else {

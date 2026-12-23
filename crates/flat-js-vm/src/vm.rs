@@ -8494,13 +8494,30 @@ impl Vm {
                             "Class constructor cannot be invoked without 'new'",
                         ));
                     }
+                    let nt_ref = eff_new_target.as_obj().unwrap_or(cr);
+                    let nt_realm_proto = {
+                        let mut cur = nt_ref;
+                        let mut rid: Option<u16> = None;
+                        for _ in 0..16 {
+                            match self.heap.get(cur) {
+                                HeapObj::Fn(f) => { rid = Some(f.realm_id); break; }
+                                HeapObj::NativeFn(nf) => { rid = Some(nf.realm_id); break; }
+                                HeapObj::BoundFn(bf) => cur = bf.target,
+                                HeapObj::Proxy(px) => cur = px.target,
+                                _ => break,
+                            }
+                        }
+                        rid.and_then(|id| self.realms.get(id as usize))
+                            .map(|r| r.object_proto)
+                            .unwrap_or(self.realm.object_proto)
+                    };
                     let proto = self
-                        .lookup_proto_prop(Some(cr), PropKey::Str(self.wk.prototype))
+                        .lookup_proto_prop(Some(nt_ref), PropKey::Str(self.wk.prototype))
                         .and_then(|d| match d.kind {
                             PropKind::Data { value, .. } => value.as_obj(),
                             _ => None,
                         })
-                        .or(Some(self.realm.object_proto));
+                        .or(Some(nt_realm_proto));
                     if let Some(super_ctor) = self.heap.proto_of(cr) {
                         if super_ctor != self.realm.function_proto {
                             let before_frames = self.frames.len();
@@ -8557,10 +8574,20 @@ impl Vm {
                                     }
                                 }
                                 CallOutcome::EnteredFrame => {
-                                    if let Some(f) = self.frames.get_mut(before_frames) {
-                                        if f.kind == FrameType::Normal {
-                                            f.kind = FrameType::DerivedClassInit { proto, ctor: Some(cr), bind_this: false };
+                                    let existing_kind = self.frames.get(before_frames).map(|f| f.kind);
+                                    match existing_kind {
+                                        Some(FrameType::Normal) => {
+                                            self.frames[before_frames].kind = FrameType::DerivedClassInit { proto, ctor: Some(cr), bind_this: false };
                                         }
+                                        Some(FrameType::NativeContinuation(cidx)) => {
+                                            let extra_inits = self.clone_class_instance_inits(cr);
+                                            if !extra_inits.is_empty() {
+                                                if let Some(NativeContinuation::ClassInit(cif)) = self.continuations.get_mut(cidx) {
+                                                    cif.items.extend(extra_inits);
+                                                }
+                                            }
+                                        }
+                                        _ => {}
                                     }
                                 }
                                 _ => {}
