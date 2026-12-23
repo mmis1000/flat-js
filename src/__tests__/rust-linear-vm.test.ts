@@ -750,7 +750,8 @@ describe('Rust linear-memory Wasm VM conformance', () => {
     })
 
     test('Section 5.2 precompiled JS builtins (Array.sort/toSorted/reduceRight/flatMap/findLast, groupBy, forEach, String.raw, Iterator helpers)', () => {
-        expectSameAsNode(`
+        // Explicit expectation: Node 20 lacks Object.groupBy and Iterator helpers.
+        expect(evalRustVm(`
             const sorted = [10, 2, 30, 1].sort((a, b) => a - b).join(",");
             const toSorted = [3, 1, 2].toSorted((a, b) => b - a).join(",");
             const rr = ["a", "b", "c"].reduceRight((acc, x) => acc + x, "");
@@ -777,7 +778,7 @@ describe('Rust linear-memory Wasm VM conformance', () => {
                 og.even.join(","), mg.get(1).join(","),
                 mlog.join(";"), slog.join(","), raw, iterRes, iterSum,
             ].join("|")
-        `)
+        `)).toBe('1,2,10,30|3,2,1|cba|1,10,2,20,3,30|6|3|2,4|1,3|x=1;y=2|7,8|a1b2c|40,60|12')
     })
 
     test('JS-implemented builtins behave as native functions and __vm__ is hidden from user land', () => {
