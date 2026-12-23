@@ -29,6 +29,7 @@ export interface BundledLineOrigin {
 export interface BundledModuleResult {
     code: string
     lineMap: Array<BundledLineOrigin | null>
+    moduleImports: Record<string, Record<string, string>>
 }
 
 export function bundleModulesForRustVm(files: SourceFile[], entryId = entryName): string {
@@ -129,6 +130,7 @@ export function bundleModulesForRustVmWithMap(files: SourceFile[], entryId = ent
         ...order.map(m => `__rustMods[${m.idx}] = Object.create(null);`),
     ]
     const lineMap: Array<BundledLineOrigin | null> = lines.map(() => null)
+    const moduleImports: Record<string, Record<string, string>> = {}
 
     for (const mod of order) {
         const replacements = new Map<string, string>()
@@ -144,6 +146,11 @@ export function bundleModulesForRustVmWithMap(files: SourceFile[], entryId = ent
             }
         }
 
+        if (replacements.size > 0) {
+            const importMap: Record<string, string> = {}
+            for (const [k, v] of replacements.entries()) importMap[k] = v
+            moduleImports[mod.id] = importMap
+        }
         const stripped = stripModuleSyntax(mod.code)
         const rewritten = rewriteImportedIdentifiers(stripped, replacements)
         const getters: string[] = []
@@ -190,7 +197,7 @@ export function bundleModulesForRustVmWithMap(files: SourceFile[], entryId = ent
 
     // Ensure entry runs last (order is already post-order topological with entry last)
     void entry
-    return { code: lines.join('\n'), lineMap }
+    return { code: lines.join('\n'), lineMap, moduleImports }
 }
 
 function stripModuleSyntax(code: string): string {
@@ -207,7 +214,7 @@ function stripModuleSyntax(code: string): string {
  * skipping comments, strings, template literals (outside `${}`), and `.prop` accesses.
  * Shorthand object properties `{ x }` become `{ x: <expr> }`.
  */
-function rewriteImportedIdentifiers(code: string, replacements: Map<string, string>): string {
+export function rewriteImportedIdentifiers(code: string, replacements: Map<string, string>): string {
     if (replacements.size === 0) return code
     let out = ''
     let i = 0

@@ -239,7 +239,7 @@ import RustDebugger from './components/rust-debugger.vue'
 import GameCanvas from './components/game-canvas.vue'
 import { useWorkspace } from './workspace'
 import { arenaExample, entryName, sourceFile } from './module-project'
-import { BundledLineOrigin, bundleModulesForRustVmWithMap } from './rust-module-linker'
+import { BundledLineOrigin, bundleModulesForRustVmWithMap, rewriteImportedIdentifiers } from './rust-module-linker'
 import { compile } from '../src'
 import type { DebugInfo } from '../src/compiler'
 import { getProgramFunctionSpans, getProgramSource } from '../src/compiler/shared'
@@ -339,6 +339,7 @@ export default defineComponent({
             mobileGameOptionsOpen: false,
             highlightRafId: 0,
             bundledLineMap: [] as Array<BundledLineOrigin | null>,
+            bundledModuleImports: {} as Record<string, Record<string, string>>,
         }
     },
     computed: {
@@ -505,6 +506,7 @@ export default defineComponent({
             this.highlights = []
             this.highlighted = ''
             this.bundledLineMap = []
+            this.bundledModuleImports = {}
             this.selectedFrameIndex = 0
         },
         releaseVmResources() {
@@ -618,9 +620,11 @@ export default defineComponent({
                     const bundled = bundleModulesForRustVmWithMap(this.files, entryName)
                     entrySource = bundled.code
                     this.bundledLineMap = bundled.lineMap
+                    this.bundledModuleImports = bundled.moduleImports
                 } else {
                     entrySource = this.files[0].code
                     this.bundledLineMap = []
+                    this.bundledModuleImports = {}
                 }
                 const [program, info] = compile(entrySource, { range: true })
                 this.debugInfo = info
@@ -915,9 +919,18 @@ export default defineComponent({
                 return
             }
 
+            const activeFrame = this.debugFrames[this.selectedFrameIndex]
+            const frameFile = (activeFrame && this.mapSourcePos(this.getPosAtPc(activeFrame.pc))?.file)
+                || this.highlighted
+                || this.active
+            const importMap = this.bundledModuleImports[frameFile]
+            const evalSource = importMap
+                ? rewriteImportedIdentifiers(text, new Map(Object.entries(importMap)))
+                : text
+
             let evalWords: number[]
             try {
-                [evalWords] = compile(text, { evalMode: true })
+                [evalWords] = compile(evalSource, { evalMode: true })
             } catch (err) {
                 this.printError(err)
                 return
