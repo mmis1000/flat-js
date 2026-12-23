@@ -1214,7 +1214,7 @@ impl Heap {
             slots: Vec::with_capacity(256),
             free_list: Vec::new(),
             live_count: 0,
-            gc_threshold: 2048,
+            gc_threshold: 8192,
             total_collections: 0,
             mark_stack: Vec::with_capacity(128),
             weak_maps: Vec::new(),
@@ -1226,7 +1226,7 @@ impl Heap {
         self.slots.clear();
         self.free_list.clear();
         self.live_count = 0;
-        self.gc_threshold = 2048;
+        self.gc_threshold = 8192;
         self.mark_stack.clear();
         self.weak_maps.clear();
     }
@@ -1994,7 +1994,7 @@ impl Heap {
             }
         }
         self.live_count = live;
-        self.gc_threshold = (live * 2).max(2048);
+        self.gc_threshold = (live * 2).max(live + 8192);
         self.total_collections += 1;
     }
 }
