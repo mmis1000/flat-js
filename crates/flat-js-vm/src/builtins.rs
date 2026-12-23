@@ -2415,54 +2415,84 @@ pub fn call_leaf_builtin(
                 return Ok(JsValue::from_obj(heap.alloc(HeapObj::Array(out))));
             }
             if let Some(r) = target.as_obj() {
-                let mut items: Vec<(StrRef, JsValue)> = match heap.get(r) {
-                    HeapObj::Object(o) => o
-                        .props
-                        .iter()
-                        .filter(|(_, d)| d.enumerable)
-                        .filter_map(|(k, d)| match (k, d.kind) {
-                            (PropKey::Str(sr), PropKind::Data { value, .. }) => Some((*sr, value)),
-                            (PropKey::Str(sr), PropKind::Accessor { .. }) if id == B_OBJECT_KEYS => Some((*sr, JsValue::UNDEFINED)),
-                            _ => None,
-                        })
-                        .collect(),
-                    HeapObj::Array(a) => {
-                        let mut v: Vec<(StrRef, JsValue)> = a
-                            .elements
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, val)| !val.is_empty())
-                            .map(|(i, &val)| (strings.intern_str(&i.to_string()), val))
-                            .collect();
-                        if let Some(props) = &a.props {
-                            for (k, d) in props.iter().filter(|(_, d)| d.enumerable) {
-                                match (k, d.kind) {
-                                    (PropKey::Str(sr), PropKind::Data { value, .. }) => v.push((*sr, value)),
-                                    (PropKey::Str(sr), PropKind::Accessor { .. }) if id == B_OBJECT_KEYS => v.push((*sr, JsValue::UNDEFINED)),
-                                    _ => {}
+                let is_module_ns = matches!(heap.get(r), HeapObj::Object(o) if o.module_ns.is_some());
+                let mut items: Vec<(StrRef, JsValue)> = if is_module_ns {
+                    let (props_snap, mns_snap) = match heap.get(r) {
+                        HeapObj::Object(o) => (o.props.clone(), o.module_ns.as_deref().cloned().unwrap_or_default()),
+                        _ => (Vec::new(), Vec::new()),
+                    };
+                    let mut v = Vec::new();
+                    for (k, d) in props_snap.iter().filter(|(_, d)| d.enumerable) {
+                        if let (PropKey::Str(sr), PropKind::Data { value, .. }) = (k, d.kind) {
+                            let mut cur_val = value;
+                            if let Some(&(_, tenv, tname)) = mns_snap.iter().find(|(en, _, _)| *en == *sr) {
+                                let te = heap.get_env(tenv);
+                                if let Some(slot) = te.resolve_index(tname) {
+                                    if (te.get_flag(slot) & crate::heap::SLOT_TDZ) != 0 {
+                                        let nstr = strings.get(tname).to_rust_string();
+                                        return Err(make_error_obj(heap, strings, wk, realm.reference_error_proto, "ReferenceError", &format!("Cannot access '{nstr}' before initialization")));
+                                    }
+                                    cur_val = te.get_slot(slot);
                                 }
                             }
+                            v.push((*sr, cur_val));
                         }
-                        v
                     }
-                    HeapObj::Fn(f) => f
-                        .props
-                        .as_ref()
-                        .map(|props| {
-                            props
+                    v
+                } else {
+                    match heap.get(r) {
+                        HeapObj::Object(o) => o
+                            .props
+                            .iter()
+                            .filter(|(_, d)| d.enumerable)
+                            .filter_map(|(k, d)| match (k, d.kind) {
+                                (PropKey::Str(sr), PropKind::Data { value, .. }) => Some((*sr, value)),
+                                (PropKey::Str(sr), PropKind::Accessor { .. }) if id == B_OBJECT_KEYS => Some((*sr, JsValue::UNDEFINED)),
+                                _ => None,
+                            })
+                            .collect(),
+                        HeapObj::Array(a) => {
+                            let mut v: Vec<(StrRef, JsValue)> = a
+                                .elements
                                 .iter()
-                                .filter(|(_, d)| d.enumerable)
-                                .filter_map(|(k, d)| match (k, d.kind) {
-                                    (PropKey::Str(sr), PropKind::Data { value, .. }) => Some((*sr, value)),
-                                    (PropKey::Str(sr), PropKind::Accessor { .. }) if id == B_OBJECT_KEYS => Some((*sr, JsValue::UNDEFINED)),
-                                    _ => None,
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default(),
-                    _ => Vec::new(),
+                                .enumerate()
+                                .filter(|(_, val)| !val.is_empty())
+                                .map(|(i, &val)| (strings.intern_str(&i.to_string()), val))
+                                .collect();
+                            if let Some(props) = &a.props {
+                                for (k, d) in props.iter().filter(|(_, d)| d.enumerable) {
+                                    match (k, d.kind) {
+                                        (PropKey::Str(sr), PropKind::Data { value, .. }) => v.push((*sr, value)),
+                                        (PropKey::Str(sr), PropKind::Accessor { .. }) if id == B_OBJECT_KEYS => v.push((*sr, JsValue::UNDEFINED)),
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            v
+                        }
+                        HeapObj::Fn(f) => f
+                            .props
+                            .as_ref()
+                            .map(|props| {
+                                props
+                                    .iter()
+                                    .filter(|(_, d)| d.enumerable)
+                                    .filter_map(|(k, d)| match (k, d.kind) {
+                                        (PropKey::Str(sr), PropKind::Data { value, .. }) => Some((*sr, value)),
+                                        (PropKey::Str(sr), PropKind::Accessor { .. }) if id == B_OBJECT_KEYS => Some((*sr, JsValue::UNDEFINED)),
+                                        _ => None,
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                        _ => Vec::new(),
+                    }
                 };
-                sort_ordinary_str_keys(&mut items, strings);
+                if is_module_ns {
+                    sort_module_ns_str_keys(&mut items, strings);
+                } else {
+                    sort_ordinary_str_keys(&mut items, strings);
+                }
                 for (k, v) in items {
                     match id {
                         B_OBJECT_KEYS => out.elements.push(JsValue::from_str(k)),
@@ -2630,6 +2660,23 @@ pub fn call_leaf_builtin(
         B_OBJECT_FREEZE => {
             let target = arg(0);
             if let Some(r) = target.as_obj() {
+                if let HeapObj::Object(o) = heap.get(r) {
+                    if let Some(mns) = &o.module_ns {
+                        let mut entries: Vec<(StrRef, (GcRef, StrRef))> = mns.iter().map(|&(en, te, tn)| (en, (te, tn))).collect();
+                        sort_module_ns_str_keys(&mut entries, strings);
+                        for (_, (tenv, tname)) in entries {
+                            let te = heap.get_env(tenv);
+                            if let Some(slot) = te.resolve_index(tname) {
+                                if (te.get_flag(slot) & crate::heap::SLOT_TDZ) != 0 {
+                                    let nstr = strings.get(tname).to_rust_string();
+                                    return Err(make_error_obj(heap, strings, wk, realm.reference_error_proto, "ReferenceError", &format!("Cannot access '{nstr}' before initialization")));
+                                }
+                            }
+                            return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot freeze module namespace object with exports"));
+                        }
+                        return Ok(target);
+                    }
+                }
                 match heap.get_mut(r) {
                     HeapObj::Object(o) => {
                         o.extensible = false;
@@ -2735,6 +2782,37 @@ pub fn call_leaf_builtin(
             let is_data = has_val || has_w;
             if is_accessor && is_data {
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute"));
+            }
+            // ES262 10.4.6.6 ModuleNamespace.[[DefineOwnProperty]]
+            if let PropKey::Str(ksr) = key {
+                let mns_info = match heap.get(tr) {
+                    HeapObj::Object(o) if o.module_ns.is_some() => {
+                        let existing_prop = prop_list_get(&o.props, key).copied();
+                        let binding = o.module_ns.as_deref().and_then(|mns| mns.iter().find(|(en, _, _)| *en == ksr).copied());
+                        Some((existing_prop, binding))
+                    }
+                    _ => None,
+                };
+                if let Some((existing_prop, binding)) = mns_info {
+                    let Some(cur_d) = existing_prop else {
+                        return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot define property on Module Namespace"));
+                    };
+                    let mut cur_val = match cur_d.kind { PropKind::Data { value, .. } => value, _ => JsValue::UNDEFINED };
+                    if let Some((_, tenv, tname)) = binding {
+                        let te = heap.get_env(tenv);
+                        if let Some(slot) = te.resolve_index(tname) {
+                            if (te.get_flag(slot) & crate::heap::SLOT_TDZ) != 0 {
+                                let nstr = strings.get(tname).to_rust_string();
+                                return Err(make_error_obj(heap, strings, wk, realm.reference_error_proto, "ReferenceError", &format!("Cannot access '{nstr}' before initialization")));
+                            }
+                            cur_val = te.get_slot(slot);
+                        }
+                    }
+                    if (has_c && configurable) || (has_e && !enumerable) || is_accessor || (has_w && !writable) || (has_val && !same_value_heap(val, cur_val, heap)) {
+                        return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot redefine property on Module Namespace"));
+                    }
+                    return Ok(target);
+                }
             }
             if key == PropKey::Str(wk.length) && matches!(heap.get(tr), HeapObj::Array(_)) {
                 let (cur_len, cur_writable) = match heap.get(tr) {
@@ -3105,7 +3183,11 @@ pub fn call_leaf_builtin(
                         }
                     }
                 }
-                sort_ordinary_str_keys(&mut str_keys, strings);
+                if matches!(heap.get(r), HeapObj::Object(o) if o.module_ns.is_some()) {
+                    sort_module_ns_str_keys(&mut str_keys, strings);
+                } else {
+                    sort_ordinary_str_keys(&mut str_keys, strings);
+                }
                 for (sr, _) in str_keys {
                     out.elements.push(JsValue::from_str(sr));
                 }
@@ -3153,6 +3235,25 @@ pub fn call_leaf_builtin(
             Ok(JsValue::from_bool(ext))
         }
         B_OBJECT_IS_FROZEN => {
+            if let Some(r) = arg(0).as_obj() {
+                if let HeapObj::Object(o) = heap.get(r) {
+                    if let Some(mns) = &o.module_ns {
+                        let mut entries: Vec<(StrRef, (GcRef, StrRef))> = mns.iter().map(|&(en, te, tn)| (en, (te, tn))).collect();
+                        sort_module_ns_str_keys(&mut entries, strings);
+                        for (_, (tenv, tname)) in entries {
+                            let te = heap.get_env(tenv);
+                            if let Some(slot) = te.resolve_index(tname) {
+                                if (te.get_flag(slot) & crate::heap::SLOT_TDZ) != 0 {
+                                    let nstr = strings.get(tname).to_rust_string();
+                                    return Err(make_error_obj(heap, strings, wk, realm.reference_error_proto, "ReferenceError", &format!("Cannot access '{nstr}' before initialization")));
+                                }
+                            }
+                            return Ok(JsValue::FALSE);
+                        }
+                        return Ok(JsValue::TRUE);
+                    }
+                }
+            }
             let frozen = arg(0).as_obj().map_or(true, |r| {
                 if r == realm.throw_type_error {
                     return true;
@@ -3189,6 +3290,22 @@ pub fn call_leaf_builtin(
         B_OBJECT_SEAL => {
             let target = arg(0);
             if let Some(r) = target.as_obj() {
+                if let HeapObj::Object(o) = heap.get(r) {
+                    if let Some(mns) = &o.module_ns {
+                        let mut entries: Vec<(StrRef, (GcRef, StrRef))> = mns.iter().map(|&(en, te, tn)| (en, (te, tn))).collect();
+                        sort_module_ns_str_keys(&mut entries, strings);
+                        for (_, (tenv, tname)) in entries {
+                            let te = heap.get_env(tenv);
+                            if let Some(slot) = te.resolve_index(tname) {
+                                if (te.get_flag(slot) & crate::heap::SLOT_TDZ) != 0 {
+                                    let nstr = strings.get(tname).to_rust_string();
+                                    return Err(make_error_obj(heap, strings, wk, realm.reference_error_proto, "ReferenceError", &format!("Cannot access '{nstr}' before initialization")));
+                                }
+                            }
+                        }
+                        return Ok(target);
+                    }
+                }
                 match heap.get_mut(r) {
                     HeapObj::Object(o) => {
                         o.extensible = false;
@@ -3223,6 +3340,24 @@ pub fn call_leaf_builtin(
             Ok(target)
         }
         B_OBJECT_IS_SEALED => {
+            if let Some(r) = arg(0).as_obj() {
+                if let HeapObj::Object(o) = heap.get(r) {
+                    if let Some(mns) = &o.module_ns {
+                        let mut entries: Vec<(StrRef, (GcRef, StrRef))> = mns.iter().map(|&(en, te, tn)| (en, (te, tn))).collect();
+                        sort_module_ns_str_keys(&mut entries, strings);
+                        for (_, (tenv, tname)) in entries {
+                            let te = heap.get_env(tenv);
+                            if let Some(slot) = te.resolve_index(tname) {
+                                if (te.get_flag(slot) & crate::heap::SLOT_TDZ) != 0 {
+                                    let nstr = strings.get(tname).to_rust_string();
+                                    return Err(make_error_obj(heap, strings, wk, realm.reference_error_proto, "ReferenceError", &format!("Cannot access '{nstr}' before initialization")));
+                                }
+                            }
+                        }
+                        return Ok(JsValue::TRUE);
+                    }
+                }
+            }
             let sealed = arg(0).as_obj().map_or(true, |r| match heap.get(r) {
                 HeapObj::Object(o) => !o.extensible && o.props.iter().all(|(_, d)| !d.configurable),
                 HeapObj::Array(a) => !a.extensible && a.props.as_deref().map_or(true, |p| p.iter().all(|(_, d)| !d.configurable)),
@@ -3412,43 +3547,144 @@ pub fn call_leaf_builtin(
             } else {
                 PropKey::Str(value_to_string(key_v, heap, strings, wk))
             };
-            if let HeapObj::Object(o) = heap.get(tr) {
-                if !o.extensible && prop_list_get(&o.props, key).is_none() {
-                    return Ok(JsValue::FALSE);
+            let desc_v = arg(2);
+            let Some(dr) = desc_v.as_obj() else {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Property description must be an object"));
+            };
+            let mut val = JsValue::UNDEFINED;
+            let mut has_val = false;
+            let mut writable = false;
+            let mut has_w = false;
+            let mut enumerable = false;
+            let mut has_e = false;
+            let mut configurable = false;
+            let mut has_c = false;
+            let mut get_fn = None;
+            let mut has_g = false;
+            let mut set_fn = None;
+            let mut has_s = false;
+            let k_v = PropKey::Str(wk.value);
+            let k_w = PropKey::Str(strings.intern_str("writable"));
+            let k_e = PropKey::Str(strings.intern_str("enumerable"));
+            let k_c = PropKey::Str(strings.intern_str("configurable"));
+            let k_g = PropKey::Str(strings.intern_str("get"));
+            let k_s = PropKey::Str(strings.intern_str("set"));
+            let is_truthy_val = |v: JsValue, strings: &StringPool| -> bool {
+                if v.is_bool() { v.as_bool_unchecked() }
+                else if v.is_nullish() { false }
+                else if v.is_int32() { v.as_i32_unchecked() != 0 }
+                else if v.is_f64() { let f = v.as_f64_unchecked(); f != 0.0 && !f.is_nan() }
+                else if v.is_str() { !strings.get(v.as_str_unchecked()).is_empty() }
+                else { true }
+            };
+            let is_callable_obj = |r: GcRef, heap: &Heap| -> bool {
+                matches!(heap.get(r), HeapObj::Fn(_) | HeapObj::NativeFn(_) | HeapObj::BoundFn(_) | HeapObj::PromiseResolver(_) | HeapObj::Proxy(_) | HeapObj::AutoAccessorFn(_))
+            };
+            if let Some(pv) = lookup_data_prop_chain(heap, dr, k_v) {
+                val = pv; has_val = true;
+            }
+            if let Some(pv) = lookup_data_prop_chain(heap, dr, k_w) {
+                writable = is_truthy_val(pv, strings); has_w = true;
+            }
+            if let Some(pv) = lookup_data_prop_chain(heap, dr, k_e) {
+                enumerable = is_truthy_val(pv, strings); has_e = true;
+            }
+            if let Some(pv) = lookup_data_prop_chain(heap, dr, k_c) {
+                configurable = is_truthy_val(pv, strings); has_c = true;
+            }
+            if let Some(pv) = lookup_data_prop_chain(heap, dr, k_g) {
+                if !pv.is_undefined() {
+                    let Some(gr) = pv.as_obj().filter(|&r| is_callable_obj(r, heap)) else {
+                        return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Getter must be a function"));
+                    };
+                    get_fn = Some(gr);
+                }
+                has_g = true;
+            }
+            if let Some(pv) = lookup_data_prop_chain(heap, dr, k_s) {
+                if !pv.is_undefined() {
+                    let Some(sr) = pv.as_obj().filter(|&r| is_callable_obj(r, heap)) else {
+                        return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Setter must be a function"));
+                    };
+                    set_fn = Some(sr);
+                }
+                has_s = true;
+            }
+            let is_accessor = has_g || has_s;
+            let is_data = has_val || has_w;
+            if is_accessor && is_data {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Invalid property descriptor"));
+            }
+            if let PropKey::Str(ksr) = key {
+                let mns_info = match heap.get(tr) {
+                    HeapObj::Object(o) if o.module_ns.is_some() => {
+                        let existing_prop = prop_list_get(&o.props, key).copied();
+                        let binding = o.module_ns.as_deref().and_then(|mns| mns.iter().find(|(en, _, _)| *en == ksr).copied());
+                        Some((existing_prop, binding))
+                    }
+                    _ => None,
+                };
+                if let Some((existing_prop, binding)) = mns_info {
+                    let Some(cur_d) = existing_prop else {
+                        return Ok(JsValue::FALSE);
+                    };
+                    let mut cur_val = match cur_d.kind { PropKind::Data { value, .. } => value, _ => JsValue::UNDEFINED };
+                    if let Some((_, tenv, tname)) = binding {
+                        let te = heap.get_env(tenv);
+                        if let Some(slot) = te.resolve_index(tname) {
+                            if (te.get_flag(slot) & crate::heap::SLOT_TDZ) != 0 {
+                                let nstr = strings.get(tname).to_rust_string();
+                                return Err(make_error_obj(heap, strings, wk, realm.reference_error_proto, "ReferenceError", &format!("Cannot access '{nstr}' before initialization")));
+                            }
+                            cur_val = te.get_slot(slot);
+                        }
+                    }
+                    if (has_c && configurable) || (has_e && !enumerable) || is_accessor || (has_w && !writable) || (has_val && !same_value_heap(val, cur_val, heap)) {
+                        return Ok(JsValue::FALSE);
+                    }
+                    return Ok(JsValue::TRUE);
                 }
             }
-            let desc_v = arg(2);
-            let mut val = JsValue::UNDEFINED;
-            let mut writable = false;
-            let mut enumerable = false;
-            let mut configurable = false;
-            let mut get_fn = None;
-            let mut set_fn = None;
-            let mut is_accessor = false;
-            if let Some(dr) = desc_v.as_obj() {
-                let k_v = PropKey::Str(wk.value);
-                let k_w = PropKey::Str(strings.intern_str("writable"));
-                let k_e = PropKey::Str(strings.intern_str("enumerable"));
-                let k_c = PropKey::Str(strings.intern_str("configurable"));
-                let k_g = PropKey::Str(strings.intern_str("get"));
-                let k_s = PropKey::Str(strings.intern_str("set"));
-                if let Some(ps) = heap.own_props(dr) {
-                    for &(k, d) in ps {
-                        if let PropKind::Data { value: pv, .. } = d.kind {
-                            if k == k_v { val = pv; }
-                            else if k == k_w { writable = pv.is_bool() && pv.as_bool_unchecked(); }
-                            else if k == k_e { enumerable = pv.is_bool() && pv.as_bool_unchecked(); }
-                            else if k == k_c { configurable = pv.is_bool() && pv.as_bool_unchecked(); }
-                            else if k == k_g { is_accessor = true; get_fn = pv.as_obj(); }
-                            else if k == k_s { is_accessor = true; set_fn = pv.as_obj(); }
+            let existing = heap.own_props(tr).and_then(|p| prop_list_get(p, key).copied());
+            let desc = if let Some(cur) = existing {
+                let cur_is_acc = matches!(cur.kind, PropKind::Accessor { .. });
+                if !cur.configurable {
+                    if (has_c && configurable) || (has_e && enumerable != cur.enumerable) || (is_accessor && !cur_is_acc) || (is_data && cur_is_acc) {
+                        return Ok(JsValue::FALSE);
+                    }
+                    match cur.kind {
+                        PropKind::Data { value: cv, writable: cw } => {
+                            if !cw && ((has_w && writable) || (has_val && !same_value_heap(val, cv, heap))) {
+                                return Ok(JsValue::FALSE);
+                            }
+                        }
+                        PropKind::Accessor { get: cg, set: cs } => {
+                            if (has_g && get_fn != cg) || (has_s && set_fn != cs) {
+                                return Ok(JsValue::FALSE);
+                            }
                         }
                     }
                 }
-            }
-            let desc = if is_accessor {
-                PropDesc { kind: PropKind::Accessor { get: get_fn, set: set_fn }, enumerable, configurable }
+                let final_e = if has_e { enumerable } else { cur.enumerable };
+                let final_c = if has_c { configurable } else { cur.configurable };
+                if is_accessor || (!is_data && cur_is_acc) {
+                    let (cg, cs) = match cur.kind { PropKind::Accessor { get, set } => (get, set), _ => (None, None) };
+                    PropDesc { kind: PropKind::Accessor { get: if has_g { get_fn } else { cg }, set: if has_s { set_fn } else { cs } }, enumerable: final_e, configurable: final_c }
+                } else {
+                    let (cv, cw) = match cur.kind { PropKind::Data { value, writable } => (value, writable), _ => (JsValue::UNDEFINED, false) };
+                    PropDesc { kind: PropKind::Data { value: if has_val { val } else { cv }, writable: if has_w { writable } else { cw } }, enumerable: final_e, configurable: final_c }
+                }
             } else {
-                PropDesc { kind: PropKind::Data { value: val, writable }, enumerable, configurable }
+                if let HeapObj::Object(o) = heap.get(tr) {
+                    if !o.extensible {
+                        return Ok(JsValue::FALSE);
+                    }
+                }
+                if is_accessor {
+                    PropDesc { kind: PropKind::Accessor { get: get_fn, set: set_fn }, enumerable, configurable }
+                } else {
+                    PropDesc { kind: PropKind::Data { value: val, writable }, enumerable, configurable }
+                }
             };
             heap.define_own_prop(tr, key, desc);
             Ok(JsValue::TRUE)
@@ -4274,6 +4510,15 @@ pub fn call_leaf_builtin(
             } else {
                 PropKey::Str(value_to_string(arg(1), heap, strings, wk))
             };
+            if let HeapObj::Object(o) = heap.get(r) {
+                if let Some(mns) = &o.module_ns {
+                    if let PropKey::Str(ksr) = key {
+                        if mns.iter().any(|(en, _, _)| *en == ksr) {
+                            return Ok(JsValue::TRUE);
+                        }
+                    }
+                }
+            }
             Ok(JsValue::from_bool(lookup_data_prop_chain(heap, r, key).is_some()))
         }
         B_REFLECT_DELETE => {
@@ -4285,6 +4530,13 @@ pub fn call_leaf_builtin(
             } else {
                 PropKey::Str(value_to_string(arg(1), heap, strings, wk))
             };
+            if let HeapObj::Object(o) = heap.get(r) {
+                if let Some(mns) = &o.module_ns {
+                    if let PropKey::Str(ksr) = key {
+                        return Ok(JsValue::from_bool(!mns.iter().any(|(en, _, _)| *en == ksr)));
+                    }
+                }
+            }
             let ok = heap.own_props_mut(r).map_or(true, |p| prop_list_delete(p, key));
             if ok {
                 if let HeapObj::Object(o) = heap.get_mut(r) {
@@ -4348,7 +4600,11 @@ pub fn call_leaf_builtin(
                     }
                 }
             }
-            sort_ordinary_str_keys(&mut str_keys, strings);
+            if matches!(heap.get(r), HeapObj::Object(o) if o.module_ns.is_some()) {
+                sort_module_ns_str_keys(&mut str_keys, strings);
+            } else {
+                sort_ordinary_str_keys(&mut str_keys, strings);
+            }
             for (sr, _) in str_keys {
                 out.elements.push(JsValue::from_str(sr));
             }
@@ -8081,6 +8337,10 @@ fn parse_array_index_str(s: &str) -> Option<u32> {
     }
     let v: u32 = s.parse().ok()?;
     if v == u32::MAX { None } else { Some(v) }
+}
+
+fn sort_module_ns_str_keys<T>(items: &mut Vec<(StrRef, T)>, strings: &StringPool) {
+    items.sort_by(|(a, _), (b, _)| strings.get(*a).to_utf16().cmp(&strings.get(*b).to_utf16()));
 }
 
 fn sort_ordinary_str_keys<T>(items: &mut Vec<(StrRef, T)>, strings: &StringPool) {

@@ -2141,6 +2141,69 @@ impl Vm {
         None
     }
 
+    fn lookup_proto_prop_checked(
+        &mut self,
+        start: Option<GcRef>,
+        key: PropKey,
+    ) -> Result<Option<PropDesc>, JsValue> {
+        let mut cur = start;
+        let mut guard = 0;
+        while let Some(r) = cur {
+            if guard > 64 {
+                break;
+            }
+            guard += 1;
+            if let PropKey::Str(ksr) = key {
+                if let HeapObj::Object(o) = self.heap.get(r) {
+                    if let Some(mns) = &o.module_ns {
+                        if let Some(&(_, tenv, tname)) = mns.iter().find(|(en, _, _)| *en == ksr) {
+                            let te = self.heap.get_env(tenv);
+                            if let Some(slot) = te.resolve_index(tname) {
+                                if (te.get_flag(slot) & SLOT_TDZ) != 0 {
+                                    let nstr = self.strings.get(tname).to_rust_string();
+                                    return Err(make_error_obj(
+                                        &mut self.heap,
+                                        &mut self.strings,
+                                        &self.wk,
+                                        self.realm.reference_error_proto,
+                                        "ReferenceError",
+                                        &format!("Cannot access '{nstr}' before initialization"),
+                                    ));
+                                }
+                                return Ok(Some(PropDesc {
+                                    kind: PropKind::Data { value: te.get_slot(slot), writable: true },
+                                    enumerable: true,
+                                    configurable: false,
+                                }));
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(props) = self.heap.own_props(r) {
+                if let Some(d) = prop_list_get(props, key) {
+                    if let HeapObj::Object(o) = self.heap.get(r) {
+                        if let Some(ma) = &o.mapped_args {
+                            if let Some(&(_, slot)) = ma.1.iter().find(|(k, _)| *k == key) {
+                                if let PropKind::Data { writable, .. } = d.kind {
+                                    let live = self.heap.get_env(ma.0).get_slot(slot);
+                                    return Ok(Some(PropDesc {
+                                        kind: PropKind::Data { value: live, writable },
+                                        enumerable: d.enumerable,
+                                        configurable: d.configurable,
+                                    }));
+                                }
+                            }
+                        }
+                    }
+                    return Ok(Some(*d));
+                }
+            }
+            cur = self.heap.proto_of(r);
+        }
+        Ok(None)
+    }
+
     /// Walks `start`'s prototype chain; returns `Some(proxy_ref)` if a `Proxy` is encountered
     /// before any own property matching `key`.
     fn find_proto_proxy(&self, start: GcRef, key: PropKey) -> Option<GcRef> {
@@ -2736,8 +2799,14 @@ impl Vm {
                     ));
                 };
                 let k = self.to_property_key(key);
-                if let Some(d) = self.lookup_proto_prop(Some(proto_ref), k) {
+                if let Some(d) = self.lookup_proto_prop_checked(Some(proto_ref), k)? {
                     return Ok(self.desc_to_prop_get(d, receiver));
+                }
+                if matches!(self.heap.get(proto_ref), HeapObj::Proxy(_)) {
+                    return self.get_proxy_prop_with_receiver(proto_ref, key, receiver);
+                }
+                if let Some(pr) = self.find_proto_proxy(proto_ref, k) {
+                    return self.get_proxy_prop_with_receiver(pr, key, receiver);
                 }
                 Ok(PropGet::Value(JsValue::UNDEFINED))
             }
@@ -2773,30 +2842,7 @@ impl Vm {
             }
             _ => {
                 let k = self.to_property_key(key);
-                if let HeapObj::Object(o) = self.heap.get(r) {
-                    if let Some(mns) = &o.module_ns {
-                        if let PropKey::Str(ksr) = k {
-                            if let Some(&(_, tenv, tname)) = mns.iter().find(|(en, _, _)| *en == ksr) {
-                                let te = self.heap.get_env(tenv);
-                                if let Some(slot) = te.resolve_index(tname) {
-                                    if (te.get_flag(slot) & SLOT_TDZ) != 0 {
-                                        let nstr = self.strings.get(tname).to_rust_string();
-                                        return Err(make_error_obj(
-                                            &mut self.heap,
-                                            &mut self.strings,
-                                            &self.wk,
-                                            self.realm.reference_error_proto,
-                                            "ReferenceError",
-                                            &format!("Cannot access '{nstr}' before initialization"),
-                                        ));
-                                    }
-                                    return Ok(PropGet::Value(te.get_slot(slot)));
-                                }
-                            }
-                        }
-                    }
-                }
-                if let Some(d) = self.lookup_proto_prop(Some(r), k) {
+                if let Some(d) = self.lookup_proto_prop_checked(Some(r), k)? {
                     return Ok(self.desc_to_prop_get(d, target));
                 }
                 if let Some(pr) = self.find_proto_proxy(r, k) {
@@ -3299,7 +3345,7 @@ impl Vm {
                     ));
                 };
                 let k = self.to_property_key(key);
-                if let Some(d) = self.lookup_proto_prop(Some(proto_ref), k) {
+                if let Some(d) = self.lookup_proto_prop_checked(Some(proto_ref), k)? {
                     match d.kind {
                         PropKind::Accessor { set: Some(setter), .. } => {
                             return Ok(PropSet::Setter(setter, receiver, val));
@@ -3325,6 +3371,28 @@ impl Vm {
                     }
                     return Ok(PropSet::Done);
                 };
+                if let HeapObj::Object(o) = self.heap.get(recv_ref) {
+                    if let Some(mns) = &o.module_ns {
+                        if let PropKey::Str(ksr) = k {
+                            if let Some(&(_, tenv, tname)) = mns.iter().find(|(en, _, _)| *en == ksr) {
+                                let te = self.heap.get_env(tenv);
+                                if let Some(slot) = te.resolve_index(tname) {
+                                    if (te.get_flag(slot) & SLOT_TDZ) != 0 {
+                                        let nstr = self.strings.get(tname).to_rust_string();
+                                        return Err(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.reference_error_proto, "ReferenceError", &format!("Cannot access '{nstr}' before initialization")));
+                                    }
+                                    if JsValue::same_value(te.get_slot(slot), val) {
+                                        return Ok(PropSet::Done);
+                                    }
+                                }
+                            }
+                        }
+                        if self.strict {
+                            return Err(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Cannot assign to property of module namespace"));
+                        }
+                        return Ok(PropSet::Done);
+                    }
+                }
                 if let Some(existing) = self.heap.own_props(recv_ref).and_then(|p| prop_list_get(p, k)) {
                     match existing.kind {
                         PropKind::Accessor { .. } | PropKind::Data { writable: false, .. } => {
@@ -4033,6 +4101,9 @@ impl Vm {
                     self.stack[self.sp] = JsValue::from_obj(ap);
                     self.sp += 1;
                     return None;
+                }
+                if gc.caller_pc == usize::MAX {
+                    return Some(JsValue::UNDEFINED);
                 }
                 let res_obj = self.make_iter_result(effective, true);
                 if let Some(cidx) = gc.cont_idx {
@@ -8460,6 +8531,16 @@ impl Vm {
                     let key_val = if arg_count >= 2 { self.stack[arg_start + 1] } else { JsValue::UNDEFINED };
                     let val = if arg_count >= 3 { self.stack[arg_start + 2] } else { JsValue::UNDEFINED };
                     let recv = if arg_count >= 4 { self.stack[arg_start + 3] } else { t_val };
+                    // ES262 10.4.6.9 ModuleNamespace.[[Set]] always returns false
+                    if let Some(tr) = t_val.as_obj() {
+                        if matches!(self.heap.get(tr), HeapObj::Object(o) if o.module_ns.is_some()) {
+                            let _ = self.to_property_key(key_val);
+                            self.sp = ret_dst;
+                            self.stack[self.sp] = JsValue::FALSE;
+                            self.sp += 1;
+                            return CallOutcome::Returned;
+                        }
+                    }
                     match self.set_property_or_env(t_val, key_val, val, false) {
                         Ok(PropSet::Done) => {
                             self.sp = ret_dst;
@@ -9640,7 +9721,10 @@ impl Vm {
                                         tf.awaiting_disposal = false;
                                     }
                                     self.record_disposal_error(mt.value);
-                                } else if !self.throw_value(mt.value) || self.pc == usize::MAX {
+                                } else if !self.throw_value(mt.value) {
+                                    self.last_error = mt.value;
+                                    return StepResult::Thrown(mt.value);
+                                } else if self.pc == usize::MAX {
                                     continue;
                                 }
                             } else if self.try_frames.last().map_or(false, |tf| tf.awaiting_disposal) {
@@ -13118,8 +13202,25 @@ impl Vm {
                 64 => {
                     let target = self.stack[sp - 1];
                     let mut keys = Vec::new();
+                    let mut mns_tdz_err: Option<StrRef> = None;
                     if let Some(mut cur) = target.as_obj() {
                         for _ in 0..64 {
+                            if let HeapObj::Object(o) = self.heap.get(cur) {
+                                if let Some(mns) = &o.module_ns {
+                                    for &(_, tenv, tname) in mns.iter() {
+                                        let te = self.heap.get_env(tenv);
+                                        if let Some(slot) = te.resolve_index(tname) {
+                                            if (te.get_flag(slot) & SLOT_TDZ) != 0 {
+                                                mns_tdz_err = Some(tname);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if mns_tdz_err.is_some() {
+                                break;
+                            }
                             match self.heap.get(cur) {
                                 HeapObj::Array(arr) => {
                                     for i in 0..arr.elements.len() {
@@ -13132,20 +13233,38 @@ impl Vm {
                                 }
                                 _ => {}
                             }
+                            let is_mns = matches!(self.heap.get(cur), HeapObj::Object(o) if o.module_ns.is_some());
                             if let Some(props) = self.heap.own_props(cur) {
+                                let mut own_str_keys: Vec<StrRef> = Vec::new();
                                 for (k, d) in props {
                                     if let PropKey::Str(sr) = k {
                                         if d.enumerable && !keys.contains(sr) {
-                                            keys.push(*sr);
+                                            own_str_keys.push(*sr);
                                         }
                                     }
                                 }
+                                if is_mns {
+                                    own_str_keys.sort_by(|a, b| self.strings.get(*a).to_utf16().cmp(&self.strings.get(*b).to_utf16()));
+                                }
+                                keys.extend(own_str_keys);
                             }
                             match self.heap.proto_of(cur) {
                                 Some(next) => cur = next,
                                 None => break,
                             }
                         }
+                    }
+                    if let Some(tname) = mns_tdz_err {
+                        let nstr = self.strings.get(tname).to_rust_string();
+                        let err = make_error_obj(
+                            &mut self.heap,
+                            &mut self.strings,
+                            &self.wk,
+                            self.realm.reference_error_proto,
+                            "ReferenceError",
+                            &format!("Cannot access '{nstr}' before initialization"),
+                        );
+                        handle_throw!(err);
                     }
                     let it = self.heap.alloc(HeapObj::Iterator(JsIterator {
                         kind: JsIterKind::Keys(keys),
@@ -14103,7 +14222,15 @@ impl Vm {
                         }
                         _ => {
                             let k = self.to_property_key(left);
-                            self.lookup_proto_prop(Some(rr), k).is_some()
+                            let mns_has = if let PropKey::Str(ksr) = k {
+                                match self.heap.get(rr) {
+                                    HeapObj::Object(o) => o.module_ns.as_ref().map_or(false, |mns| mns.iter().any(|(en, _, _)| *en == ksr)),
+                                    _ => false,
+                                }
+                            } else {
+                                false
+                            };
+                            mns_has || self.lookup_proto_prop(Some(rr), k).is_some()
                         }
                     };
                     self.stack[sp - 1] = JsValue::from_bool(has);
@@ -14826,13 +14953,25 @@ impl Vm {
                             }
                             _ => {
                                 let k = self.to_property_key(key);
-                                if let Some(props) = self.heap.own_props_mut(r) {
-                                    ok = prop_list_delete(props, k);
-                                }
-                                if ok {
-                                    if let HeapObj::Object(o) = self.heap.get_mut(r) {
-                                        if let Some(ma) = &mut o.mapped_args {
-                                            ma.1.retain(|(pk, _)| *pk != k);
+                                let mns_del = if let PropKey::Str(ksr) = k {
+                                    match self.heap.get(r) {
+                                        HeapObj::Object(o) => o.module_ns.as_ref().map(|mns| !mns.iter().any(|(en, _, _)| *en == ksr)),
+                                        _ => None,
+                                    }
+                                } else {
+                                    None
+                                };
+                                if let Some(mns_ok) = mns_del {
+                                    ok = mns_ok;
+                                } else {
+                                    if let Some(props) = self.heap.own_props_mut(r) {
+                                        ok = prop_list_delete(props, k);
+                                    }
+                                    if ok {
+                                        if let HeapObj::Object(o) = self.heap.get_mut(r) {
+                                            if let Some(ma) = &mut o.mapped_args {
+                                                ma.1.retain(|(pk, _)| *pk != k);
+                                            }
                                         }
                                     }
                                 }
@@ -16061,7 +16200,6 @@ impl Vm {
                         // Top-Level Await (ES Module): suspend top-level execution into a Generator and resume via microtask!
                         let saved_stack = self.stack[0..sp].to_vec();
                         let saved_try_frames: Vec<TryFrame> = self.try_frames.drain(..).collect();
-                        let tla_p = self.alloc_promise(PROMISE_PENDING, JsValue::UNDEFINED);
                         let gen_ref = self.heap.alloc(HeapObj::Generator(JsGenerator {
                             state: GEN_SUSPENDED_YIELD,
                             prog_id: self.prog_id,
@@ -16075,7 +16213,7 @@ impl Vm {
                             saved_try_frames,
                             pending_resume_kind: GEN_RESUME_NEXT,
                             pending_resume_val: JsValue::UNDEFINED,
-                            async_promise: Some(tla_p),
+                            async_promise: None,
                             async_queue: Vec::new(),
                             delegate: None,
                             delegate_next: None,
@@ -16085,7 +16223,7 @@ impl Vm {
                         }));
                         self.attach_promise_reaction(awaited_p, PromiseReaction::ResumeAsync { gen_ref });
                         sync_to_self!();
-                        return StepResult::Done(JsValue::from_obj(tla_p));
+                        return StepResult::Done(JsValue::UNDEFINED);
                     }
                 }
                 // 141: SuperCall

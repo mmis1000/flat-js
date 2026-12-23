@@ -266,7 +266,8 @@ function __t262_import(spec, kind) {
             }
             return `Object.defineProperty(__ns, ${JSON.stringify(k)}, { enumerable: true, configurable: false, get: function() { return ${info.expr}; } });`
         }).join('\n')
-        return `(function() { "use strict";\nvar __ns = Object.create(null);\n${getters}\nObject.defineProperty(__ns, Symbol.toStringTag, { value: "Module", writable: false, enumerable: false, configurable: false });\nObject.preventExtensions(__ns);\n${importDecls.join('\n')}\n${body}\nreturn __ns;\n})()`
+        const fnPrefix = (rec.compiled && rec.compiled.hasAwait) ? 'async function()' : 'function()'
+        return `(${fnPrefix} { "use strict";\nvar __ns = Object.create(null);\n${getters}\nObject.defineProperty(__ns, Symbol.toStringTag, { value: "Module", writable: false, enumerable: false, configurable: false });\nObject.preventExtensions(__ns);\n${importDecls.join('\n')}\n${body}\nreturn __ns;\n})()`
     }
 
     function hasSelfImport(linked) {
@@ -541,12 +542,18 @@ function __t262_import(spec, kind) {
                             } else {
                                 const res = linkedModules.resolveExport(dep, ref.name)
                                 if (!res || res === AMBIGUOUS || !res.rec) continue
-                                const tBytes = enc.encode(res.name || ref.name)
-                                const ptr = exp.vm_io_buf_alloc(h, lBytes.length + tBytes.length)
-                                const mem = new Uint8Array(exp.memory.buffer, ptr, lBytes.length + tBytes.length)
-                                mem.set(lBytes, 0)
-                                mem.set(tBytes, lBytes.length)
-                                exp.vm_module_bind_import(h, rec.vmModId, res.rec.vmModId, lBytes.length, tBytes.length)
+                                if (res.name === null) {
+                                    const ptr = exp.vm_io_buf_alloc(h, lBytes.length)
+                                    new Uint8Array(exp.memory.buffer, ptr, lBytes.length).set(lBytes)
+                                    exp.vm_module_bind_import(h, rec.vmModId, res.rec.vmModId, lBytes.length, 0)
+                                } else {
+                                    const tBytes = enc.encode(res.name)
+                                    const ptr = exp.vm_io_buf_alloc(h, lBytes.length + tBytes.length)
+                                    const mem = new Uint8Array(exp.memory.buffer, ptr, lBytes.length + tBytes.length)
+                                    mem.set(lBytes, 0)
+                                    mem.set(tBytes, lBytes.length)
+                                    exp.vm_module_bind_import(h, rec.vmModId, res.rec.vmModId, lBytes.length, tBytes.length)
+                                }
                             }
                         }
                     }
@@ -570,14 +577,52 @@ function __t262_import(spec, kind) {
                         }
                         let dfuel = 0
                         let dCompiles = 0
+                        let dDraining = false
+                        const depHasAwait = !!(depRec.compiled && depRec.compiled.hasAwait)
                         while (true) {
-                            const dst = exp.vm_step(h, 500_000)
+                            const dst = dDraining
+                                ? exp.vm_drain_microtasks(h, 500_000)
+                                : exp.vm_step(h, 500_000)
                             dfuel += 500_000
                             if (dst === 0) {
+                                if (depHasAwait && !dDraining && typeof exp.vm_drain_microtasks === 'function') {
+                                    dDraining = true
+                                    continue
+                                }
                                 if (typeof exp.vm_module_mark_finished === 'function') exp.vm_module_mark_finished(h, depRec.vmModId, 0)
                                 break
                             }
                             if (dst === 1 && dfuel < 4_000_000) continue
+                            if (dst === 2) {
+                                const hostId = exp.vm_host_call_id(h)
+                                if (hostId === 2 && typeof exp.vm_set_next_eval_script === 'function') {
+                                    exp.vm_set_next_eval_script(h, 1)
+                                } else if (hostId === 3 && typeof exp.vm_host_return_string === 'function') {
+                                    const slen = exp.vm_host_call_arg_string(h, 0)
+                                    const sptr = exp.vm_io_buf_ptr(h)
+                                    const spec = dec.decode(new Uint8Array(exp.memory.buffer, sptr, slen))
+                                    let payload = ''
+                                    try {
+                                        const baseDir = depRec.absPath ? path.dirname(depRec.absPath) : path.dirname(testAbsPath)
+                                        const targetAbs = path.resolve(baseDir, spec)
+                                        const linked = linkAndValidateModuleGraph(targetAbs)
+                                        const code = transformSimpleModuleToIIFE(linked.root)
+                                        payload = `${targetAbs}\n${code}`
+                                    } catch (e) {
+                                        payload = `ERR:${e && e.message ? e.message : String(e)}`
+                                    }
+                                    const pBytes = enc.encode(payload)
+                                    const pPtr = exp.vm_io_buf_alloc(h, pBytes.length)
+                                    new Uint8Array(exp.memory.buffer, pPtr, pBytes.length).set(pBytes)
+                                    exp.vm_host_return_string(h, pBytes.length)
+                                    continue
+                                } else if (hostId === 4 && typeof exp.vm_host_return_new_realm_global === 'function') {
+                                    exp.vm_host_return_new_realm_global(h)
+                                    continue
+                                }
+                                exp.vm_host_return_bits(h, 0xfff8_0000_0000_0000n)
+                                continue
+                            }
                             if (dst === 4 && ++dCompiles <= 50) {
                                 const len = exp.vm_compile_source(h)
                                 const ptr = exp.vm_io_buf_ptr(h)
