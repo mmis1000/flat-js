@@ -246,6 +246,7 @@ import { getProgramFunctionSpans, getProgramSource } from '../src/compiler/share
 import { createSimulationSession, Sim, SimulationRunner, StageMode, TICKS_PER_SECOND } from './game/sim'
 import { CODE_SNIPPETS, CodeSnippet } from './game/code-snippets'
 import { createTickWaiter } from './game/tick-waiter'
+import { resetVmMathRandom, vmMathRandom } from './vm-deterministic-math'
 import {
     loadRustVmModule,
     RustDebugBinding,
@@ -282,6 +283,7 @@ function sameSourceMapPos(
 }
 
 const HOST_PREAMBLE_SOURCE = `
+globalThis.Math.random = __vmMathRandom;
 globalThis.print = function print(val) {
     __vmPrintRaw(JSON.stringify(val, undefined, 2));
 };
@@ -484,6 +486,7 @@ export default defineComponent({
         },
         async setupExecution(): Promise<boolean> {
             this.releaseVmExecution()
+            resetVmMathRandom()
             this.selectedFrameIndex = 0
             try {
                 if (!this.wasmModule) {
@@ -509,7 +512,11 @@ export default defineComponent({
                 const { sim, runner } = createSimulationSession({ stageMode: this.stageMode })
                 this.sim = sim
                 this.simRunner = runner
+                session.setHostYieldCheck(() => sim.vmBarrierBlocksExecution())
 
+                session.registerHostFunction('__vmMathRandom', ctx => {
+                    ctx.returnNumber(vmMathRandom())
+                })
                 session.registerHostFunction('__vmPrintRaw', ctx => {
                     this.result += ctx.argString(0) + '\n'
                     ctx.returnUndefined()

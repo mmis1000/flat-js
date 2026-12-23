@@ -117,7 +117,8 @@ export async function loadRustVmModule(wasmUrl: string): Promise<WebAssembly.Mod
     return cachedModule
 }
 
-export function decodeNanBoxPrimitive(bits: bigint): number | boolean | null | undefined {
+export function decodeNanBoxPrimitive(rawBits: bigint): number | boolean | null | undefined {
+    const bits = BigInt.asUintN(64, rawBits)
     if (bits < QNAN_TAG_BASE) {
         const buf = new ArrayBuffer(8)
         const dv = new DataView(buf)
@@ -158,6 +159,7 @@ export class RustVmSession {
     private readonly hostHandlers = new Map<number, RustHostHandler>()
     private nextHostId = 100
     private readonly compileFn?: (src: string, flags: number, hasPrivate: (name: string) => boolean) => number[]
+    private hostYieldCheck: (() => boolean) | null = null
 
     constructor(
         instance: WebAssembly.Instance,
@@ -367,12 +369,19 @@ export class RustVmSession {
      * Step the VM by `fuel` instructions, transparently servicing host calls
      * and dynamic compile requests.
      */
+    setHostYieldCheck(fn: (() => boolean) | null): void {
+        this.hostYieldCheck = fn
+    }
+
     step(fuel: number): VmStepStatus {
         let guard = 0
         while (guard++ < 1000) {
             const st = this.exp.vm_step(this.handle, fuel) as VmStepStatus
             if (st === VM_STATUS.HOST_CALL) {
                 this.handleHostCall()
+                if (this.hostYieldCheck?.()) {
+                    return VM_STATUS.YIELD_FUEL
+                }
                 continue
             }
             if (st === VM_STATUS.COMPILE_REQUEST) {
