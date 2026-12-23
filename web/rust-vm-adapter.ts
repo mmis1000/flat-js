@@ -199,17 +199,32 @@ export class RustVmSession {
         }
         const st = this.exp.vm_prepare(this.handle, words.length)
         if (source && fnSpans && fnSpans.length > 0 && typeof this.exp.vm_set_current_program_source === 'function') {
-            const srcBytes = enc.encode(source)
-            const spansArr = fnSpans instanceof Int32Array ? fnSpans : new Int32Array(fnSpans)
-            const spanBytes = new Uint8Array(spansArr.buffer, spansArr.byteOffset, spansArr.byteLength)
-            const total = srcBytes.length + spanBytes.length
-            const ptr = this.exp.vm_io_buf_alloc(this.handle, total)
-            const mem = new Uint8Array(this.exp.memory.buffer, ptr, total)
-            mem.set(srcBytes, 0)
-            mem.set(spanBytes, srcBytes.length)
-            this.exp.vm_set_current_program_source(this.handle, srcBytes.length, (spansArr.length / 3) | 0)
+            this.attachSource(source, fnSpans)
         }
         return st
+    }
+
+    loadExtraProgram(words: number[], source?: string, fnSpans?: Int32Array | number[]): number {
+        for (let i = 0; i < words.length; i++) {
+            this.exp.vm_put_extra_word(this.handle, i, words[i])
+        }
+        const st = this.exp.vm_prepare_extra(this.handle, words.length)
+        if (source && fnSpans && fnSpans.length > 0 && typeof this.exp.vm_set_current_program_source === 'function') {
+            this.attachSource(source, fnSpans)
+        }
+        return st
+    }
+
+    private attachSource(source: string, fnSpans: Int32Array | number[]): void {
+        const srcBytes = enc.encode(source)
+        const spansArr = fnSpans instanceof Int32Array ? fnSpans : new Int32Array(fnSpans)
+        const spanBytes = new Uint8Array(spansArr.buffer, spansArr.byteOffset, spansArr.byteLength)
+        const total = srcBytes.length + spanBytes.length
+        const ptr = this.exp.vm_io_buf_alloc(this.handle, total)
+        const mem = new Uint8Array(this.exp.memory.buffer, ptr, total)
+        mem.set(srcBytes, 0)
+        mem.set(spanBytes, srcBytes.length)
+        this.exp.vm_set_current_program_source(this.handle, srcBytes.length, (spansArr.length / 3) | 0)
     }
 
     setDebugEnabled(enabled: boolean): void {
