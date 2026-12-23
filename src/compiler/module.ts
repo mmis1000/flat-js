@@ -151,11 +151,21 @@ export function compileModule(source: string, debug: { range?: boolean } = {}): 
             }
         }
     }
+    // TypeScript misparses these valid Module expressions unless they are parenthesized.
+    const groupRanges: [number, number][] = []
     let hasAwait = false
     const visit = (node: acorn.Node, topLevel: boolean) => {
         if (node.type === 'FunctionExpression' || node.type === 'FunctionDeclaration' || node.type === 'ArrowFunctionExpression') topLevel = false
         if (topLevel && node.type === 'VariableDeclaration' && (node as acorn.VariableDeclaration).kind === 'await using') hasAwait = true
         if (topLevel && (node.type === 'AwaitExpression' || (node.type === 'ForOfStatement' && (node as acorn.ForOfStatement).await))) hasAwait = true
+        if (node.type === 'AwaitExpression') {
+            const arg = (node as acorn.AwaitExpression).argument
+            if (arg.type === 'ObjectExpression') groupRanges.push([arg.start, arg.end])
+        }
+        if (node.type === 'NewExpression') {
+            const callee = (node as acorn.NewExpression).callee
+            if (callee.type === 'MetaProperty' && callee.meta.name === 'import') groupRanges.push([callee.start, callee.end])
+        }
         for (const value of Object.values(node)) {
             if (Array.isArray(value)) {
                 for (const child of value) if (child?.type) visit(child, topLevel)
@@ -167,6 +177,7 @@ export function compileModule(source: string, debug: { range?: boolean } = {}): 
         moduleBody: true,
         anonymousDefault,
         skipRanges: skipRanges.length ? skipRanges : undefined,
+        groupRanges: groupRanges.length ? groupRanges : undefined,
         range: debug.range,
     })
     return { source, program, ...(debug.range ? { debugInfo: info } : {}), bodyOffset: info.moduleBodyOffset!, requests, imports, exports, stars, hasAwait }

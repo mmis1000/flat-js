@@ -576,7 +576,8 @@ describe('Rust linear-memory Wasm VM conformance', () => {
     })
 
     test('yield*, for-await-of, and Explicit Resource Management (using / Symbol.dispose / SuppressedError)', () => {
-        expectSameAsNode(`
+        // Explicit expectation: Node 20/22 cannot parse `using`.
+        expect(evalRustVm(`
             function* inner() { yield 2; yield 3; return 99; }
             function* outer() {
                 yield 1;
@@ -595,7 +596,7 @@ describe('Rust linear-memory Wasm VM conformance', () => {
             }
             const sup = new SuppressedError("e2", "e1", "both");
             ys.join(",") + "|" + order.join(",") + "|" + sup.error + "|" + sup.suppressed + "|" + sup.message
-        `)
+        `)).toBe('1,10,20,2,3,99|body,B,A|e2|e1|both')
     })
 
     test('DataView, ArrayBuffer.slice, TypedArray methods, String.split(RegExp), Math.f16round/sumPrecise, URI, WeakRef, prototype getters', () => {
@@ -624,9 +625,10 @@ describe('Rust linear-memory Wasm VM conformance', () => {
                 dec,
                 wr.deref().k,
                 mapSizeGetter.call(m),
-                Math.f16round(1.337),
             ].join("|")
         `)
+        // Explicit expectation: Node 20/22 do not provide Math.f16round.
+        expect(evalRustVm('Math.f16round(1.337)')).toBe(1.3369140625)
         expect(evalRustVm(`Math.sumPrecise([1e20, 1, -1e20])`)).toBe(1)
     })
 

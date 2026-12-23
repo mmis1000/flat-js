@@ -14,6 +14,8 @@ export type CompileOptions = {
     moduleBody?: boolean
     anonymousDefault?: string
     skipRanges?: [number, number][]
+    /** Source ranges parsed as if parenthesized. Node positions still refer to the original source. */
+    groupRanges?: [number, number][]
     /** generate sourcemap */
     range?: boolean
     /** generate with eval result op inserted */
@@ -1863,10 +1865,54 @@ function toSourceRange(locationMap: Map<number, [number, number]>, start: number
     return [startPos[0], startPos[1], endPos[0], endPos[1]]
 }
 
+function parseWithGroups(src: string, ranges: [number, number][], language: ts.CreateSourceFileOptions): ts.SourceFile {
+    const inserts = ranges
+        .flatMap(([start, end]) => [{ at: start, text: '(' }, { at: end, text: ')' }])
+        .sort((a, b) => a.at - b.at)
+    let grouped = ''
+    let cursor = 0
+    // Offsets of the inserted characters within the grouped text.
+    const inserted: number[] = []
+    for (const { at, text } of inserts) {
+        grouped += src.slice(cursor, at)
+        inserted.push(grouped.length)
+        grouped += text
+        cursor = at
+    }
+    grouped += src.slice(cursor)
+
+    const sourceNode = ts.createSourceFile('output.ts', grouped, language, true, ts.ScriptKind.TS)
+    const toOriginal = (pos: number) => {
+        let low = 0
+        let high = inserted.length
+        while (low < high) {
+            const mid = (low + high) >> 1
+            if (inserted[mid]! < pos) low = mid + 1
+            else high = mid
+        }
+        return pos - low
+    }
+    const restore = (range: ts.TextRange) => {
+        // Synthesized missing nodes use negative positions.
+        if (range.pos >= 0) ts.setTextRange(range, { pos: toOriginal(range.pos), end: toOriginal(range.end) })
+    }
+    const visit = (node: ts.Node) => {
+        restore(node)
+        ts.forEachChild(node, visit, (nodes) => {
+            restore(nodes)
+            nodes.forEach(visit)
+        })
+    }
+    visit(sourceNode)
+    sourceNode.text = src
+    return sourceNode
+}
+
 export function compile(src: string, {
     moduleBody = false,
     anonymousDefault,
     skipRanges,
+    groupRanges,
     debug = false,
     range = false,
     evalMode = false,
@@ -1893,7 +1939,9 @@ export function compile(src: string, {
     if (moduleBody) {
         language.setExternalModuleIndicator = file => { Object.assign(file, { externalModuleIndicator: true }) }
     }
-    let sourceNode = ts.createSourceFile('output.ts', normalizedSrc, language, true, ts.ScriptKind.TS)
+    let sourceNode = groupRanges && groupRanges.length > 0
+        ? parseWithGroups(normalizedSrc, groupRanges, language)
+        : ts.createSourceFile('output.ts', normalizedSrc, language, true, ts.ScriptKind.TS)
     if (skipRanges && skipRanges.length > 0) {
         const kept = sourceNode.statements.filter(stmt => {
             const start = stmt.getStart(sourceNode)

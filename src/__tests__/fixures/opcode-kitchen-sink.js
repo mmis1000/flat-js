@@ -327,6 +327,7 @@ spreadCopy.spreadMarker;
     shr: 8 >> 1,
     ushr: -1 >>> 1,
     unaryPlus: +'2',
+    template: `value ${outerVar}`,
     unaryMinus: -outerVar,
     logicalNot: !0,
     bitwiseNot: ~1,
