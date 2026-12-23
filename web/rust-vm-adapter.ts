@@ -479,8 +479,7 @@ export class RustVmSession {
     }
 
     step(fuel: number): VmStepStatus {
-        let guard = 0
-        while (guard++ < 1000) {
+        while (true) {
             const st = this.exp.vm_step(this.handle, fuel) as VmStepStatus
             if (st === VM_STATUS.HOST_CALL) {
                 this.handleHostCall()
@@ -495,7 +494,6 @@ export class RustVmSession {
             }
             return st
         }
-        return VM_STATUS.YIELD_FUEL
     }
 
     /**
@@ -511,8 +509,7 @@ export class RustVmSession {
             return { ok: false, error: 'Failed to prepare REPL eval program' }
         }
         try {
-            let guard = 0
-            while (guard++ < 2000) {
+            while (true) {
                 const st = this.step(50000)
                 if (st === VM_STATUS.DONE) {
                     return { ok: true, value: this.formatResult() }
@@ -527,7 +524,6 @@ export class RustVmSession {
                     continue
                 }
             }
-            return { ok: false, error: 'REPL evaluation exceeded fuel limit' }
         } finally {
             this.exp.vm_debug_eval_exit(this.handle)
         }

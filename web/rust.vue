@@ -610,8 +610,7 @@ export default defineComponent({
                     this.result += 'Failed to load host preamble into Rust VM\n'
                     return false
                 }
-                let preGuard = 0
-                while (preGuard++ < 100) {
+                while (true) {
                     const st = session.step(50000)
                     if (st === VM_STATUS.DONE) break
                     if (st === VM_STATUS.THROWN || st === VM_STATUS.ERROR) {
@@ -641,8 +640,7 @@ export default defineComponent({
         advanceToNextVisibleUserCode(): boolean {
             const session = this.session
             if (!session) return false
-            let guard = 0
-            while (guard++ < 200000) {
+            while (true) {
                 const progId = session.getCurrentProgId()
                 const pc = session.getCurrentPc()
                 if (this.getPosAtPc(progId, pc) && !this.isInternalAtPc(progId, pc)) return true
@@ -663,7 +661,6 @@ export default defineComponent({
                     return true
                 }
             }
-            return false
         },
         stepExecution(stepIn = false) {
             const session = this.session
@@ -701,10 +698,9 @@ export default defineComponent({
             const startPc = session.getCurrentPc()
             const startPos = this.getPosAtPc(startProgId, startPc)
             const startDepth = session.getFrameCount()
-            let guard = 0
             let done = false
 
-            while (guard++ < 20_000_000) {
+            while (true) {
                 const st = session.step(1)
                 if (sim.vmBarrierBlocksExecution()) {
                     drainVmBarrier()
