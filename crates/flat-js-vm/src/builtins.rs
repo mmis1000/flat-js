@@ -6053,7 +6053,16 @@ pub fn call_leaf_builtin(
             let e_raw = if args.len() < 2 || arg(1).is_undefined() { len } else { value_to_f64(arg(1), strings).trunc() as i64 };
             let end = (if e_raw < 0 { (len + e_raw).max(0) } else { e_raw.min(len) }) as usize;
             let data = if end > start { ab.data[start..end].to_vec() } else { Vec::new() };
-            let out_proto = if is_sab { realm.sab_proto } else { realm.array_buffer_proto };
+            let default_proto = if is_sab { realm.sab_proto } else { realm.array_buffer_proto };
+            let out_proto = lookup_data_prop_chain(heap, r, PropKey::Str(wk.constructor))
+                .and_then(|c| c.as_obj())
+                .and_then(|cr| {
+                    let sp = lookup_data_prop_chain(heap, cr, PropKey::Sym(SYM_SPECIES))
+                        .and_then(|s| s.as_obj())
+                        .unwrap_or(cr);
+                    lookup_data_prop_chain(heap, sp, PropKey::Str(wk.prototype)).and_then(|p| p.as_obj())
+                })
+                .unwrap_or(default_proto);
             Ok(JsValue::from_obj(heap.alloc(HeapObj::ArrayBuffer(JsArrayBuffer { data, max_byte_length: None, detached: false, proto: Some(out_proto) }))))
         }
         B_MAP_SIZE_GET => {

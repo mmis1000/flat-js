@@ -2870,6 +2870,18 @@ impl Vm {
         val: JsValue,
         init_mode: bool,
     ) -> Result<PropSet, JsValue> {
+        if target.is_empty() {
+            let name = self.to_str_key(key);
+            let nstr = self.strings.get(name).to_rust_string();
+            return Err(make_error_obj(
+                &mut self.heap,
+                &mut self.strings,
+                &self.wk,
+                self.realm.reference_error_proto,
+                "ReferenceError",
+                &format!("{nstr} is not defined"),
+            ));
+        }
         if target.is_nullish() {
             return Err(make_error_obj(
                 &mut self.heap,
@@ -7258,29 +7270,41 @@ impl Vm {
     }
 
     fn define_proxy_class_field(&mut self, mut cif: ClassInitFrame, name: JsValue, val: JsValue) -> CallOutcome {
-        let hook_name = self.strings.intern_str("[defineField]");
-        let hook_fn = self
-            .heap
-            .env_resolve_opt(self.root_env, hook_name)
-            .map(|(er, slot)| self.heap.get_env(er).get_slot(slot))
-            .unwrap_or(JsValue::UNDEFINED);
-        if !hook_fn.is_obj() {
+        let k_obj = self.strings.intern_str("Object");
+        let k_def = self.strings.intern_str("defineProperty");
+        let obj_ctor_ref = self
+            .lookup_proto_prop(Some(self.realm.global_obj), PropKey::Str(k_obj))
+            .and_then(|d| match d.kind { PropKind::Data { value, .. } => value.as_obj(), _ => None });
+        let def_fn = obj_ctor_ref.and_then(|oc| {
+            self.lookup_proto_prop(Some(oc), PropKey::Str(k_def))
+                .and_then(|d| match d.kind { PropKind::Data { value, .. } => Some((oc, value)), _ => None })
+        });
+        let Some((oc, hook_fn)) = def_fn else {
             cif.index += 1;
             return self.drive_class_init_frame(cif);
-        }
+        };
+        let mut desc_obj = JsObject::new(Some(self.realm.object_proto));
+        let kw = self.strings.intern_str("writable");
+        let ke = self.strings.intern_str("enumerable");
+        let kc = self.strings.intern_str("configurable");
+        prop_list_define(&mut desc_obj.props, PropKey::Str(self.wk.value), PropDesc::data(val));
+        prop_list_define(&mut desc_obj.props, PropKey::Str(kw), PropDesc::data(JsValue::TRUE));
+        prop_list_define(&mut desc_obj.props, PropKey::Str(ke), PropDesc::data(JsValue::TRUE));
+        prop_list_define(&mut desc_obj.props, PropKey::Str(kc), PropDesc::data(JsValue::TRUE));
+        let desc_ref = self.heap.alloc(HeapObj::Object(desc_obj));
         let receiver = cif.receiver;
         let arg_start = self.sp;
         self.ensure_stack(arg_start + 4);
         self.stack[arg_start] = JsValue::from_obj(receiver);
         self.stack[arg_start + 1] = name;
-        self.stack[arg_start + 2] = val;
+        self.stack[arg_start + 2] = JsValue::from_obj(desc_ref);
         self.sp = arg_start + 3;
         cif.skip_finalize = true;
         let cont_idx = self.continuations.len();
         self.continuations.push(NativeContinuation::ClassInit(cif));
         let saved_frames_len = self.frames.len();
         self.is_top_level = false;
-        match self.invoke_callable(hook_fn, JsValue::UNDEFINED, arg_start, 3, arg_start, INVOKE_APPLY, false) {
+        match self.invoke_callable(hook_fn, JsValue::from_obj(oc), arg_start, 3, arg_start, INVOKE_APPLY, false) {
             CallOutcome::EnteredFrame => {
                 if let Some(f) = self.frames.get_mut(saved_frames_len) {
                     f.kind = FrameType::NativeContinuation(cont_idx);
@@ -7345,10 +7369,26 @@ impl Vm {
             let item = cif.items[cif.index].clone();
             match item {
                 ClassInitItem::PrivateBrandInstall { brand } => {
-                    if let HeapObj::PrivateBrand(pb) = self.heap.get_mut(brand) {
-                        if !pb.entries.iter().any(|(k, _)| *k == cif.receiver) {
-                            pb.entries.push((cif.receiver, JsValue::UNDEFINED));
+                    let dup = match self.heap.get_mut(brand) {
+                        HeapObj::PrivateBrand(pb) => {
+                            if pb.entries.iter().any(|(k, _)| *k == cif.receiver) {
+                                true
+                            } else {
+                                pb.entries.push((cif.receiver, JsValue::UNDEFINED));
+                                false
+                            }
                         }
+                        _ => false,
+                    };
+                    if dup {
+                        return CallOutcome::Throw(make_error_obj(
+                            &mut self.heap,
+                            &mut self.strings,
+                            &self.wk,
+                            self.realm.type_error_proto,
+                            "TypeError",
+                            "Cannot initialize private methods of class twice on the same object",
+                        ));
                     }
                     cif.index += 1;
                 }
@@ -7734,8 +7774,7 @@ impl Vm {
         let eff_new_target = if invoke_type == INVOKE_CONSTRUCT {
             self.pending_new_target.take().unwrap_or(callee_val)
         } else {
-            self.pending_new_target = None;
-            JsValue::UNDEFINED
+            self.pending_new_target.take().unwrap_or(JsValue::UNDEFINED)
         };
         let Some(cr) = callee_val.as_obj() else {
             let fn_name = self.callee.as_obj().and_then(|r| match self.heap.get(r) {
@@ -7981,6 +8020,23 @@ impl Vm {
                 CallOutcome::Returned
             }
             Dispatch::Bound { target, bound_this, bound_args } => {
+                if invoke_type == INVOKE_CONSTRUCT {
+                    if !self.is_constructor_ref(target) {
+                        return CallOutcome::Throw(make_error_obj(
+                            &mut self.heap,
+                            &mut self.strings,
+                            &self.wk,
+                            self.realm.type_error_proto,
+                            "TypeError",
+                            "Value is not a constructor",
+                        ));
+                    }
+                    if eff_new_target == JsValue::from_obj(cr) {
+                        self.pending_new_target = Some(JsValue::from_obj(target));
+                    } else {
+                        self.pending_new_target = Some(eff_new_target);
+                    }
+                }
                 let mut combined = bound_args;
                 combined.extend_from_slice(&self.stack[arg_start..arg_start + arg_count]);
                 let new_start = ret_dst;
@@ -8008,6 +8064,16 @@ impl Vm {
                         self.realm.type_error_proto,
                         "TypeError",
                         "Value is not a constructor",
+                    ));
+                }
+                if invoke_type != INVOKE_CONSTRUCT && eff_new_target.is_undefined() && matches!(fn_type, 9 | FN_TYPE_DERIVED_CTOR) {
+                    return CallOutcome::Throw(make_error_obj(
+                        &mut self.heap,
+                        &mut self.strings,
+                        &self.wk,
+                        self.realm.type_error_proto,
+                        "TypeError",
+                        "Class constructor cannot be invoked without 'new'",
                     ));
                 }
                 // Generator (sync or async) function call evaluates its parameter prologue
@@ -11866,8 +11932,14 @@ impl Vm {
                         };
                         let super_key = self.wk.special_super;
                         let args_key = self.wk.arguments;
-                        // Bind spec-compliant `arguments` object for real functions (fn_type >= 3)
-                        if fn_type >= 3 {
+                        let args_needed = fn_type >= 3
+                            && !param_keys.contains(&args_key)
+                            && !(!has_param_exprs
+                                && self.name_scratch.iter().zip(self.flag_scratch.iter()).any(|(&n, &fl)| {
+                                    n == args_key && ((fl & SLOT_FUNC_DECL) != 0 || (fl & SLOT_LEXICAL) != 0)
+                                }));
+                        // Bind spec-compliant `arguments` object for real functions when not shadowed
+                        if args_needed {
                             let mut args_obj = JsObject::new(Some(self.realm.object_proto));
                             for i in 0..arg_count {
                                 let idx_k = self.strings.intern_str(&i.to_string());
@@ -12318,6 +12390,51 @@ impl Vm {
                     let key = self.stack[sp + 1];
                     let val = self.stack[sp + 2];
                     if let Some(r) = target.as_obj() {
+                        if matches!(self.heap.get(r), HeapObj::Proxy(_)) {
+                            let k_obj = self.strings.intern_str("Object");
+                            let k_def = self.strings.intern_str("defineProperty");
+                            let obj_ctor_ref = self
+                                .lookup_proto_prop(Some(self.realm.global_obj), PropKey::Str(k_obj))
+                                .and_then(|d| match d.kind { PropKind::Data { value, .. } => value.as_obj(), _ => None });
+                            if let Some(oc) = obj_ctor_ref {
+                                if let Some(PropDesc { kind: PropKind::Data { value: def_fn, .. }, .. }) =
+                                    self.lookup_proto_prop(Some(oc), PropKey::Str(k_def))
+                                {
+                                    let mut desc_obj = JsObject::new(Some(self.realm.object_proto));
+                                    let kw = self.strings.intern_str("writable");
+                                    let ke = self.strings.intern_str("enumerable");
+                                    let kc = self.strings.intern_str("configurable");
+                                    prop_list_define(&mut desc_obj.props, PropKey::Str(self.wk.value), PropDesc::data(val));
+                                    prop_list_define(&mut desc_obj.props, PropKey::Str(kw), PropDesc::data(JsValue::TRUE));
+                                    prop_list_define(&mut desc_obj.props, PropKey::Str(ke), PropDesc::data(JsValue::TRUE));
+                                    prop_list_define(&mut desc_obj.props, PropKey::Str(kc), PropDesc::data(JsValue::TRUE));
+                                    let desc_ref = self.heap.alloc(HeapObj::Object(desc_obj));
+                                    let ret_dst = sp;
+                                    let arg_start = sp;
+                                    self.ensure_stack(arg_start + 4);
+                                    self.stack[arg_start] = target;
+                                    self.stack[arg_start + 1] = key;
+                                    self.stack[arg_start + 2] = JsValue::from_obj(desc_ref);
+                                    sp = arg_start + 3;
+                                    sync_to_self!();
+                                    match self.invoke_callable(
+                                        def_fn,
+                                        JsValue::from_obj(oc),
+                                        arg_start,
+                                        3,
+                                        ret_dst,
+                                        INVOKE_APPLY,
+                                        false,
+                                    ) {
+                                        CallOutcome::EnteredFrame | CallOutcome::Returned => sync_from_self!(),
+                                        CallOutcome::HostCall(id) => return StepResult::HostCall(id),
+                                        CallOutcome::CompileRequest => return StepResult::CompileRequest,
+                                        CallOutcome::Throw(err) => handle_throw!(err),
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
                         match self.heap.get(r) {
                             HeapObj::Array(_) => {
                                 if let Some(idx) = self.parse_array_index(key) {
@@ -12502,6 +12619,7 @@ impl Vm {
                         if matches!(self.heap.get(r), HeapObj::Env(_)) {
                             let name = self.to_str_key(key);
                             let mut cur = Some(r);
+                            let mut found = false;
                             while let Some(er) = cur {
                                 let env_with = self.heap.get_env(er).with_obj;
                                 let env_parent = self.heap.get_env(er).parent;
@@ -12515,6 +12633,7 @@ impl Vm {
                                         } else {
                                             resolved = JsValue::from_obj(wo);
                                         }
+                                        found = true;
                                         break;
                                     }
                                     cur = env_parent;
@@ -12522,9 +12641,17 @@ impl Vm {
                                 }
                                 if self.heap.get_env(er).resolve_index(name).is_some() {
                                     resolved = JsValue::from_obj(er);
+                                    found = true;
                                     break;
                                 }
                                 cur = env_parent;
+                            }
+                            if op == 37
+                                && !found
+                                && self.strict
+                                && self.lookup_proto_prop(Some(self.realm.global_obj), PropKey::Str(name)).is_none()
+                            {
+                                resolved = JsValue::EMPTY;
                             }
                         }
                     }
