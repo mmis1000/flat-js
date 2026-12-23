@@ -238,7 +238,8 @@ import Monaco from './components/monaco.vue'
 import RustDebugger from './components/rust-debugger.vue'
 import GameCanvas from './components/game-canvas.vue'
 import { useWorkspace } from './workspace'
-import { entryName, sourceFile } from './module-project'
+import { arenaExample, entryName, sourceFile } from './module-project'
+import { bundleModulesForRustVm } from './rust-module-linker'
 import { compile } from '../src'
 import type { DebugInfo } from '../src/compiler'
 import { getProgramFunctionSpans, getProgramSource } from '../src/compiler/shared'
@@ -280,25 +281,10 @@ function sameSourceMapPos(
     )
 }
 
-const DEFAULT_DEMO_CODE = `// Rust WASM VM Demo — try setting a breakpoint or adding \`debugger;\`
-function stepTurn(deg) {
-    rotate(deg)
-    move(60)
-    shoot()
-}
-
-let turn = 0
-print('Rust WASM VM ready!')
-debugger
-while (!won() && turn < 60) {
-    const angle = (turn % 2 === 0) ? 25 : -15
-    stepTurn(angle)
-    turn++
-}
-print('Finished at turn ' + turn)
-`
-
 const HOST_PREAMBLE_SOURCE = `
+globalThis.print = function print(val) {
+    __vmPrintRaw(JSON.stringify(val, undefined, 2));
+};
 globalThis.scan = function scan(rays) {
     __vmWaitForScan(rays);
     return JSON.parse(__vmGetScanResultJson());
@@ -317,11 +303,11 @@ export default defineComponent({
         GameCanvas,
     },
     setup() {
-        return useWorkspace([sourceFile(entryName, DEFAULT_DEMO_CODE)])
+        return useWorkspace(arenaExample())
     },
     data() {
         return {
-            selectedSnippetId: 'rust-demo',
+            selectedSnippetId: 'modules',
             result: '',
             replText: '',
             state: 'idle' as State,
@@ -354,10 +340,7 @@ export default defineComponent({
     },
     computed: {
         snippetList(): CodeSnippet[] {
-            return [
-                { id: 'rust-demo', label: 'Rust WASM · Debugger starter', code: DEFAULT_DEMO_CODE },
-                ...CODE_SNIPPETS,
-            ]
+            return [{ id: 'modules', label: 'Modules · Robot pilot', code: '' }, ...CODE_SNIPPETS]
         },
         avgTicksLabel(): string {
             const h = this.scoreHistory
@@ -396,8 +379,8 @@ export default defineComponent({
     },
     methods: {
         applySnippet() {
-            const s = this.snippetList.find(x => x.id === this.selectedSnippetId)
-            this.replaceFiles([sourceFile(entryName, s ? s.code : DEFAULT_DEMO_CODE)])
+            const s = CODE_SNIPPETS.find(x => x.id === this.selectedSnippetId)
+            this.replaceFiles(s ? [sourceFile(entryName, s.code)] : arenaExample())
         },
         printError(err: unknown) {
             this.result += String(err) + '\n'
@@ -527,12 +510,8 @@ export default defineComponent({
                 this.sim = sim
                 this.simRunner = runner
 
-                session.registerHostFunction('print', ctx => {
-                    const parts: string[] = []
-                    for (let i = 0; i < ctx.argc; i++) {
-                        parts.push(ctx.argString(i))
-                    }
-                    this.result += parts.join(' ') + '\n'
+                session.registerHostFunction('__vmPrintRaw', ctx => {
+                    this.result += ctx.argString(0) + '\n'
                     ctx.returnUndefined()
                 })
                 session.registerHostFunction('clear', ctx => {
@@ -598,7 +577,11 @@ export default defineComponent({
                     }
                 }
 
-                const [program, info] = compile(this.currentFile.code, { range: true })
+                const isMulti = this.selectedSnippetId === 'modules' || this.files.length > 1
+                const entrySource = isMulti
+                    ? bundleModulesForRustVm(this.files, entryName)
+                    : this.files[0].code
+                const [program, info] = compile(entrySource, { range: true })
                 this.debugInfo = info
                 const srcText = getProgramSource(program)
                 const spans = getProgramFunctionSpans(program)
