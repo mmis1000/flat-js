@@ -21,7 +21,21 @@ const AMBIGUOUS = Symbol('AMBIGUOUS')
  * with live namespace bindings on `globalThis.__rustMods`, so multi-file snippets
  * (such as `arenaExample()`) run identically inside the Rust WASM VM.
  */
+export interface BundledLineOrigin {
+    file: string
+    line: number
+}
+
+export interface BundledModuleResult {
+    code: string
+    lineMap: Array<BundledLineOrigin | null>
+}
+
 export function bundleModulesForRustVm(files: SourceFile[], entryId = entryName): string {
+    return bundleModulesForRustVmWithMap(files, entryId).code
+}
+
+export function bundleModulesForRustVmWithMap(files: SourceFile[], entryId = entryName): BundledModuleResult {
     const byName = new Map<string, SourceFile>()
     for (const f of files) byName.set(f.name, f)
 
@@ -110,10 +124,11 @@ export function bundleModulesForRustVm(files: SourceFile[], entryId = entryName)
         }
     }
 
-    const parts: string[] = [
+    const lines: string[] = [
         `const __rustMods = globalThis.__rustMods = new Array(${order.length});`,
         ...order.map(m => `__rustMods[${m.idx}] = Object.create(null);`),
     ]
+    const lineMap: Array<BundledLineOrigin | null> = lines.map(() => null)
 
     for (const mod of order) {
         const replacements = new Map<string, string>()
@@ -154,23 +169,37 @@ export function bundleModulesForRustVm(files: SourceFile[], entryId = entryName)
             }
         }
 
-        parts.push(
+        const headerLines = [
             `// --- ${mod.id} ---`,
-            `(() => {\n"use strict";\n${getters.join('\n')}\n${rewritten}\n})();`
-        )
+            '(() => {',
+            '"use strict";',
+            ...getters,
+        ]
+        for (const hl of headerLines) {
+            lines.push(hl)
+            lineMap.push(null)
+        }
+        const bodyLines = rewritten.split('\n')
+        for (let li = 0; li < bodyLines.length; li++) {
+            lines.push(bodyLines[li])
+            lineMap.push({ file: mod.id, line: li })
+        }
+        lines.push('})();')
+        lineMap.push(null)
     }
 
     // Ensure entry runs last (order is already post-order topological with entry last)
     void entry
-    return parts.join('\n')
+    return { code: lines.join('\n'), lineMap }
 }
 
 function stripModuleSyntax(code: string): string {
+    const blankLines = (m: string) => m.replace(/[^\n]/g, '')
     return code
-        .replace(/^\s*import\s+[\s\S]*?\s+from\s+['"][^'"]+['"]\s*;?/gm, '')
-        .replace(/^\s*import\s+['"][^'"]+['"]\s*;?/gm, '')
+        .replace(/^\s*import\s+[\s\S]*?\s+from\s+['"][^'"]+['"]\s*;?/gm, blankLines)
+        .replace(/^\s*import\s+['"][^'"]+['"]\s*;?/gm, blankLines)
         .replace(/^\s*export\s+(?=(?:async\s+)?function\b|class\b|const\b|let\b|var\b)/gm, '')
-        .replace(/^\s*export\s*\{[^}]*\}\s*(?:from\s+['"][^'"]+['"])?\s*;?/gm, '')
+        .replace(/^\s*export\s*\{[^}]*\}\s*(?:from\s+['"][^'"]+['"])?\s*;?/gm, blankLines)
 }
 
 /**

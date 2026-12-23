@@ -239,7 +239,7 @@ import RustDebugger from './components/rust-debugger.vue'
 import GameCanvas from './components/game-canvas.vue'
 import { useWorkspace } from './workspace'
 import { arenaExample, entryName, sourceFile } from './module-project'
-import { bundleModulesForRustVm } from './rust-module-linker'
+import { BundledLineOrigin, bundleModulesForRustVmWithMap } from './rust-module-linker'
 import { compile } from '../src'
 import type { DebugInfo } from '../src/compiler'
 import { getProgramFunctionSpans, getProgramSource } from '../src/compiler/shared'
@@ -338,6 +338,7 @@ export default defineComponent({
             mobileBottomTab: 'game' as 'game' | 'output',
             mobileGameOptionsOpen: false,
             highlightRafId: 0,
+            bundledLineMap: [] as Array<BundledLineOrigin | null>,
         }
     },
     computed: {
@@ -402,9 +403,30 @@ export default defineComponent({
         isInternalAtPc(pc: number): boolean {
             return this.debugInfo.internals[pc] ?? true
         },
-        getBreakpointLinesInPos(pos: [number, number, number, number] | undefined): number[] {
-            if (!pos) return []
-            return this.currentFile.breakpoints.filter(line => line > pos[0] && line <= pos[2] + 1)
+        mapSourcePos(pos: [number, number, number, number] | undefined): { file: string; range: [number, number, number, number] } | null {
+            if (!pos) return null
+            const [r1, c1, r2, c2] = pos
+            if (this.bundledLineMap.length > 0) {
+                const startOrigin = this.bundledLineMap[r1]
+                if (!startOrigin) return null
+                const endOrigin = this.bundledLineMap[r2]
+                const endLine = endOrigin && endOrigin.file === startOrigin.file ? endOrigin.line : startOrigin.line
+                return {
+                    file: startOrigin.file,
+                    range: [startOrigin.line + 1, endLine === startOrigin.line ? c1 + 1 : 1, endLine + 1, endLine === startOrigin.line ? c2 + 1 : 1000],
+                }
+            }
+            const fileName = this.files[0]?.name ?? entryName
+            return { file: fileName, range: [r1 + 1, c1 + 1, r2 + 1, c2 + 1] }
+        },
+        getBreakpointLinesInPos(pos: [number, number, number, number] | undefined): string[] {
+            const mapped = this.mapSourcePos(pos)
+            if (!mapped) return []
+            const targetFile = this.files.find(f => f.name === mapped.file)
+            if (!targetFile) return []
+            return targetFile.breakpoints
+                .filter(line => line >= mapped.range[0] && line <= mapped.range[2])
+                .map(line => mapped.file + ':' + line)
         },
         loadObjectProps(refId: number): RustDebugBinding[] {
             return this.session ? this.session.getObjectProps(refId) : []
@@ -445,9 +467,13 @@ export default defineComponent({
                     }
                 }
             }
-            if (pos) {
-                const [r1, c1, r2, c2] = pos
-                this.highlights = [[r1 + 1, c1 + 1, r2 + 1, c2 + 1]]
+            const mapped = this.mapSourcePos(pos)
+            if (mapped) {
+                if (this.active !== mapped.file) {
+                    this.active = mapped.file
+                }
+                this.highlighted = mapped.file
+                this.highlights = [mapped.range]
             } else {
                 this.highlights = []
             }
@@ -477,6 +503,8 @@ export default defineComponent({
             this.debugFrames = []
             this.debugScopes = []
             this.highlights = []
+            this.highlighted = ''
+            this.bundledLineMap = []
             this.selectedFrameIndex = 0
         },
         releaseVmResources() {
@@ -585,9 +613,15 @@ export default defineComponent({
                 }
 
                 const isMulti = this.selectedSnippetId === 'modules' || this.files.length > 1
-                const entrySource = isMulti
-                    ? bundleModulesForRustVm(this.files, entryName)
-                    : this.files[0].code
+                let entrySource: string
+                if (isMulti) {
+                    const bundled = bundleModulesForRustVmWithMap(this.files, entryName)
+                    entrySource = bundled.code
+                    this.bundledLineMap = bundled.lineMap
+                } else {
+                    entrySource = this.files[0].code
+                    this.bundledLineMap = []
+                }
                 const [program, info] = compile(entrySource, { range: true })
                 this.debugInfo = info
                 const srcText = getProgramSource(program)
@@ -720,7 +754,7 @@ export default defineComponent({
             }
 
             let prevPos = this.getPosAtPc(session.getCurrentPc())
-            const ignoredLines = new Set<number>(
+            const ignoredLines = new Set<string>(
                 resumedFromPause ? this.getBreakpointLinesInPos(prevPos) : []
             )
 
