@@ -16,7 +16,7 @@ use crate::builtins::{
     B_PROMISE_FINALLY, B_PROMISE_RACE, B_PROMISE_REJECT, B_PROMISE_RESOLVE, B_PROMISE_THEN,
     B_PROMISE_WITH_RESOLVERS, B_PROXY_CTOR, B_PROXY_REVOCABLE, B_REFLECT_APPLY,
     B_REFLECT_CONSTRUCT, B_REFLECT_GET, B_REFLECT_SET, B_REGEXP_CTOR, B_STRING_CTOR, B_SYMBOL_CTOR, B_SYMBOL_FOR,
-    B_VM_EVAL_DEFERRED_MOD,
+    B_VM_EVAL_DEFERRED_MOD, B_VM_EXEC_MOD_BODY, B_VM_MOD_INFO, B_VM_MOD_SET_STATUS,
 };
 use crate::heap::{
     prop_list_define, prop_list_delete, prop_list_get, prop_list_set_data, ENV_GLOBAL,
@@ -1078,19 +1078,92 @@ impl Vm {
         if idx >= self.modules.len() {
             return Err(VmError::InvalidProgram);
         }
-        self.prepare_extra(end)?;
-        let prog_id = self.prog_id;
+        if end < 8 || end > self.staging_extra_code.len() {
+            return Err(VmError::InvalidProgram);
+        }
+        let code = core::mem::take(&mut self.staging_extra_code);
+        let negative_zero = core::mem::take(&mut self.staging_extra_neg_zero);
+        let pool = vec![JsValue::EMPTY; end];
+        self.extra_programs.push(CompiledProgram { code, negative_zero, pool, source_utf16: Vec::new(), fn_spans: Vec::new() });
+        let prog_id = self.extra_programs.len();
+
+        // Save all live VM execution state so module_load_bytecode is 100% re-entrant
+        // safe when invoked from inside a HostCall (e.g. dynamic import()).
+        let saved_stack = core::mem::replace(&mut self.stack, vec![JsValue::UNDEFINED; 64]);
+        let saved_sp = self.sp;
+        let saved_frames = core::mem::take(&mut self.frames);
+        let saved_try_frames = core::mem::take(&mut self.try_frames);
+        let saved_continuations = core::mem::take(&mut self.continuations);
+        let saved_gen_callers = core::mem::take(&mut self.gen_callers);
+        let saved_prog_id = self.prog_id;
+        let saved_pc = self.pc;
+        let saved_scope = self.scope;
+        let saved_arg_base = self.arg_base;
+        let saved_arg_count = self.arg_count;
+        let saved_is_top_level = self.is_top_level;
+        let saved_is_eval = self.is_eval;
+        let saved_eval_result = self.eval_result;
+        let saved_this_val = self.this_val;
+        let saved_callee = self.callee;
+        let saved_invoke_type = self.invoke_type;
+        let saved_strict = self.strict;
+        let saved_try_base = self.try_base;
+        let saved_stop_at_pc = self.stop_at_pc;
+        let saved_pending_host_call = self.pending_host_call.take();
+        let saved_pending_compile = self.pending_compile.take();
+        let saved_pending_new_target = self.pending_new_target.take();
+        let saved_new_target = self.new_target;
+
         let mod_env = self.modules[idx].module_env;
+        self.sp = 0;
+        self.prog_id = prog_id;
+        self.pc = 0;
         self.scope = mod_env;
+        self.arg_base = 0;
+        self.arg_count = 0;
         self.is_top_level = false;
-        self.strict = true;
+        self.is_eval = false;
+        self.eval_result = JsValue::UNDEFINED;
         self.this_val = JsValue::UNDEFINED;
+        self.callee = JsValue::UNDEFINED;
+        self.invoke_type = INVOKE_APPLY;
+        self.strict = true;
+        self.try_base = 0;
         self.stop_at_pc = body_offset;
+        self.new_target = JsValue::UNDEFINED;
+
         let res = self.step(1_000_000);
-        self.stop_at_pc = usize::MAX;
+        let new_scope = self.scope;
+
+        // Restore live VM execution state unconditionally
+        self.stack = saved_stack;
+        self.sp = saved_sp;
+        self.frames = saved_frames;
+        self.try_frames = saved_try_frames;
+        self.continuations = saved_continuations;
+        self.gen_callers = saved_gen_callers;
+        self.prog_id = saved_prog_id;
+        self.pc = saved_pc;
+        self.scope = saved_scope;
+        self.arg_base = saved_arg_base;
+        self.arg_count = saved_arg_count;
+        self.is_top_level = saved_is_top_level;
+        self.is_eval = saved_is_eval;
+        self.eval_result = saved_eval_result;
+        self.this_val = saved_this_val;
+        self.callee = saved_callee;
+        self.invoke_type = saved_invoke_type;
+        self.strict = saved_strict;
+        self.try_base = saved_try_base;
+        self.stop_at_pc = saved_stop_at_pc;
+        self.pending_host_call = saved_pending_host_call;
+        self.pending_compile = saved_pending_compile;
+        self.pending_new_target = saved_pending_new_target;
+        self.new_target = saved_new_target;
+
         match res {
             StepResult::Done(_) => {
-                self.modules[idx].module_scope = Some(self.scope);
+                self.modules[idx].module_scope = Some(new_scope);
                 self.modules[idx].prog_id = prog_id;
                 self.modules[idx].body_offset = body_offset;
                 Ok(0)
@@ -4398,7 +4471,9 @@ impl Vm {
         let caller = self.frames.pop().expect("call frame underflow");
         if let FrameType::ModuleEval(mid) = caller.kind {
             if let Some(m) = self.modules.get_mut(mid as usize) {
-                m.status = MOD_EVALUATED;
+                if !m.has_tla {
+                    m.status = MOD_EVALUATED;
+                }
             }
         }
         if matches!(caller.kind, FrameType::ProxyConstructCheck) && !effective.is_obj() {
@@ -5489,7 +5564,10 @@ impl Vm {
                 cur = env_parent;
                 continue;
             }
-            if self.heap.get_env(er).resolve_index(name).is_some() {
+            let env = self.heap.get_env(er);
+            if env.resolve_index(name).is_some()
+                || env.indirect.as_ref().map_or(false, |ind| ind.iter().any(|(ln, _, _)| *ln == name))
+            {
                 resolved = JsValue::from_obj(er);
                 found = true;
                 break;
@@ -9915,6 +9993,125 @@ impl Vm {
                     }
                     self.sp = new_arg_start + expanded.len();
                     return self.invoke_callable(this_val, target_this, new_arg_start, expanded.len(), ret_dst, INVOKE_APPLY, false);
+                }
+
+                // Dynamic import / native module graph helpers: B_VM_MOD_INFO, B_VM_MOD_SET_STATUS, B_VM_EXEC_MOD_BODY
+                if id == B_VM_MOD_INFO {
+                    let mid = if arg_count >= 1 { self.stack[arg_start].to_i32_fast() as usize } else { usize::MAX };
+                    let out = if let Some(m) = self.modules.get(mid) {
+                        let status = m.status;
+                        let has_tla = m.has_tla;
+                        let deps = m.eager_deps.clone();
+                        let ns = m.namespace.map_or(JsValue::UNDEFINED, JsValue::from_obj);
+                        let def_ns = m.deferred_namespace.map_or(JsValue::UNDEFINED, JsValue::from_obj);
+                        let err = m.eval_error;
+                        let mut dep_arr = JsArray::new(Some(self.realm.array_proto));
+                        for d in deps {
+                            dep_arr.elements.push(JsValue::from_i32(d as i32));
+                        }
+                        let dep_ref = self.heap.alloc(HeapObj::Array(dep_arr));
+                        let mut info = JsArray::new(Some(self.realm.array_proto));
+                        info.elements.push(JsValue::from_i32(status as i32));
+                        info.elements.push(JsValue::from_bool(has_tla));
+                        info.elements.push(JsValue::from_obj(dep_ref));
+                        info.elements.push(ns);
+                        info.elements.push(def_ns);
+                        info.elements.push(err);
+                        JsValue::from_obj(self.heap.alloc(HeapObj::Array(info)))
+                    } else {
+                        JsValue::UNDEFINED
+                    };
+                    self.sp = ret_dst;
+                    self.ensure_stack(self.sp + 1);
+                    self.stack[self.sp] = out;
+                    self.sp += 1;
+                    return CallOutcome::Returned;
+                }
+                if id == B_VM_MOD_SET_STATUS {
+                    let mid = if arg_count >= 1 { self.stack[arg_start].to_i32_fast() as usize } else { usize::MAX };
+                    let st = if arg_count >= 2 { self.stack[arg_start + 1].to_i32_fast() as u8 } else { MOD_LINKED };
+                    let err = if arg_count >= 3 { self.stack[arg_start + 2] } else { JsValue::UNDEFINED };
+                    if let Some(m) = self.modules.get_mut(mid) {
+                        m.status = st;
+                        if st == MOD_FAILED {
+                            m.eval_error = err;
+                        }
+                    }
+                    self.sp = ret_dst;
+                    self.ensure_stack(self.sp + 1);
+                    self.stack[self.sp] = JsValue::UNDEFINED;
+                    self.sp += 1;
+                    return CallOutcome::Returned;
+                }
+                if id == B_VM_EXEC_MOD_BODY {
+                    let mid = if arg_count >= 1 { self.stack[arg_start].to_i32_fast() as usize } else { usize::MAX };
+                    let Some((m_prog_id, m_body_off, m_scope, m_has_tla)) = self.modules.get(mid).map(|m| {
+                        (m.prog_id, m.body_offset, m.module_scope.unwrap_or(m.module_env), m.has_tla)
+                    }) else {
+                        self.sp = ret_dst;
+                        self.ensure_stack(self.sp + 1);
+                        self.stack[self.sp] = JsValue::UNDEFINED;
+                        self.sp += 1;
+                        return CallOutcome::Returned;
+                    };
+                    if m_has_tla {
+                        let result_promise = self.alloc_promise(PROMISE_PENDING, JsValue::UNDEFINED);
+                        let gen_ref = self.heap.alloc(HeapObj::Generator(JsGenerator {
+                            state: GEN_SUSPENDED_START,
+                            prog_id: m_prog_id,
+                            pc: m_body_off,
+                            scope: m_scope,
+                            this_val: JsValue::UNDEFINED,
+                            callee: JsValue::UNDEFINED,
+                            strict: true,
+                            saved_args: Vec::new(),
+                            saved_stack: Vec::new(),
+                            saved_try_frames: Vec::new(),
+                            pending_resume_kind: GEN_RESUME_NEXT,
+                            pending_resume_val: JsValue::UNDEFINED,
+                            async_promise: Some(result_promise),
+                            async_queue: Vec::new(),
+                            delegate: None,
+                            delegate_next: None,
+                            is_async_gen: false,
+                            awaiting_ys_kind: 0,
+                            proto: Some(self.realm.generator_proto),
+                        }));
+                        return self.resume_generator(JsValue::from_obj(gen_ref), GEN_RESUME_NEXT, JsValue::UNDEFINED, ret_dst, false);
+                    }
+                    self.frames.push(CallFrame {
+                        kind: FrameType::ModuleEval(mid as u32),
+                        prog_id: self.prog_id,
+                        pc: self.pc,
+                        scope: self.scope,
+                        arg_base: self.arg_base,
+                        arg_count: self.arg_count,
+                        ret_dst,
+                        restore_sp: ret_dst + 1,
+                        is_top_level: self.is_top_level,
+                        is_eval: self.is_eval,
+                        saved_eval_result: self.eval_result,
+                        this_val: self.this_val,
+                        callee: self.callee,
+                        invoke_type: self.invoke_type,
+                        strict: self.strict,
+                        try_base: self.try_base,
+                        realm_id: self.cur_realm_id,
+                    });
+                    self.prog_id = m_prog_id;
+                    self.pc = m_body_off;
+                    self.scope = m_scope;
+                    self.arg_base = 0;
+                    self.arg_count = 0;
+                    self.is_top_level = false;
+                    self.is_eval = false;
+                    self.this_val = JsValue::UNDEFINED;
+                    self.callee = JsValue::UNDEFINED;
+                    self.invoke_type = INVOKE_APPLY;
+                    self.strict = true;
+                    self.try_base = self.try_frames.len();
+                    self.sp = ret_dst;
+                    return CallOutcome::EnteredFrame;
                 }
 
                 // Handle B_VM_EVAL_DEFERRED_MOD (ES2026 import defer synchronous evaluation)

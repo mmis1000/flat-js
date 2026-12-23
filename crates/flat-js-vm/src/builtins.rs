@@ -674,6 +674,10 @@ pub const B_SAB_GROW: u16 = 450;
 pub const B_MAP_KEYS: u16 = 451;
 pub const B_MAP_VALUES: u16 = 452;
 pub const B_ERROR_PROTO_TO_STRING: u16 = 453;
+pub const B_VM_IS_MODULE_NS: u16 = 454;
+pub const B_VM_MOD_INFO: u16 = 455;
+pub const B_VM_MOD_SET_STATUS: u16 = 456;
+pub const B_VM_EXEC_MOD_BODY: u16 = 457;
 
 pub fn is_native_constructor(id: u16) -> bool {
     matches!(
@@ -6213,6 +6217,13 @@ pub fn call_leaf_builtin(
             });
             Ok(JsValue::from_bool(is_err))
         }
+        B_VM_IS_MODULE_NS => {
+            let is_mns = arg(0).as_obj().map_or(false, |r| match heap.get(r) {
+                HeapObj::Object(o) => o.module_ns.is_some(),
+                _ => false,
+            });
+            Ok(JsValue::from_bool(is_mns))
+        }
         B_FUNCTION_PROTO => Ok(JsValue::UNDEFINED),
         B_VM_BOUND_TARGET => {
             if let Some(r) = arg(0).as_obj() {
@@ -8633,6 +8644,10 @@ pub fn make_stdlib_internals(
     def_method(heap, strings, function_proto, obj, "validateTA", B_VM_VALIDATE_TA, 1);
     def_method(heap, strings, function_proto, obj, "proxyInfo", B_VM_PROXY_INFO, 1);
     def_method(heap, strings, function_proto, obj, "isError", B_VM_IS_ERROR, 1);
+    def_method(heap, strings, function_proto, obj, "isModuleNs", B_VM_IS_MODULE_NS, 1);
+    def_method(heap, strings, function_proto, obj, "modInfo", B_VM_MOD_INFO, 1);
+    def_method(heap, strings, function_proto, obj, "modSetStatus", B_VM_MOD_SET_STATUS, 3);
+    def_method(heap, strings, function_proto, obj, "execModBody", B_VM_EXEC_MOD_BODY, 1);
     def_method(heap, strings, function_proto, obj, "markError", B_VM_MARK_ERROR, 1);
     def_method(heap, strings, function_proto, obj, "nextPresentIndex", B_VM_NEXT_PRESENT_INDEX, 3);
     def_method(heap, strings, function_proto, obj, "prevPresentIndex", B_VM_PREV_PRESENT_INDEX, 2);

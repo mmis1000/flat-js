@@ -48,6 +48,7 @@ function __t262_import(spec, kind) {
     var payload = __t262_load_mod(String(spec), String(kind || 'eval'));
     if (typeof payload !== 'string') throw new SyntaxError('Cannot load module: ' + spec);
     if (payload.indexOf('ERR:') === 0) throw new SyntaxError(payload.slice(4));
+    if (payload.indexOf('MOD:') === 0) return { __vmModId: Number(payload.slice(4)) };
     var sep = payload.indexOf('\\n');
     var key = payload.slice(0, sep);
     var code = payload.slice(sep + 1);
@@ -60,8 +61,8 @@ function __t262_import(spec, kind) {
     const baseHarness = `${loadHarness('sta.js')}\n${loadHarness('assert.js')}\n${$262Prelude}`
 
     const AMBIGUOUS = Symbol('ambiguous')
-    function linkAndValidateModuleGraph(entryAbsPath, entrySource) {
-        const records = new Map()
+    function linkAndValidateModuleGraph(entryAbsPath, entrySource, existingRecords) {
+        const records = existingRecords ? new Map(existingRecords) : new Map()
         const order = []
         function loadRec(absPath, srcOverride, reqAttr) {
             const attrType = (reqAttr && reqAttr.type) || 'js'
@@ -399,6 +400,117 @@ function __t262_import(spec, kind) {
                     exp.vm_define_host_global(h, rBytes.length, 4)
                 }
             }
+            const modRegistry = new Map()
+            const instantiateVmModules = (linked) => {
+                const newRecs = linked.order.filter(r => r.vmModId === undefined)
+                for (const rec of newRecs) {
+                    const uBytes = enc.encode(rec.id)
+                    const uPtr = exp.vm_io_buf_alloc(h, uBytes.length)
+                    new Uint8Array(exp.memory.buffer, uPtr, uBytes.length).set(uBytes)
+                    rec.vmModId = exp.vm_module_alloc(h, uBytes.length)
+                }
+                for (const rec of newRecs) {
+                    const prog = rec.compiled.program
+                    for (let i = 0; i < prog.length; i++) exp.vm_put_extra_word(h, i, prog[i])
+                    const lrc = exp.vm_module_load_bytecode(h, rec.vmModId, rec.compiled.bodyOffset, prog.length)
+                    if (lrc === 3) {
+                        const len = exp.vm_format_error(h)
+                        const ptr = exp.vm_io_buf_ptr(h)
+                        return { ok: false, phase: 'runtime', error: dec.decode(new Uint8Array(exp.memory.buffer, ptr, len)) }
+                    }
+                    if (lrc !== 0) {
+                        return { ok: false, phase: 'runtime', error: 'vm_module_load_bytecode failed' }
+                    }
+                    attachProgramSource(h, prog)
+                }
+                const collectExportedNames = (rec, seen = new Set()) => {
+                    if (seen.has(rec)) return new Set()
+                    seen.add(rec)
+                    const names = new Set(rec.compiled.exports.keys())
+                    for (const req of rec.compiled.stars) {
+                        const dep = rec.deps.get(req)
+                        if (dep) {
+                            for (const n of collectExportedNames(dep, seen)) {
+                                if (n !== 'default') names.add(n)
+                            }
+                        }
+                    }
+                    return names
+                }
+                for (const rec of newRecs) {
+                    const names = [...collectExportedNames(rec)].sort()
+                    const nsEntries = []
+                    let totalBytes = 0
+                    for (const ename of names) {
+                        const res = linked.resolveExport(rec, ename)
+                        if (!res || res === AMBIGUOUS || !res.rec) continue
+                        const eBytes = enc.encode(ename)
+                        const tBytes = enc.encode(res.name === null ? '' : res.name)
+                        nsEntries.push({ eBytes, tModId: res.rec.vmModId, tBytes })
+                        totalBytes += 12 + eBytes.length + tBytes.length
+                    }
+                    const ptr = exp.vm_io_buf_alloc(h, totalBytes)
+                    const mem = new Uint8Array(exp.memory.buffer, ptr, totalBytes)
+                    const dv = new DataView(exp.memory.buffer, ptr, totalBytes)
+                    let off = 0
+                    for (const item of nsEntries) {
+                        dv.setUint32(off, item.eBytes.length, true)
+                        dv.setUint32(off + 4, item.tModId, true)
+                        dv.setUint32(off + 8, item.tBytes.length, true)
+                        off += 12
+                        mem.set(item.eBytes, off)
+                        off += item.eBytes.length
+                        mem.set(item.tBytes, off)
+                        off += item.tBytes.length
+                    }
+                    exp.vm_module_finish_namespace(h, rec.vmModId, nsEntries.length)
+                }
+                for (const rec of newRecs) {
+                    const eagerDeps = []
+                    for (const req of rec.compiled.requests) {
+                        if (req.phase === 'defer') continue
+                        const dep = rec.deps.get(req)
+                        if (dep && dep.vmModId !== undefined) eagerDeps.push(dep.vmModId)
+                    }
+                    if (typeof exp.vm_module_set_deps === 'function') {
+                        const dPtr = exp.vm_io_buf_alloc(h, eagerDeps.length * 4)
+                        const dv = new DataView(exp.memory.buffer, dPtr, eagerDeps.length * 4)
+                        for (let di = 0; di < eagerDeps.length; di++) dv.setUint32(di * 4, eagerDeps[di], true)
+                        exp.vm_module_set_deps(h, rec.vmModId, rec.compiled.hasAwait ? 1 : 0, eagerDeps.length)
+                    }
+                    for (const [localName, ref] of rec.compiled.imports.entries()) {
+                        const dep = rec.deps.get(ref.request)
+                        if (!dep) continue
+                        const lBytes = enc.encode(localName)
+                        if (ref.name === null) {
+                            const ptr = exp.vm_io_buf_alloc(h, lBytes.length)
+                            new Uint8Array(exp.memory.buffer, ptr, lBytes.length).set(lBytes)
+                            if (ref.request.phase === 'defer' && typeof exp.vm_module_bind_deferred_import === 'function') {
+                                exp.vm_module_bind_deferred_import(h, rec.vmModId, dep.vmModId, lBytes.length)
+                            } else {
+                                exp.vm_module_bind_import(h, rec.vmModId, dep.vmModId, lBytes.length, 0)
+                            }
+                        } else {
+                            const res = linked.resolveExport(dep, ref.name)
+                            if (!res || res === AMBIGUOUS || !res.rec) continue
+                            if (res.name === null) {
+                                const ptr = exp.vm_io_buf_alloc(h, lBytes.length)
+                                new Uint8Array(exp.memory.buffer, ptr, lBytes.length).set(lBytes)
+                                exp.vm_module_bind_import(h, rec.vmModId, res.rec.vmModId, lBytes.length, 0)
+                            } else {
+                                const tBytes = enc.encode(res.name)
+                                const ptr = exp.vm_io_buf_alloc(h, lBytes.length + tBytes.length)
+                                const mem = new Uint8Array(exp.memory.buffer, ptr, lBytes.length + tBytes.length)
+                                mem.set(lBytes, 0)
+                                mem.set(tBytes, lBytes.length)
+                                exp.vm_module_bind_import(h, rec.vmModId, res.rec.vmModId, lBytes.length, tBytes.length)
+                            }
+                        }
+                    }
+                }
+                for (const [k, v] of linked.records.entries()) modRegistry.set(k, v)
+                return null
+            }
             if (preludeWords) {
                 for (let i = 0; i < preludeWords.length; i++) exp.vm_put_word(h, i, preludeWords[i])
                 if (exp.vm_prepare(h, preludeWords.length) !== 0) {
@@ -451,112 +563,8 @@ function __t262_import(spec, kind) {
                     return { ok: false, phase: 'runtime', error: 'prelude failed' }
                 }
                 if (linkedModules && typeof exp.vm_module_alloc === 'function') {
-                    // Instantiate all modules in graph with real live bindings + exotic namespaces
-                    for (const rec of linkedModules.order) {
-                        const uBytes = enc.encode(rec.id)
-                        const uPtr = exp.vm_io_buf_alloc(h, uBytes.length)
-                        new Uint8Array(exp.memory.buffer, uPtr, uBytes.length).set(uBytes)
-                        rec.vmModId = exp.vm_module_alloc(h, uBytes.length)
-                    }
-                    for (const rec of linkedModules.order) {
-                        const prog = rec.compiled.program
-                        for (let i = 0; i < prog.length; i++) exp.vm_put_extra_word(h, i, prog[i])
-                        const lrc = exp.vm_module_load_bytecode(h, rec.vmModId, rec.compiled.bodyOffset, prog.length)
-                        if (lrc === 3) {
-                            const len = exp.vm_format_error(h)
-                            const ptr = exp.vm_io_buf_ptr(h)
-                            return { ok: false, phase: 'runtime', error: dec.decode(new Uint8Array(exp.memory.buffer, ptr, len)) }
-                        }
-                        if (lrc !== 0) {
-                            return { ok: false, phase: 'runtime', error: 'vm_module_load_bytecode failed' }
-                        }
-                        attachProgramSource(h, prog)
-                    }
-                    const collectExportedNames = (rec, seen = new Set()) => {
-                        if (seen.has(rec)) return new Set()
-                        seen.add(rec)
-                        const names = new Set(rec.compiled.exports.keys())
-                        for (const req of rec.compiled.stars) {
-                            const dep = rec.deps.get(req)
-                            if (dep) {
-                                for (const n of collectExportedNames(dep, seen)) {
-                                    if (n !== 'default') names.add(n)
-                                }
-                            }
-                        }
-                        return names
-                    }
-                    for (const rec of linkedModules.order) {
-                        const names = [...collectExportedNames(rec)].sort()
-                        const nsEntries = []
-                        let totalBytes = 0
-                        for (const ename of names) {
-                            const res = linkedModules.resolveExport(rec, ename)
-                            if (!res || res === AMBIGUOUS || !res.rec) continue
-                            const eBytes = enc.encode(ename)
-                            const tBytes = enc.encode(res.name === null ? '' : res.name)
-                            nsEntries.push({ eBytes, tModId: res.rec.vmModId, tBytes })
-                            totalBytes += 12 + eBytes.length + tBytes.length
-                        }
-                        const ptr = exp.vm_io_buf_alloc(h, totalBytes)
-                        const mem = new Uint8Array(exp.memory.buffer, ptr, totalBytes)
-                        const dv = new DataView(exp.memory.buffer, ptr, totalBytes)
-                        let off = 0
-                        for (const item of nsEntries) {
-                            dv.setUint32(off, item.eBytes.length, true)
-                            dv.setUint32(off + 4, item.tModId, true)
-                            dv.setUint32(off + 8, item.tBytes.length, true)
-                            off += 12
-                            mem.set(item.eBytes, off)
-                            off += item.eBytes.length
-                            mem.set(item.tBytes, off)
-                            off += item.tBytes.length
-                        }
-                        exp.vm_module_finish_namespace(h, rec.vmModId, nsEntries.length)
-                    }
-                    for (const rec of linkedModules.order) {
-                        const eagerDeps = []
-                        for (const req of rec.compiled.requests) {
-                            if (req.phase === 'defer') continue
-                            const dep = rec.deps.get(req)
-                            if (dep && dep.vmModId !== undefined) eagerDeps.push(dep.vmModId)
-                        }
-                        if (typeof exp.vm_module_set_deps === 'function') {
-                            const dPtr = exp.vm_io_buf_alloc(h, eagerDeps.length * 4)
-                            const dv = new DataView(exp.memory.buffer, dPtr, eagerDeps.length * 4)
-                            for (let di = 0; di < eagerDeps.length; di++) dv.setUint32(di * 4, eagerDeps[di], true)
-                            exp.vm_module_set_deps(h, rec.vmModId, rec.compiled.hasAwait ? 1 : 0, eagerDeps.length)
-                        }
-                        for (const [localName, ref] of rec.compiled.imports.entries()) {
-                            const dep = rec.deps.get(ref.request)
-                            if (!dep) continue
-                            const lBytes = enc.encode(localName)
-                            if (ref.name === null) {
-                                const ptr = exp.vm_io_buf_alloc(h, lBytes.length)
-                                new Uint8Array(exp.memory.buffer, ptr, lBytes.length).set(lBytes)
-                                if (ref.request.phase === 'defer' && typeof exp.vm_module_bind_deferred_import === 'function') {
-                                    exp.vm_module_bind_deferred_import(h, rec.vmModId, dep.vmModId, lBytes.length)
-                                } else {
-                                    exp.vm_module_bind_import(h, rec.vmModId, dep.vmModId, lBytes.length, 0)
-                                }
-                            } else {
-                                const res = linkedModules.resolveExport(dep, ref.name)
-                                if (!res || res === AMBIGUOUS || !res.rec) continue
-                                if (res.name === null) {
-                                    const ptr = exp.vm_io_buf_alloc(h, lBytes.length)
-                                    new Uint8Array(exp.memory.buffer, ptr, lBytes.length).set(lBytes)
-                                    exp.vm_module_bind_import(h, rec.vmModId, res.rec.vmModId, lBytes.length, 0)
-                                } else {
-                                    const tBytes = enc.encode(res.name)
-                                    const ptr = exp.vm_io_buf_alloc(h, lBytes.length + tBytes.length)
-                                    const mem = new Uint8Array(exp.memory.buffer, ptr, lBytes.length + tBytes.length)
-                                    mem.set(lBytes, 0)
-                                    mem.set(tBytes, lBytes.length)
-                                    exp.vm_module_bind_import(h, rec.vmModId, res.rec.vmModId, lBytes.length, tBytes.length)
-                                }
-                            }
-                        }
-                    }
+                    const instErr = instantiateVmModules(linkedModules)
+                    if (instErr) return instErr
                     // Compute modules reachable from root via non-deferred edges (eager evaluation set)
                     const eagerSet = new Set()
                     const markEager = (rec) => {
@@ -568,30 +576,20 @@ function __t262_import(spec, kind) {
                         }
                     }
                     markEager(linkedModules.root)
-                    // Evaluate eager dependency modules in post-order before root module
-                    for (let mi = 0; mi < linkedModules.order.length - 1; mi++) {
-                        const depRec = linkedModules.order[mi]
-                        if (!eagerSet.has(depRec)) continue
-                        if (exp.vm_module_start_evaluate(h, depRec.vmModId) !== 0) {
-                            return { ok: false, phase: 'runtime', error: 'vm_module_start_evaluate dep failed' }
-                        }
+                    // Evaluate eager dependency modules in post-order before root module.
+                    // Per ES262 InnerModuleEvaluation, an async (TLA) module suspends at its first `await`
+                    // without blocking sibling dependencies; only drain pending async microtasks before
+                    // evaluating a parent module that depends on a pending async module.
+                    const pendingAsyncMods = new Set()
+                    const runDepLoop = (drainingOnly, curDepRec) => {
                         let dfuel = 0
                         let dCompiles = 0
-                        let dDraining = false
-                        const depHasAwait = !!(depRec.compiled && depRec.compiled.hasAwait)
                         while (true) {
-                            const dst = dDraining
+                            const dst = drainingOnly
                                 ? exp.vm_drain_microtasks(h, 500_000)
                                 : exp.vm_step(h, 500_000)
                             dfuel += 500_000
-                            if (dst === 0) {
-                                if (depHasAwait && !dDraining && typeof exp.vm_drain_microtasks === 'function') {
-                                    dDraining = true
-                                    continue
-                                }
-                                if (typeof exp.vm_module_mark_finished === 'function') exp.vm_module_mark_finished(h, depRec.vmModId, 0)
-                                break
-                            }
+                            if (dst === 0) return null
                             if (dst === 1 && dfuel < 4_000_000) continue
                             if (dst === 2) {
                                 const hostId = exp.vm_host_call_id(h)
@@ -603,11 +601,17 @@ function __t262_import(spec, kind) {
                                     const spec = dec.decode(new Uint8Array(exp.memory.buffer, sptr, slen))
                                     let payload = ''
                                     try {
-                                        const baseDir = depRec.absPath ? path.dirname(depRec.absPath) : path.dirname(testAbsPath)
+                                        const baseDir = curDepRec && curDepRec.id ? path.dirname(curDepRec.id) : path.dirname(testAbsPath)
                                         const targetAbs = path.resolve(baseDir, spec)
-                                        const linked = linkAndValidateModuleGraph(targetAbs)
-                                        const code = transformSimpleModuleToIIFE(linked.root)
-                                        payload = `${targetAbs}\n${code}`
+                                        const linked = linkAndValidateModuleGraph(targetAbs, undefined, modRegistry)
+                                        if (typeof exp.vm_module_alloc === 'function') {
+                                            const instErr = instantiateVmModules(linked)
+                                            if (instErr) payload = `ERR:${instErr.error}`
+                                            else payload = `MOD:${linked.root.vmModId}`
+                                        } else {
+                                            const code = transformSimpleModuleToIIFE(linked.root)
+                                            payload = `${targetAbs}\n${code}`
+                                        }
                                     } catch (e) {
                                         payload = `ERR:${e && e.message ? e.message : String(e)}`
                                     }
@@ -657,13 +661,57 @@ function __t262_import(spec, kind) {
                                 continue
                             }
                             if (dst === 3) {
-                                if (typeof exp.vm_module_mark_finished === 'function') exp.vm_module_mark_finished(h, depRec.vmModId, 1)
+                                if (curDepRec && typeof exp.vm_module_mark_finished === 'function') exp.vm_module_mark_finished(h, curDepRec.vmModId, 1)
                                 const len = exp.vm_format_error(h)
                                 const ptr = exp.vm_io_buf_ptr(h)
                                 return { ok: false, phase: 'runtime', error: dec.decode(new Uint8Array(exp.memory.buffer, ptr, len)) }
                             }
                             return { ok: false, phase: 'runtime', error: 'module dep evaluation failed' }
                         }
+                    }
+                    const drainPendingAsync = () => {
+                        if (pendingAsyncMods.size === 0 || typeof exp.vm_drain_microtasks !== 'function') return null
+                        const err = runDepLoop(true, null)
+                        if (err) return err
+                        if (typeof exp.vm_module_mark_finished === 'function') {
+                            for (const m of pendingAsyncMods) exp.vm_module_mark_finished(h, m.vmModId, 0)
+                        }
+                        pendingAsyncMods.clear()
+                        return null
+                    }
+                    const dependsOnPendingAsync = (rec, seen = new Set()) => {
+                        if (!rec || seen.has(rec)) return false
+                        seen.add(rec)
+                        for (const req of rec.compiled.requests) {
+                            if (req.phase === 'defer') continue
+                            const dep = rec.deps.get(req)
+                            if (!dep) continue
+                            if (pendingAsyncMods.has(dep) || dependsOnPendingAsync(dep, seen)) return true
+                        }
+                        return false
+                    }
+                    for (let mi = 0; mi < linkedModules.order.length - 1; mi++) {
+                        const depRec = linkedModules.order[mi]
+                        if (!eagerSet.has(depRec)) continue
+                        if (pendingAsyncMods.size > 0 && dependsOnPendingAsync(depRec)) {
+                            const err = drainPendingAsync()
+                            if (err) return err
+                        }
+                        if (exp.vm_module_start_evaluate(h, depRec.vmModId) !== 0) {
+                            return { ok: false, phase: 'runtime', error: 'vm_module_start_evaluate dep failed' }
+                        }
+                        const err = runDepLoop(false, depRec)
+                        if (err) return err
+                        const depHasAwait = !!(depRec.compiled && depRec.compiled.hasAwait)
+                        if (depHasAwait) {
+                            pendingAsyncMods.add(depRec)
+                        } else if (typeof exp.vm_module_mark_finished === 'function') {
+                            exp.vm_module_mark_finished(h, depRec.vmModId, 0)
+                        }
+                    }
+                    if (pendingAsyncMods.size > 0) {
+                        const err = drainPendingAsync()
+                        if (err) return err
                     }
                     // Prepare root module for main execution loop below
                     const rootRec = linkedModules.root
@@ -738,9 +786,15 @@ function __t262_import(spec, kind) {
                         let payload = ''
                         try {
                             const targetAbs = path.resolve(path.dirname(testAbsPath), spec)
-                            const linked = linkAndValidateModuleGraph(targetAbs)
-                            const code = transformSimpleModuleToIIFE(linked.root)
-                            payload = `${targetAbs}\n${code}`
+                            const linked = linkAndValidateModuleGraph(targetAbs, undefined, modRegistry)
+                            if (typeof exp.vm_module_alloc === 'function') {
+                                const instErr = instantiateVmModules(linked)
+                                if (instErr) payload = `ERR:${instErr.error}`
+                                else payload = `MOD:${linked.root.vmModId}`
+                            } else {
+                                const code = transformSimpleModuleToIIFE(linked.root)
+                                payload = `${targetAbs}\n${code}`
+                            }
                         } catch (e) {
                             payload = `ERR:${e && e.message ? e.message : String(e)}`
                         }

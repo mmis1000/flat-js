@@ -1440,6 +1440,69 @@
     });
 
     // --- Dynamic import hooks: [import], [import.source], [import.defer] ---
+    const vmModInfo = __vm__.modInfo;
+    const vmModSetStatus = __vm__.modSetStatus;
+    const vmExecModBody = __vm__.execModBody;
+    const modEvalPromises = Object.create(null);
+    const modCycleRoots = Object.create(null);
+
+    function evaluateVmModuleGraph(rootId) {
+        const stack = [];
+        let nextIndex = 0;
+        const low = Object.create(null);
+        function visit(mid) {
+            if (mid in modCycleRoots) mid = modCycleRoots[mid];
+            const info = vmModInfo(mid);
+            if (!info) return undefined;
+            const status = info[0];
+            if (status === 3) throw info[5]; // MOD_FAILED
+            if (status === 2) return undefined; // MOD_EVALUATED
+            if (status === 1) return modEvalPromises[mid]; // MOD_EVALUATING
+            vmModSetStatus(mid, 1, undefined);
+            const start = nextIndex++;
+            low[mid] = start;
+            stack.push(mid);
+            const deps = info[2];
+            const waiting = [];
+            for (let i = 0; i < deps.length; i++) {
+                const depId = deps[i];
+                const job = visit(depId);
+                if (depId in low && low[depId] < low[mid]) low[mid] = low[depId];
+                if (job !== undefined && waiting.indexOf(job) === -1) waiting.push(job);
+            }
+            const job = waiting.length > 0
+                ? PromiseCtor.all(waiting).then(function () { return vmExecModBody(mid); })
+                : vmExecModBody(mid);
+            if (job !== undefined && job !== null && typeof job.then === "function") {
+                modEvalPromises[mid] = job.then(function () {
+                    vmModSetStatus(mid, 2, undefined);
+                }, function (err) {
+                    vmModSetStatus(mid, 3, err);
+                    throw err;
+                });
+            } else {
+                vmModSetStatus(mid, 2, undefined);
+            }
+            if (low[mid] === start) {
+                let member;
+                do {
+                    member = stack.pop();
+                    delete low[member];
+                    modCycleRoots[member] = mid;
+                } while (member !== mid);
+            }
+            return modEvalPromises[mid];
+        }
+        try {
+            return visit(rootId);
+        } catch (err) {
+            for (let i = 0; i < stack.length; i++) {
+                vmModSetStatus(stack[i], 3, err);
+            }
+            throw err;
+        }
+    }
+
     function makeDynamicImport(kind) {
         return function dynamicImport(specifier, options) {
             return new PromiseCtor(function (resolve, reject) {
@@ -1475,11 +1538,20 @@
                     return;
                 }
                 if (typeof globalThis.__t262_import === "function") {
-                    try {
-                        resolve(globalThis.__t262_import(spec, kind));
-                    } catch (e) {
-                        reject(e);
-                    }
+                    PromiseCtor.resolve().then(function () {
+                        const res = globalThis.__t262_import(spec, kind);
+                        if (res !== null && typeof res === "object" && typeof res.__vmModId === "number") {
+                            const mid = res.__vmModId;
+                            const evalJob = evaluateVmModuleGraph(mid);
+                            const info = vmModInfo(mid);
+                            const ns = kind === "defer" && info && info[4] !== undefined ? info[4] : (info ? info[3] : undefined);
+                            if (evalJob !== undefined && evalJob !== null && typeof evalJob.then === "function") {
+                                return evalJob.then(function () { return ns; });
+                            }
+                            return ns;
+                        }
+                        return res;
+                    }).then(resolve, reject);
                     return;
                 }
                 const ns = Object.create(null);
@@ -4722,6 +4794,7 @@
     // --- Full ES262 Proxy trap dispatch for Object.* / Reflect.* / `in` ---
     {
         const proxyInfo = __vm__.proxyInfo;
+        const vmIsModuleNs = __vm__.isModuleNs;
         const origDefProp = Object.defineProperty;
         const origGetOwnDesc = Object.getOwnPropertyDescriptor;
         const origReflDefProp = Reflect.defineProperty;
@@ -5351,6 +5424,7 @@
                 }
                 return true;
             }
+            if (vmIsModuleNs(O)) return false;
             const ownDesc = origGetOwnDesc(O, key);
             return ordinarySetWithOwnDesc(O, key, V, recv, ownDesc);
         }
