@@ -2,7 +2,7 @@ import * as ts from 'typescript'
 import * as acorn from 'acorn'
 import importPhases from 'acorn-import-phases'
 import { compile, type DebugInfo } from './compile'
-import { setProgramSource } from './shared'
+import { getProgramFunctionSpans, setProgramFunctionSpans, setProgramSource } from './shared'
 
 const parser = acorn.Parser.extend(importPhases({ source: true, defer: true }))
 
@@ -215,26 +215,46 @@ export function compileModule(source: string, debug: { range?: boolean } = {}): 
     let body = ''
     let cursor = 0
     for (const { start, end, text } of edits.sort((a, b) => a.start - b.start || a.end - b.end)) {
-        if (debug.range && text) inserted.push({ at: body.length + start - cursor, size: text.length })
+        if (text) inserted.push({ at: body.length + start - cursor, size: text.length })
         body += source.slice(cursor, start) + text + source.slice(start, end).replace(/[^\r\n]/g, ' ')
         cursor = end
     }
     body += source.slice(cursor)
     const [program, info] = compile(body, { moduleBody: true, anonymousDefault, range: debug.range })
-    if (debug.range && inserted.length) {
-        const starts = [0]
-        for (let i = 0; i < body.length; i++) if (body[i] === '\n') starts.push(i + 1)
-        const column = (row: number, col: number) => {
-            const start = starts[row]
-            let result = col
-            for (const { at, size } of inserted) {
-                if (at >= start + col) break
-                if (at >= start) result -= Math.min(size, start + col - at)
+    if (inserted.length) {
+        if (debug.range) {
+            const starts = [0]
+            for (let i = 0; i < body.length; i++) if (body[i] === '\n') starts.push(i + 1)
+            const column = (row: number, col: number) => {
+                const start = starts[row]
+                let result = col
+                for (const { at, size } of inserted) {
+                    if (at >= start + col) break
+                    if (at >= start) result -= Math.min(size, start + col - at)
+                }
+                return result
             }
-            return result
+            info.sourceMap = info.sourceMap.map(([r, c, endRow, endCol]) =>
+                [r, column(r, c), endRow, column(endRow, endCol)])
         }
-        info.sourceMap = info.sourceMap.map(([r, c, endRow, endCol]) =>
-            [r, column(r, c), endRow, column(endRow, endCol)])
+        const rawSpans = getProgramFunctionSpans(program)
+        if (rawSpans && rawSpans.length > 0) {
+            const mapOffset = (pos: number) => {
+                let result = pos
+                for (const { at, size } of inserted) {
+                    if (at >= pos) break
+                    result -= Math.min(size, pos - at)
+                }
+                return result
+            }
+            const mapped = new Int32Array(rawSpans.length)
+            for (let i = 0; i < rawSpans.length; i += 3) {
+                mapped[i] = rawSpans[i]
+                mapped[i + 1] = mapOffset(rawSpans[i + 1])
+                mapped[i + 2] = mapOffset(rawSpans[i + 2])
+            }
+            setProgramFunctionSpans(program, mapped)
+        }
     }
     setProgramSource(program, source)
     return { source, program, ...(debug.range ? { debugInfo: info } : {}), bodyOffset: info.moduleBodyOffset!, requests, imports, exports, stars, hasAwait }

@@ -2148,6 +2148,29 @@ impl Vm {
     }
 
     pub fn format_value(&mut self, v: JsValue) -> String {
+        if let Some(r) = v.as_obj() {
+            match self.heap.get(r) {
+                HeapObj::Fn(f) => {
+                    let is_builtin = f.is_builtin;
+                    let (pid, entry) = (f.prog_id, f.entry);
+                    if !is_builtin {
+                        if let Some(sr) = self.lookup_fn_source(pid, entry) {
+                            return self.strings.get(sr).to_rust_string();
+                        }
+                    }
+                    let name = match self.heap.get(r) {
+                        HeapObj::Fn(f) => self.strings.get(f.name).to_rust_string(),
+                        _ => String::new(),
+                    };
+                    return format!("function {}() {{ [native code] }}", name);
+                }
+                HeapObj::NativeFn(nf) => {
+                    let name = self.strings.get(nf.name).to_rust_string();
+                    return format!("function {}() {{ [native code] }}", name);
+                }
+                _ => {}
+            }
+        }
         let sr = value_to_string(v, &self.heap, &mut self.strings, &self.wk);
         self.strings.get(sr).to_rust_string()
     }
