@@ -833,6 +833,11 @@ pub fn init_realm(
         },
     );
     let string_proto = heap.alloc(HeapObj::Object(JsObject::new_boxed(Some(object_proto), JsValue::from_str(wk.empty))));
+    heap.define_own_str_prop(
+        string_proto,
+        wk.length,
+        PropDesc::readonly(JsValue::from_i32(0), false, false),
+    );
     let number_proto = heap.alloc(HeapObj::Object(JsObject::new_boxed(Some(object_proto), JsValue::ZERO)));
     let boolean_proto = heap.alloc(HeapObj::Object(JsObject::new_boxed(Some(object_proto), JsValue::FALSE)));
     let symbol_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
@@ -1913,7 +1918,10 @@ pub fn value_to_string(
                 }
                 return strings.intern_str(&out);
             }
-            HeapObj::Object(_) => {
+            HeapObj::Object(o) => {
+                if let Some(pv) = o.primitive {
+                    return value_to_string(pv, heap, strings, wk);
+                }
                 // Error objects (including Test262Error which only defines `.message`)
                 if let Some(mv) = lookup_data_prop_chain(heap, r, PropKey::Str(wk.message)) {
                     let nstr = if let Some(nv) = lookup_data_prop_chain(heap, r, PropKey::Str(wk.name)) {

@@ -447,6 +447,9 @@ pub fn js_string_to_number(s: &str) -> f64 {
     if let Some(oct) = t.strip_prefix("0o").or_else(|| t.strip_prefix("0O")) {
         return u64::from_str_radix(oct, 8).map_or(f64::NAN, |v| v as f64);
     }
+    if t.bytes().any(|b| matches!(b, b'i' | b'I' | b'n' | b'N')) {
+        return f64::NAN;
+    }
     t.parse::<f64>().unwrap_or(f64::NAN)
 }
 

@@ -218,6 +218,7 @@ pub(crate) enum FrameType {
     ModuleEval(u32),
     ProxyConstructCheck,
     OverrideReturn(JsValue),
+    TypeofResult,
 }
 
 const YS_STAGE_STEP: u8 = 0;
@@ -4222,7 +4223,11 @@ impl Vm {
             }
             return None;
         }
-        let effective = if let FrameType::OverrideReturn(v) = caller.kind { v } else { effective };
+        let effective = match caller.kind {
+            FrameType::OverrideReturn(v) => v,
+            FrameType::TypeofResult => JsValue::from_str(self.typeof_val(effective)),
+            _ => effective,
+        };
         let mut derived_init_after: Option<GcRef> = None;
         let mut derived_bind_this = false;
         if let FrameType::CompileSetProto(proto_ref) = caller.kind {
@@ -8206,13 +8211,29 @@ impl Vm {
                 }
                 let effective_this = if invoke_type == INVOKE_CONSTRUCT {
                     let nt_ref = eff_new_target.as_obj().unwrap_or(cr);
+                    let nt_realm_proto = {
+                        let mut cur = nt_ref;
+                        let mut rid: Option<u16> = None;
+                        for _ in 0..16 {
+                            match self.heap.get(cur) {
+                                HeapObj::Fn(f) => { rid = Some(f.realm_id); break; }
+                                HeapObj::NativeFn(nf) => { rid = Some(nf.realm_id); break; }
+                                HeapObj::BoundFn(bf) => cur = bf.target,
+                                HeapObj::Proxy(px) => cur = px.target,
+                                _ => break,
+                            }
+                        }
+                        rid.and_then(|id| self.realms.get(id as usize))
+                            .map(|r| r.object_proto)
+                            .unwrap_or(self.realm.object_proto)
+                    };
                     let proto = self
                         .lookup_proto_prop(Some(nt_ref), PropKey::Str(self.wk.prototype))
                         .and_then(|d| match d.kind {
                             PropKind::Data { value, .. } => value.as_obj(),
                             _ => None,
                         })
-                        .or(Some(self.realm.object_proto));
+                        .or(Some(nt_realm_proto));
                     JsValue::from_obj(self.heap.alloc(HeapObj::Object(JsObject::new(proto))))
                 } else {
                     this_val
@@ -8283,6 +8304,16 @@ impl Vm {
                 CallOutcome::EnteredFrame
             }
             Dispatch::Native { id, realm_id } => {
+                if invoke_type == INVOKE_CONSTRUCT && !is_native_constructor(id) {
+                    return CallOutcome::Throw(make_error_obj(
+                        &mut self.heap,
+                        &mut self.strings,
+                        &self.wk,
+                        self.realm.type_error_proto,
+                        "TypeError",
+                        "Value is not a constructor",
+                    ));
+                }
                 let prev_realm = self.switch_realm(realm_id);
                 let saved_flen = self.frames.len();
                 let outcome = self.invoke_native_dispatch(
@@ -8347,6 +8378,7 @@ impl Vm {
                 }
                 // Dynamic compilation trampoline for `eval(str)` and `Function(...args, body)`
                 if id == B_GLOBAL_EVAL {
+                    let direct_eval = direct_eval && target_realm == prev_realm;
                     if arg_count == 0 {
                         self.sp = ret_dst;
                         self.stack[self.sp] = JsValue::UNDEFINED;
@@ -13288,12 +13320,71 @@ impl Vm {
                             }
                         }
                     }
-                    let val = match self.get_property_or_env(target, key) {
-                        Ok(PropGet::Value(v)) => v,
-                        _ => JsValue::UNDEFINED,
-                    };
-                    self.stack[sp] = JsValue::from_str(self.typeof_val(val));
-                    sp += 1;
+                    match self.get_property_or_env(target, key) {
+                        Ok(PropGet::Value(val)) => {
+                            self.stack[sp] = JsValue::from_str(self.typeof_val(val));
+                            sp += 1;
+                        }
+                        Ok(PropGet::Getter(getter, recv)) => {
+                            let ret_dst = sp;
+                            sync_to_self!();
+                            let saved_flen = self.frames.len();
+                            match self.invoke_callable(JsValue::from_obj(getter), recv, ret_dst, 0, ret_dst, INVOKE_APPLY, false) {
+                                CallOutcome::EnteredFrame => {
+                                    if self.frames.len() > saved_flen {
+                                        self.frames[saved_flen].kind = FrameType::TypeofResult;
+                                    }
+                                    sync_from_self!();
+                                }
+                                CallOutcome::Returned => {
+                                    let val = self.stack[ret_dst];
+                                    self.stack[ret_dst] = JsValue::from_str(self.typeof_val(val));
+                                    sync_from_self!();
+                                }
+                                CallOutcome::HostCall(id) => return StepResult::HostCall(id),
+                                CallOutcome::CompileRequest => return StepResult::CompileRequest,
+                                CallOutcome::Throw(err) => handle_throw!(err),
+                            }
+                        }
+                        Ok(PropGet::ProxyTrap { trap, handler, target: pt, key: pk, receiver }) => {
+                            let ret_dst = sp;
+                            self.ensure_stack(ret_dst + 4);
+                            self.stack[ret_dst] = JsValue::from_obj(pt);
+                            self.stack[ret_dst + 1] = pk;
+                            self.stack[ret_dst + 2] = receiver;
+                            sp = ret_dst + 3;
+                            sync_to_self!();
+                            let saved_flen = self.frames.len();
+                            match self.invoke_callable(JsValue::from_obj(trap), JsValue::from_obj(handler), ret_dst, 3, ret_dst, INVOKE_APPLY, false) {
+                                CallOutcome::EnteredFrame => {
+                                    if self.frames.len() > saved_flen {
+                                        self.frames[saved_flen].kind = FrameType::TypeofResult;
+                                    }
+                                    sync_from_self!();
+                                }
+                                CallOutcome::Returned => {
+                                    let val = self.stack[ret_dst];
+                                    self.stack[ret_dst] = JsValue::from_str(self.typeof_val(val));
+                                    sync_from_self!();
+                                }
+                                CallOutcome::HostCall(id) => return StepResult::HostCall(id),
+                                CallOutcome::CompileRequest => return StepResult::CompileRequest,
+                                CallOutcome::Throw(err) => handle_throw!(err),
+                            }
+                        }
+                        Ok(PropGet::WithUnscopables { .. }) => {
+                            self.stack[sp] = JsValue::from_str(self.wk.typeof_undefined);
+                            sp += 1;
+                        }
+                        Err(err) => {
+                            if is_env {
+                                self.stack[sp] = JsValue::from_str(self.wk.typeof_undefined);
+                                sp += 1;
+                            } else {
+                                handle_throw!(err);
+                            }
+                        }
+                    }
                 }
                 // 61: TypeofStaticReference | 62: TypeofStaticReferenceUnchecked
                 61 | 62 => {
@@ -15200,6 +15291,18 @@ impl Vm {
                 }
                 // 116, 119, 126, 129: Dynamic ++ / -- (postfix & prefix)
                 116 | 119 | 126 | 129 => {
+                    let target_peek = self.stack[sp - 2];
+                    let is_env = target_peek.as_obj().map_or(false, |r| matches!(self.heap.get(r), HeapObj::Env(_)));
+                    if !target_peek.is_nullish() && !is_env && self.is_coercible_key(self.stack[sp - 1]) {
+                        sync_to_self!();
+                        match self.coerce_object_at(sp - 1, "string", op_pc) {
+                            CoerceOutcome::Ready => { sync_from_self!(); }
+                            CoerceOutcome::Called => { sync_from_self!(); continue; }
+                            CoerceOutcome::HostCall(id) => return StepResult::HostCall(id),
+                            CoerceOutcome::CompileRequest => return StepResult::CompileRequest,
+                            CoerceOutcome::Throw(err) => { sync_from_self!(); handle_throw!(err); }
+                        }
+                    }
                     sp -= 2;
                     let target = self.stack[sp];
                     let key = self.stack[sp + 1];
