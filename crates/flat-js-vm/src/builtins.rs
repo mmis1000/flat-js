@@ -157,6 +157,7 @@ pub struct Realm {
     pub async_generator_function_proto: GcRef,
     pub regexp_proto: GcRef,
     pub promise_proto: GcRef,
+    pub promise_ctor: GcRef,
     pub date_proto: GcRef,
     pub throw_type_error: GcRef,
 }
@@ -219,6 +220,7 @@ impl Realm {
             self.async_generator_function_proto,
             self.regexp_proto,
             self.promise_proto,
+            self.promise_ctor,
             self.date_proto,
             self.throw_type_error,
         ]);
@@ -1845,6 +1847,7 @@ pub fn init_realm(
         async_generator_function_proto,
         regexp_proto,
         promise_proto,
+        promise_ctor,
         date_proto,
         throw_type_error,
     }
@@ -7621,7 +7624,7 @@ pub fn advance_builtin_iterator(
             JsIterKind::Map(mr) => Action::Map(*mr),
             JsIterKind::MapKeys(mr) => Action::MapKeys(*mr),
             JsIterKind::MapValues(mr) => Action::MapValues(*mr),
-            JsIterKind::Custom(_, _) => return None,
+            JsIterKind::Custom(_, _) | JsIterKind::AsyncFromSync(_) => return None,
         },
         _ => Action::Done,
     };

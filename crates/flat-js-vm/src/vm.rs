@@ -220,6 +220,7 @@ pub(crate) enum FrameType {
     OverrideReturn(JsValue),
     TypeofResult,
     WrapCustomIter,
+    WrapAsyncFromSyncIter,
 }
 
 const YS_STAGE_STEP: u8 = 0;
@@ -603,6 +604,25 @@ pub(crate) struct SettleThenGetterCont {
 }
 
 #[derive(Clone, Debug)]
+pub(crate) struct PromiseResolveCtorCont {
+    pub awaited: JsValue,
+    pub async_from_sync: Option<(GcRef, bool, usize)>,
+    pub saved_sp: usize,
+    pub next_pc: usize,
+    pub caller_prog_id: usize,
+    pub caller_scope: GcRef,
+    pub caller_arg_base: usize,
+    pub caller_arg_count: usize,
+    pub caller_is_top_level: bool,
+    pub caller_is_eval: bool,
+    pub caller_this_val: JsValue,
+    pub caller_callee: JsValue,
+    pub caller_invoke_type: u8,
+    pub caller_strict: bool,
+    pub caller_try_base: usize,
+}
+
+#[derive(Clone, Debug)]
 pub(crate) enum NativeContinuation {
     ArrayCallback(ArrayCallbackFrame),
     ClassInit(ClassInitFrame),
@@ -619,6 +639,7 @@ pub(crate) enum NativeContinuation {
     CreateClassProto(CreateClassProtoCont),
     CallAfterGet(CallAfterGetCont),
     SettleThenGetter(SettleThenGetterCont),
+    PromiseResolveCtor(PromiseResolveCtorCont),
     DisposableMethod(DisposableMethodCont),
     DisposeResource(DisposeResourceCont),
     UpdateOp(UpdateOpCont),
@@ -1841,6 +1862,13 @@ impl Vm {
                     if let Some(r) = stg.caller_this_val.as_gc_ref() { self.root_refs_scratch.push(r); }
                     if let Some(r) = stg.caller_callee.as_gc_ref() { self.root_refs_scratch.push(r); }
                 }
+                NativeContinuation::PromiseResolveCtor(prc) => {
+                    if let Some(r) = prc.awaited.as_gc_ref() { self.root_refs_scratch.push(r); }
+                    if let Some((rp, _, _)) = prc.async_from_sync { self.root_refs_scratch.push(rp); }
+                    self.root_refs_scratch.push(prc.caller_scope);
+                    if let Some(r) = prc.caller_this_val.as_gc_ref() { self.root_refs_scratch.push(r); }
+                    if let Some(r) = prc.caller_callee.as_gc_ref() { self.root_refs_scratch.push(r); }
+                }
                 NativeContinuation::ApplyDecorators(dc) => {
                     self.root_refs_scratch.push(dc.ctor_ref);
                     self.root_refs_scratch.push(dc.result_ctor);
@@ -1921,6 +1949,9 @@ impl Vm {
                 }
                 PromiseReaction::ResumeAsync { gen_ref } | PromiseReaction::AsyncGenDrain { gen_ref } => {
                     self.root_refs_scratch.push(gen_ref);
+                }
+                PromiseReaction::AsyncFromSyncWrap { result_p, .. } => {
+                    self.root_refs_scratch.push(result_p);
                 }
                 PromiseReaction::ResolveThenable { target_promise, thenable, then_fn } => {
                     self.root_refs_scratch.push(target_promise);
@@ -4006,6 +4037,29 @@ impl Vm {
                                 self.try_base = cag.caller_try_base;
                                 self.sp = cag.ret_dst;
                             }
+                            NativeContinuation::PromiseResolveCtor(prc) => {
+                                self.prog_id = prc.caller_prog_id;
+                                self.pc = prc.next_pc;
+                                self.scope = prc.caller_scope;
+                                self.arg_base = prc.caller_arg_base;
+                                self.arg_count = prc.caller_arg_count;
+                                self.is_top_level = prc.caller_is_top_level;
+                                self.is_eval = prc.caller_is_eval;
+                                self.this_val = prc.caller_this_val;
+                                self.callee = prc.caller_callee;
+                                self.invoke_type = prc.caller_invoke_type;
+                                self.strict = prc.caller_strict;
+                                self.try_base = prc.caller_try_base;
+                                if let Some((result_p, _, ret_dst)) = prc.async_from_sync {
+                                    self.settle_promise(result_p, true, value);
+                                    self.sp = ret_dst;
+                                    self.ensure_stack(self.sp + 1);
+                                    self.stack[self.sp] = JsValue::from_obj(result_p);
+                                    self.sp += 1;
+                                    return true;
+                                }
+                                self.sp = prc.saved_sp;
+                            }
                             NativeContinuation::SettleThenGetter(stg) => {
                                 self.prog_id = stg.caller_prog_id;
                                 self.pc = stg.caller_pc;
@@ -4190,7 +4244,7 @@ impl Vm {
         if let Some(FrameType::NativeContinuation(cont_idx)) = self.frames.last().map(|f| f.kind) {
             self.frames.pop();
             self.resume_native_continuation(cont_idx, effective);
-            return None;
+            return if self.pc == usize::MAX { Some(self.last_result) } else { None };
         }
 
         let caller = self.frames.pop().expect("call frame underflow");
@@ -4241,6 +4295,18 @@ impl Vm {
                             proto: None,
                         })))
                     }
+                } else {
+                    effective
+                }
+            }
+            FrameType::WrapAsyncFromSyncIter => {
+                if let Some(ir) = effective.as_obj() {
+                    JsValue::from_obj(self.heap.alloc(HeapObj::Iterator(JsIterator {
+                        kind: JsIterKind::AsyncFromSync(ir),
+                        index: 0,
+                        done: false,
+                        proto: None,
+                    })))
                 } else {
                     effective
                 }
@@ -4568,6 +4634,9 @@ impl Vm {
             }
             NativeContinuation::CallAfterGet(cag) => {
                 self.resume_call_after_get(cag, ret_val);
+            }
+            NativeContinuation::PromiseResolveCtor(prc) => {
+                self.resume_promise_resolve_ctor(prc, ret_val);
             }
             NativeContinuation::SettleThenGetter(stg) => {
                 self.prog_id = stg.caller_prog_id;
@@ -9263,6 +9332,7 @@ impl Vm {
             result,
             reactions: Vec::new(),
             proto: Some(self.realm.promise_proto),
+            props: None,
         }))
     }
 
@@ -9966,6 +10036,14 @@ impl Vm {
                         }
                     }
                 }
+                PromiseReaction::AsyncFromSyncWrap { result_p, done } => {
+                    if mt.is_rejected {
+                        self.settle_promise(result_p, true, mt.value);
+                    } else {
+                        let iter_res = self.make_iter_result(mt.value, done);
+                        self.settle_promise(result_p, false, iter_res);
+                    }
+                }
                 PromiseReaction::AsyncGenDrain { gen_ref } => {
                     let next_req = match self.heap.get_mut(gen_ref) {
                         HeapObj::Generator(g) if g.is_async_gen && g.async_promise.is_none() && !g.async_queue.is_empty() => {
@@ -10117,7 +10195,7 @@ impl Vm {
             HeapObj::Generator(g) if g.is_async_gen && g.async_promise.is_none() && !g.async_queue.is_empty()
         );
         if has_queued {
-            self.microtasks.push_back(Microtask {
+            self.microtasks.push_front(Microtask {
                 reaction: PromiseReaction::AsyncGenDrain { gen_ref },
                 is_rejected: false,
                 value: JsValue::UNDEFINED,
@@ -11054,6 +11132,8 @@ impl Vm {
             CallOutcome::EnteredFrame => {
                 if cag.err_kind == 0 && self.frames.len() > saved_flen {
                     self.frames[saved_flen].kind = FrameType::WrapCustomIter;
+                } else if cag.err_kind == 1 && !cag.fallback_sync_iter && self.frames.len() > saved_flen {
+                    self.frames[saved_flen].kind = FrameType::WrapAsyncFromSyncIter;
                 }
             }
             CallOutcome::Returned => {
@@ -11069,6 +11149,16 @@ impl Vm {
                             self.stack[cag.ret_dst] = JsValue::from_obj(wrapped);
                         }
                     }
+                } else if cag.err_kind == 1 && !cag.fallback_sync_iter {
+                    if let Some(ir) = self.stack[cag.ret_dst].as_obj() {
+                        let wrapped = self.heap.alloc(HeapObj::Iterator(JsIterator {
+                            kind: JsIterKind::AsyncFromSync(ir),
+                            index: 0,
+                            done: false,
+                            proto: None,
+                        }));
+                        self.stack[cag.ret_dst] = JsValue::from_obj(wrapped);
+                    }
                 }
             }
             CallOutcome::Throw(err) => {
@@ -11079,6 +11169,10 @@ impl Vm {
     }
 
     fn suspend_async_gen_await_return(&mut self, val: JsValue, op_pc: usize) -> Option<JsValue> {
+        self.suspend_async_gen_await_return_kind(val, op_pc, 5, true)
+    }
+
+    fn suspend_async_gen_await_return_kind(&mut self, val: JsValue, op_pc: usize, ys_kind: u8, clear_delegate: bool) -> Option<JsValue> {
         let gc = self.gen_callers.pop()?;
         let (awaited_p, need_settle) = if let Some(r) = val.as_obj() {
             if matches!(self.heap.get(r), HeapObj::Promise(_)) {
@@ -11103,9 +11197,11 @@ impl Vm {
                 g.strict = self.strict;
                 g.saved_stack = saved_stack;
                 g.saved_try_frames = saved_try_frames;
-                g.awaiting_ys_kind = 5;
-                g.delegate = None;
-                g.delegate_next = None;
+                g.awaiting_ys_kind = ys_kind;
+                if clear_delegate {
+                    g.delegate = None;
+                    g.delegate_next = None;
+                }
                 g.async_promise.unwrap_or(awaited_p)
             }
             _ => awaited_p,
@@ -11139,6 +11235,116 @@ impl Vm {
             self.settle_promise(awaited_p, false, val);
         }
         if self.pc == usize::MAX { Some(ret_val) } else { None }
+    }
+
+    fn finish_await_on_promise(&mut self, awaited_p: GcRef) -> Option<JsValue> {
+        if let Some(gc) = self.gen_callers.pop() {
+            let saved_stack = self.stack[gc.gen_sp_base..self.sp].to_vec();
+            let saved_try_frames: Vec<TryFrame> = self.try_frames.drain(gc.gen_try_base..).map(|mut tf| {
+                tf.saved_sp = tf.saved_sp.saturating_sub(gc.gen_sp_base);
+                tf
+            }).collect();
+            let async_p = match self.heap.get_mut(gc.gen_ref) {
+                HeapObj::Generator(g) => {
+                    g.state = GEN_SUSPENDED_YIELD;
+                    g.prog_id = self.prog_id;
+                    g.pc = self.pc;
+                    g.scope = self.scope;
+                    g.strict = self.strict;
+                    g.saved_stack = saved_stack;
+                    g.saved_try_frames = saved_try_frames;
+                    g.async_promise.unwrap_or(awaited_p)
+                }
+                _ => awaited_p,
+            };
+            self.attach_promise_reaction(awaited_p, PromiseReaction::ResumeAsync { gen_ref: gc.gen_ref });
+            self.prog_id = gc.caller_prog_id;
+            self.pc = gc.caller_pc;
+            self.scope = gc.caller_scope;
+            self.arg_base = gc.caller_arg_base;
+            self.arg_count = gc.caller_arg_count;
+            self.is_top_level = gc.caller_is_top_level;
+            self.is_eval = gc.caller_is_eval;
+            self.this_val = gc.caller_this_val;
+            self.callee = gc.caller_callee;
+            self.invoke_type = gc.caller_invoke_type;
+            self.strict = gc.caller_strict;
+            self.try_base = gc.caller_try_base;
+            if let Some(cidx) = gc.cont_idx {
+                self.resume_native_continuation(cidx, JsValue::from_obj(async_p));
+                return if self.pc == usize::MAX { Some(self.last_result) } else { None };
+            }
+            if self.pc == usize::MAX {
+                self.last_result = JsValue::UNDEFINED;
+                return Some(JsValue::UNDEFINED);
+            }
+            self.sp = gc.ret_dst;
+            self.ensure_stack(self.sp + 1);
+            self.stack[self.sp] = JsValue::from_obj(async_p);
+            self.sp += 1;
+            None
+        } else {
+            let saved_stack = self.stack[0..self.sp].to_vec();
+            let saved_try_frames: Vec<TryFrame> = self.try_frames.drain(..).collect();
+            let gen_ref = self.heap.alloc(HeapObj::Generator(JsGenerator {
+                state: GEN_SUSPENDED_YIELD,
+                prog_id: self.prog_id,
+                pc: self.pc,
+                scope: self.scope,
+                this_val: self.this_val,
+                callee: self.callee,
+                strict: self.strict,
+                saved_args: Vec::new(),
+                saved_stack,
+                saved_try_frames,
+                pending_resume_kind: GEN_RESUME_NEXT,
+                pending_resume_val: JsValue::UNDEFINED,
+                async_promise: None,
+                async_queue: Vec::new(),
+                delegate: None,
+                delegate_next: None,
+                is_async_gen: false,
+                awaiting_ys_kind: 0,
+                proto: Some(self.realm.generator_proto),
+            }));
+            self.attach_promise_reaction(awaited_p, PromiseReaction::ResumeAsync { gen_ref });
+            self.last_result = JsValue::UNDEFINED;
+            self.pc = usize::MAX;
+            Some(JsValue::UNDEFINED)
+        }
+    }
+
+    fn resume_promise_resolve_ctor(&mut self, prc: PromiseResolveCtorCont, ctor_val: JsValue) {
+        self.prog_id = prc.caller_prog_id;
+        self.pc = prc.next_pc;
+        self.scope = prc.caller_scope;
+        self.arg_base = prc.caller_arg_base;
+        self.arg_count = prc.caller_arg_count;
+        self.is_top_level = prc.caller_is_top_level;
+        self.is_eval = prc.caller_is_eval;
+        self.this_val = prc.caller_this_val;
+        self.callee = prc.caller_callee;
+        self.invoke_type = prc.caller_invoke_type;
+        self.strict = prc.caller_strict;
+        self.try_base = prc.caller_try_base;
+        self.sp = prc.saved_sp;
+        let awaited_p = if ctor_val == JsValue::from_obj(self.realm.promise_ctor) {
+            prc.awaited.as_obj().unwrap()
+        } else {
+            let p = self.alloc_promise(PROMISE_PENDING, JsValue::UNDEFINED);
+            self.settle_promise(p, false, prc.awaited);
+            p
+        };
+        if let Some((result_p, done, ret_dst)) = prc.async_from_sync {
+            self.attach_promise_reaction(awaited_p, PromiseReaction::AsyncFromSyncWrap { result_p, done });
+            self.sp = ret_dst;
+            self.ensure_stack(self.sp + 1);
+            self.stack[self.sp] = JsValue::from_obj(result_p);
+            self.sp += 1;
+        } else if let Some(done_val) = self.finish_await_on_promise(awaited_p) {
+            self.last_result = done_val;
+            self.pc = usize::MAX;
+        }
     }
 
     fn is_coercible_key(&self, v: JsValue) -> bool {
@@ -13965,7 +14171,8 @@ impl Vm {
                         Err(err) => handle_throw!(err),
                         _ => JsValue::UNDEFINED,
                     };
-                    let iter_method = if !async_m.is_nullish() {
+                    let is_sync_fallback = async_m.is_nullish();
+                    let iter_method = if !is_sync_fallback {
                         async_m
                     } else {
                         match self.get_property_or_env(iterable, JsValue::from_sym(SYM_ITERATOR)) {
@@ -14038,8 +14245,28 @@ impl Vm {
                         handle_throw!(err);
                     }
                     sync_to_self!();
+                    let saved_flen = self.frames.len();
                     match self.invoke_callable(iter_method, iterable, sp, 0, slot, INVOKE_APPLY, false) {
-                        CallOutcome::EnteredFrame | CallOutcome::Returned => sync_from_self!(),
+                        CallOutcome::EnteredFrame => {
+                            if is_sync_fallback && self.frames.len() > saved_flen {
+                                self.frames[saved_flen].kind = FrameType::WrapAsyncFromSyncIter;
+                            }
+                            sync_from_self!();
+                        }
+                        CallOutcome::Returned => {
+                            if is_sync_fallback {
+                                if let Some(ir) = self.stack[slot].as_obj() {
+                                    let wrapped = self.heap.alloc(HeapObj::Iterator(JsIterator {
+                                        kind: JsIterKind::AsyncFromSync(ir),
+                                        index: 0,
+                                        done: false,
+                                        proto: None,
+                                    }));
+                                    self.stack[slot] = JsValue::from_obj(wrapped);
+                                }
+                            }
+                            sync_from_self!();
+                        }
                         CallOutcome::HostCall(id) => return StepResult::HostCall(id),
                         CallOutcome::CompileRequest => return StepResult::CompileRequest,
                         CallOutcome::Throw(err) => handle_throw!(err),
@@ -14050,17 +14277,174 @@ impl Vm {
                     let mut iter_val = self.stack[sp - 1];
                     let mut cache_wrapper: Option<GcRef> = None;
                     let mut cached_next_fn: Option<JsValue> = None;
+                    let mut is_async_from_sync = false;
                     // Fast path for built-in JsIterator (no frame push!)
                     if let Some(ir) = iter_val.as_obj() {
-                        if let HeapObj::Iterator(it) = self.heap.get(ir) {
-                            if let JsIterKind::Custom(inner, nf) = it.kind {
-                                iter_val = JsValue::from_obj(inner);
-                                if !nf.is_empty() {
-                                    cached_next_fn = Some(nf);
-                                } else {
-                                    cache_wrapper = Some(ir);
+                        let iter_target = match self.heap.get(ir) {
+                            HeapObj::Iterator(it) => match it.kind {
+                                JsIterKind::Custom(inner, nf) => {
+                                    iter_val = JsValue::from_obj(inner);
+                                    if !nf.is_empty() {
+                                        cached_next_fn = Some(nf);
+                                    } else {
+                                        cache_wrapper = Some(ir);
+                                    }
+                                    None
                                 }
-                            } else if let Some((done, val)) = advance_builtin_iterator(ir, &mut self.heap, &mut self.strings, &self.realm) {
+                                JsIterKind::AsyncFromSync(inner) => {
+                                    is_async_from_sync = true;
+                                    if matches!(self.heap.get(inner), HeapObj::Iterator(_)) {
+                                        Some(inner)
+                                    } else {
+                                        iter_val = JsValue::from_obj(inner);
+                                        None
+                                    }
+                                }
+                                _ => Some(ir),
+                            },
+                            _ => None,
+                        };
+                        if let Some(builtin_ir) = iter_target {
+                            if let Some((done, val)) = advance_builtin_iterator(builtin_ir, &mut self.heap, &mut self.strings, &self.realm) {
+                                if op == 68 && is_async_from_sync {
+                                    let result_p = self.alloc_promise(PROMISE_PENDING, JsValue::UNDEFINED);
+                                    let ret_dst = sp - 1;
+                                    if let Some(pr) = val.as_obj().filter(|&r| matches!(self.heap.get(r), HeapObj::Promise(_))) {
+                                        let ctor_key = JsValue::from_str(self.wk.constructor);
+                                        match self.get_property_or_env(val, ctor_key) {
+                                            Ok(PropGet::Value(cv)) => {
+                                                let wp = if cv == JsValue::from_obj(self.realm.promise_ctor) {
+                                                    pr
+                                                } else {
+                                                    let p = self.alloc_promise(PROMISE_PENDING, JsValue::UNDEFINED);
+                                                    self.settle_promise(p, false, val);
+                                                    p
+                                                };
+                                                self.attach_promise_reaction(wp, PromiseReaction::AsyncFromSyncWrap { result_p, done });
+                                                self.stack[ret_dst] = JsValue::from_obj(result_p);
+                                            }
+                                            Ok(PropGet::Getter(getter, recv)) => {
+                                                let prc = PromiseResolveCtorCont {
+                                                    awaited: val,
+                                                    async_from_sync: Some((result_p, done, ret_dst)),
+                                                    saved_sp: sp,
+                                                    next_pc: pc,
+                                                    caller_prog_id: self.prog_id,
+                                                    caller_scope: scope,
+                                                    caller_arg_base: self.arg_base,
+                                                    caller_arg_count: self.arg_count,
+                                                    caller_is_top_level: self.is_top_level,
+                                                    caller_is_eval: self.is_eval,
+                                                    caller_this_val: self.this_val,
+                                                    caller_callee: self.callee,
+                                                    caller_invoke_type: self.invoke_type,
+                                                    caller_strict: self.strict,
+                                                    caller_try_base: self.try_base,
+                                                };
+                                                let arg_start = sp;
+                                                self.ensure_stack(arg_start + 2);
+                                                sync_to_self!();
+                                                let saved_flen = self.frames.len();
+                                                let saved_glen = self.gen_callers.len();
+                                                match self.invoke_callable(JsValue::from_obj(getter), recv, arg_start, 0, arg_start, INVOKE_APPLY, false) {
+                                                    CallOutcome::EnteredFrame => {
+                                                        let cidx = self.continuations.len();
+                                                        self.continuations.push(NativeContinuation::PromiseResolveCtor(prc));
+                                                        self.attach_continuation(saved_flen, saved_glen, cidx);
+                                                        sync_from_self!();
+                                                        continue;
+                                                    }
+                                                    CallOutcome::Returned => {
+                                                        let cv = self.stack[arg_start];
+                                                        self.resume_promise_resolve_ctor(prc, cv);
+                                                        sync_from_self!();
+                                                        continue;
+                                                    }
+                                                    CallOutcome::HostCall(id) => return StepResult::HostCall(id),
+                                                    CallOutcome::CompileRequest => return StepResult::CompileRequest,
+                                                    CallOutcome::Throw(err) => {
+                                                        self.settle_promise(result_p, true, err);
+                                                        self.stack[ret_dst] = JsValue::from_obj(result_p);
+                                                        sync_from_self!();
+                                                        continue;
+                                                    }
+                                                }
+                                            }
+                                            Ok(PropGet::ProxyTrap { trap, handler, target, key, receiver }) => {
+                                                let prc = PromiseResolveCtorCont {
+                                                    awaited: val,
+                                                    async_from_sync: Some((result_p, done, ret_dst)),
+                                                    saved_sp: sp,
+                                                    next_pc: pc,
+                                                    caller_prog_id: self.prog_id,
+                                                    caller_scope: scope,
+                                                    caller_arg_base: self.arg_base,
+                                                    caller_arg_count: self.arg_count,
+                                                    caller_is_top_level: self.is_top_level,
+                                                    caller_is_eval: self.is_eval,
+                                                    caller_this_val: self.this_val,
+                                                    caller_callee: self.callee,
+                                                    caller_invoke_type: self.invoke_type,
+                                                    caller_strict: self.strict,
+                                                    caller_try_base: self.try_base,
+                                                };
+                                                let arg_start = sp;
+                                                self.ensure_stack(arg_start + 4);
+                                                self.stack[arg_start] = JsValue::from_obj(target);
+                                                self.stack[arg_start + 1] = key;
+                                                self.stack[arg_start + 2] = receiver;
+                                                sp = arg_start + 3;
+                                                sync_to_self!();
+                                                let saved_flen = self.frames.len();
+                                                let saved_glen = self.gen_callers.len();
+                                                match self.invoke_callable(JsValue::from_obj(trap), JsValue::from_obj(handler), arg_start, 3, arg_start, INVOKE_APPLY, false) {
+                                                    CallOutcome::EnteredFrame => {
+                                                        let cidx = self.continuations.len();
+                                                        self.continuations.push(NativeContinuation::PromiseResolveCtor(prc));
+                                                        self.attach_continuation(saved_flen, saved_glen, cidx);
+                                                        sync_from_self!();
+                                                        continue;
+                                                    }
+                                                    CallOutcome::Returned => {
+                                                        let cv = self.stack[arg_start];
+                                                        self.resume_promise_resolve_ctor(prc, cv);
+                                                        sync_from_self!();
+                                                        continue;
+                                                    }
+                                                    CallOutcome::HostCall(id) => return StepResult::HostCall(id),
+                                                    CallOutcome::CompileRequest => return StepResult::CompileRequest,
+                                                    CallOutcome::Throw(err) => {
+                                                        self.settle_promise(result_p, true, err);
+                                                        self.stack[ret_dst] = JsValue::from_obj(result_p);
+                                                        sync_from_self!();
+                                                        continue;
+                                                    }
+                                                }
+                                            }
+                                            Err(err) => {
+                                                self.settle_promise(result_p, true, err);
+                                                self.stack[ret_dst] = JsValue::from_obj(result_p);
+                                            }
+                                            _ => {
+                                                let p = self.alloc_promise(PROMISE_PENDING, JsValue::UNDEFINED);
+                                                self.settle_promise(p, false, val);
+                                                self.attach_promise_reaction(p, PromiseReaction::AsyncFromSyncWrap { result_p, done });
+                                                self.stack[ret_dst] = JsValue::from_obj(result_p);
+                                            }
+                                        }
+                                    } else {
+                                        let wp = if val.is_obj() {
+                                            let p = self.alloc_promise(PROMISE_PENDING, JsValue::UNDEFINED);
+                                            self.settle_promise(p, false, val);
+                                            p
+                                        } else {
+                                            self.alloc_promise(PROMISE_FULFILLED, val)
+                                        };
+                                        self.attach_promise_reaction(wp, PromiseReaction::AsyncFromSyncWrap { result_p, done });
+                                        self.stack[ret_dst] = JsValue::from_obj(result_p);
+                                    }
+                                    continue;
+                                }
                                 self.stack[sp - 1] = self.make_iter_result(val, done);
                                 continue;
                             }
@@ -14179,7 +14563,7 @@ impl Vm {
                     let mut iter_val = self.stack[sp];
                     if let Some(ir) = iter_val.as_obj() {
                         if let HeapObj::Iterator(it) = self.heap.get(ir) {
-                            if let JsIterKind::Custom(inner, _) = it.kind {
+                            if let JsIterKind::Custom(inner, _) | JsIterKind::AsyncFromSync(inner) = it.kind {
                                 iter_val = JsValue::from_obj(inner);
                             }
                         }
@@ -16221,6 +16605,26 @@ impl Vm {
                             continue;
                         }
                     }
+                    if saved_ys_kind == 6 {
+                        let (r_kind, r_val) = match self.heap.get_mut(gc.gen_ref) {
+                            HeapObj::Generator(g) => {
+                                let k = g.pending_resume_kind;
+                                let v = g.pending_resume_val;
+                                (k, v)
+                            }
+                            _ => (GEN_RESUME_NEXT, JsValue::UNDEFINED),
+                        };
+                        let awaited_val = if sp > gc.gen_sp_base { sp -= 1; self.stack[sp] } else { r_val };
+                        if let HeapObj::Generator(g) = self.heap.get_mut(gc.gen_ref) {
+                            if r_kind == GEN_RESUME_THROW {
+                                g.pending_resume_kind = GEN_RESUME_THROW;
+                                g.pending_resume_val = r_val;
+                            } else {
+                                g.pending_resume_kind = GEN_RESUME_RETURN;
+                                g.pending_resume_val = awaited_val;
+                            }
+                        }
+                    }
                     if saved_ys_kind >= 1 && saved_ys_kind <= 3 {
                         let (r_kind, r_val) = match self.heap.get_mut(gc.gen_ref) {
                             HeapObj::Generator(g) => {
@@ -16274,8 +16678,8 @@ impl Vm {
                     }
                     let mut sent_val = JsValue::UNDEFINED;
                     let del_ref = if let Some(dr) = existing_del {
-                        // Pop sent value pushed on resume (if any)
-                        if sp > gc.gen_sp_base {
+                        // Pop sent value pushed on resume (if any, and not already popped by saved_ys_kind == 6)
+                        if saved_ys_kind != 6 && sp > gc.gen_sp_base {
                             sp -= 1;
                             sent_val = self.stack[sp];
                         }
@@ -16446,8 +16850,29 @@ impl Vm {
                         }
                         iter_obj
                     };
-                    // Advance built-in iterator directly (fast path for dense elements)
-                    let fast_iter = if matches!(self.heap.get(del_ref), HeapObj::Iterator(_)) {
+                    // ES262 27.6.3.7 AsyncGeneratorUnwrapYieldResumption: await return value before GetMethod(iterator, "return")
+                    if saved_ys_kind == 0 && existing_del.is_some() {
+                        let ag_ret_val = match self.heap.get_mut(gc.gen_ref) {
+                            HeapObj::Generator(g) if g.is_async_gen && g.pending_resume_kind == GEN_RESUME_RETURN => {
+                                let v = g.pending_resume_val;
+                                g.pending_resume_kind = GEN_RESUME_NEXT;
+                                g.pending_resume_val = JsValue::UNDEFINED;
+                                Some(v)
+                            }
+                            _ => None,
+                        };
+                        if let Some(rv) = ag_ret_val {
+                            sync_to_self!();
+                            if let Some(final_val) = self.suspend_async_gen_await_return_kind(rv, op_pc, 6, false) {
+                                return StepResult::Done(final_val);
+                            }
+                            sync_from_self!();
+                            continue;
+                        }
+                    }
+                    // Advance built-in iterator directly (fast path for dense elements when resuming normally)
+                    let is_normal_resume = matches!(self.heap.get(gc.gen_ref), HeapObj::Generator(g) if g.pending_resume_kind == GEN_RESUME_NEXT);
+                    let fast_iter = if is_normal_resume && matches!(self.heap.get(del_ref), HeapObj::Iterator(_)) {
                         advance_builtin_iterator(del_ref, &mut self.heap, &mut self.strings, &self.realm)
                     } else {
                         None
@@ -16733,7 +17158,119 @@ impl Vm {
                     let awaited = self.stack[sp];
                     let awaited_p = if let Some(r) = awaited.as_obj() {
                         if matches!(self.heap.get(r), HeapObj::Promise(_)) {
-                            r
+                            // ES262 27.2.4.7.1 PromiseResolve(%Promise%, x): check x.constructor
+                            let ctor_key = JsValue::from_str(self.wk.constructor);
+                            match self.get_property_or_env(awaited, ctor_key) {
+                                Ok(PropGet::Value(cv)) => {
+                                    if cv == JsValue::from_obj(self.realm.promise_ctor) {
+                                        r
+                                    } else {
+                                        let p = self.alloc_promise(PROMISE_PENDING, JsValue::UNDEFINED);
+                                        self.settle_promise(p, false, awaited);
+                                        p
+                                    }
+                                }
+                                Ok(PropGet::Getter(getter, recv)) => {
+                                    let prc = PromiseResolveCtorCont {
+                                        awaited,
+                                        async_from_sync: None,
+                                        saved_sp: sp,
+                                        next_pc: pc,
+                                        caller_prog_id: self.prog_id,
+                                        caller_scope: scope,
+                                        caller_arg_base: self.arg_base,
+                                        caller_arg_count: self.arg_count,
+                                        caller_is_top_level: self.is_top_level,
+                                        caller_is_eval: self.is_eval,
+                                        caller_this_val: self.this_val,
+                                        caller_callee: self.callee,
+                                        caller_invoke_type: self.invoke_type,
+                                        caller_strict: self.strict,
+                                        caller_try_base: self.try_base,
+                                    };
+                                    let arg_start = sp;
+                                    self.ensure_stack(arg_start + 2);
+                                    sync_to_self!();
+                                    let saved_flen = self.frames.len();
+                                    let saved_glen = self.gen_callers.len();
+                                    match self.invoke_callable(JsValue::from_obj(getter), recv, arg_start, 0, arg_start, INVOKE_APPLY, false) {
+                                        CallOutcome::EnteredFrame => {
+                                            let cidx = self.continuations.len();
+                                            self.continuations.push(NativeContinuation::PromiseResolveCtor(prc));
+                                            self.attach_continuation(saved_flen, saved_glen, cidx);
+                                            sync_from_self!();
+                                            continue;
+                                        }
+                                        CallOutcome::Returned => {
+                                            let cv = self.stack[arg_start];
+                                            self.resume_promise_resolve_ctor(prc, cv);
+                                            if self.pc == usize::MAX {
+                                                return StepResult::Done(self.last_result);
+                                            }
+                                            sync_from_self!();
+                                            continue;
+                                        }
+                                        CallOutcome::HostCall(id) => return StepResult::HostCall(id),
+                                        CallOutcome::CompileRequest => return StepResult::CompileRequest,
+                                        CallOutcome::Throw(err) => handle_throw!(err),
+                                    }
+                                }
+                                Ok(PropGet::ProxyTrap { trap, handler, target, key, receiver }) => {
+                                    let prc = PromiseResolveCtorCont {
+                                        awaited,
+                                        async_from_sync: None,
+                                        saved_sp: sp,
+                                        next_pc: pc,
+                                        caller_prog_id: self.prog_id,
+                                        caller_scope: scope,
+                                        caller_arg_base: self.arg_base,
+                                        caller_arg_count: self.arg_count,
+                                        caller_is_top_level: self.is_top_level,
+                                        caller_is_eval: self.is_eval,
+                                        caller_this_val: self.this_val,
+                                        caller_callee: self.callee,
+                                        caller_invoke_type: self.invoke_type,
+                                        caller_strict: self.strict,
+                                        caller_try_base: self.try_base,
+                                    };
+                                    let arg_start = sp;
+                                    self.ensure_stack(arg_start + 4);
+                                    self.stack[arg_start] = JsValue::from_obj(target);
+                                    self.stack[arg_start + 1] = key;
+                                    self.stack[arg_start + 2] = receiver;
+                                    sp = arg_start + 3;
+                                    sync_to_self!();
+                                    let saved_flen = self.frames.len();
+                                    let saved_glen = self.gen_callers.len();
+                                    match self.invoke_callable(JsValue::from_obj(trap), JsValue::from_obj(handler), arg_start, 3, arg_start, INVOKE_APPLY, false) {
+                                        CallOutcome::EnteredFrame => {
+                                            let cidx = self.continuations.len();
+                                            self.continuations.push(NativeContinuation::PromiseResolveCtor(prc));
+                                            self.attach_continuation(saved_flen, saved_glen, cidx);
+                                            sync_from_self!();
+                                            continue;
+                                        }
+                                        CallOutcome::Returned => {
+                                            let cv = self.stack[arg_start];
+                                            self.resume_promise_resolve_ctor(prc, cv);
+                                            if self.pc == usize::MAX {
+                                                return StepResult::Done(self.last_result);
+                                            }
+                                            sync_from_self!();
+                                            continue;
+                                        }
+                                        CallOutcome::HostCall(id) => return StepResult::HostCall(id),
+                                        CallOutcome::CompileRequest => return StepResult::CompileRequest,
+                                        CallOutcome::Throw(err) => handle_throw!(err),
+                                    }
+                                }
+                                Err(err) => handle_throw!(err),
+                                _ => {
+                                    let p = self.alloc_promise(PROMISE_PENDING, JsValue::UNDEFINED);
+                                    self.settle_promise(p, false, awaited);
+                                    p
+                                }
+                            }
                         } else {
                             let p = self.alloc_promise(PROMISE_PENDING, JsValue::UNDEFINED);
                             self.settle_promise(p, false, awaited);
@@ -16742,81 +17279,11 @@ impl Vm {
                     } else {
                         self.alloc_promise(PROMISE_FULFILLED, awaited)
                     };
-                    if let Some(gc) = self.gen_callers.pop() {
-                        let saved_stack = self.stack[gc.gen_sp_base..sp].to_vec();
-                        let saved_try_frames: Vec<TryFrame> = self.try_frames.drain(gc.gen_try_base..).map(|mut tf| {
-                            tf.saved_sp = tf.saved_sp.saturating_sub(gc.gen_sp_base);
-                            tf
-                        }).collect();
-                        let async_p = match self.heap.get_mut(gc.gen_ref) {
-                            HeapObj::Generator(g) => {
-                                g.state = GEN_SUSPENDED_YIELD;
-                                g.prog_id = self.prog_id;
-                                g.pc = pc;
-                                g.scope = scope;
-                                g.strict = self.strict;
-                                g.saved_stack = saved_stack;
-                                g.saved_try_frames = saved_try_frames;
-                                g.async_promise.unwrap_or(awaited_p)
-                            }
-                            _ => awaited_p,
-                        };
-                        self.attach_promise_reaction(awaited_p, PromiseReaction::ResumeAsync { gen_ref: gc.gen_ref });
-                        self.prog_id = gc.caller_prog_id;
-                        pc = gc.caller_pc;
-                        scope = gc.caller_scope;
-                        self.arg_base = gc.caller_arg_base;
-                        self.arg_count = gc.caller_arg_count;
-                        self.is_top_level = gc.caller_is_top_level;
-                        self.is_eval = gc.caller_is_eval;
-                        self.this_val = gc.caller_this_val;
-                        self.callee = gc.caller_callee;
-                        self.invoke_type = gc.caller_invoke_type;
-                        self.strict = gc.caller_strict;
-                        self.try_base = gc.caller_try_base;
-                        if let Some(cidx) = gc.cont_idx {
-                            sync_to_self!();
-                            self.resume_native_continuation(cidx, JsValue::from_obj(async_p));
-                            sync_from_self!();
-                            continue;
-                        }
-                        if pc == usize::MAX {
-                            sync_to_self!();
-                            return StepResult::Done(JsValue::UNDEFINED);
-                        }
-                        sp = gc.ret_dst;
-                        self.ensure_stack(sp + 1);
-                        self.stack[sp] = JsValue::from_obj(async_p);
-                        sp += 1;
-                    } else {
-                        // Top-Level Await (ES Module): suspend top-level execution into a Generator and resume via microtask!
-                        let saved_stack = self.stack[0..sp].to_vec();
-                        let saved_try_frames: Vec<TryFrame> = self.try_frames.drain(..).collect();
-                        let gen_ref = self.heap.alloc(HeapObj::Generator(JsGenerator {
-                            state: GEN_SUSPENDED_YIELD,
-                            prog_id: self.prog_id,
-                            pc,
-                            scope,
-                            this_val: self.this_val,
-                            callee: self.callee,
-                            strict: self.strict,
-                            saved_args: Vec::new(),
-                            saved_stack,
-                            saved_try_frames,
-                            pending_resume_kind: GEN_RESUME_NEXT,
-                            pending_resume_val: JsValue::UNDEFINED,
-                            async_promise: None,
-                            async_queue: Vec::new(),
-                            delegate: None,
-                            delegate_next: None,
-                            is_async_gen: false,
-                            awaiting_ys_kind: 0,
-                            proto: Some(self.realm.generator_proto),
-                        }));
-                        self.attach_promise_reaction(awaited_p, PromiseReaction::ResumeAsync { gen_ref });
-                        sync_to_self!();
-                        return StepResult::Done(JsValue::UNDEFINED);
+                    sync_to_self!();
+                    if let Some(done_val) = self.finish_await_on_promise(awaited_p) {
+                        return StepResult::Done(done_val);
                     }
+                    sync_from_self!();
                 }
                 // 141: SuperCall
                 141 => {

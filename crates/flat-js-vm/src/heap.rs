@@ -880,6 +880,7 @@ pub enum JsIterKind {
     MapValues(GcRef),
     Set(GcRef),
     Custom(GcRef, JsValue),
+    AsyncFromSync(GcRef),
 }
 
 pub struct JsIterator {
@@ -964,6 +965,10 @@ pub enum PromiseReaction {
     AsyncGenDrain {
         gen_ref: GcRef,
     },
+    AsyncFromSyncWrap {
+        result_p: GcRef,
+        done: bool,
+    },
 }
 
 pub struct JsPromiseCombinator {
@@ -979,6 +984,7 @@ pub struct JsPromise {
     pub result: JsValue,
     pub reactions: Vec<PromiseReaction>,
     pub proto: Option<GcRef>,
+    pub props: Option<Box<PropList>>,
 }
 
 /// Internal resolve/reject callable passed to `new Promise((resolve, reject) => ...)`.
@@ -1412,6 +1418,7 @@ impl Heap {
             HeapObj::Map(m) => m.props.as_deref(),
             HeapObj::Set(s) => s.props.as_deref(),
             HeapObj::WeakMap(w) => w.props.as_deref(),
+            HeapObj::Promise(p) => p.props.as_deref(),
             _ => None,
         }
     }
@@ -1429,6 +1436,7 @@ impl Heap {
             HeapObj::Map(m) => Some(m.props.get_or_insert_with(|| Box::new(Vec::new()))),
             HeapObj::Set(s) => Some(s.props.get_or_insert_with(|| Box::new(Vec::new()))),
             HeapObj::WeakMap(w) => Some(w.props.get_or_insert_with(|| Box::new(Vec::new()))),
+            HeapObj::Promise(p) => Some(p.props.get_or_insert_with(|| Box::new(Vec::new()))),
             _ => None,
         }
     }
@@ -1758,6 +1766,9 @@ impl Heap {
                             child_refs.push(ir);
                             if let Some(r) = nf.as_obj() { child_refs.push(r); }
                         }
+                        JsIterKind::AsyncFromSync(ir) => {
+                            child_refs.push(ir);
+                        }
                         JsIterKind::String(_) => {}
                     }
                 }
@@ -1789,6 +1800,19 @@ impl Heap {
                 Some(HeapObj::Promise(p)) => {
                     if let Some(pr) = p.proto { child_refs.push(pr); }
                     if let Some(r) = p.result.as_gc_ref() { child_refs.push(r); }
+                    if let Some(props) = &p.props {
+                        for (_, d) in props.iter() {
+                            match d.kind {
+                                PropKind::Data { value, .. } => {
+                                    if let Some(cr) = value.as_gc_ref() { child_refs.push(cr); }
+                                }
+                                PropKind::Accessor { get, set } => {
+                                    if let Some(g) = get { child_refs.push(g); }
+                                    if let Some(s) = set { child_refs.push(s); }
+                                }
+                            }
+                        }
+                    }
                     for rx in &p.reactions {
                         match *rx {
                             PromiseReaction::Then { target_promise, on_fulfilled, on_rejected } => {
@@ -1809,6 +1833,9 @@ impl Heap {
                             }
                             PromiseReaction::AsyncGenDrain { gen_ref } => {
                                 child_refs.push(gen_ref);
+                            }
+                            PromiseReaction::AsyncFromSyncWrap { result_p, .. } => {
+                                child_refs.push(result_p);
                             }
                         }
                     }

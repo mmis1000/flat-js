@@ -306,6 +306,7 @@ impl Vm {
                         JsIterKind::MapKeys(r) => { w.u8(7); w.u32(r.0); }
                         JsIterKind::MapValues(r) => { w.u8(8); w.u32(r.0); }
                         JsIterKind::Custom(r, nf) => { w.u8(9); w.u32(r.0); w.val(*nf); }
+                        JsIterKind::AsyncFromSync(r) => { w.u8(10); w.u32(r.0); }
                     }
                 }
                 Some(HeapObj::Generator(g)) => {
@@ -399,6 +400,7 @@ impl Vm {
                 FrameType::OverrideReturn(v) => { w.u8(7); w.val(v); }
                 FrameType::TypeofResult => w.u8(8),
                 FrameType::WrapCustomIter => w.u8(9),
+                FrameType::WrapAsyncFromSyncIter => w.u8(10),
             }
             w.u32(f.prog_id as u32);
             w.u32(f.pc as u32);
@@ -676,6 +678,7 @@ impl Vm {
                         7 => JsIterKind::MapKeys(GcRef(r.u32()?)),
                         8 => JsIterKind::MapValues(GcRef(r.u32()?)),
                         9 => JsIterKind::Custom(GcRef(r.u32()?), r.val()?),
+                        10 => JsIterKind::AsyncFromSync(GcRef(r.u32()?)),
                         _ => return Err(VmError::SnapshotError),
                     };
                     Some(HeapObj::Iterator(JsIterator { kind, index, done, proto }))
@@ -781,6 +784,7 @@ impl Vm {
                 7 => FrameType::OverrideReturn(r.val()?),
                 8 => FrameType::TypeofResult,
                 9 => FrameType::WrapCustomIter,
+                10 => FrameType::WrapAsyncFromSyncIter,
                 _ => return Err(VmError::SnapshotError),
             };
             vm.frames.push(CallFrame {
