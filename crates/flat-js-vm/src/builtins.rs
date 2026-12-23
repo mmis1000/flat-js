@@ -7621,6 +7621,7 @@ pub fn advance_builtin_iterator(
             JsIterKind::Map(mr) => Action::Map(*mr),
             JsIterKind::MapKeys(mr) => Action::MapKeys(*mr),
             JsIterKind::MapValues(mr) => Action::MapValues(*mr),
+            JsIterKind::Custom(_, _) => return None,
         },
         _ => Action::Done,
     };

@@ -219,6 +219,7 @@ pub(crate) enum FrameType {
     ProxyConstructCheck,
     OverrideReturn(JsValue),
     TypeofResult,
+    WrapCustomIter,
 }
 
 const YS_STAGE_STEP: u8 = 0;
@@ -567,6 +568,7 @@ pub(crate) struct CallAfterGetCont {
     pub ret_dst: usize,
     pub fallback_sync_iter: bool,
     pub err_kind: u8, // 0 = sync iter, 1 = async iter, 2 = next
+    pub cache_wrapper: Option<GcRef>,
     pub next_pc: usize,
     pub caller_prog_id: usize,
     pub caller_scope: GcRef,
@@ -1827,6 +1829,7 @@ impl Vm {
                 }
                 NativeContinuation::CallAfterGet(cag) => {
                     if let Some(r) = cag.receiver.as_gc_ref() { self.root_refs_scratch.push(r); }
+                    if let Some(w) = cag.cache_wrapper { self.root_refs_scratch.push(w); }
                     self.root_refs_scratch.push(cag.caller_scope);
                     if let Some(r) = cag.caller_this_val.as_gc_ref() { self.root_refs_scratch.push(r); }
                     if let Some(r) = cag.caller_callee.as_gc_ref() { self.root_refs_scratch.push(r); }
@@ -4226,6 +4229,22 @@ impl Vm {
         let effective = match caller.kind {
             FrameType::OverrideReturn(v) => v,
             FrameType::TypeofResult => JsValue::from_str(self.typeof_val(effective)),
+            FrameType::WrapCustomIter => {
+                if let Some(ir) = effective.as_obj() {
+                    if matches!(self.heap.get(ir), HeapObj::Iterator(_)) {
+                        effective
+                    } else {
+                        JsValue::from_obj(self.heap.alloc(HeapObj::Iterator(JsIterator {
+                            kind: JsIterKind::Custom(ir, JsValue::EMPTY),
+                            index: 0,
+                            done: false,
+                            proto: None,
+                        })))
+                    }
+                } else {
+                    effective
+                }
+            }
             _ => effective,
         };
         let mut derived_init_after: Option<GcRef> = None;
@@ -4994,8 +5013,14 @@ impl Vm {
                 return;
             }
             if ys.resume_kind == GEN_RESUME_RETURN && step_fn.is_nullish() {
+                let is_ag = matches!(self.heap.get(ys.gen_ref), HeapObj::Generator(g) if g.is_async_gen);
                 if let HeapObj::Generator(g) = self.heap.get_mut(ys.gen_ref) {
                     g.delegate = None;
+                    g.delegate_next = None;
+                }
+                if is_ag {
+                    let _ = self.suspend_async_gen_await_return(ys.resume_val, ys.op_pc);
+                    return;
                 }
                 self.pc = ys.next_pc;
                 let _ = self.execute_return(ys.resume_val);
@@ -11016,14 +11041,104 @@ impl Vm {
             if !self.throw_value(err) { self.last_error = err; }
             return;
         }
+        if let Some(wr) = cag.cache_wrapper {
+            if let HeapObj::Iterator(it) = self.heap.get_mut(wr) {
+                if let JsIterKind::Custom(_, ref mut nf) = it.kind {
+                    *nf = method_val;
+                }
+            }
+        }
         let arg_start = self.sp;
+        let saved_flen = self.frames.len();
         match self.invoke_callable(method_val, cag.receiver, arg_start, 0, cag.ret_dst, INVOKE_APPLY, false) {
-            CallOutcome::EnteredFrame | CallOutcome::Returned => {}
+            CallOutcome::EnteredFrame => {
+                if cag.err_kind == 0 && self.frames.len() > saved_flen {
+                    self.frames[saved_flen].kind = FrameType::WrapCustomIter;
+                }
+            }
+            CallOutcome::Returned => {
+                if cag.err_kind == 0 {
+                    if let Some(ir) = self.stack[cag.ret_dst].as_obj() {
+                        if !matches!(self.heap.get(ir), HeapObj::Iterator(_)) {
+                            let wrapped = self.heap.alloc(HeapObj::Iterator(JsIterator {
+                                kind: JsIterKind::Custom(ir, JsValue::EMPTY),
+                                index: 0,
+                                done: false,
+                                proto: None,
+                            }));
+                            self.stack[cag.ret_dst] = JsValue::from_obj(wrapped);
+                        }
+                    }
+                }
+            }
             CallOutcome::Throw(err) => {
                 if !self.throw_value(err) { self.last_error = err; }
             }
             _ => {}
         }
+    }
+
+    fn suspend_async_gen_await_return(&mut self, val: JsValue, op_pc: usize) -> Option<JsValue> {
+        let gc = self.gen_callers.pop()?;
+        let (awaited_p, need_settle) = if let Some(r) = val.as_obj() {
+            if matches!(self.heap.get(r), HeapObj::Promise(_)) {
+                (r, false)
+            } else {
+                (self.alloc_promise(PROMISE_PENDING, JsValue::UNDEFINED), true)
+            }
+        } else {
+            (self.alloc_promise(PROMISE_FULFILLED, val), false)
+        };
+        let saved_stack = self.stack[gc.gen_sp_base..self.sp].to_vec();
+        let saved_try_frames: Vec<TryFrame> = self.try_frames.drain(gc.gen_try_base..).map(|mut tf| {
+            tf.saved_sp = tf.saved_sp.saturating_sub(gc.gen_sp_base);
+            tf
+        }).collect();
+        let async_p = match self.heap.get_mut(gc.gen_ref) {
+            HeapObj::Generator(g) => {
+                g.state = GEN_SUSPENDED_YIELD;
+                g.prog_id = self.prog_id;
+                g.pc = op_pc;
+                g.scope = self.scope;
+                g.strict = self.strict;
+                g.saved_stack = saved_stack;
+                g.saved_try_frames = saved_try_frames;
+                g.awaiting_ys_kind = 5;
+                g.delegate = None;
+                g.delegate_next = None;
+                g.async_promise.unwrap_or(awaited_p)
+            }
+            _ => awaited_p,
+        };
+        self.attach_promise_reaction(awaited_p, PromiseReaction::ResumeAsync { gen_ref: gc.gen_ref });
+        self.prog_id = gc.caller_prog_id;
+        self.pc = gc.caller_pc;
+        self.scope = gc.caller_scope;
+        self.arg_base = gc.caller_arg_base;
+        self.arg_count = gc.caller_arg_count;
+        self.is_top_level = gc.caller_is_top_level;
+        self.is_eval = gc.caller_is_eval;
+        self.this_val = gc.caller_this_val;
+        self.callee = gc.caller_callee;
+        self.invoke_type = gc.caller_invoke_type;
+        self.strict = gc.caller_strict;
+        self.try_base = gc.caller_try_base;
+        let ret_val = JsValue::from_obj(async_p);
+        if let Some(cidx) = gc.cont_idx {
+            if need_settle {
+                self.settle_promise(awaited_p, false, val);
+            }
+            self.resume_native_continuation(cidx, ret_val);
+            return None;
+        }
+        self.sp = gc.ret_dst;
+        self.ensure_stack(self.sp + 1);
+        self.stack[self.sp] = ret_val;
+        self.sp += 1;
+        if need_settle {
+            self.settle_promise(awaited_p, false, val);
+        }
+        if self.pc == usize::MAX { Some(ret_val) } else { None }
     }
 
     fn is_coercible_key(&self, v: JsValue) -> bool {
@@ -13652,6 +13767,7 @@ impl Vm {
                         ret_dst: slot,
                         fallback_sync_iter: false,
                         err_kind: 0,
+                        cache_wrapper: None,
                         next_pc: pc,
                         caller_prog_id: this.prog_id,
                         caller_scope: scope,
@@ -13738,8 +13854,28 @@ impl Vm {
                         handle_throw!(err);
                     }
                     sync_to_self!();
+                    let saved_flen = self.frames.len();
                     match self.invoke_callable(iter_method, iterable, sp, 0, slot, INVOKE_APPLY, false) {
-                        CallOutcome::EnteredFrame | CallOutcome::Returned => sync_from_self!(),
+                        CallOutcome::EnteredFrame => {
+                            if self.frames.len() > saved_flen {
+                                self.frames[saved_flen].kind = FrameType::WrapCustomIter;
+                            }
+                            sync_from_self!();
+                        }
+                        CallOutcome::Returned => {
+                            if let Some(ir) = self.stack[slot].as_obj() {
+                                if !matches!(self.heap.get(ir), HeapObj::Iterator(_)) {
+                                    let wrapped = self.heap.alloc(HeapObj::Iterator(JsIterator {
+                                        kind: JsIterKind::Custom(ir, JsValue::EMPTY),
+                                        index: 0,
+                                        done: false,
+                                        proto: None,
+                                    }));
+                                    self.stack[slot] = JsValue::from_obj(wrapped);
+                                }
+                            }
+                            sync_from_self!();
+                        }
                         CallOutcome::HostCall(id) => return StepResult::HostCall(id),
                         CallOutcome::CompileRequest => return StepResult::CompileRequest,
                         CallOutcome::Throw(err) => handle_throw!(err),
@@ -13753,6 +13889,7 @@ impl Vm {
                         receiver: iterable,
                         ret_dst: slot,
                         fallback_sync_iter: fb,
+                        cache_wrapper: None,
                         err_kind: 1,
                         next_pc: pc,
                         caller_prog_id: this.prog_id,
@@ -13910,22 +14047,42 @@ impl Vm {
                 }
                 // 67: IteratorNext | 68: AsyncIteratorNext | 70: NextEntry
                 67 | 68 | 70 => {
-                    let iter_val = self.stack[sp - 1];
+                    let mut iter_val = self.stack[sp - 1];
+                    let mut cache_wrapper: Option<GcRef> = None;
+                    let mut cached_next_fn: Option<JsValue> = None;
                     // Fast path for built-in JsIterator (no frame push!)
                     if let Some(ir) = iter_val.as_obj() {
-                        if matches!(self.heap.get(ir), HeapObj::Iterator(_)) {
-                            if let Some((done, val)) = advance_builtin_iterator(ir, &mut self.heap, &mut self.strings, &self.realm) {
+                        if let HeapObj::Iterator(it) = self.heap.get(ir) {
+                            if let JsIterKind::Custom(inner, nf) = it.kind {
+                                iter_val = JsValue::from_obj(inner);
+                                if !nf.is_empty() {
+                                    cached_next_fn = Some(nf);
+                                } else {
+                                    cache_wrapper = Some(ir);
+                                }
+                            } else if let Some((done, val)) = advance_builtin_iterator(ir, &mut self.heap, &mut self.strings, &self.realm) {
                                 self.stack[sp - 1] = self.make_iter_result(val, done);
                                 continue;
                             }
                         }
                     }
                     let slot = sp - 1;
+                    if let Some(nf) = cached_next_fn {
+                        sync_to_self!();
+                        match self.invoke_callable(nf, iter_val, sp, 0, slot, INVOKE_APPLY, false) {
+                            CallOutcome::EnteredFrame | CallOutcome::Returned => sync_from_self!(),
+                            CallOutcome::HostCall(id) => return StepResult::HostCall(id),
+                            CallOutcome::CompileRequest => return StepResult::CompileRequest,
+                            CallOutcome::Throw(err) => handle_throw!(err),
+                        }
+                        continue;
+                    }
                     let make_cag = |this: &Self, scope: GcRef, pc: usize| CallAfterGetCont {
                         receiver: iter_val,
                         ret_dst: slot,
                         fallback_sync_iter: false,
                         err_kind: 2,
+                        cache_wrapper,
                         next_pc: pc,
                         caller_prog_id: this.prog_id,
                         caller_scope: scope,
@@ -14001,6 +14158,13 @@ impl Vm {
                         Ok(PropGet::WithUnscopables { .. }) => JsValue::UNDEFINED,
                         Err(err) => handle_throw!(err),
                     };
+                    if let Some(wr) = cache_wrapper {
+                        if let HeapObj::Iterator(it) = self.heap.get_mut(wr) {
+                            if let JsIterKind::Custom(_, ref mut nf) = it.kind {
+                                *nf = next_fn;
+                            }
+                        }
+                    }
                     sync_to_self!();
                     match self.invoke_callable(next_fn, iter_val, sp, 0, slot, INVOKE_APPLY, false) {
                         CallOutcome::EnteredFrame | CallOutcome::Returned => sync_from_self!(),
@@ -14012,7 +14176,14 @@ impl Vm {
                 // 69: IteratorClose
                 69 => {
                     sp -= 2; // iteratorRecord, suppressErrors
-                    let iter_val = self.stack[sp];
+                    let mut iter_val = self.stack[sp];
+                    if let Some(ir) = iter_val.as_obj() {
+                        if let HeapObj::Iterator(it) = self.heap.get(ir) {
+                            if let JsIterKind::Custom(inner, _) = it.kind {
+                                iter_val = JsValue::from_obj(inner);
+                            }
+                        }
+                    }
                     let suppress = self.is_truthy(self.stack[sp + 1]);
                     let ret_key = JsValue::from_str(self.strings.intern_str("return"));
                     let saved_sp = sp;
@@ -15844,92 +16015,84 @@ impl Vm {
                         tf.saved_sp = tf.saved_sp.saturating_sub(gc.gen_sp_base);
                         tf
                     }).collect();
-                    let (is_ag, was_await_yield) = match self.heap.get_mut(gc.gen_ref) {
+                    let (is_ag, was_await_yield, resume_kind_after_await) = match self.heap.get_mut(gc.gen_ref) {
                         HeapObj::Generator(g) => {
                             let w = g.awaiting_ys_kind == 4;
-                            if w { g.awaiting_ys_kind = 0; }
-                            (g.is_async_gen, w)
-                        }
-                        _ => (false, false),
-                    };
-                    if is_ag && !was_await_yield {
-                        if let Some(pr) = yielded_val.as_obj() {
-                            let await_target_p = if matches!(self.heap.get(pr), HeapObj::Promise(_)) {
-                                Some(pr)
-                            } else {
-                                let k_then = self.strings.intern_str("then");
-                                match self.get_property_or_env(yielded_val, JsValue::from_str(k_then)) {
-                                    Ok(PropGet::Value(tv)) => {
-                                        if let Some(then_fn) = tv.as_obj().filter(|&r| self.is_callable_ref(r)) {
-                                            let then_p = self.alloc_promise(PROMISE_PENDING, JsValue::UNDEFINED);
-                                            self.microtasks.push_back(Microtask {
-                                                reaction: PromiseReaction::ResolveThenable {
-                                                    target_promise: then_p,
-                                                    thenable: pr,
-                                                    then_fn,
-                                                },
-                                                is_rejected: false,
-                                                value: JsValue::UNDEFINED,
-                                            });
-                                            Some(then_p)
-                                        } else {
-                                            None
-                                        }
-                                    }
-                                    Err(err) => {
-                                        self.gen_callers.push(gc);
-                                        handle_throw!(err);
-                                    }
-                                    _ => None,
-                                }
-                            };
-                            if let Some(pr) = await_target_p {
-                                // ES262 27.6.3.8 AsyncGeneratorYield: await yielded Promise/thenable before yielding
-                                let async_p = match self.heap.get_mut(gc.gen_ref) {
-                                    HeapObj::Generator(g) => {
-                                        g.state = GEN_SUSPENDED_YIELD;
-                                        g.prog_id = self.prog_id;
-                                        g.pc = op_pc;
-                                        g.scope = scope;
-                                        g.strict = self.strict;
-                                        g.saved_stack = saved_stack;
-                                        g.saved_try_frames = saved_try_frames;
-                                        g.awaiting_ys_kind = 4;
-                                        g.async_promise.unwrap_or(pr)
-                                    }
-                                    _ => pr,
-                                };
-                                self.attach_promise_reaction(pr, PromiseReaction::ResumeAsync { gen_ref: gc.gen_ref });
-                                self.prog_id = gc.caller_prog_id;
-                                pc = gc.caller_pc;
-                                scope = gc.caller_scope;
-                                self.arg_base = gc.caller_arg_base;
-                                self.arg_count = gc.caller_arg_count;
-                                self.is_top_level = gc.caller_is_top_level;
-                                self.is_eval = gc.caller_is_eval;
-                                self.this_val = gc.caller_this_val;
-                                self.callee = gc.caller_callee;
-                                self.invoke_type = gc.caller_invoke_type;
-                                self.strict = gc.caller_strict;
-                                self.try_base = gc.caller_try_base;
-                                let ret_val = JsValue::from_obj(async_p);
-                                if let Some(cidx) = gc.cont_idx {
-                                    sync_to_self!();
-                                    self.resume_native_continuation(cidx, ret_val);
-                                    sync_from_self!();
-                                    continue;
-                                }
-                                sp = gc.ret_dst;
-                                self.ensure_stack(sp + 1);
-                                self.stack[sp] = ret_val;
-                                sp += 1;
-                                if pc == usize::MAX {
-                                    sync_to_self!();
-                                    return StepResult::Done(ret_val);
-                                }
-                                continue;
+                            let rk = g.pending_resume_kind;
+                            if w {
+                                g.awaiting_ys_kind = 0;
+                                g.pending_resume_kind = GEN_RESUME_NEXT;
                             }
+                            (g.is_async_gen, w, rk)
                         }
+                        _ => (false, false, GEN_RESUME_NEXT),
+                    };
+                    if was_await_yield && resume_kind_after_await == GEN_RESUME_THROW {
+                        self.gen_callers.push(gc);
+                        handle_throw!(yielded_val);
+                    }
+                    if is_ag && !was_await_yield {
+                        // ES262 27.6.3.8 AsyncGeneratorYield step 5: Set value to ? Await(value).
+                        let (awaited_p, need_settle) = if let Some(pr) = yielded_val.as_obj() {
+                            if matches!(self.heap.get(pr), HeapObj::Promise(_)) {
+                                (pr, false)
+                            } else {
+                                (self.alloc_promise(PROMISE_PENDING, JsValue::UNDEFINED), true)
+                            }
+                        } else {
+                            (self.alloc_promise(PROMISE_FULFILLED, yielded_val), false)
+                        };
+                        let async_p = match self.heap.get_mut(gc.gen_ref) {
+                            HeapObj::Generator(g) => {
+                                g.state = GEN_SUSPENDED_YIELD;
+                                g.prog_id = self.prog_id;
+                                g.pc = op_pc;
+                                g.scope = scope;
+                                g.strict = self.strict;
+                                g.saved_stack = saved_stack;
+                                g.saved_try_frames = saved_try_frames;
+                                g.awaiting_ys_kind = 4;
+                                g.async_promise.unwrap_or(awaited_p)
+                            }
+                            _ => awaited_p,
+                        };
+                        self.attach_promise_reaction(awaited_p, PromiseReaction::ResumeAsync { gen_ref: gc.gen_ref });
+                        self.prog_id = gc.caller_prog_id;
+                        pc = gc.caller_pc;
+                        scope = gc.caller_scope;
+                        self.arg_base = gc.caller_arg_base;
+                        self.arg_count = gc.caller_arg_count;
+                        self.is_top_level = gc.caller_is_top_level;
+                        self.is_eval = gc.caller_is_eval;
+                        self.this_val = gc.caller_this_val;
+                        self.callee = gc.caller_callee;
+                        self.invoke_type = gc.caller_invoke_type;
+                        self.strict = gc.caller_strict;
+                        self.try_base = gc.caller_try_base;
+                        let ret_val = JsValue::from_obj(async_p);
+                        if let Some(cidx) = gc.cont_idx {
+                            sync_to_self!();
+                            if need_settle {
+                                self.settle_promise(awaited_p, false, yielded_val);
+                            }
+                            self.resume_native_continuation(cidx, ret_val);
+                            sync_from_self!();
+                            continue;
+                        }
+                        sp = gc.ret_dst;
+                        self.ensure_stack(sp + 1);
+                        self.stack[sp] = ret_val;
+                        sp += 1;
+                        if need_settle {
+                            sync_to_self!();
+                            self.settle_promise(awaited_p, false, yielded_val);
+                            sync_from_self!();
+                        }
+                        if pc == usize::MAX {
+                            sync_to_self!();
+                            return StepResult::Done(ret_val);
+                        }
+                        continue;
                     }
                     let async_gen_p = match self.heap.get_mut(gc.gen_ref) {
                         HeapObj::Generator(g) => {
@@ -15982,25 +16145,45 @@ impl Vm {
                 // 138: YieldResume
                 138 => {
                     if let Some(gc) = self.gen_callers.last().copied() {
-                        let (kind, val) = match self.heap.get_mut(gc.gen_ref) {
+                        let (kind, val, is_ag, saved_aw) = match self.heap.get_mut(gc.gen_ref) {
                             HeapObj::Generator(g) => {
                                 let k = g.pending_resume_kind;
                                 let v = g.pending_resume_val;
+                                let aw = g.awaiting_ys_kind;
                                 g.pending_resume_kind = GEN_RESUME_NEXT;
-                                (k, v)
+                                if aw == 5 { g.awaiting_ys_kind = 0; }
+                                (k, v, g.is_async_gen, aw)
                             }
-                            _ => (GEN_RESUME_NEXT, JsValue::UNDEFINED),
+                            _ => (GEN_RESUME_NEXT, JsValue::UNDEFINED, false, 0),
                         };
-                        if kind == GEN_RESUME_THROW {
+                        if saved_aw == 5 {
+                            let awaited_val = if sp > gc.gen_sp_base { sp -= 1; self.stack[sp] } else { val };
+                            if kind == GEN_RESUME_THROW {
+                                handle_throw!(val);
+                            } else {
+                                sync_to_self!();
+                                if let Some(final_val) = self.execute_return(awaited_val) {
+                                    return StepResult::Done(final_val);
+                                }
+                                sync_from_self!();
+                            }
+                        } else if kind == GEN_RESUME_THROW {
                             sp -= 1;
                             handle_throw!(val);
                         } else if kind == GEN_RESUME_RETURN {
                             sp -= 1;
                             sync_to_self!();
-                            if let Some(final_val) = self.execute_return(val) {
-                                return StepResult::Done(final_val);
+                            if is_ag {
+                                if let Some(final_val) = self.suspend_async_gen_await_return(val, op_pc) {
+                                    return StepResult::Done(final_val);
+                                }
+                                sync_from_self!();
+                            } else {
+                                if let Some(final_val) = self.execute_return(val) {
+                                    return StepResult::Done(final_val);
+                                }
+                                sync_from_self!();
                             }
-                            sync_from_self!();
                         }
                     }
                 }
@@ -16015,6 +16198,29 @@ impl Vm {
                         }
                         _ => (None, 0),
                     };
+                    if saved_ys_kind == 5 {
+                        let (r_kind, r_val) = match self.heap.get_mut(gc.gen_ref) {
+                            HeapObj::Generator(g) => {
+                                let k = g.pending_resume_kind;
+                                let v = g.pending_resume_val;
+                                g.pending_resume_kind = GEN_RESUME_NEXT;
+                                g.pending_resume_val = JsValue::UNDEFINED;
+                                (k, v)
+                            }
+                            _ => (GEN_RESUME_NEXT, JsValue::UNDEFINED),
+                        };
+                        let awaited_val = if sp > gc.gen_sp_base { sp -= 1; self.stack[sp] } else { r_val };
+                        if r_kind == GEN_RESUME_THROW {
+                            handle_throw!(r_val);
+                        } else {
+                            sync_to_self!();
+                            if let Some(final_val) = self.execute_return(awaited_val) {
+                                return StepResult::Done(final_val);
+                            }
+                            sync_from_self!();
+                            continue;
+                        }
+                    }
                     if saved_ys_kind >= 1 && saved_ys_kind <= 3 {
                         let (r_kind, r_val) = match self.heap.get_mut(gc.gen_ref) {
                             HeapObj::Generator(g) => {
@@ -16448,10 +16654,19 @@ impl Vm {
                             continue;
                         }
                         if r_kind == GEN_RESUME_RETURN && step_fn.is_nullish() {
+                            let is_ag = matches!(self.heap.get(gc.gen_ref), HeapObj::Generator(g) if g.is_async_gen);
                             if let HeapObj::Generator(g) = self.heap.get_mut(gc.gen_ref) {
                                 g.delegate = None;
+                                g.delegate_next = None;
                             }
                             sync_to_self!();
+                            if is_ag {
+                                if let Some(final_val) = self.suspend_async_gen_await_return(r_val, op_pc) {
+                                    return StepResult::Done(final_val);
+                                }
+                                sync_from_self!();
+                                continue;
+                            }
                             if let Some(final_val) = self.execute_return(r_val) {
                                 return StepResult::Done(final_val);
                             }

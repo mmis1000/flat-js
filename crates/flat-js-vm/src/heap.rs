@@ -879,6 +879,7 @@ pub enum JsIterKind {
     MapKeys(GcRef),
     MapValues(GcRef),
     Set(GcRef),
+    Custom(GcRef, JsValue),
 }
 
 pub struct JsIterator {
@@ -1752,6 +1753,10 @@ impl Heap {
                         }
                         JsIterKind::Keys(target_opt, _) => {
                             if let Some(t) = target_opt { child_refs.push(t); }
+                        }
+                        JsIterKind::Custom(ir, nf) => {
+                            child_refs.push(ir);
+                            if let Some(r) = nf.as_obj() { child_refs.push(r); }
                         }
                         JsIterKind::String(_) => {}
                     }
