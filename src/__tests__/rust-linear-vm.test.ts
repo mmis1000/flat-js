@@ -576,8 +576,7 @@ describe('Rust linear-memory Wasm VM conformance', () => {
     })
 
     test('yield*, for-await-of, and Explicit Resource Management (using / Symbol.dispose / SuppressedError)', () => {
-        // Explicit expectation: Node 20/22 cannot parse `using`.
-        expect(evalRustVm(`
+        expectSameAsNode(`
             function* inner() { yield 2; yield 3; return 99; }
             function* outer() {
                 yield 1;
@@ -596,7 +595,7 @@ describe('Rust linear-memory Wasm VM conformance', () => {
             }
             const sup = new SuppressedError("e2", "e1", "both");
             ys.join(",") + "|" + order.join(",") + "|" + sup.error + "|" + sup.suppressed + "|" + sup.message
-        `)).toBe('1,10,20,2,3,99|body,B,A|e2|e1|both')
+        `)
     })
 
     test('DataView, ArrayBuffer.slice, TypedArray methods, String.split(RegExp), Math.f16round/sumPrecise, URI, WeakRef, prototype getters', () => {
@@ -625,10 +624,9 @@ describe('Rust linear-memory Wasm VM conformance', () => {
                 dec,
                 wr.deref().k,
                 mapSizeGetter.call(m),
+                Math.f16round(1.337),
             ].join("|")
         `)
-        // Explicit expectation: Node 20/22 do not provide Math.f16round.
-        expect(evalRustVm('Math.f16round(1.337)')).toBe(1.3369140625)
         expect(evalRustVm(`Math.sumPrecise([1e20, 1, -1e20])`)).toBe(1)
     })
 
@@ -750,8 +748,7 @@ describe('Rust linear-memory Wasm VM conformance', () => {
     })
 
     test('Section 5.2 precompiled JS builtins (Array.sort/toSorted/reduceRight/flatMap/findLast, groupBy, forEach, String.raw, Iterator helpers)', () => {
-        // Explicit expectation: Node 20 lacks Object.groupBy and Iterator helpers.
-        expect(evalRustVm(`
+        expectSameAsNode(`
             const sorted = [10, 2, 30, 1].sort((a, b) => a - b).join(",");
             const toSorted = [3, 1, 2].toSorted((a, b) => b - a).join(",");
             const rr = ["a", "b", "c"].reduceRight((acc, x) => acc + x, "");
@@ -778,7 +775,7 @@ describe('Rust linear-memory Wasm VM conformance', () => {
                 og.even.join(","), mg.get(1).join(","),
                 mlog.join(";"), slog.join(","), raw, iterRes, iterSum,
             ].join("|")
-        `)).toBe('1,2,10,30|3,2,1|cba|1,10,2,20,3,30|6|3|2,4|1,3|x=1;y=2|7,8|a1b2c|40,60|12')
+        `)
     })
 
     test('JS-implemented builtins behave as native functions and __vm__ is hidden from user land', () => {
