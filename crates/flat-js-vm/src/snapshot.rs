@@ -401,6 +401,7 @@ impl Vm {
                 FrameType::TypeofResult => w.u8(8),
                 FrameType::WrapCustomIter => w.u8(9),
                 FrameType::WrapAsyncFromSyncIter => w.u8(10),
+                FrameType::PromiseExecutor(p) => { w.u8(11); w.u32(p.0); }
             }
             w.u32(f.prog_id as u32);
             w.u32(f.pc as u32);
@@ -785,6 +786,7 @@ impl Vm {
                 8 => FrameType::TypeofResult,
                 9 => FrameType::WrapCustomIter,
                 10 => FrameType::WrapAsyncFromSyncIter,
+                11 => FrameType::PromiseExecutor(GcRef(r.u32()?)),
                 _ => return Err(VmError::SnapshotError),
             };
             vm.frames.push(CallFrame {

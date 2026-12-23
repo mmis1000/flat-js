@@ -221,6 +221,7 @@ pub(crate) enum FrameType {
     TypeofResult,
     WrapCustomIter,
     WrapAsyncFromSyncIter,
+    PromiseExecutor(GcRef),
 }
 
 const YS_STAGE_STEP: u8 = 0;
@@ -1784,7 +1785,7 @@ impl Vm {
         self.root_refs_scratch.push(self.scope);
         for f in &self.frames {
             self.root_refs_scratch.push(f.scope);
-            if let FrameType::CompileSetProto(p) = f.kind {
+            if let FrameType::CompileSetProto(p) | FrameType::PromiseExecutor(p) = f.kind {
                 self.root_refs_scratch.push(p);
             } else if let FrameType::OverrideReturn(v) = f.kind {
                 if let Some(r) = v.as_gc_ref() {
@@ -3978,12 +3979,13 @@ impl Vm {
                             self.resume_native_continuation(cidx, JsValue::from_obj(ap));
                             return true;
                         }
+                        self.ensure_stack(self.sp + 1);
+                        self.stack[self.sp] = JsValue::from_obj(ap);
+                        self.sp += 1;
                         if gc.caller_pc != usize::MAX {
-                            self.ensure_stack(self.sp + 1);
-                            self.stack[self.sp] = JsValue::from_obj(ap);
-                            self.sp += 1;
                             return true;
                         }
+                        self.last_result = JsValue::from_obj(ap);
                         self.pc = usize::MAX;
                         return true;
                     }
@@ -4316,6 +4318,16 @@ impl Vm {
                 self.strict = caller.strict;
                 self.try_base = caller.try_base;
                 self.switch_realm(caller.realm_id);
+                if let FrameType::PromiseExecutor(p) = caller.kind {
+                    self.settle_promise(p, true, value);
+                    self.sp = caller.restore_sp;
+                    if self.sp > 0 {
+                        self.ensure_stack(self.sp);
+                        self.stack[self.sp - 1] = JsValue::from_obj(p);
+                    }
+                    self.last_result = JsValue::from_obj(p);
+                    return true;
+                }
                 self.sp = caller.ret_dst;
                 continue;
             }
@@ -4435,14 +4447,15 @@ impl Vm {
                     };
                     self.settle_promise(ap, false, settle_val);
                     self.enqueue_async_gen_drain_if_needed(gc.gen_ref);
-                    if gc.caller_pc == usize::MAX {
-                        // Resumed from microtask drain — finish microtask!
-                        return Some(JsValue::UNDEFINED);
-                    }
                     self.sp = gc.ret_dst;
                     self.ensure_stack(self.sp + 1);
                     self.stack[self.sp] = JsValue::from_obj(ap);
                     self.sp += 1;
+                    if gc.caller_pc == usize::MAX {
+                        // Resumed from microtask drain — finish microtask!
+                        self.last_result = JsValue::from_obj(ap);
+                        return Some(JsValue::from_obj(ap));
+                    }
                     return None;
                 }
                 if gc.caller_pc == usize::MAX {
@@ -10699,6 +10712,7 @@ impl Vm {
                     CallOutcome::EnteredFrame => {
                         if let Some(f) = self.frames.get_mut(before_frames) {
                             f.restore_sp = ret_dst + 1;
+                            f.kind = FrameType::PromiseExecutor(p);
                         }
                         CallOutcome::EnteredFrame
                     }
@@ -12324,14 +12338,14 @@ impl Vm {
                 self.resume_native_continuation(cidx, JsValue::from_obj(async_p));
                 return if self.pc == usize::MAX { Some(self.last_result) } else { None };
             }
-            if self.pc == usize::MAX {
-                self.last_result = JsValue::UNDEFINED;
-                return Some(JsValue::UNDEFINED);
-            }
             self.sp = gc.ret_dst;
             self.ensure_stack(self.sp + 1);
             self.stack[self.sp] = JsValue::from_obj(async_p);
             self.sp += 1;
+            if self.pc == usize::MAX {
+                self.last_result = JsValue::from_obj(async_p);
+                return Some(JsValue::from_obj(async_p));
+            }
             None
         } else {
             let saved_stack = self.stack[0..self.sp].to_vec();

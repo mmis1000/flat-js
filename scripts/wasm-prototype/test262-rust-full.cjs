@@ -44,8 +44,8 @@ if (parentPort) {
 
     const $262Prelude = `var $262 = { global: globalThis, evalScript: function(s) { __t262_mark_script(); return (0, eval)(s); }, createRealm: function() { var g = typeof __t262_create_realm === 'function' ? __t262_create_realm() : globalThis; return { global: g, evalScript: function(s) { __t262_mark_script(); return g.eval(s); }, createRealm: $262.createRealm, gc: $262.gc, detachArrayBuffer: $262.detachArrayBuffer }; }, gc: function() {}, detachArrayBuffer: function(ab) { if (ab && typeof ab.transfer === 'function') ab.transfer(); } };
 var __t262_mod_cache = Object.create(null);
-function __t262_import(spec, kind) {
-    var payload = __t262_load_mod(String(spec), String(kind || 'eval'));
+function __t262_import(spec, kind, attrType) {
+    var payload = __t262_load_mod(String(spec), String(kind || 'eval'), attrType === undefined ? '' : String(attrType));
     if (typeof payload !== 'string') throw new SyntaxError('Cannot load module: ' + spec);
     if (payload.indexOf('ERR:') === 0) throw new SyntaxError(payload.slice(4));
     if (payload.indexOf('MOD:') === 0) return { __vmModId: Number(payload.slice(4)) };
@@ -61,7 +61,7 @@ function __t262_import(spec, kind) {
     const baseHarness = `${loadHarness('sta.js')}\n${loadHarness('assert.js')}\n${$262Prelude}`
 
     const AMBIGUOUS = Symbol('ambiguous')
-    function linkAndValidateModuleGraph(entryAbsPath, entrySource, existingRecords) {
+    function linkAndValidateModuleGraph(entryAbsPath, entrySource, existingRecords, entryAttr) {
         const records = existingRecords ? new Map(existingRecords) : new Map()
         const order = []
         function loadRec(absPath, srcOverride, reqAttr) {
@@ -100,7 +100,7 @@ function __t262_import(spec, kind) {
             order.push(rec)
             return rec
         }
-        const root = loadRec(entryAbsPath, entrySource)
+        const root = loadRec(entryAbsPath, entrySource, entryAttr)
         function resolveExport(rec, name, seen = new Map()) {
             let names = seen.get(rec)
             if (!names) { names = new Set(); seen.set(rec, names) }
@@ -599,11 +599,14 @@ function __t262_import(spec, kind) {
                                     const slen = exp.vm_host_call_arg_string(h, 0)
                                     const sptr = exp.vm_io_buf_ptr(h)
                                     const spec = dec.decode(new Uint8Array(exp.memory.buffer, sptr, slen))
+                                    const alen = exp.vm_host_call_arg_string(h, 2)
+                                    const aptr = exp.vm_io_buf_ptr(h)
+                                    const attrType = alen > 0 ? dec.decode(new Uint8Array(exp.memory.buffer, aptr, alen)) : ''
                                     let payload = ''
                                     try {
                                         const baseDir = curDepRec && curDepRec.id ? path.dirname(curDepRec.id) : path.dirname(testAbsPath)
                                         const targetAbs = path.resolve(baseDir, spec)
-                                        const linked = linkAndValidateModuleGraph(targetAbs, undefined, modRegistry)
+                                        const linked = linkAndValidateModuleGraph(targetAbs, undefined, modRegistry, attrType ? { type: attrType } : undefined)
                                         if (typeof exp.vm_module_alloc === 'function') {
                                             const instErr = instantiateVmModules(linked)
                                             if (instErr) payload = `ERR:${instErr.error}`
@@ -783,10 +786,13 @@ function __t262_import(spec, kind) {
                         const slen = exp.vm_host_call_arg_string(h, 0)
                         const sptr = exp.vm_io_buf_ptr(h)
                         const spec = dec.decode(new Uint8Array(exp.memory.buffer, sptr, slen))
+                        const alen = exp.vm_host_call_arg_string(h, 2)
+                        const aptr = exp.vm_io_buf_ptr(h)
+                        const attrType = alen > 0 ? dec.decode(new Uint8Array(exp.memory.buffer, aptr, alen)) : ''
                         let payload = ''
                         try {
                             const targetAbs = path.resolve(path.dirname(testAbsPath), spec)
-                            const linked = linkAndValidateModuleGraph(targetAbs, undefined, modRegistry)
+                            const linked = linkAndValidateModuleGraph(targetAbs, undefined, modRegistry, attrType ? { type: attrType } : undefined)
                             if (typeof exp.vm_module_alloc === 'function') {
                                 const instErr = instantiateVmModules(linked)
                                 if (instErr) payload = `ERR:${instErr.error}`

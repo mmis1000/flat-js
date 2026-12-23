@@ -1513,23 +1513,27 @@
                     reject(e);
                     return;
                 }
+                let attrType = undefined;
                 if (options !== undefined) {
-                    if (options == null || typeof options !== "object") {
+                    if (options == null || (typeof options !== "object" && typeof options !== "function")) {
                         reject(new TypeErrorCtor("Import options must be an object"));
                         return;
                     }
                     const attrs = options.with;
                     if (attrs !== undefined) {
-                        if (attrs == null || typeof attrs !== "object") {
+                        if (attrs == null || (typeof attrs !== "object" && typeof attrs !== "function")) {
                             reject(new TypeErrorCtor("Import attributes must be an object"));
                             return;
                         }
                         const keys = Object.keys(attrs);
                         for (let i = 0; i < keys.length; i++) {
-                            if (typeof attrs[keys[i]] !== "string") {
+                            const k = keys[i];
+                            const v = attrs[k];
+                            if (typeof v !== "string") {
                                 reject(new TypeErrorCtor("Import attribute value must be a string"));
                                 return;
                             }
+                            if (k === "type") attrType = v;
                         }
                     }
                 }
@@ -1539,7 +1543,7 @@
                 }
                 if (typeof globalThis.__t262_import === "function") {
                     PromiseCtor.resolve().then(function () {
-                        const res = globalThis.__t262_import(spec, kind);
+                        const res = globalThis.__t262_import(spec, kind, attrType);
                         if (res !== null && typeof res === "object" && typeof res.__vmModId === "number") {
                             const mid = res.__vmModId;
                             const evalJob = evaluateVmModuleGraph(mid);
