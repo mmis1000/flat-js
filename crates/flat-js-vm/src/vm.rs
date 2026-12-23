@@ -2169,8 +2169,20 @@ impl Vm {
                     return format!("function {}() {{ [native code] }}", name);
                 }
                 HeapObj::NativeFn(nf) => {
-                    let name = self.strings.get(nf.name).to_rust_string();
+                    let is_default_ctor = nf.id == B_DEFAULT_CLASS_CTOR;
+                    let name_sr = nf.name;
+                    if is_default_ctor {
+                        if let Some((_, pid, pc)) = self.default_ctor_sites.iter().find(|(cr, _, _)| *cr == r).copied() {
+                            if let Some(sr) = self.lookup_fn_source(pid, pc) {
+                                return self.strings.get(sr).to_rust_string();
+                            }
+                        }
+                    }
+                    let name = self.strings.get(name_sr).to_rust_string();
                     return format!("function {}() {{ [native code] }}", name);
+                }
+                HeapObj::BoundFn(_) => {
+                    return "function () { [native code] }".to_string();
                 }
                 _ => {}
             }
