@@ -93,12 +93,12 @@ export interface RustVmExports {
 }
 
 const QNAN_TAG_BASE = 0xfff8_0000_0000_0000n
-const TAG_UNDEFINED = 0xfff8_0000_0000_0000n
-const TAG_NULL = 0xfff9_0000_0000_0000n
-const TAG_FALSE = 0xfffa_0000_0000_0000n
-const TAG_TRUE = 0xfffa_0000_0000_0001n
-const TAG_INT32_BASE = 0xfffb_0000_0000_0000n
-const TAG_MASK = 0xffff_0000_0000_0000n
+const TAG_INT32_BASE = 0xfff8_0000_0000_0000n
+const TAG_FALSE = 0xfff8_0001_0000_0000n
+const TAG_TRUE = 0xfff8_0001_0000_0001n
+const TAG_NULL = 0xfff8_0002_0000_0000n
+const TAG_UNDEFINED = 0xfff8_0003_0000_0000n
+const TAG_MASK = 0xffff_ffff_0000_0000n
 
 const dec = new TextDecoder()
 const enc = new TextEncoder()
@@ -141,6 +141,7 @@ export type RustHostHandler = (ctx: {
     argNumber(i: number): number
     argString(i: number): string
     returnUndefined(): void
+    returnBoolean(b: boolean): void
     returnNumber(v: number): void
     returnString(s: string): void
     returnBits(bits: bigint): void
@@ -294,6 +295,11 @@ export class RustVmSession {
                 if (returned) return
                 returned = true
                 this.exp.vm_host_return_bits(this.handle, TAG_UNDEFINED)
+            },
+            returnBoolean: (b: boolean) => {
+                if (returned) return
+                returned = true
+                this.exp.vm_host_return_bits(this.handle, b ? TAG_TRUE : TAG_FALSE)
             },
             returnNumber: (v: number) => {
                 if (returned) return

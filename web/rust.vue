@@ -416,7 +416,7 @@ export default defineComponent({
                     ctx.returnUndefined()
                 })
                 session.registerHostFunction('won', ctx => {
-                    ctx.returnBits(sim.view.won ? 0xfffa_0000_0000_0001n : 0xfffa_0000_0000_0000n)
+                    ctx.returnBoolean(sim.view.won)
                 })
 
                 const [program, info] = compile(this.currentFile.code, { range: true })
