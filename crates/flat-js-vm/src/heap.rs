@@ -1189,6 +1189,13 @@ pub(crate) struct HeapSlot {
     marked: bool,
 }
 
+impl HeapSlot {
+    #[inline]
+    pub(crate) fn obj_is_none(&self) -> bool {
+        self.obj.is_none()
+    }
+}
+
 /// Arena-based precise mark-and-sweep GC heap.
 pub struct Heap {
     pub(crate) slots: Vec<HeapSlot>,

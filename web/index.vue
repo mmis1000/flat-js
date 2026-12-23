@@ -48,6 +48,7 @@
                 <div class="code-title-group">
                     <span>Code</span>
                     <nav class="app-links" aria-label="Project links">
+                        <a href="./rust.html">Rust WASM</a>
                         <a href="https://github.com/mmis1000/flat-js" target="_blank" rel="noopener noreferrer">GitHub</a>
                         <a href="./example/">Examples</a>
                     </nav>

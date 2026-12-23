@@ -9,7 +9,10 @@ module.exports = (dev = false) => ({
     mode: dev
       ?'development'
       :'production',
-    entry: './web/index.ts',
+    entry: {
+      main: './web/index.ts',
+      rust: './web/rust.ts',
+    },
     module: {
       exprContextCritical: false,
       rules: [
@@ -29,6 +32,10 @@ module.exports = (dev = false) => ({
         {
           test: /\.ttf$/,
           use: ['file-loader']
+        },
+        {
+          test: /\.wasm$/,
+          type: 'asset/resource'
         },
         {
           test: /\.tsx?$/,
@@ -54,7 +61,14 @@ module.exports = (dev = false) => ({
       new VueLoaderPlugin(),
       ...(dev ? [] : [new MiniCssExtractPlugin()]),
       new HtmlWebpackPlugin({
-        template: path.join(__dirname, 'web/index.html')
+        template: path.join(__dirname, 'web/index.html'),
+        filename: 'index.html',
+        chunks: ['main'],
+      }),
+      new HtmlWebpackPlugin({
+        template: path.join(__dirname, 'web/rust.html'),
+        filename: 'rust.html',
+        chunks: ['rust'],
       }),
       new MonacoWebpackPlugin({
         languages: ['javascript', 'typescript']

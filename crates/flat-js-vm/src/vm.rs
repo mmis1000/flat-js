@@ -5,6 +5,7 @@
 use std::collections::VecDeque;
 
 use crate::bigint::JsBigInt;
+use crate::debug::DebugSavedState;
 use crate::builtins::{
     advance_builtin_iterator, call_leaf_builtin, init_realm, is_native_constructor, make_error_obj,
     value_to_f64, value_to_string, Realm, WellKnownStrings, B_ARRAY_EVERY, B_ARRAY_FILTER, B_ARRAY_FIND,
@@ -39,7 +40,7 @@ use crate::value::{
 const INITIAL_STACK_CAP: usize = 4096;
 const INITIAL_CODE_CAP: usize = 16384;
 
-const INVOKE_APPLY: u8 = 0;
+pub(crate) const INVOKE_APPLY: u8 = 0;
 const INVOKE_CONSTRUCT: u8 = 1;
 
 const FN_TYPE_ARROW: u8 = 5;
@@ -113,22 +114,22 @@ struct DecorationState {
     result_ctor: GcRef,
 }
 
-struct Microtask {
+pub(crate) struct Microtask {
     reaction: PromiseReaction,
     is_rejected: bool,
     value: JsValue,
 }
 
 #[derive(Copy, Clone, Debug)]
-struct GenCallerFrame {
-    gen_ref: GcRef,
+pub(crate) struct GenCallerFrame {
+    pub(crate) gen_ref: GcRef,
     gen_sp_base: usize,
     gen_frame_base: usize,
     gen_try_base: usize,
     ret_dst: usize,
     caller_prog_id: usize,
     caller_pc: usize,
-    caller_scope: GcRef,
+    pub(crate) caller_scope: GcRef,
     caller_arg_base: usize,
     caller_arg_count: usize,
     caller_is_top_level: bool,
@@ -154,6 +155,7 @@ pub enum StepResult {
     Yielded,
     HostCall(u32),
     CompileRequest,
+    DebuggerPause,
     Thrown(JsValue),
     Error(VmError),
 }
@@ -769,8 +771,8 @@ pub struct Vm {
     pub(crate) frames: Vec<CallFrame>,
     pub(crate) try_frames: Vec<TryFrame>,
     pub(crate) continuations: Vec<NativeContinuation>,
-    gen_callers: Vec<GenCallerFrame>,
-    microtasks: VecDeque<Microtask>,
+    pub(crate) gen_callers: Vec<GenCallerFrame>,
+    pub(crate) microtasks: VecDeque<Microtask>,
     active_microtask_target: Option<GcRef>,
     active_microtask_running: bool,
     class_static_inits: Vec<(GcRef, Vec<ClassInitItem>)>,
@@ -794,11 +796,13 @@ pub struct Vm {
     pub(crate) pending_host_call: Option<PendingHostCall>,
     pub(crate) last_result: JsValue,
     pub(crate) last_error: JsValue,
+    pub(crate) debug_enabled: bool,
+    pub(crate) debug_saved_state: Option<Box<DebugSavedState>>,
 
     // Reusable scratch buffers
     name_scratch: Vec<StrRef>,
     flag_scratch: Vec<u8>,
-    root_refs_scratch: Vec<GcRef>,
+    pub(crate) root_refs_scratch: Vec<GcRef>,
     arg_scratch: Vec<JsValue>,
 }
 
@@ -874,7 +878,10 @@ impl Vm {
             pending_host_call: None,
             last_result: JsValue::UNDEFINED,
             last_error: JsValue::UNDEFINED,
+            debug_enabled: false,
+            debug_saved_state: None,
             name_scratch: Vec::with_capacity(16),
+
             flag_scratch: Vec::with_capacity(16),
             root_refs_scratch: Vec::with_capacity(128),
             arg_scratch: Vec::with_capacity(16),
@@ -1580,7 +1587,7 @@ impl Vm {
         self.staging_extra_neg_zero[idx] = word.to_bits() == 0x8000_0000_0000_0000;
     }
 
-    pub fn prepare_extra(&mut self, end: usize) -> Result<(), VmError> {
+    pub(crate) fn compile_staged_extra_program(&mut self, end: usize) -> Result<usize, VmError> {
         if end < 8 || end > self.staging_extra_code.len() {
             return Err(VmError::InvalidProgram);
         }
@@ -1589,6 +1596,14 @@ impl Vm {
         let pool = vec![JsValue::EMPTY; end];
         self.extra_programs.push(CompiledProgram { code, negative_zero, pool, source_utf16: Vec::new(), fn_spans: Vec::new() });
         let new_prog_id = self.extra_programs.len();
+        self.prog_id = new_prog_id;
+        self.pc = 0;
+        self.sp = 0;
+        Ok(new_prog_id)
+    }
+
+    pub fn prepare_extra(&mut self, end: usize) -> Result<(), VmError> {
+        let new_prog_id = self.compile_staged_extra_program(end)?;
         self.sp = 0;
         self.frames.clear();
         self.try_frames.clear();
@@ -1751,6 +1766,7 @@ impl Vm {
                 StepResult::Yielded => continue,
                 StepResult::HostCall(_) => return Err(VmError::TypeError),
                 StepResult::CompileRequest => return Err(VmError::TypeError),
+                StepResult::DebuggerPause => continue,
                 StepResult::Thrown(_) => return Err(VmError::TypeError),
                 StepResult::Error(e) => return Err(e),
             }
@@ -1807,6 +1823,7 @@ impl Vm {
                 self.root_refs_scratch.push(p);
             }
         }
+        self.collect_debug_saved_roots();
         for tf in &self.try_frames {
             self.root_refs_scratch.push(tf.saved_scope);
             if let Some(r) = tf.value.as_obj() { self.root_refs_scratch.push(r); }
@@ -17318,7 +17335,14 @@ impl Vm {
                     }
                 }
                 // 132: Debugger
-                132 => {}
+                132 => {
+                    if self.debug_enabled {
+                        self.pc = pc;
+                        self.sp = sp;
+                        self.scope = scope;
+                        return StepResult::DebuggerPause;
+                    }
+                }
                 // 133: CreateClass
                 133 => {
                     sp -= 3;

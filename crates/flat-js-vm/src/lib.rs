@@ -2,6 +2,7 @@
 
 pub mod bigint;
 pub mod builtins;
+pub mod debug;
 pub mod heap;
 pub mod intl;
 pub mod precompiled_builtins;
@@ -21,6 +22,7 @@ pub const STATUS_YIELD_FUEL: i32 = 1;
 pub const STATUS_HOST_CALL: i32 = 2;
 pub const STATUS_THROWN: i32 = 3;
 pub const STATUS_COMPILE_REQUEST: i32 = 4;
+pub const STATUS_DEBUGGER_PAUSE: i32 = 5;
 pub const STATUS_ERROR: i32 = -1;
 
 // --- Single-instance Benchmark ABI (matches `scripts/wasm-prototype/bench-core.mjs`) ---
@@ -207,6 +209,7 @@ pub extern "C" fn vm_step(handle: u32, fuel: u32) -> i32 {
                 StepResult::Yielded => STATUS_YIELD_FUEL,
                 StepResult::HostCall(_) => STATUS_HOST_CALL,
                 StepResult::CompileRequest => STATUS_COMPILE_REQUEST,
+                StepResult::DebuggerPause => STATUS_DEBUGGER_PAUSE,
                 StepResult::Thrown(_) => STATUS_THROWN,
                 StepResult::Error(_) => STATUS_ERROR,
             },
@@ -537,6 +540,7 @@ pub extern "C" fn vm_drain_microtasks(handle: u32, fuel: u32) -> i32 {
                 StepResult::Yielded => STATUS_YIELD_FUEL,
                 StepResult::HostCall(_) => STATUS_HOST_CALL,
                 StepResult::CompileRequest => STATUS_COMPILE_REQUEST,
+                StepResult::DebuggerPause => STATUS_DEBUGGER_PAUSE,
                 StepResult::Thrown(_) => STATUS_THROWN,
                 StepResult::Error(_) => STATUS_ERROR,
             },
@@ -686,6 +690,91 @@ pub extern "C" fn vm_module_bind_deferred_import(
             let ll = (local_len as usize).min(slot.io_buf.len());
             let local_name = String::from_utf8_lossy(&slot.io_buf[..ll]).into_owned();
             slot.vm.module_bind_deferred_import(mod_id, target_mod_id, &local_name);
+        }
+    }
+}
+
+// --- Debugger Protocol Exports ---
+
+#[no_mangle]
+pub extern "C" fn vm_set_debug_enabled(handle: u32, enabled: u32) {
+    unsafe {
+        if let Some(slot) = get_slot_mut(handle) {
+            slot.vm.set_debug_enabled(enabled != 0);
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn vm_current_prog_id(handle: u32) -> u32 {
+    unsafe {
+        get_slot_mut(handle).map_or(0, |s| s.vm.current_prog_id() as u32)
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn vm_current_pc(handle: u32) -> u32 {
+    unsafe {
+        get_slot_mut(handle).map_or(0, |s| s.vm.current_pc() as u32)
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn vm_frame_count(handle: u32) -> u32 {
+    unsafe {
+        get_slot_mut(handle).map_or(0, |s| s.vm.frame_count() as u32)
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn vm_debug_frames_json(handle: u32) -> u32 {
+    unsafe {
+        let Some(slot) = get_slot_mut(handle) else { return 0; };
+        let s = slot.vm.debug_frames_json();
+        slot.io_buf.clear();
+        slot.io_buf.extend_from_slice(s.as_bytes());
+        slot.io_buf.len() as u32
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn vm_debug_scopes_json(handle: u32, frame_index: u32) -> u32 {
+    unsafe {
+        let Some(slot) = get_slot_mut(handle) else { return 0; };
+        let s = slot.vm.debug_scopes_json(frame_index as usize);
+        slot.io_buf.clear();
+        slot.io_buf.extend_from_slice(s.as_bytes());
+        slot.io_buf.len() as u32
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn vm_debug_object_props_json(handle: u32, obj_id: u32) -> u32 {
+    unsafe {
+        let Some(slot) = get_slot_mut(handle) else { return 0; };
+        let s = slot.vm.debug_object_props_json(obj_id);
+        slot.io_buf.clear();
+        slot.io_buf.extend_from_slice(s.as_bytes());
+        slot.io_buf.len() as u32
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn vm_debug_eval_enter(handle: u32, frame_index: u32, end: u32) -> i32 {
+    unsafe {
+        let Some(slot) = get_slot_mut(handle) else { return STATUS_ERROR; };
+        match slot.vm.debug_eval_enter(frame_index as usize, end as usize) {
+            Ok(()) => STATUS_DONE,
+            Err(_) => STATUS_ERROR,
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn vm_debug_eval_exit(handle: u32) {
+    unsafe {
+        if let Some(slot) = get_slot_mut(handle) {
+            slot.vm.debug_eval_exit();
         }
     }
 }
