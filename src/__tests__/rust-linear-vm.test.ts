@@ -835,4 +835,51 @@ describe('Rust linear-memory Wasm VM conformance', () => {
             sess.dispose()
         }
     })
+
+    test('arguments stays observable wherever a function can reach it', () => {
+        expectSameAsNode(`
+            function none(a) { return a; }
+            function direct(a) { a = 9; return arguments[0] + arguments.length; }
+            function strictCopy(a) { 'use strict'; a = 9; return arguments[0]; }
+            function viaArrow() { return (() => () => arguments[1])()(); }
+            function arrowParam() { return ((x = arguments[0]) => x)(); }
+            function viaEval() { return eval('arguments.length'); }
+            function viaArrowEval() { return (() => eval('arguments[0]'))(); }
+            function inner() { return (function () { return arguments.length; })(1, 2, 3); }
+            function shadowed(arguments) { return arguments; }
+            function typeOf() { return typeof arguments; }
+            function assign() { arguments = 5; return arguments; }
+            const o = { m() { return arguments[0]; }, get g() { return arguments.length; } };
+            class C { constructor() { this.n = arguments.length; } static s() { return () => arguments[0]; } }
+            [
+                none(1), direct(1, 2), strictCopy(1), viaArrow(1, 2), arrowParam(7), viaEval(1, 2, 3),
+                viaArrowEval(8), inner(), shadowed(4), typeOf(), assign(),
+                o.m(3), o.g, new C(1, 2).n, C.s(5)(),
+                Function('return arguments[1]')(1, 2),
+                [...(function* () { yield arguments[0]; })(11)][0],
+            ].join()
+        `)
+    })
+
+    test('common-case opcode shortcuts agree with the general semantics', () => {
+        expectSameAsNode(`
+            var log = [];
+            var g = 1; g = g + 1; globalThis.g += 5; log.push(g, globalThis.g);
+            const frozen = Object.freeze([1, 2]); frozen[0] = 9; log.push(frozen[0]);
+            const ro = Object.defineProperty({}, 'x', { value: 1 }); ro.x = 2; log.push(ro.x);
+            const acc = { get x() { return 3; }, set x(v) { log.push('set' + v); } }; acc.x = 4; log.push(acc.x);
+            const holes = [1, , 3]; holes[1] = 2; holes[-1] = 'neg'; log.push(holes.join(), holes[-1], holes['1'], holes.length);
+            const child = Object.create({ y: 1 }); child.y = 2; log.push(child.y, Object.getPrototypeOf(child).y);
+            with ({ w: 1 }) { w = 2; log.push(w); }
+            try { tdz; let tdz = 1; } catch (e) { log.push(e.name); }
+            try { const c = 1; c++; } catch (e) { log.push(e.name); }
+            try { const c = 1; c += 1; } catch (e) { log.push(e.name); }
+            let big = 2147483647; big++; log.push(big); big += 1; log.push(big);
+            log.push(Object.is(0 * -1, -0), Object.is(-4 % 2, -0), 5 % 0, -1 >>> 0, 1 << 33, 2147483647 * 2, NaN < 1, 1.5 >= 1.5);
+            log.push('a' < 'b', 1 + '2', true + 1, null >= 0, 3n * 4n === 12n);
+            function deep(n) { try { return n === 0 ? 0 : 1 + deep(n - 1); } finally { log.length; } }
+            log.push(deep(50));
+            log.map(String).join('|')
+        `)
+    })
 })

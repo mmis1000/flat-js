@@ -5,6 +5,7 @@
 //! into a compact byte buffer that can be restored identically at any safepoint.
 
 use crate::bigint::JsBigInt;
+use crate::builtins::WellKnownStrings;
 use crate::heap::{
     HeapObj, JsArray, JsArrayBuffer, JsBoundFn, JsEnv, JsFn, JsGenerator, JsIterKind, JsIterator,
     JsMap, JsNativeFn, JsObject, JsRegExp, JsSet, JsString, JsSuperRef, JsTypedArray, JsWeakMap,
@@ -494,6 +495,7 @@ impl Vm {
         for _ in 0..pool_len {
             vm.pool.push(r.val()?);
         }
+        vm.pool_refs = vm.pool.iter().filter_map(|v| v.as_gc_ref()).collect();
 
         // 2. String pool (replace in exact index order)
         let str_len = r.u32()? as usize;
@@ -515,6 +517,9 @@ impl Vm {
                 _ => return Err(VmError::SnapshotError),
             }
         }
+
+        // Snapshots from builds with fewer well-known strings order the pool differently.
+        vm.wk = WellKnownStrings::new(&mut vm.strings);
 
         // 3. Heap arena slots
         vm.heap.reset();

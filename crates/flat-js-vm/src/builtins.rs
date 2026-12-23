@@ -52,6 +52,9 @@ pub struct WellKnownStrings {
     pub str_neg_infinity: StrRef,
     pub str_object_object: StrRef,
     pub str_comma: StrRef,
+    pub special_in_class_init: StrRef,
+    pub arguments_tag: StrRef,
+    pub callee: StrRef,
 }
 
 impl WellKnownStrings {
@@ -94,6 +97,9 @@ impl WellKnownStrings {
             str_neg_infinity: strings.intern_str("-Infinity"),
             str_object_object: strings.intern_str("[object Object]"),
             str_comma: strings.intern_str(","),
+            special_in_class_init: strings.intern_str("[inClassInit]"),
+            arguments_tag: strings.intern_str("Arguments"),
+            callee: strings.intern_str("callee"),
         }
     }
 }
