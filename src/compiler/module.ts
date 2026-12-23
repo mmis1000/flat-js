@@ -2,7 +2,6 @@ import * as ts from 'typescript'
 import * as acorn from 'acorn'
 import importPhases from 'acorn-import-phases'
 import { compile, type DebugInfo } from './compile'
-import { getProgramFunctionSpans, setProgramFunctionSpans, setProgramSource } from './shared'
 
 const parser = acorn.Parser.extend(importPhases({ source: true, defer: true }))
 
@@ -103,17 +102,7 @@ export function compileModule(source: string, debug: { range?: boolean } = {}): 
         return request
     }
     let anonymousDefault: string | undefined
-    const edits: { start: number, end: number, text: string }[] = []
-    const replace = (start: number, end: number, text: string) => {
-        edits.push({ start, end, text })
-    }
-    const replaceExport = (node: acorn.ExportNamedDeclaration | acorn.ExportDefaultDeclaration, decl: acorn.Node) => {
-        if (decl.type !== 'ClassDeclaration') return replace(node.start, decl.start, ';')
-        const tokens = acorn.tokenizer(source.slice(node.start), { ecmaVersion: 'latest' })
-        let token = tokens.getToken()
-        if (node.type === 'ExportDefaultDeclaration') token = tokens.getToken()
-        replace(node.start, node.start + token.end, '')
-    }
+    const skipRanges: [number, number][] = []
     for (const node of ast.body) {
         switch (node.type) {
             case 'ImportDeclaration': {
@@ -123,14 +112,13 @@ export function compileModule(source: string, debug: { range?: boolean } = {}): 
                         : item.type === 'ImportDefaultSpecifier' ? 'default' : null
                     imports.set(item.local.name, { request, name })
                 }
-                replace(node.start, node.end, ';')
+                if (request.phase === 'source') { skipRanges.push([node.start, node.end]) }
                 break
             }
             case 'ExportAllDeclaration': {
                 const request = requestFor(node)
                 if (node.exported) exports.set(nameOf(node.exported), { request, name: null })
                 else stars.push(request)
-                replace(node.start, node.end, ';')
                 break
             }
             case 'ExportNamedDeclaration': {
@@ -140,14 +128,12 @@ export function compileModule(source: string, debug: { range?: boolean } = {}): 
                         ? decl.declarations.flatMap(item => boundNames(item.id))
                         : [decl.id.name]
                     for (const name of names) exports.set(name, name)
-                    replaceExport(node, decl)
                 } else {
                     const request = node.source ? requestFor(node) : null
                     for (const spec of node.specifiers) {
                         const name = nameOf(spec.local)
                         exports.set(nameOf(spec.exported), request ? { request, name } : name)
                     }
-                    replace(node.start, node.end, ';')
                 }
                 break
             }
@@ -155,53 +141,21 @@ export function compileModule(source: string, debug: { range?: boolean } = {}): 
                 const decl = node.declaration
                 if ((decl.type === 'FunctionDeclaration' || decl.type === 'ClassDeclaration') && decl.id) {
                     exports.set('default', decl.id.name)
-                    replaceExport(node, decl)
                     break
                 }
                 let local = '__flatDefault'
                 while (source.includes(local)) local += '_'
                 exports.set('default', local)
-                if (decl.type === 'FunctionDeclaration') {
-                    // Anonymous default functions are initialized during linking.
-                    anonymousDefault = local
-                    const tokens = acorn.tokenizer(source.slice(decl.start), { ecmaVersion: 'latest' })
-                    let token = tokens.getToken()
-                    while (token.type.label !== '(') token = tokens.getToken()
-                    replaceExport(node, decl)
-                    const offset = decl.start + token.start
-                    replace(offset, offset, ' ' + local)
-                } else {
-                    const tokens = acorn.tokenizer(source.slice(node.start), { ecmaVersion: 'latest' })
-                    tokens.getToken()
-                    replace(node.start, node.start + tokens.getToken().end, ';const ' + local + ' =')
-                    if (decl.type === 'ClassDeclaration') replace(decl.end, decl.end, ';')
-                    if (decl.type === 'ClassDeclaration' || decl.type === 'ArrowFunctionExpression'
-                        || ((decl.type === 'FunctionExpression' || decl.type === 'ClassExpression') && !decl.id)) {
-                        anonymousDefault = local
-                    }
-                }
+                anonymousDefault = local
                 break
             }
         }
-    }
-    // Disambiguate valid Module expressions for TypeScript's initial Script pass.
-    const group = (node: acorn.Node) => {
-        replace(node.start, node.start, '(')
-        replace(node.end, node.end, ')')
     }
     let hasAwait = false
     const visit = (node: acorn.Node, topLevel: boolean) => {
         if (node.type === 'FunctionExpression' || node.type === 'FunctionDeclaration' || node.type === 'ArrowFunctionExpression') topLevel = false
         if (topLevel && node.type === 'VariableDeclaration' && (node as acorn.VariableDeclaration).kind === 'await using') hasAwait = true
         if (topLevel && (node.type === 'AwaitExpression' || (node.type === 'ForOfStatement' && (node as acorn.ForOfStatement).await))) hasAwait = true
-        if (node.type === 'AwaitExpression') {
-            const arg = (node as acorn.AwaitExpression).argument
-            if (arg.type === 'ObjectExpression') group(arg)
-        }
-        if (node.type === 'NewExpression') {
-            const callee = (node as acorn.NewExpression).callee
-            if (callee.type === 'MetaProperty' && callee.meta.name === 'import') group(callee)
-        }
         for (const value of Object.values(node)) {
             if (Array.isArray(value)) {
                 for (const child of value) if (child?.type) visit(child, topLevel)
@@ -209,53 +163,11 @@ export function compileModule(source: string, debug: { range?: boolean } = {}): 
         }
     }
     visit(ast, true)
-    // Linking syntax is blanked out below. Keep the inserted characters
-    // separate so debugger columns can be mapped back to the original file.
-    const inserted: { at: number, size: number }[] = []
-    let body = ''
-    let cursor = 0
-    for (const { start, end, text } of edits.sort((a, b) => a.start - b.start || a.end - b.end)) {
-        if (text) inserted.push({ at: body.length + start - cursor, size: text.length })
-        body += source.slice(cursor, start) + text + source.slice(start, end).replace(/[^\r\n]/g, ' ')
-        cursor = end
-    }
-    body += source.slice(cursor)
-    const [program, info] = compile(body, { moduleBody: true, anonymousDefault, range: debug.range })
-    if (inserted.length) {
-        if (debug.range) {
-            const starts = [0]
-            for (let i = 0; i < body.length; i++) if (body[i] === '\n') starts.push(i + 1)
-            const column = (row: number, col: number) => {
-                const start = starts[row]
-                let result = col
-                for (const { at, size } of inserted) {
-                    if (at >= start + col) break
-                    if (at >= start) result -= Math.min(size, start + col - at)
-                }
-                return result
-            }
-            info.sourceMap = info.sourceMap.map(([r, c, endRow, endCol]) =>
-                [r, column(r, c), endRow, column(endRow, endCol)])
-        }
-        const rawSpans = getProgramFunctionSpans(program)
-        if (rawSpans && rawSpans.length > 0) {
-            const mapOffset = (pos: number) => {
-                let result = pos
-                for (const { at, size } of inserted) {
-                    if (at >= pos) break
-                    result -= Math.min(size, pos - at)
-                }
-                return result
-            }
-            const mapped = new Int32Array(rawSpans.length)
-            for (let i = 0; i < rawSpans.length; i += 3) {
-                mapped[i] = rawSpans[i]
-                mapped[i + 1] = mapOffset(rawSpans[i + 1])
-                mapped[i + 2] = mapOffset(rawSpans[i + 2])
-            }
-            setProgramFunctionSpans(program, mapped)
-        }
-    }
-    setProgramSource(program, source)
+    const [program, info] = compile(source, {
+        moduleBody: true,
+        anonymousDefault,
+        skipRanges: skipRanges.length ? skipRanges : undefined,
+        range: debug.range,
+    })
     return { source, program, ...(debug.range ? { debugInfo: info } : {}), bodyOffset: info.moduleBodyOffset!, requests, imports, exports, stars, hasAwait }
 }

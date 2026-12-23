@@ -13,6 +13,7 @@ export type CompileOptions = {
     /** Internal entry for the validated Module goal. */
     moduleBody?: boolean
     anonymousDefault?: string
+    skipRanges?: [number, number][]
     /** generate sourcemap */
     range?: boolean
     /** generate with eval result op inserted */
@@ -1865,6 +1866,7 @@ function toSourceRange(locationMap: Map<number, [number, number]>, start: number
 export function compile(src: string, {
     moduleBody = false,
     anonymousDefault,
+    skipRanges,
     debug = false,
     range = false,
     evalMode = false,
@@ -1892,6 +1894,16 @@ export function compile(src: string, {
         language.setExternalModuleIndicator = file => { Object.assign(file, { externalModuleIndicator: true }) }
     }
     let sourceNode = ts.createSourceFile('output.ts', normalizedSrc, language, true, ts.ScriptKind.TS)
+    if (skipRanges && skipRanges.length > 0) {
+        const kept = sourceNode.statements.filter(stmt => {
+            const start = stmt.getStart(sourceNode)
+            return !skipRanges.some(([s, e]) => start >= s && start < e)
+        })
+        if (kept.length !== sourceNode.statements.length) {
+            const arr = ts.factory.createNodeArray(kept)
+            ;(sourceNode as { statements: ts.NodeArray<ts.Statement> }).statements = arr
+        }
+    }
     const locationMap = createLocationMap(normalizedSrc)
 
     if (!moduleBody) {
@@ -1923,7 +1935,7 @@ export function compile(src: string, {
 
     markParent(sourceNode, parentMap)
     searchFunctionAndScope(sourceNode, parentMap, functions, scopes)
-    resolveScopes(sourceNode, parentMap, functions, scopes, withStrict)
+    resolveScopes(sourceNode, parentMap, functions, scopes, withStrict, anonymousDefault)
     linkScopes(sourceNode, parentMap, scopes, scopeChild)
     const evalTaintedFunctions = collectEvalTaintedFunctions(sourceNode, parentMap, functions)
 

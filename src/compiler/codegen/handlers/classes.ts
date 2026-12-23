@@ -277,6 +277,28 @@ export function generateClasses(node: ts.Node, flag: number, ctx: CodegenContext
         return
     }
 
+    if (ts.isClassDeclaration(node) && !node.name && ctx.anonymousDefault) {
+        const res = generateClassValue(node, flag, ctx, 'default')
+        const localName = ctx.anonymousDefault
+        const staticAccess = ctx.tryResolveStaticAccess(node, localName)
+        if (staticAccess) {
+            return [
+                ...res,
+                ...ctx.generateStaticAccessOps(staticAccess),
+                op(OpCode.SetInitializedStatic),
+                op(OpCode.Pop)
+            ]
+        }
+        const runtimeName = ctx.getVariableRuntimeName(node, localName)
+        return [
+            op(OpCode.GetRecord),
+            op(OpCode.Literal, 2, [runtimeName]),
+            ...res,
+            op(OpCode.SetInitialized),
+            op(OpCode.Pop)
+        ]
+    }
+
     const res = generateClassValue(node, flag, ctx)
 
     if (ts.isClassDeclaration(node) && node.name) {

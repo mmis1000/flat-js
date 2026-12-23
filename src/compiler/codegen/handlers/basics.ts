@@ -102,6 +102,46 @@ export function generateBasics(node: ts.Node, flag: number, ctx: CodegenContext)
         ]
     }
 
+    if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) {
+        return []
+    }
+
+    if (ts.isExportAssignment(node) && !node.isExportEquals && ctx.anonymousDefault) {
+        const localName = ctx.anonymousDefault
+        const initializer = generateNamedInitializer(
+            node.expression,
+            'default',
+            flag,
+            ctx
+        ) ?? ctx.generate(node.expression, flag)
+        const staticAccess = ctx.tryResolveStaticAccess(node, localName)
+        const ops: Segment = []
+        if (staticAccess) {
+            ops.push(...initializer)
+            ops.push(...ctx.generateStaticAccessOps(staticAccess))
+            ops.push(op(OpCode.SetInitializedStatic))
+            ops.push(op(OpCode.Pop))
+            ops.push(...markInternals([
+                ...ctx.generateStaticAccessOps(staticAccess),
+                op(OpCode.FreezeVariableStatic),
+            ]))
+        } else {
+            const runtimeName = ctx.getVariableRuntimeName(node, localName)
+            ops.push(op(OpCode.GetRecord), op(OpCode.Literal, 2, [runtimeName]))
+            ops.push(op(OpCode.ResolveScope))
+            ops.push(...initializer)
+            ops.push(op(OpCode.SetInitialized))
+            ops.push(op(OpCode.Pop))
+            ops.push(...markInternals([
+                op(OpCode.GetRecord), op(OpCode.Literal, 2, [runtimeName]),
+                op(OpCode.FreezeVariable),
+                op(OpCode.Pop),
+                op(OpCode.Pop),
+            ]))
+        }
+        return ops
+    }
+
     if (ts.isIdentifier(node) && node.text === 'undefined') {
         return [op(OpCode.UndefinedLiteral)]
     }

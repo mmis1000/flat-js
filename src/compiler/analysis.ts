@@ -269,6 +269,9 @@ function hasClassHeritage(node: ts.ClassDeclaration | ts.ClassExpression) {
 
 export function searchFunctionAndScope(node: ts.Node, parentMap: ParentMap, functions: Functions, scopes: Scopes) {
     function visit(current: ts.Node) {
+        if (ts.isImportDeclaration(current) || ts.isExportDeclaration(current)) {
+            return
+        }
         if (isScopeRoot(current)) {
             functions.add(current)
             scopes.set(current, new Map())
@@ -317,7 +320,7 @@ export function searchFunctionAndScope(node: ts.Node, parentMap: ParentMap, func
     visit(node)
 }
 
-export function resolveScopes(node: ts.Node, parentMap: ParentMap, functions: Functions, scopes: Scopes, withStrict = false) {
+export function resolveScopes(node: ts.Node, parentMap: ParentMap, functions: Functions, scopes: Scopes, withStrict = false, anonymousDefault?: string) {
     const getOwningFunctionBodyScope = (current: ts.Node) => {
         const fn = findAncient(current, parentMap, (ancestor): ancestor is VariableRoot => functions.has(ancestor as VariableRoot)) as VariableRoot | undefined
         if (fn == null) {
@@ -344,6 +347,14 @@ export function resolveScopes(node: ts.Node, parentMap: ParentMap, functions: Fu
     }
 
     function visit(current: ts.Node) {
+        if (ts.isImportDeclaration(current) || ts.isExportDeclaration(current)) {
+            return
+        }
+        if (ts.isExportAssignment(current) && !current.isExportEquals && anonymousDefault) {
+            setScopeVariable(scopes.get(node)!, anonymousDefault, {
+                type: VariableType.Const
+            })
+        }
         if (ts.isVariableDeclarationList(current)) {
             const variables = current.declarations.map((declaration) => extractVariable(declaration.name)).flat()
             const blockScoped = current.flags & ts.NodeFlags.BlockScoped
@@ -382,12 +393,12 @@ export function resolveScopes(node: ts.Node, parentMap: ParentMap, functions: Fu
             }
         }
 
-        if (ts.isClassDeclaration(current) && current.name) {
+        if (ts.isClassDeclaration(current) && (current.name || anonymousDefault)) {
             const block = findAncient(current, parentMap, (ancestor) => scopes.has(ancestor))
             if (block === undefined) {
                 throw new Error('unresolvable variable')
             }
-            scopes.get(block)!.set(current.name.text, {
+            scopes.get(block)!.set(current.name?.text ?? anonymousDefault!, {
                 type: VariableType.Let
             })
         }
@@ -413,21 +424,24 @@ export function resolveScopes(node: ts.Node, parentMap: ParentMap, functions: Fu
         }
 
         if (ts.isFunctionDeclaration(current)) {
-            const strictLexicalScope = getStrictLexicalFunctionDeclarationScope(current, parentMap, withStrict)
-            const lexicalSwitchCaseBlock = strictLexicalScope == null && isLexicalSwitchFunctionDeclaration(current, parentMap)
-                ? findAncient(current, parentMap, (ancestor): ancestor is ts.CaseBlock => ts.isCaseBlock(ancestor))
-                : undefined
-            const targetScope = strictLexicalScope
-                ?? lexicalSwitchCaseBlock
-                ?? getOwningFunctionBodyScope(current)
-                ?? findAncient(current, parentMap, (ancestor) => (functions as Set<ts.Node>).has(ancestor))
-            if (targetScope === undefined) {
-                throw new Error('unresolvable variable')
+            const fnName = current.name?.text ?? anonymousDefault
+            if (fnName) {
+                const strictLexicalScope = getStrictLexicalFunctionDeclarationScope(current, parentMap, withStrict)
+                const lexicalSwitchCaseBlock = strictLexicalScope == null && isLexicalSwitchFunctionDeclaration(current, parentMap)
+                    ? findAncient(current, parentMap, (ancestor): ancestor is ts.CaseBlock => ts.isCaseBlock(ancestor))
+                    : undefined
+                const targetScope = strictLexicalScope
+                    ?? lexicalSwitchCaseBlock
+                    ?? getOwningFunctionBodyScope(current)
+                    ?? findAncient(current, parentMap, (ancestor) => (functions as Set<ts.Node>).has(ancestor))
+                if (targetScope === undefined) {
+                    throw new Error('unresolvable variable')
+                }
+                scopes.get(targetScope)!.set(fnName, {
+                    type: VariableType.Function,
+                    node: current
+                })
             }
-            scopes.get(targetScope)!.set(current.name!.text, {
-                type: VariableType.Function,
-                node: current
-            })
         }
 
         if (ts.isFunctionExpression(current) && current.name) {

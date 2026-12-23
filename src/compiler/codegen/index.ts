@@ -198,18 +198,24 @@ export function generateSegment(
             bodyScopeEnter,
         ])
 
-    const functionDeclarationNodes = ctx.functionDeclarations.map((declaration) => [
-        op(OpCode.GetRecord),
-        op(OpCode.Literal, 2, [declaration.name?.text]),
-        op(OpCode.Literal, 2, [anonymousDefault && declaration.name?.text === anonymousDefault ? 'default' : declaration.name?.text]),
-        op(OpCode.Literal, 2, [getExpectedArgumentCount(declaration)]),
-        op(OpCode.NodeOffset, 2, [declaration]),
-        op(OpCode.NodeOffset, 2, [declaration, 'bodyStart']),
-        op(OpCode.NodeFunctionType, 2, [declaration]),
-        op(OpCode.DefineFunction),
-        op(OpCode.Set),
-        op(OpCode.Pop)
-    ]).flat()
+    const functionDeclarationNodes = ctx.functionDeclarations.map((declaration) => {
+        const bindingName = declaration.name?.text ?? anonymousDefault
+        const runtimeName = (!declaration.name && anonymousDefault) || (anonymousDefault && declaration.name?.text === anonymousDefault)
+            ? 'default'
+            : declaration.name?.text
+        return [
+            op(OpCode.GetRecord),
+            op(OpCode.Literal, 2, [bindingName]),
+            op(OpCode.Literal, 2, [runtimeName]),
+            op(OpCode.Literal, 2, [getExpectedArgumentCount(declaration)]),
+            op(OpCode.NodeOffset, 2, [declaration]),
+            op(OpCode.NodeOffset, 2, [declaration, 'bodyStart']),
+            op(OpCode.NodeFunctionType, 2, [declaration]),
+            op(OpCode.DefineFunction),
+            op(OpCode.Set),
+            op(OpCode.Pop)
+        ]
+    }).flat()
 
     const entry: Op[] = []
 
