@@ -27,7 +27,7 @@ use crate::heap::{
     COMB_ALL, COMB_ALL_SETTLED, COMB_ANY, COMB_RACE, GEN_COMPLETED, GEN_EXECUTING,
     GEN_RESUME_NEXT, GEN_RESUME_RETURN, GEN_RESUME_THROW, GEN_SUSPENDED_START,
     GEN_SUSPENDED_YIELD, PROMISE_FULFILLED, PROMISE_PENDING, PROMISE_REJECTED, SLOT_FN_NAME,
-    SLOT_FROZEN, SLOT_FUNC_DECL, SLOT_LEXICAL, SLOT_TDZ, SLOT_VAR, SYM_ASYNC_DISPOSE, SYM_ASYNC_ITERATOR, SYM_DISPOSE, SYM_HAS_INSTANCE,
+    SLOT_DELETABLE, SLOT_FROZEN, SLOT_FUNC_DECL, SLOT_LEXICAL, SLOT_TDZ, SLOT_VAR, SYM_ASYNC_DISPOSE, SYM_ASYNC_ITERATOR, SYM_DISPOSE, SYM_HAS_INSTANCE,
     SYM_ITERATOR, SYM_METADATA,
     SYM_TO_PRIMITIVE, SYM_TO_STRING_TAG, SYM_UNSCOPABLES,
 };
@@ -11138,6 +11138,12 @@ impl Vm {
                     self.invoke_type = gc.caller_invoke_type;
                     self.strict = gc.caller_strict;
                     self.try_base = gc.caller_try_base;
+                    if let Some(cidx) = gc.cont_idx {
+                        sync_to_self!();
+                        self.resume_native_continuation(cidx, JsValue::from_obj(gc.gen_ref));
+                        sync_from_self!();
+                        continue;
+                    }
                     self.sp = gc.ret_dst;
                     self.ensure_stack(self.sp + 1);
                     self.stack[self.sp] = JsValue::from_obj(gc.gen_ref);
@@ -11445,8 +11451,25 @@ impl Vm {
                                 if edi_err.is_some() {
                                     break;
                                 }
-                                // In a parameter initializer (ENV_PARAM), var cannot shadow any parameter binding
-                                if var_env_kind == ENV_PARAM && self.heap.get_env(var_env).resolve_index(name).is_some() {
+                                // ES262 19.2.1.3 step 5.d: check top-level lexical declarations in var_env itself
+                                if var_env != self.root_env {
+                                    if let Some(slot) = self.heap.get_env(var_env).resolve_index(name) {
+                                        if (self.heap.get_env(var_env).get_flag(slot) & SLOT_LEXICAL) != 0 {
+                                            edi_err = Some(make_error_obj(
+                                                &mut self.heap, &mut self.strings, &self.wk,
+                                                self.realm.syntax_error_proto, "SyntaxError",
+                                                "Identifier has already been declared",
+                                            ));
+                                            break;
+                                        }
+                                    }
+                                }
+                                // In a parameter initializer (ENV_PARAM), var cannot shadow any parameter or `arguments` binding
+                                let param_conflict = var_env_kind == ENV_PARAM
+                                    && (self.heap.get_env(var_env).resolve_index(name).is_some()
+                                        || (name == self.wk.arguments
+                                            && self.heap.get_env(var_env).parent.map_or(false, |p| self.heap.get_env(p).resolve_index(name).is_some())));
+                                if param_conflict {
                                     edi_err = Some(make_error_obj(
                                         &mut self.heap, &mut self.strings, &self.wk,
                                         self.realm.syntax_error_proto, "SyntaxError",
@@ -11556,7 +11579,7 @@ impl Vm {
                                         );
                                     }
                                 } else if self.heap.get_env(var_env).resolve_index(name).is_none() {
-                                    self.heap.get_env_mut(var_env).push_binding(name, JsValue::UNDEFINED, 0);
+                                    self.heap.get_env_mut(var_env).push_binding(name, JsValue::UNDEFINED, SLOT_DELETABLE);
                                 }
                             }
                             // Put ONLY lexical (`let`/`const`/`class`) bindings on eval's own lexical JsEnv;
@@ -11769,13 +11792,16 @@ impl Vm {
                         });
                         let k_ici = self.strings.intern_str("[inClassInit]");
                         let super_home_key = self.wk.special_super_home;
+                        let inherit_eval_this = self.is_eval && self.heap.env_resolve_opt(scope, this_key).is_some();
                         let env = self.heap.get_env_mut(activation_scope);
-                        let init_this = if fn_type == FN_TYPE_DERIVED_CTOR {
-                            JsValue::EMPTY
-                        } else {
-                            effective_this
-                        };
-                        env.push_binding(this_key, init_this, 0);
+                        if !inherit_eval_this {
+                            let init_this = if fn_type == FN_TYPE_DERIVED_CTOR {
+                                JsValue::EMPTY
+                            } else {
+                                effective_this
+                            };
+                            env.push_binding(this_key, init_this, 0);
+                        }
                         env.push_binding(nt_key, nt_val, 0);
                         env.push_binding(k_ici, if callee_in_class_init { JsValue::TRUE } else { JsValue::FALSE }, 0);
                         if fn_type == FN_TYPE_DERIVED_CTOR {
@@ -14751,7 +14777,10 @@ impl Vm {
                                     }
                                     if let Some(slot) = self.heap.get_env(er).resolve_index(name) {
                                         let flags = self.heap.get_env(er).get_flag(slot);
-                                        if er == self.realm.root_env
+                                        if (flags & SLOT_DELETABLE) != 0 {
+                                            self.heap.get_env_mut(er).delete_slot(slot);
+                                            ok = true;
+                                        } else if er == self.realm.root_env
                                             && (flags & (SLOT_VAR | SLOT_LEXICAL | SLOT_FUNC_DECL)) == 0
                                         {
                                             if let Some(props) = self.heap.own_props_mut(self.realm.global_obj) {

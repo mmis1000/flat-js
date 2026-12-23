@@ -263,6 +263,7 @@ pub const SLOT_FN_NAME: u8 = 1 << 2;
 pub const SLOT_LEXICAL: u8 = 1 << 3;
 pub const SLOT_VAR: u8 = 1 << 4;
 pub const SLOT_FUNC_DECL: u8 = 1 << 5;
+pub const SLOT_DELETABLE: u8 = 1 << 6;
 
 pub const ENV_BLOCK: u8 = 0;
 pub const ENV_VAR: u8 = 1;
@@ -366,6 +367,21 @@ impl JsEnv {
             self.spill_flags.push(flag);
             self.len += 1;
             idx
+        }
+    }
+
+    pub fn delete_slot(&mut self, idx: usize) {
+        if idx >= self.len {
+            return;
+        }
+        if self.spill_names.is_empty() {
+            self.inline_names[idx] = StrRef(u32::MAX);
+            self.inline_slots[idx] = JsValue::UNDEFINED;
+            self.inline_flags[idx] = 0;
+        } else {
+            self.spill_names[idx] = StrRef(u32::MAX);
+            self.spill_slots[idx] = JsValue::UNDEFINED;
+            self.spill_flags[idx] = 0;
         }
     }
 
