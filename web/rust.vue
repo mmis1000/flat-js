@@ -650,6 +650,29 @@ export default defineComponent({
 })
 </script>
 
+<style>
+html {
+    --ui-font-family: "Aptos", "Segoe UI Variable", "Segoe UI", "SF Pro Text", "SF Pro Display", "Helvetica Neue", "Noto Sans", "Liberation Sans", sans-serif;
+}
+
+body,
+html {
+    background: black;
+    margin: 0;
+    padding: 0;
+    overflow-x: hidden;
+    max-width: 100%;
+}
+
+body {
+    color: #eee;
+    font-family: var(--ui-font-family);
+    text-rendering: optimizeLegibility;
+}
+pre {
+    margin: 0;
+}
+</style>
 <style scoped>
 .app {
     --debug-width: 0px;
