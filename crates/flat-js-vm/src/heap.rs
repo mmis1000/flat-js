@@ -944,6 +944,9 @@ pub enum PromiseReaction {
         combinator: GcRef,
         index: usize,
     },
+    AsyncGenDrain {
+        gen_ref: GcRef,
+    },
 }
 
 pub struct JsPromiseCombinator {
@@ -1007,6 +1010,7 @@ pub struct JsGenerator {
     pub pending_resume_kind: u8,
     pub pending_resume_val: JsValue,
     pub async_promise: Option<GcRef>,
+    pub async_queue: Vec<(u8, JsValue, GcRef)>,
     pub delegate: Option<GcRef>,
     pub delegate_next: Option<JsValue>,
     pub is_async_gen: bool,
@@ -1737,6 +1741,10 @@ impl Heap {
                     child_refs.push(g.scope);
                     if let Some(p) = g.proto { child_refs.push(p); }
                     if let Some(ap) = g.async_promise { child_refs.push(ap); }
+                    for &(_, qv, qp) in &g.async_queue {
+                        if let Some(r) = qv.as_gc_ref() { child_refs.push(r); }
+                        child_refs.push(qp);
+                    }
                     if let Some(dl) = g.delegate { child_refs.push(dl); }
                     if let Some(dn) = g.delegate_next { if let Some(r) = dn.as_gc_ref() { child_refs.push(r); } }
                     if let Some(r) = g.this_val.as_gc_ref() { child_refs.push(r); }
@@ -1774,6 +1782,9 @@ impl Heap {
                             }
                             PromiseReaction::Combinator { combinator, .. } => {
                                 child_refs.push(combinator);
+                            }
+                            PromiseReaction::AsyncGenDrain { gen_ref } => {
+                                child_refs.push(gen_ref);
                             }
                         }
                     }

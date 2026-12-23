@@ -695,7 +695,7 @@ impl Vm {
                         state, prog_id, pc, scope, this_val, callee, strict,
                         saved_args, saved_stack, saved_try_frames: Vec::new(),
                         pending_resume_kind, pending_resume_val,
-                        async_promise: None, delegate: None, delegate_next: None, is_async_gen: false, awaiting_ys_kind: 0, proto,
+                        async_promise: None, async_queue: Vec::new(), delegate: None, delegate_next: None, is_async_gen: false, awaiting_ys_kind: 0, proto,
                     }))
                 }
                 16 => {

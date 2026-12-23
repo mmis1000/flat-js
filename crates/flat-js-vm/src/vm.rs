@@ -1906,7 +1906,7 @@ impl Vm {
                     if let Some(f) = on_fulfilled { self.root_refs_scratch.push(f); }
                     if let Some(f) = on_rejected { self.root_refs_scratch.push(f); }
                 }
-                PromiseReaction::ResumeAsync { gen_ref } => {
+                PromiseReaction::ResumeAsync { gen_ref } | PromiseReaction::AsyncGenDrain { gen_ref } => {
                     self.root_refs_scratch.push(gen_ref);
                 }
                 PromiseReaction::ResolveThenable { target_promise, thenable, then_fn } => {
@@ -3571,7 +3571,7 @@ impl Vm {
                         HeapObj::Generator(g) => {
                             g.state = GEN_COMPLETED;
                             g.saved_stack.clear();
-                            g.async_promise
+                            g.async_promise.take()
                         }
                         _ => None,
                     };
@@ -3591,6 +3591,7 @@ impl Vm {
                     if let Some(ap) = async_p {
                         // Async function rejects its returned promise instead of throwing synchronously!
                         self.settle_promise(ap, true, value);
+                        self.enqueue_async_gen_drain_if_needed(gc.gen_ref);
                         if let Some(cidx) = gc.cont_idx {
                             self.resume_native_continuation(cidx, JsValue::from_obj(ap));
                             return true;
@@ -4013,6 +4014,7 @@ impl Vm {
                         effective
                     };
                     self.settle_promise(ap, false, settle_val);
+                    self.enqueue_async_gen_drain_if_needed(gc.gen_ref);
                     if gc.caller_pc == usize::MAX {
                         // Resumed from microtask drain — finish microtask!
                         return Some(JsValue::UNDEFINED);
@@ -4987,6 +4989,52 @@ impl Vm {
             ys.done_flag
         };
 
+        let is_async_gen_ys = matches!(self.heap.get(ys.gen_ref), HeapObj::Generator(g) if g.is_async_gen);
+        if !done && !is_async_gen_ys {
+            // ES262 15.5.5 step 7.b.iii: Sync yield* yields innerResult directly without reading .value
+            if let Some(gc) = self.gen_callers.last().copied() {
+                if self.frames.len() == gc.gen_frame_base {
+                    self.gen_callers.pop();
+                    let saved_stack = self.stack[gc.gen_sp_base..ys.slot].to_vec();
+                    let saved_try_frames: Vec<TryFrame> = self.try_frames.drain(gc.gen_try_base..).map(|mut tf| {
+                        tf.saved_sp -= gc.gen_sp_base;
+                        tf
+                    }).collect();
+                    if let HeapObj::Generator(g) = self.heap.get_mut(gc.gen_ref) {
+                        g.state = GEN_SUSPENDED_YIELD;
+                        g.prog_id = self.prog_id;
+                        g.pc = ys.op_pc;
+                        g.scope = self.scope;
+                        g.strict = self.strict;
+                        g.saved_stack = saved_stack;
+                        g.saved_try_frames = saved_try_frames;
+                    }
+                    let out_val = ys.target;
+                    self.prog_id = gc.caller_prog_id;
+                    self.pc = gc.caller_pc;
+                    self.scope = gc.caller_scope;
+                    self.arg_base = gc.caller_arg_base;
+                    self.arg_count = gc.caller_arg_count;
+                    self.is_top_level = gc.caller_is_top_level;
+                    self.is_eval = gc.caller_is_eval;
+                    self.this_val = gc.caller_this_val;
+                    self.callee = gc.caller_callee;
+                    self.invoke_type = gc.caller_invoke_type;
+                    self.strict = gc.caller_strict;
+                    self.try_base = gc.caller_try_base;
+                    if let Some(cidx) = gc.cont_idx {
+                        self.resume_native_continuation(cidx, out_val);
+                    } else if gc.caller_pc != usize::MAX {
+                        self.sp = gc.ret_dst;
+                        self.ensure_stack(self.sp + 1);
+                        self.stack[self.sp] = out_val;
+                        self.sp += 1;
+                    }
+                }
+            }
+            return;
+        }
+
         let val = if ys.stage == YS_STAGE_GET_VALUE_GETTER {
             iter_res
         } else {
@@ -5060,6 +5108,7 @@ impl Vm {
             let res_obj = self.make_iter_result(val, false);
             let out_val = if let Some(ap) = async_p {
                 self.settle_promise(ap, false, res_obj);
+                self.enqueue_async_gen_drain_if_needed(gc.gen_ref);
                 JsValue::from_obj(ap)
             } else {
                 res_obj
@@ -5693,6 +5742,7 @@ impl Vm {
                 pending_resume_kind: GEN_RESUME_NEXT,
                 pending_resume_val: JsValue::UNDEFINED,
                 async_promise: Some(tla_p),
+                async_queue: Vec::new(),
                 delegate: None,
                 delegate_next: None,
                 is_async_gen: false,
@@ -6666,6 +6716,40 @@ impl Vm {
     fn finalize_class_init_item(&mut self, receiver: GcRef, item: &ClassInitItem, val: JsValue) -> Result<(), JsValue> {
         if let ClassInitItem::Field { name, storage, .. } = item {
             if let Some(brand_ref) = *storage {
+                if let Some(fn_ref) = val.as_obj() {
+                    let stripped = match self.heap.get(fn_ref) {
+                        HeapObj::Fn(f) => {
+                            let s = self.strings.get(f.name).to_rust_string();
+                            if s.starts_with("[#") && s.ends_with(']') {
+                                Some(s[1..s.len() - 1].to_string())
+                            } else {
+                                None
+                            }
+                        }
+                        HeapObj::NativeFn(nf) if nf.id == B_DEFAULT_CLASS_CTOR => {
+                            let s = self.strings.get(nf.name).to_rust_string();
+                            if s.starts_with("[#") && s.ends_with(']') {
+                                Some(s[1..s.len() - 1].to_string())
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    };
+                    if let Some(clean_name) = stripped {
+                        let name_sr = self.strings.intern_str(&clean_name);
+                        match self.heap.get_mut(fn_ref) {
+                            HeapObj::Fn(f) => f.name = name_sr,
+                            HeapObj::NativeFn(nf) => nf.name = name_sr,
+                            _ => {}
+                        }
+                        self.heap.define_own_str_prop(
+                            fn_ref,
+                            self.wk.name,
+                            PropDesc::readonly(JsValue::from_str(name_sr), false, true),
+                        );
+                    }
+                }
                 if let HeapObj::PrivateBrand(pb) = self.heap.get_mut(brand_ref) {
                     if pb.entries.iter().any(|(k, _)| *k == receiver) {
                         return Err(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Cannot initialize private field twice on the same object"));
@@ -7461,10 +7545,11 @@ impl Vm {
                         fn_type,
                         FN_TYPE_ASYNC_GEN_DECL | FN_TYPE_ASYNC_GEN_EXPR | FN_TYPE_ASYNC_GEN_METHOD
                     );
+                    let fn_realm = self.realms.get(realm_id as usize).unwrap_or(&self.realm);
                     let default_gen_proto = if is_async_gen {
-                        self.realm.async_generator_proto
+                        fn_realm.async_generator_proto
                     } else {
-                        self.realm.generator_proto
+                        fn_realm.generator_proto
                     };
                     let gen_proto = self
                         .lookup_proto_prop(Some(cr), PropKey::Str(self.wk.prototype))
@@ -7488,6 +7573,7 @@ impl Vm {
                         pending_resume_kind: GEN_RESUME_NEXT,
                         pending_resume_val: JsValue::UNDEFINED,
                         async_promise: None,
+                        async_queue: Vec::new(),
                         delegate: None,
                         delegate_next: None,
                         is_async_gen,
@@ -7563,13 +7649,14 @@ impl Vm {
                         pending_resume_kind: GEN_RESUME_NEXT,
                         pending_resume_val: JsValue::UNDEFINED,
                         async_promise: Some(result_promise),
+                        async_queue: Vec::new(),
                         delegate: None,
                         delegate_next: None,
                         is_async_gen: false,
                         awaiting_ys_kind: 0,
                         proto: Some(self.realm.generator_proto),
                     }));
-                    return self.resume_generator(JsValue::from_obj(gen_ref), GEN_RESUME_NEXT, JsValue::UNDEFINED, ret_dst);
+                    return self.resume_generator(JsValue::from_obj(gen_ref), GEN_RESUME_NEXT, JsValue::UNDEFINED, ret_dst, false);
                 }
                 let effective_this = if invoke_type == INVOKE_CONSTRUCT {
                     let nt_ref = eff_new_target.as_obj().unwrap_or(cr);
@@ -8234,7 +8321,7 @@ impl Vm {
                         B_GEN_RETURN => GEN_RESUME_RETURN,
                         _ => GEN_RESUME_NEXT,
                     };
-                    return self.resume_generator(this_val, kind, arg_val, ret_dst);
+                    return self.resume_generator(this_val, kind, arg_val, ret_dst, true);
                 }
 
                 // Handle Function.prototype.call / apply non-reentrantly
@@ -8802,9 +8889,13 @@ impl Vm {
                 if !executor.as_obj().map_or(false, |r| self.is_callable_ref(r)) {
                     return CallOutcome::Throw(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Promise resolver is not a function"));
                 }
-                let override_proto = self.heap
-                    .env_resolve_opt(self.scope, self.wk.special_new_target)
-                    .and_then(|(er, slot)| self.heap.get_env(er).get_slot(slot).as_obj())
+                let override_proto = self.new_target
+                    .as_obj()
+                    .or_else(|| {
+                        self.heap
+                            .env_resolve_opt(self.scope, self.wk.special_new_target)
+                            .and_then(|(er, slot)| self.heap.get_env(er).get_slot(slot).as_obj())
+                    })
                     .and_then(|nt| {
                         self.lookup_proto_prop(Some(nt), PropKey::Str(self.wk.prototype))
                             .and_then(|d| match d.kind {
@@ -9176,7 +9267,7 @@ impl Vm {
                     self.try_frames.clear();
                     self.gen_callers.clear();
                     self.pc = usize::MAX;
-                    match self.resume_generator(JsValue::from_obj(gen_ref), GEN_RESUME_NEXT, mt.value, 0) {
+                    match self.resume_generator(JsValue::from_obj(gen_ref), GEN_RESUME_NEXT, mt.value, 0, false) {
                         CallOutcome::EnteredFrame => {
                             if mt.is_rejected {
                                 self.sp -= 1;
@@ -9194,6 +9285,80 @@ impl Vm {
                                     tf.awaiting_disposal = false;
                                 }
                             }
+                            self.active_microtask_running = true;
+                            self.active_microtask_target = None;
+                            match self.step(fuel) {
+                                StepResult::Done(_) => {
+                                    self.active_microtask_running = false;
+                                }
+                                StepResult::Thrown(err) => {
+                                    self.active_microtask_running = false;
+                                    self.last_error = err;
+                                    return StepResult::Thrown(err);
+                                }
+                                other => return other,
+                            }
+                        }
+                        CallOutcome::Returned => {}
+                        CallOutcome::Throw(err) => {
+                            self.last_error = err;
+                            return StepResult::Thrown(err);
+                        }
+                        CallOutcome::HostCall(id) => {
+                            self.active_microtask_running = true;
+                            self.active_microtask_target = None;
+                            return StepResult::HostCall(id);
+                        }
+                        CallOutcome::CompileRequest => {
+                            self.active_microtask_running = true;
+                            self.active_microtask_target = None;
+                            return StepResult::CompileRequest;
+                        }
+                    }
+                }
+                PromiseReaction::AsyncGenDrain { gen_ref } => {
+                    let next_req = match self.heap.get_mut(gen_ref) {
+                        HeapObj::Generator(g) if g.is_async_gen && g.async_promise.is_none() && !g.async_queue.is_empty() => {
+                            let req = g.async_queue.remove(0);
+                            Some((g.state, req))
+                        }
+                        _ => None,
+                    };
+                    let Some((gstate, (rk, av, step_p))) = next_req else { continue; };
+                    if gstate == GEN_COMPLETED {
+                        if rk == GEN_RESUME_THROW {
+                            self.settle_promise(step_p, true, av);
+                        } else {
+                            let v = if rk == GEN_RESUME_RETURN { av } else { JsValue::UNDEFINED };
+                            let res = self.make_iter_result(v, true);
+                            self.settle_promise(step_p, false, res);
+                        }
+                        self.enqueue_async_gen_drain_if_needed(gen_ref);
+                        continue;
+                    }
+                    if gstate == GEN_SUSPENDED_START && (rk == GEN_RESUME_THROW || rk == GEN_RESUME_RETURN) {
+                        if let HeapObj::Generator(g) = self.heap.get_mut(gen_ref) {
+                            g.state = GEN_COMPLETED;
+                        }
+                        if rk == GEN_RESUME_THROW {
+                            self.settle_promise(step_p, true, av);
+                        } else {
+                            let res = self.make_iter_result(av, true);
+                            self.settle_promise(step_p, false, res);
+                        }
+                        self.enqueue_async_gen_drain_if_needed(gen_ref);
+                        continue;
+                    }
+                    if let HeapObj::Generator(g) = self.heap.get_mut(gen_ref) {
+                        g.async_promise = Some(step_p);
+                    }
+                    self.sp = 0;
+                    self.frames.clear();
+                    self.try_frames.clear();
+                    self.gen_callers.clear();
+                    self.pc = usize::MAX;
+                    match self.resume_generator(JsValue::from_obj(gen_ref), rk, av, 0, false) {
+                        CallOutcome::EnteredFrame => {
                             self.active_microtask_running = true;
                             self.active_microtask_target = None;
                             match self.step(fuel) {
@@ -9296,7 +9461,21 @@ impl Vm {
         JsValue::from_obj(self.heap.alloc(HeapObj::Object(entry)))
     }
 
-    fn resume_generator(&mut self, this_val: JsValue, resume_kind: u8, arg_val: JsValue, ret_dst: usize) -> CallOutcome {
+    fn enqueue_async_gen_drain_if_needed(&mut self, gen_ref: GcRef) {
+        let has_queued = matches!(
+            self.heap.get(gen_ref),
+            HeapObj::Generator(g) if g.is_async_gen && g.async_promise.is_none() && !g.async_queue.is_empty()
+        );
+        if has_queued {
+            self.microtasks.push_back(Microtask {
+                reaction: PromiseReaction::AsyncGenDrain { gen_ref },
+                is_rejected: false,
+                value: JsValue::UNDEFINED,
+            });
+        }
+    }
+
+    fn resume_generator(&mut self, this_val: JsValue, resume_kind: u8, arg_val: JsValue, ret_dst: usize, queue_if_busy: bool) -> CallOutcome {
         let Some(gen_ref) = this_val.as_obj() else {
             return CallOutcome::Throw(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Method Generator.prototype.next called on incompatible receiver"));
         };
@@ -9320,6 +9499,17 @@ impl Vm {
             }
         };
 
+        if is_async_gen && queue_if_busy && (state == GEN_EXECUTING || has_async_p) {
+            let step_p = self.alloc_promise(PROMISE_PENDING, JsValue::UNDEFINED);
+            if let HeapObj::Generator(g) = self.heap.get_mut(gen_ref) {
+                g.async_queue.push((resume_kind, arg_val, step_p));
+            }
+            self.sp = ret_dst;
+            self.ensure_stack(self.sp + 1);
+            self.stack[self.sp] = JsValue::from_obj(step_p);
+            self.sp += 1;
+            return CallOutcome::Returned;
+        }
         if state == GEN_EXECUTING {
             let err = make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Generator is already running");
             if is_async_gen {
@@ -9645,6 +9835,7 @@ impl Vm {
     fn set_function_name_for_key(&mut self, fn_ref: GcRef, key: PropKey, prefix: &str) {
         let should_set = match self.heap.get(fn_ref) {
             HeapObj::Fn(f) => !prefix.is_empty() || f.name == self.wk.empty,
+            HeapObj::NativeFn(nf) => nf.id == B_DEFAULT_CLASS_CTOR && (!prefix.is_empty() || nf.name == self.wk.empty),
             _ => false,
         };
         if !should_set {
@@ -9662,8 +9853,10 @@ impl Vm {
         };
         let full = if prefix.is_empty() { base } else { format!("{prefix}{base}") };
         let name_sr = self.strings.intern_str(&full);
-        if let HeapObj::Fn(f) = self.heap.get_mut(fn_ref) {
-            f.name = name_sr;
+        match self.heap.get_mut(fn_ref) {
+            HeapObj::Fn(f) => f.name = name_sr,
+            HeapObj::NativeFn(nf) => nf.name = name_sr,
+            _ => {}
         }
         self.heap.define_own_str_prop(
             fn_ref,
@@ -10536,6 +10729,27 @@ impl Vm {
                     for tf in &mut saved_trys {
                         tf.saved_sp -= gc.gen_sp_base;
                     }
+                    // ES262: Generator object's [[Prototype]] is read from callee.prototype AFTER
+                    // parameter declaration instantiation (so mutations during param defaults apply).
+                    let refreshed_proto = if let HeapObj::Generator(g) = self.heap.get(gc.gen_ref) {
+                        let is_ag = g.is_async_gen;
+                        let callee_obj = g.callee.as_obj();
+                        let r_id = callee_obj.and_then(|cr| match self.heap.get(cr) {
+                            HeapObj::Fn(f) => Some(f.realm_id),
+                            _ => None,
+                        });
+                        let fn_realm = r_id.and_then(|id| self.realms.get(id as usize)).unwrap_or(&self.realm);
+                        let default_p = if is_ag { fn_realm.async_generator_proto } else { fn_realm.generator_proto };
+                        callee_obj
+                            .and_then(|cr| self.lookup_proto_prop(Some(cr), PropKey::Str(self.wk.prototype)))
+                            .and_then(|d| match d.kind {
+                                PropKind::Data { value, .. } => value.as_obj(),
+                                _ => None,
+                            })
+                            .or(Some(default_p))
+                    } else {
+                        None
+                    };
                     if let HeapObj::Generator(g) = self.heap.get_mut(gc.gen_ref) {
                         g.state = GEN_SUSPENDED_START;
                         g.pc = pc;
@@ -10544,6 +10758,9 @@ impl Vm {
                         g.saved_args.clear();
                         g.saved_stack = saved_stack;
                         g.saved_try_frames = saved_trys;
+                        if let Some(rp) = refreshed_proto {
+                            g.proto = Some(rp);
+                        }
                     }
                     self.prog_id = gc.caller_prog_id;
                     self.pc = gc.caller_pc;
@@ -11586,6 +11803,11 @@ impl Vm {
                             }
                             _ => {
                                 let k = self.to_property_key(key);
+                                if let Some(fr) = val.as_obj() {
+                                    if matches!(self.heap.get(fr), HeapObj::NativeFn(nf) if nf.id == B_DEFAULT_CLASS_CTOR) {
+                                        self.set_function_name_for_key(fr, k, "");
+                                    }
+                                }
                                 self.heap.define_own_prop(r, k, PropDesc::data(val));
                             }
                         }
@@ -14747,6 +14969,7 @@ impl Vm {
                     let res_obj = self.make_iter_result(yielded_val, false);
                     let ret_val = if let Some(ap) = async_gen_p {
                         self.settle_promise(ap, false, res_obj);
+                        self.enqueue_async_gen_drain_if_needed(gc.gen_ref);
                         JsValue::from_obj(ap)
                     } else {
                         res_obj
@@ -15089,6 +15312,7 @@ impl Vm {
                             let res_obj = self.make_iter_result(yield_v, false);
                             let ret_val = if let Some(ap) = async_gen_p {
                                 self.settle_promise(ap, false, res_obj);
+                                self.enqueue_async_gen_drain_if_needed(gc.gen_ref);
                                 JsValue::from_obj(ap)
                             } else {
                                 res_obj
@@ -15386,6 +15610,7 @@ impl Vm {
                             pending_resume_kind: GEN_RESUME_NEXT,
                             pending_resume_val: JsValue::UNDEFINED,
                             async_promise: Some(tla_p),
+                            async_queue: Vec::new(),
                             delegate: None,
                             delegate_next: None,
                             is_async_gen: false,
