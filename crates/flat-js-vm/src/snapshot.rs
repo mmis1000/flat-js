@@ -14,7 +14,8 @@ use crate::value::{GcRef, JsValue, StrRef};
 use crate::vm::{ArrayCallbackFrame, CallFrame, FrameType, NativeContinuation, ResolveKind, TryFrame, TryState, Vm, VmError};
 
 const MAGIC: [u8; 4] = *b"FJVM";
-const VERSION: u32 = 1;
+/// Version 2 added freed string-pool slots; version 1 snapshots remain readable.
+const VERSION: u32 = 2;
 
 struct Writer {
     buf: Vec<u8>,
@@ -148,15 +149,17 @@ impl Vm {
         }
 
         // 2. Interned string pool
-        w.u32(self.strings.strings.len() as u32);
-        for s in &self.strings.strings {
+        let slots = self.strings.slots();
+        w.u32(slots.len() as u32);
+        for s in slots {
             match s {
-                JsString::Latin1(bytes) => {
+                None => w.u8(2),
+                Some(JsString::Latin1(bytes)) => {
                     w.u8(0);
                     w.u32(bytes.len() as u32);
                     w.buf.extend_from_slice(bytes);
                 }
-                JsString::Utf16(units) => {
+                Some(JsString::Utf16(units)) => {
                     w.u8(1);
                     w.u32(units.len() as u32);
                     for &u in units {
@@ -471,7 +474,7 @@ impl Vm {
     /// Restore a VM from a binary snapshot produced by `Vm::snapshot`.
     pub fn restore(bytes: &[u8]) -> Result<Self, VmError> {
         let mut r = Reader::new(bytes);
-        if r.take(4)? != MAGIC || r.u32()? != VERSION {
+        if r.take(4)? != MAGIC || !(1..=VERSION).contains(&r.u32()?) {
             return Err(VmError::SnapshotError);
         }
 
@@ -502,16 +505,15 @@ impl Vm {
             match r.u8()? {
                 0 => {
                     let n = r.u32()? as usize;
-                    let b = r.take(n)?.to_vec();
-                    let units: Vec<u16> = b.iter().map(|&c| c as u16).collect();
-                    vm.strings.intern_utf16(&units);
+                    vm.strings.push_slot(Some(JsString::Latin1(r.take(n)?.to_vec())));
                 }
                 1 => {
                     let n = r.u32()? as usize;
                     let mut units = Vec::with_capacity(n);
                     for _ in 0..n { units.push(r.u16()?); }
-                    vm.strings.intern_utf16(&units);
+                    vm.strings.push_slot(Some(JsString::Utf16(units)));
                 }
+                2 => vm.strings.push_slot(None),
                 _ => return Err(VmError::SnapshotError),
             }
         }

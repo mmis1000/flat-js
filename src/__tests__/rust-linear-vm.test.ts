@@ -835,4 +835,85 @@ describe('Rust linear-memory Wasm VM conformance', () => {
             sess.dispose()
         }
     })
+
+    test('GC reclaims intermediate strings of a long concatenation loop', () => {
+        const sess = new RustVmSession()
+        try {
+            const before = sess.exp.memory.buffer.byteLength
+            sess.loadSource('let s="";for(let i=0;i<30000;i++)s+=String.fromCharCode(97+i%26);s')
+            const start = performance.now()
+            const result = sess.runToCompletion() as string
+            const elapsed = performance.now() - start
+            expect(result.length).toBe(30000)
+            expect(result).toBe('abcdefghijklmnopqrstuvwxyz'.repeat(1154).slice(0, 30000))
+            // Keeping every intermediate string takes over 450 MB.
+            expect(sess.exp.memory.buffer.byteLength - before).toBeLessThan(64 * 1024 * 1024)
+            // Normally well under a second; the margin is for a loaded machine.
+            expect(elapsed).toBeLessThan(5000)
+        } finally {
+            sess.dispose()
+        }
+    })
+
+    test('GC reclaims strings in a loop that never enters a scope', () => {
+        const sess = new RustVmSession()
+        try {
+            const before = sess.exp.memory.buffer.byteLength
+            sess.loadSource('var n = 0, i = 0; while (i < 3000) { n += ("x".repeat(100000) + i).length; i++ } n')
+            expect(sess.runToCompletion()).toBe(300010890)
+            expect(sess.exp.memory.buffer.byteLength - before).toBeLessThan(64 * 1024 * 1024)
+        } finally {
+            sess.dispose()
+        }
+    })
+
+    test('strings reachable from every kind of holder survive string GC', () => {
+        // Each holder keeps strings built at runtime while the churn forces several collections.
+        const source = `
+            var n = 0;
+            const mk = (p) => p + "-" + (++n);
+            function churn() { var i = 0; while (i < 400) { ("y".repeat(100000) + i).length; i++ } }
+            const key = mk("key"), sym = Symbol(mk("desc")), wk = {};
+            const obj = { [key]: mk("val"), get [mk("getter")]() { return 1 } };
+            const map = new Map([[mk("mk"), mk("mv")]]), set = new Set([mk("sv")]);
+            const wm = new WeakMap([[wk, mk("wv")]]), arr = [mk("el")];
+            const bound = function (a) { return this + a }.bind(mk("this"), mk("arg"));
+            const re = new RegExp(mk("re"), "g"), boxed = Object(mk("boxed"));
+            const fn = { [mk("fname")]: function () {} }, fnRef = Object.values(fn)[0];
+            function* gen(x) { const l = mk("local"); try { yield l; yield x + l } finally { churn() } }
+            const g = gen(mk("param")), first = g.next().value;
+            const it = mk("chars")[Symbol.iterator](); it.next();
+            const forIn = [];
+            for (const k in { [mk("a")]: 1, [mk("b")]: 2 }) { churn(); forIn.push(k) }
+            const mapped = [mk("m1"), mk("m2")].map((s) => { churn(); return s });
+            const coerced = mk("lhs") + { toString() { churn(); return mk("rhs") } };
+            const { [key]: _, ...rest } = { [key]: 1, get [mk("rest")]() { churn(); return mk("rv") } };
+            let caught; try { try { throw mk("thrown") } finally { churn() } } catch (e) { churn(); caught = e }
+            churn();
+            [obj[key], key in obj, Object.keys(obj), sym.toString(), [...map], [...set], wm.get(wk), arr, bound(),
+             re.source, boxed, fnRef.name, first, g.next().value, [...it].join(""), forIn, mapped, coerced,
+             JSON.stringify(rest), caught].join("|")
+        `
+        expectSameAsNode(source)
+    })
+
+    test('snapshot taken after string GC restores with intact strings', () => {
+        const sess = new RustVmSession()
+        let restored: RustVmSession | undefined
+        try {
+            sess.loadSource(`
+                let s = "", parts = {};
+                for (let i = 0; i < 20000; i++) { s += "ab"; if (i % 1000 === 0) parts["k" + i] = "v" + i }
+                s.length + JSON.stringify(parts)
+            `)
+            expect(sess.step(150_000)).toBe(RUST_VM_STATUS_YIELD_FUEL)
+            restored = RustVmSession.restore(sess.snapshot())
+            const expected = sess.runToCompletion()
+            expect(String(expected).startsWith('40000{"k0":"v0"')).toBe(true)
+            expect(restored.runToCompletion()).toBe(expected)
+        } finally {
+            restored?.dispose()
+            sess.dispose()
+        }
+    })
 })

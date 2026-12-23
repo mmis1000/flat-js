@@ -8,10 +8,10 @@
 use std::collections::VecDeque;
 use std::fmt::Write as _;
 
-use crate::heap::{HeapObj, PropKey, PropKind, ENV_GLOBAL};
+use crate::heap::{HeapObj, PropKey, PropKind, Tracer, ENV_GLOBAL};
 use crate::value::{GcRef, JsValue, StrRef};
 use crate::vm::{
-    CallFrame, FrameType, GenCallerFrame, Microtask, NativeContinuation, PendingHostCall,
+    trace_suspended_state, CallFrame, FrameType, GenCallerFrame, Microtask, NativeContinuation, PendingHostCall,
     TryFrame, Vm, VmError, INVOKE_APPLY,
 };
 
@@ -45,6 +45,34 @@ pub(crate) struct DebugSavedState {
     pub pending_new_target: Option<JsValue>,
     pub cur_realm_id: u16,
     pub debug_enabled: bool,
+}
+
+impl DebugSavedState {
+    pub(crate) fn trace_roots(&self, t: &mut Tracer) {
+        t.obj(self.scope);
+        for v in [
+            self.this_val,
+            self.callee,
+            self.eval_result,
+            self.last_result,
+            self.last_error,
+            self.new_target,
+        ] {
+            t.val(v);
+        }
+        if let Some(nt) = self.pending_new_target {
+            t.val(nt);
+        }
+        trace_suspended_state(
+            t,
+            &self.frames,
+            &self.try_frames,
+            &self.continuations,
+            &self.gen_callers,
+            &self.microtasks,
+            self.pending_host_call.as_ref(),
+        );
+    }
 }
 
 fn push_json_escaped(out: &mut String, s: &str) {
@@ -583,31 +611,5 @@ impl Vm {
         self.pending_new_target = saved.pending_new_target;
         self.cur_realm_id = saved.cur_realm_id;
         self.debug_enabled = saved.debug_enabled;
-    }
-
-    pub(crate) fn collect_debug_saved_roots(&mut self) {
-        if let Some(s) = &self.debug_saved_state {
-            self.root_refs_scratch.push(s.scope);
-            if let Some(r) = s.this_val.as_gc_ref() { self.root_refs_scratch.push(r); }
-            if let Some(r) = s.callee.as_gc_ref() { self.root_refs_scratch.push(r); }
-            if let Some(r) = s.eval_result.as_gc_ref() { self.root_refs_scratch.push(r); }
-            if let Some(r) = s.last_result.as_gc_ref() { self.root_refs_scratch.push(r); }
-            if let Some(r) = s.last_error.as_gc_ref() { self.root_refs_scratch.push(r); }
-            if let Some(r) = s.new_target.as_gc_ref() { self.root_refs_scratch.push(r); }
-            for f in &s.frames {
-                self.root_refs_scratch.push(f.scope);
-                if let Some(r) = f.this_val.as_gc_ref() { self.root_refs_scratch.push(r); }
-                if let Some(r) = f.callee.as_gc_ref() { self.root_refs_scratch.push(r); }
-            }
-            for tf in &s.try_frames {
-                self.root_refs_scratch.push(tf.saved_scope);
-                if let Some(r) = tf.value.as_gc_ref() { self.root_refs_scratch.push(r); }
-                if let Some(r) = tf.saved_eval_result.as_gc_ref() { self.root_refs_scratch.push(r); }
-            }
-            for gc in &s.gen_callers {
-                self.root_refs_scratch.push(gc.gen_ref);
-                self.root_refs_scratch.push(gc.caller_scope);
-            }
-        }
     }
 }
