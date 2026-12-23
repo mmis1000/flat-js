@@ -178,11 +178,64 @@ impl JsString {
     }
 }
 
+const HASH_MUL: u64 = 0x9e37_79b9_7f4a_7c15;
+const NIL: u32 = u32::MAX;
+/// Bookkeeping bytes charged per string so many tiny strings also build GC pressure.
+const STRING_OVERHEAD: usize = 48;
+const MIN_STRING_GC_BYTES: usize = 8 * 1024 * 1024;
+
+/// Polynomial hash over UTF-16 code units, wrapping mod 2^64. It composes under
+/// concatenation (`hash(a + b) == hash(a) * MUL^len(b) + hash(b)`), so `a + b` is
+/// hashed without rescanning either operand.
+#[inline]
+fn hash_units(units: impl Iterator<Item = u16>) -> u64 {
+    units.fold(0u64, |h, u| h.wrapping_mul(HASH_MUL).wrapping_add(u as u64 + 1))
+}
+
+#[inline]
+fn hash_concat(a: u64, b: u64, b_len: usize) -> u64 {
+    a.wrapping_mul(HASH_MUL.wrapping_pow(b_len as u32)).wrapping_add(b)
+}
+
+struct StringEntry {
+    s: JsString,
+    hash: u64,
+    /// Next entry in the same hash bucket.
+    next: u32,
+    live: bool,
+}
+
 /// Interned string pool. Identical strings map to the same `StrRef(u32)` so `===` is O(1).
-#[derive(Default)]
+///
+/// Strings are garbage collected together with the object heap: `Heap::collect` marks every
+/// reachable `StrRef` and then calls `sweep`. A `StrRef` held only in a Rust local is not a
+/// root, so it must not be kept across a GC safepoint.
 pub struct StringPool {
-    pub(crate) strings: Vec<JsString>,
-    intern: HashMap<JsString, StrRef>,
+    entries: Vec<StringEntry>,
+    marks: Vec<bool>,
+    /// Hash bucket heads (indices into `entries`); the length is a power of two.
+    buckets: Vec<u32>,
+    free_list: Vec<u32>,
+    live_count: usize,
+    live_bytes: usize,
+    gc_threshold: usize,
+    /// Entries below this index are permanent (well-known names and symbol descriptions).
+    pinned: usize,
+}
+
+impl Default for StringPool {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            marks: Vec::new(),
+            buckets: vec![NIL; 1024],
+            free_list: Vec::new(),
+            live_count: 0,
+            live_bytes: 0,
+            gc_threshold: MIN_STRING_GC_BYTES,
+            pinned: 0,
+        }
+    }
 }
 
 impl StringPool {
@@ -190,68 +243,218 @@ impl StringPool {
         Self::default()
     }
 
+    /// Drop every string. The pinned watermark is kept: a snapshot restore reloads the
+    /// same permanent strings at the same indices.
     pub fn clear(&mut self) {
-        self.strings.clear();
-        self.intern.clear();
+        *self = Self { pinned: self.pinned, ..Self::default() };
+    }
+
+    /// Make every string interned so far permanent.
+    pub fn pin_all(&mut self) {
+        self.pinned = self.entries.len();
+    }
+
+    #[inline(always)]
+    fn bucket_of(&self, hash: u64) -> usize {
+        // The low bits of a mod 2^64 polynomial are weak, so fold the high bits in.
+        let h = (hash ^ (hash >> 32)).wrapping_mul(HASH_MUL);
+        (h >> 32) as usize & (self.buckets.len() - 1)
+    }
+
+    #[inline]
+    fn find(&self, hash: u64, eq: impl Fn(&JsString) -> bool) -> Option<StrRef> {
+        let mut i = self.buckets[self.bucket_of(hash)];
+        while i != NIL {
+            let e = &self.entries[i as usize];
+            if e.hash == hash && eq(&e.s) {
+                return Some(StrRef(i));
+            }
+            i = e.next;
+        }
+        None
+    }
+
+    fn link(&mut self, i: u32) {
+        let b = self.bucket_of(self.entries[i as usize].hash);
+        self.entries[i as usize].next = self.buckets[b];
+        self.buckets[b] = i;
+    }
+
+    fn relink_all(&mut self) {
+        self.buckets.fill(NIL);
+        for i in 0..self.entries.len() {
+            if self.entries[i].live {
+                self.link(i as u32);
+            }
+        }
+    }
+
+    fn insert(&mut self, s: JsString, hash: u64) -> StrRef {
+        self.live_count += 1;
+        self.live_bytes += Self::cost(&s);
+        let entry = StringEntry { s, hash, next: NIL, live: true };
+        let i = if let Some(i) = self.free_list.pop() {
+            self.entries[i as usize] = entry;
+            i
+        } else {
+            self.entries.push(entry);
+            self.marks.push(false);
+            (self.entries.len() - 1) as u32
+        };
+        if self.live_count > self.buckets.len() {
+            self.buckets = vec![NIL; self.buckets.len() * 2];
+            self.relink_all();
+        } else {
+            self.link(i);
+        }
+        StrRef(i)
+    }
+
+    fn cost(s: &JsString) -> usize {
+        STRING_OVERHEAD
+            + match s {
+                JsString::Latin1(b) => b.len(),
+                JsString::Utf16(u) => u.len() * 2,
+            }
     }
 
     pub fn intern_utf16(&mut self, units: &[u16]) -> StrRef {
-        let s = JsString::from_utf16(units);
-        if let Some(&id) = self.intern.get(&s) {
-            return id;
-        }
-        let id = StrRef(self.strings.len() as u32);
-        self.intern.insert(s.clone(), id);
-        self.strings.push(s);
-        id
+        let hash = hash_units(units.iter().copied());
+        // `JsString` is canonical: `Utf16` is only used when some unit is above 0xFF.
+        let found = self.find(hash, |s| match s {
+            JsString::Latin1(b) => {
+                b.len() == units.len() && b.iter().zip(units).all(|(&x, &y)| x as u16 == y)
+            }
+            JsString::Utf16(u) => u == units,
+        });
+        found.unwrap_or_else(|| self.insert(JsString::from_utf16(units), hash))
     }
 
     pub fn intern_str(&mut self, s: &str) -> StrRef {
-        let js = JsString::from_str_slice(s);
-        if let Some(&id) = self.intern.get(&js) {
-            return id;
+        if !s.is_ascii() {
+            let units: Vec<u16> = s.encode_utf16().collect();
+            return self.intern_utf16(&units);
         }
-        let id = StrRef(self.strings.len() as u32);
-        self.intern.insert(js.clone(), id);
-        self.strings.push(js);
-        id
+        let bytes = s.as_bytes();
+        let hash = hash_units(bytes.iter().map(|&b| b as u16));
+        let found = self.find(hash, |s| matches!(s, JsString::Latin1(b) if b == bytes));
+        found.unwrap_or_else(|| self.insert(JsString::Latin1(bytes.to_vec()), hash))
     }
 
     pub fn concat(&mut self, a: StrRef, b: StrRef) -> StrRef {
-        match (&self.strings[a.0 as usize], &self.strings[b.0 as usize]) {
-            (JsString::Latin1(la), JsString::Latin1(lb)) => {
-                let mut out = Vec::with_capacity(la.len() + lb.len());
-                out.extend_from_slice(la);
-                out.extend_from_slice(lb);
-                let js = JsString::Latin1(out);
-                if let Some(&id) = self.intern.get(&js) {
-                    return id;
-                }
-                let id = StrRef(self.strings.len() as u32);
-                self.intern.insert(js.clone(), id);
-                self.strings.push(js);
-                id
-            }
-            (sa, sb) => {
-                let mut out = sa.to_utf16();
-                out.extend(sb.to_utf16());
-                self.intern_utf16(&out)
-            }
+        let (ea, eb) = (&self.entries[a.0 as usize], &self.entries[b.0 as usize]);
+        if ea.s.is_empty() {
+            return b;
         }
+        if eb.s.is_empty() {
+            return a;
+        }
+        let hash = hash_concat(ea.hash, eb.hash, eb.s.len());
+        let js = match (&ea.s, &eb.s) {
+            (JsString::Latin1(la), JsString::Latin1(lb)) => JsString::Latin1([&la[..], &lb[..]].concat()),
+            // At least one operand has a unit above 0xFF, so the result stays canonical.
+            (sa, sb) => {
+                let mut out = Vec::with_capacity(sa.len() + sb.len());
+                for s in [sa, sb] {
+                    match s {
+                        JsString::Latin1(l) => out.extend(l.iter().map(|&c| c as u16)),
+                        JsString::Utf16(u) => out.extend_from_slice(u),
+                    }
+                }
+                JsString::Utf16(out)
+            }
+        };
+        self.find(hash, |s| *s == js).unwrap_or_else(|| self.insert(js, hash))
     }
 
     #[inline(always)]
     pub fn get(&self, r: StrRef) -> &JsString {
-        &self.strings[r.0 as usize]
+        let e = &self.entries[r.0 as usize];
+        #[cfg(any(test, debug_assertions, feature = "gc-stress"))]
+        assert!(e.live, "dangling StrRef");
+        &e.s
     }
 
     #[inline(always)]
     pub fn is_empty(&self, r: StrRef) -> bool {
-        self.strings[r.0 as usize].is_empty()
+        self.get(r).is_empty()
     }
 
+    /// Number of live strings.
     pub fn len(&self) -> usize {
-        self.strings.len()
+        self.live_count
+    }
+
+    pub fn live_bytes(&self) -> usize {
+        self.live_bytes
+    }
+
+    #[inline(always)]
+    pub fn should_collect(&self) -> bool {
+        self.live_bytes >= self.gc_threshold
+    }
+
+    /// Every slot in index order; `None` for a freed one.
+    pub(crate) fn slots(&self) -> impl ExactSizeIterator<Item = Option<&JsString>> {
+        self.entries.iter().map(|e| e.live.then_some(&e.s))
+    }
+
+    /// Append a slot at the next index, to rebuild a pool in exact index order.
+    pub(crate) fn push_slot(&mut self, s: Option<JsString>) {
+        match s {
+            Some(s) => {
+                let hash = match &s {
+                    JsString::Latin1(b) => hash_units(b.iter().map(|&c| c as u16)),
+                    JsString::Utf16(u) => hash_units(u.iter().copied()),
+                };
+                let free = core::mem::take(&mut self.free_list);
+                self.insert(s, hash);
+                self.free_list = free;
+            }
+            None => {
+                self.free_list.push(self.entries.len() as u32);
+                self.entries.push(StringEntry {
+                    s: JsString::Latin1(Vec::new()),
+                    hash: 0,
+                    next: NIL,
+                    live: false,
+                });
+                self.marks.push(false);
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn mark(&mut self, r: StrRef) {
+        // Deleted `Env` bindings use the out-of-range `StrRef(u32::MAX)`.
+        if let Some(m) = self.marks.get_mut(r.0 as usize) {
+            #[cfg(any(test, debug_assertions, feature = "gc-stress"))]
+            assert!(self.entries[r.0 as usize].live, "marking a dangling StrRef");
+            *m = true;
+        }
+    }
+
+    /// Free every unmarked string and clear the marks.
+    fn sweep(&mut self) {
+        let mut freed = false;
+        for (i, mark) in self.marks.iter_mut().enumerate() {
+            let e = &mut self.entries[i];
+            if e.live && !*mark && i >= self.pinned {
+                self.live_count -= 1;
+                self.live_bytes -= Self::cost(&e.s);
+                e.live = false;
+                e.s = JsString::Latin1(Vec::new());
+                // The stress build never reuses a slot, so a stale `StrRef` always asserts.
+                #[cfg(not(feature = "gc-stress"))]
+                self.free_list.push(i as u32);
+                freed = true;
+            }
+            *mark = false;
+        }
+        if freed {
+            self.relink_all();
+        }
+        self.gc_threshold = (self.live_bytes * 2).max(MIN_STRING_GC_BYTES);
     }
 }
 
@@ -1184,6 +1387,293 @@ pub enum HeapObj {
     Native(NativeFinalizer),
 }
 
+/// Receives everything directly reachable from a GC root or a heap object.
+pub(crate) struct Tracer<'a> {
+    pub refs: &'a mut Vec<GcRef>,
+    pub strings: &'a mut StringPool,
+}
+
+impl Tracer<'_> {
+    #[inline(always)]
+    pub fn obj(&mut self, r: GcRef) {
+        self.refs.push(r);
+    }
+
+    #[inline(always)]
+    pub fn opt(&mut self, r: Option<GcRef>) {
+        if let Some(r) = r {
+            self.refs.push(r);
+        }
+    }
+
+    #[inline(always)]
+    pub fn str(&mut self, s: StrRef) {
+        self.strings.mark(s);
+    }
+
+    #[inline(always)]
+    pub fn key(&mut self, k: PropKey) {
+        if let PropKey::Str(s) = k {
+            self.strings.mark(s);
+        }
+    }
+
+    #[inline(always)]
+    pub fn val(&mut self, v: JsValue) {
+        if let Some(r) = v.as_gc_ref() {
+            self.refs.push(r);
+        } else if let Some(s) = v.as_str() {
+            self.strings.mark(s);
+        }
+    }
+
+    pub fn vals(&mut self, vs: &[JsValue]) {
+        for &v in vs {
+            self.val(v);
+        }
+    }
+
+    pub fn props(&mut self, props: &PropList) {
+        for (k, d) in props {
+            self.key(*k);
+            match d.kind {
+                PropKind::Data { value, .. } => self.val(value),
+                PropKind::Accessor { get, set } => {
+                    self.opt(get);
+                    self.opt(set);
+                }
+            }
+        }
+    }
+
+    pub fn opt_props(&mut self, props: &Option<Box<PropList>>) {
+        if let Some(p) = props {
+            self.props(p);
+        }
+    }
+
+    pub fn try_frame(&mut self, tf: &TryFrame) {
+        self.obj(tf.saved_scope);
+        self.val(tf.value);
+        self.val(tf.saved_eval_result);
+        if let Some(name) = tf.catch_var {
+            self.str(name);
+        }
+    }
+
+    pub fn reaction(&mut self, rx: &PromiseReaction) {
+        match *rx {
+            PromiseReaction::Then { target_promise, on_fulfilled, on_rejected } => {
+                self.obj(target_promise);
+                self.opt(on_fulfilled);
+                self.opt(on_rejected);
+            }
+            PromiseReaction::ResumeAsync { gen_ref } | PromiseReaction::AsyncGenDrain { gen_ref } => {
+                self.obj(gen_ref);
+            }
+            PromiseReaction::ResolveThenable { target_promise, thenable, then_fn } => {
+                self.obj(target_promise);
+                self.obj(thenable);
+                self.obj(then_fn);
+            }
+            PromiseReaction::Combinator { combinator, .. } => self.obj(combinator),
+            PromiseReaction::AsyncFromSyncWrap { result_p, .. } => self.obj(result_p),
+        }
+    }
+
+    /// Trace the direct children of `obj`, except the ephemeron entries of a `WeakMap`.
+    fn children(&mut self, obj: &HeapObj) {
+        match obj {
+            HeapObj::Env(env) => {
+                self.opt(env.parent);
+                self.opt(env.with_obj);
+                if let Some(ind) = &env.indirect {
+                    for &(local, target_env, target) in ind.iter() {
+                        self.str(local);
+                        self.obj(target_env);
+                        self.str(target);
+                    }
+                }
+                for &n in env.names() {
+                    self.str(n);
+                }
+                self.vals(env.slots());
+            }
+            HeapObj::Object(o) => {
+                self.opt(o.proto);
+                if let Some(pv) = o.primitive {
+                    self.val(pv);
+                }
+                if let Some(ma) = &o.mapped_args {
+                    self.obj(ma.0);
+                    for &(k, _) in &ma.1 {
+                        self.key(k);
+                    }
+                }
+                if let Some(mns) = &o.module_ns {
+                    for &(export, target_env, target) in mns.iter() {
+                        self.str(export);
+                        self.obj(target_env);
+                        self.str(target);
+                    }
+                }
+                self.props(&o.props);
+            }
+            HeapObj::Array(a) => {
+                self.opt(a.proto);
+                self.vals(&a.elements);
+                self.opt_props(&a.props);
+            }
+            HeapObj::Fn(f) => {
+                self.obj(f.capture);
+                self.str(f.name);
+                self.opt(f.proto);
+                self.opt(f.home_object);
+                self.opt_props(&f.props);
+            }
+            HeapObj::NativeFn(f) => {
+                self.str(f.name);
+                self.opt(f.proto);
+                self.opt_props(&f.props);
+            }
+            HeapObj::BoundFn(bf) => {
+                self.obj(bf.target);
+                self.opt(bf.proto);
+                self.val(bf.bound_this);
+                self.vals(&bf.bound_args);
+                self.opt_props(&bf.props);
+            }
+            HeapObj::RegExp(re) => {
+                self.str(re.source);
+                self.str(re.flags);
+                self.opt(re.proto);
+                self.opt_props(&re.props);
+            }
+            HeapObj::Map(m) => {
+                self.opt(m.proto);
+                for &(k, v) in &m.entries {
+                    self.val(k);
+                    self.val(v);
+                }
+                self.opt_props(&m.props);
+            }
+            HeapObj::Set(s) => {
+                self.opt(s.proto);
+                self.vals(&s.entries);
+                self.opt_props(&s.props);
+            }
+            HeapObj::WeakMap(w) => {
+                self.opt(w.proto);
+                for &(_, v) in &w.sym_entries {
+                    self.val(v);
+                }
+                self.opt_props(&w.props);
+            }
+            HeapObj::ArrayBuffer(b) => self.opt(b.proto),
+            HeapObj::TypedArray(t) => {
+                self.obj(t.buffer);
+                self.opt(t.proto);
+                self.opt_props(&t.props);
+            }
+            HeapObj::DataView(dv) => {
+                self.obj(dv.buffer);
+                self.opt(dv.proto);
+                self.opt_props(&dv.props);
+            }
+            HeapObj::Iterator(it) => {
+                self.opt(it.proto);
+                match &it.kind {
+                    JsIterKind::Array(a)
+                    | JsIterKind::ArrayKeys(a)
+                    | JsIterKind::ArrayEntries(a)
+                    | JsIterKind::Map(a)
+                    | JsIterKind::MapKeys(a)
+                    | JsIterKind::MapValues(a)
+                    | JsIterKind::Set(a)
+                    | JsIterKind::AsyncFromSync(a) => self.obj(*a),
+                    JsIterKind::Keys(target, names) => {
+                        self.opt(*target);
+                        for &n in names {
+                            self.str(n);
+                        }
+                    }
+                    JsIterKind::Custom(iter, next_fn) => {
+                        self.obj(*iter);
+                        self.val(*next_fn);
+                    }
+                    JsIterKind::String(s) => self.str(*s),
+                }
+            }
+            HeapObj::Generator(g) => {
+                self.obj(g.scope);
+                self.opt(g.proto);
+                self.opt(g.async_promise);
+                for &(_, v, p) in &g.async_queue {
+                    self.val(v);
+                    self.obj(p);
+                }
+                self.opt(g.delegate);
+                if let Some(next_fn) = g.delegate_next {
+                    self.val(next_fn);
+                }
+                self.val(g.this_val);
+                self.val(g.callee);
+                self.val(g.pending_resume_val);
+                self.vals(&g.saved_args);
+                self.vals(&g.saved_stack);
+                for tf in &g.saved_try_frames {
+                    self.try_frame(tf);
+                }
+            }
+            HeapObj::Promise(p) => {
+                self.opt(p.proto);
+                self.val(p.result);
+                self.opt_props(&p.props);
+                for rx in &p.reactions {
+                    self.reaction(rx);
+                }
+            }
+            HeapObj::PromiseResolver(pr) => {
+                self.obj(pr.promise);
+                self.opt(pr.proto);
+            }
+            HeapObj::PromiseCombinator(pc) => {
+                self.obj(pc.target_promise);
+                self.vals(&pc.results);
+            }
+            HeapObj::Proxy(px) => {
+                self.obj(px.target);
+                self.opt(px.handler);
+            }
+            HeapObj::ProxyRevoker(pr) => self.obj(*pr),
+            HeapObj::PrivateBrand(pb) => {
+                for &(k, v) in &pb.entries {
+                    self.obj(k);
+                    self.val(v);
+                }
+                self.opt(pb.method);
+                self.opt(pb.get);
+                self.opt(pb.set);
+            }
+            HeapObj::AutoAccessorFn(af) => {
+                self.obj(af.storage);
+                self.opt(af.proto);
+            }
+            HeapObj::DecoratorList(dl) => {
+                for &(recv, fn_ref) in dl {
+                    self.val(recv);
+                    self.obj(fn_ref);
+                }
+            }
+            HeapObj::SuperRef(sr) => {
+                self.val(sr.receiver);
+                self.opt(sr.proto);
+            }
+            HeapObj::Native(_) | HeapObj::BigInt(_) => {}
+        }
+    }
+}
+
 pub(crate) struct HeapSlot {
     obj: Option<HeapObj>,
     marked: bool,
@@ -1206,6 +1696,8 @@ pub struct Heap {
     mark_stack: Vec<GcRef>,
     weak_maps: Vec<GcRef>,
     pub alloc_realm_id: u16,
+    /// While set, safepoints never collect. Used when live VM state is parked in Rust locals.
+    pub(crate) gc_suspended: bool,
 }
 
 impl Heap {
@@ -1219,6 +1711,7 @@ impl Heap {
             mark_stack: Vec::with_capacity(128),
             weak_maps: Vec::new(),
             alloc_realm_id: 0,
+            gc_suspended: false,
         }
     }
 
@@ -1467,466 +1960,31 @@ impl Heap {
         }
     }
 
-    #[inline(always)]
-    fn mark_value(&mut self, v: JsValue) {
-        if let Some(r) = v.as_gc_ref() {
-            self.mark_ref(r);
-        }
-    }
-
-    fn drain_mark_stack(&mut self) {
+    fn drain_mark_stack(&mut self, strings: &mut StringPool) {
         let mut child_refs: Vec<GcRef> = Vec::new();
         while let Some(r) = self.mark_stack.pop() {
-            child_refs.clear();
-            match self.slots[r.0 as usize].obj.as_ref() {
-                Some(HeapObj::Env(env)) => {
-                    if let Some(p) = env.parent {
-                        child_refs.push(p);
-                    }
-                    if let Some(wo) = env.with_obj {
-                        child_refs.push(wo);
-                    }
-                    if let Some(ind) = &env.indirect {
-                        for &(_, target_env, _) in ind.iter() {
-                            child_refs.push(target_env);
-                        }
-                    }
-                    for &v in env.slots() {
-                        if let Some(cr) = v.as_gc_ref() {
-                            child_refs.push(cr);
-                        }
-                    }
-                }
-                Some(HeapObj::Object(o)) => {
-                    if let Some(p) = o.proto {
-                        child_refs.push(p);
-                    }
-                    if let Some(pv) = o.primitive {
-                        if let Some(cr) = pv.as_gc_ref() {
-                            child_refs.push(cr);
-                        }
-                    }
-                    if let Some(ma) = &o.mapped_args {
-                        child_refs.push(ma.0);
-                    }
-                    if let Some(mns) = &o.module_ns {
-                        for &(_, target_env, _) in mns.iter() {
-                            child_refs.push(target_env);
-                        }
-                    }
-                    for (_, d) in &o.props {
-                        match d.kind {
-                            PropKind::Data { value, .. } => {
-                                if let Some(cr) = value.as_gc_ref() {
-                                    child_refs.push(cr);
-                                }
-                            }
-                            PropKind::Accessor { get, set } => {
-                                if let Some(g) = get {
-                                    child_refs.push(g);
-                                }
-                                if let Some(s) = set {
-                                    child_refs.push(s);
-                                }
-                            }
-                        }
-                    }
-                }
-                Some(HeapObj::Array(arr)) => {
-                    if let Some(p) = arr.proto {
-                        child_refs.push(p);
-                    }
-                    for &v in &arr.elements {
-                        if let Some(cr) = v.as_gc_ref() {
-                            child_refs.push(cr);
-                        }
-                    }
-                    if let Some(props) = &arr.props {
-                        for (_, d) in props.iter() {
-                            match d.kind {
-                                PropKind::Data { value, .. } => {
-                                    if let Some(cr) = value.as_gc_ref() {
-                                        child_refs.push(cr);
-                                    }
-                                }
-                                PropKind::Accessor { get, set } => {
-                                    if let Some(g) = get {
-                                        child_refs.push(g);
-                                    }
-                                    if let Some(s) = set {
-                                        child_refs.push(s);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                Some(HeapObj::Fn(f)) => {
-                    child_refs.push(f.capture);
-                    if let Some(p) = f.proto {
-                        child_refs.push(p);
-                    }
-                    if let Some(h) = f.home_object {
-                        child_refs.push(h);
-                    }
-                    if let Some(props) = &f.props {
-                        for (_, d) in props.iter() {
-                            match d.kind {
-                                PropKind::Data { value, .. } => {
-                                    if let Some(cr) = value.as_gc_ref() {
-                                        child_refs.push(cr);
-                                    }
-                                }
-                                PropKind::Accessor { get, set } => {
-                                    if let Some(g) = get {
-                                        child_refs.push(g);
-                                    }
-                                    if let Some(s) = set {
-                                        child_refs.push(s);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                Some(HeapObj::NativeFn(f)) => {
-                    if let Some(p) = f.proto {
-                        child_refs.push(p);
-                    }
-                    if let Some(props) = &f.props {
-                        for (_, d) in props.iter() {
-                            match d.kind {
-                                PropKind::Data { value, .. } => {
-                                    if let Some(cr) = value.as_gc_ref() {
-                                        child_refs.push(cr);
-                                    }
-                                }
-                                PropKind::Accessor { get, set } => {
-                                    if let Some(g) = get {
-                                        child_refs.push(g);
-                                    }
-                                    if let Some(s) = set {
-                                        child_refs.push(s);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                Some(HeapObj::BoundFn(bf)) => {
-                    child_refs.push(bf.target);
-                    if let Some(p) = bf.proto { child_refs.push(p); }
-                    if let Some(cr) = bf.bound_this.as_gc_ref() { child_refs.push(cr); }
-                    for &a in &bf.bound_args {
-                        if let Some(cr) = a.as_gc_ref() { child_refs.push(cr); }
-                    }
-                    if let Some(props) = &bf.props {
-                        for (_, d) in props.iter() {
-                            match d.kind {
-                                PropKind::Data { value, .. } => {
-                                    if let Some(cr) = value.as_gc_ref() { child_refs.push(cr); }
-                                }
-                                PropKind::Accessor { get, set } => {
-                                    if let Some(g) = get { child_refs.push(g); }
-                                    if let Some(s) = set { child_refs.push(s); }
-                                }
-                            }
-                        }
-                    }
-                }
-                Some(HeapObj::Map(m)) => {
-                    if let Some(p) = m.proto {
-                        child_refs.push(p);
-                    }
-                    for &(k, v) in &m.entries {
-                        if let Some(cr) = k.as_gc_ref() {
-                            child_refs.push(cr);
-                        }
-                        if let Some(cr) = v.as_gc_ref() {
-                            child_refs.push(cr);
-                        }
-                    }
-                    if let Some(props) = &m.props {
-                        for (_, d) in props.iter() {
-                            match d.kind {
-                                PropKind::Data { value, .. } => {
-                                    if let Some(cr) = value.as_gc_ref() { child_refs.push(cr); }
-                                }
-                                PropKind::Accessor { get, set } => {
-                                    if let Some(g) = get { child_refs.push(g); }
-                                    if let Some(s) = set { child_refs.push(s); }
-                                }
-                            }
-                        }
-                    }
-                }
-                Some(HeapObj::Set(s)) => {
-                    if let Some(p) = s.proto {
-                        child_refs.push(p);
-                    }
-                    for &v in &s.entries {
-                        if let Some(cr) = v.as_gc_ref() {
-                            child_refs.push(cr);
-                        }
-                    }
-                    if let Some(props) = &s.props {
-                        for (_, d) in props.iter() {
-                            match d.kind {
-                                PropKind::Data { value, .. } => {
-                                    if let Some(cr) = value.as_gc_ref() { child_refs.push(cr); }
-                                }
-                                PropKind::Accessor { get, set } => {
-                                    if let Some(g) = get { child_refs.push(g); }
-                                    if let Some(s) = set { child_refs.push(s); }
-                                }
-                            }
-                        }
-                    }
-                }
-                Some(HeapObj::WeakMap(w)) => {
-                    if let Some(p) = w.proto {
-                        child_refs.push(p);
-                    }
-                    for &(_, v) in &w.sym_entries {
-                        if let Some(cr) = v.as_gc_ref() {
-                            child_refs.push(cr);
-                        }
-                    }
-                    if let Some(props) = &w.props {
-                        for (_, d) in props.iter() {
-                            match d.kind {
-                                PropKind::Data { value, .. } => {
-                                    if let Some(cr) = value.as_gc_ref() { child_refs.push(cr); }
-                                }
-                                PropKind::Accessor { get, set } => {
-                                    if let Some(g) = get { child_refs.push(g); }
-                                    if let Some(s) = set { child_refs.push(s); }
-                                }
-                            }
-                        }
-                    }
+            if let Some(obj) = self.slots[r.0 as usize].obj.as_ref() {
+                Tracer { refs: &mut child_refs, strings: &mut *strings }.children(obj);
+                if let HeapObj::WeakMap(_) = obj {
                     self.weak_maps.push(r);
                 }
-                Some(HeapObj::ArrayBuffer(b)) => {
-                    if let Some(p) = b.proto {
-                        child_refs.push(p);
-                    }
-                }
-                Some(HeapObj::TypedArray(t)) => {
-                    child_refs.push(t.buffer);
-                    if let Some(p) = t.proto {
-                        child_refs.push(p);
-                    }
-                    if let Some(props) = &t.props {
-                        for (_, d) in props.iter() {
-                            match d.kind {
-                                PropKind::Data { value, .. } => {
-                                    if let Some(cr) = value.as_gc_ref() {
-                                        child_refs.push(cr);
-                                    }
-                                }
-                                PropKind::Accessor { get, set } => {
-                                    if let Some(g) = get { child_refs.push(g); }
-                                    if let Some(s) = set { child_refs.push(s); }
-                                }
-                            }
-                        }
-                    }
-                }
-                Some(HeapObj::DataView(dv)) => {
-                    child_refs.push(dv.buffer);
-                    if let Some(p) = dv.proto {
-                        child_refs.push(p);
-                    }
-                    if let Some(props) = &dv.props {
-                        for (_, d) in props.iter() {
-                            match d.kind {
-                                PropKind::Data { value, .. } => {
-                                    if let Some(cr) = value.as_gc_ref() {
-                                        child_refs.push(cr);
-                                    }
-                                }
-                                PropKind::Accessor { get, set } => {
-                                    if let Some(g) = get { child_refs.push(g); }
-                                    if let Some(s) = set { child_refs.push(s); }
-                                }
-                            }
-                        }
-                    }
-                }
-                Some(HeapObj::Iterator(it)) => {
-                    if let Some(p) = it.proto { child_refs.push(p); }
-                    match it.kind {
-                        JsIterKind::Array(a)
-                        | JsIterKind::ArrayKeys(a)
-                        | JsIterKind::ArrayEntries(a)
-                        | JsIterKind::Map(a)
-                        | JsIterKind::MapKeys(a)
-                        | JsIterKind::MapValues(a)
-                        | JsIterKind::Set(a) => {
-                            child_refs.push(a);
-                        }
-                        JsIterKind::Keys(target_opt, _) => {
-                            if let Some(t) = target_opt { child_refs.push(t); }
-                        }
-                        JsIterKind::Custom(ir, nf) => {
-                            child_refs.push(ir);
-                            if let Some(r) = nf.as_obj() { child_refs.push(r); }
-                        }
-                        JsIterKind::AsyncFromSync(ir) => {
-                            child_refs.push(ir);
-                        }
-                        JsIterKind::String(_) => {}
-                    }
-                }
-                Some(HeapObj::Generator(g)) => {
-                    child_refs.push(g.scope);
-                    if let Some(p) = g.proto { child_refs.push(p); }
-                    if let Some(ap) = g.async_promise { child_refs.push(ap); }
-                    for &(_, qv, qp) in &g.async_queue {
-                        if let Some(r) = qv.as_gc_ref() { child_refs.push(r); }
-                        child_refs.push(qp);
-                    }
-                    if let Some(dl) = g.delegate { child_refs.push(dl); }
-                    if let Some(dn) = g.delegate_next { if let Some(r) = dn.as_gc_ref() { child_refs.push(r); } }
-                    if let Some(r) = g.this_val.as_gc_ref() { child_refs.push(r); }
-                    if let Some(r) = g.callee.as_gc_ref() { child_refs.push(r); }
-                    if let Some(r) = g.pending_resume_val.as_gc_ref() { child_refs.push(r); }
-                    for &v in &g.saved_args {
-                        if let Some(r) = v.as_gc_ref() { child_refs.push(r); }
-                    }
-                    for &v in &g.saved_stack {
-                        if let Some(r) = v.as_gc_ref() { child_refs.push(r); }
-                    }
-                    for tf in &g.saved_try_frames {
-                        child_refs.push(tf.saved_scope);
-                        if let Some(r) = tf.value.as_gc_ref() { child_refs.push(r); }
-                        if let Some(r) = tf.saved_eval_result.as_gc_ref() { child_refs.push(r); }
-                    }
-                }
-                Some(HeapObj::Promise(p)) => {
-                    if let Some(pr) = p.proto { child_refs.push(pr); }
-                    if let Some(r) = p.result.as_gc_ref() { child_refs.push(r); }
-                    if let Some(props) = &p.props {
-                        for (_, d) in props.iter() {
-                            match d.kind {
-                                PropKind::Data { value, .. } => {
-                                    if let Some(cr) = value.as_gc_ref() { child_refs.push(cr); }
-                                }
-                                PropKind::Accessor { get, set } => {
-                                    if let Some(g) = get { child_refs.push(g); }
-                                    if let Some(s) = set { child_refs.push(s); }
-                                }
-                            }
-                        }
-                    }
-                    for rx in &p.reactions {
-                        match *rx {
-                            PromiseReaction::Then { target_promise, on_fulfilled, on_rejected } => {
-                                child_refs.push(target_promise);
-                                if let Some(f) = on_fulfilled { child_refs.push(f); }
-                                if let Some(f) = on_rejected { child_refs.push(f); }
-                            }
-                            PromiseReaction::ResumeAsync { gen_ref } => {
-                                child_refs.push(gen_ref);
-                            }
-                            PromiseReaction::ResolveThenable { target_promise, thenable, then_fn } => {
-                                child_refs.push(target_promise);
-                                child_refs.push(thenable);
-                                child_refs.push(then_fn);
-                            }
-                            PromiseReaction::Combinator { combinator, .. } => {
-                                child_refs.push(combinator);
-                            }
-                            PromiseReaction::AsyncGenDrain { gen_ref } => {
-                                child_refs.push(gen_ref);
-                            }
-                            PromiseReaction::AsyncFromSyncWrap { result_p, .. } => {
-                                child_refs.push(result_p);
-                            }
-                        }
-                    }
-                }
-                Some(HeapObj::PromiseResolver(pr)) => {
-                    child_refs.push(pr.promise);
-                    if let Some(p) = pr.proto { child_refs.push(p); }
-                }
-                Some(HeapObj::PromiseCombinator(pc)) => {
-                    child_refs.push(pc.target_promise);
-                    for &v in &pc.results {
-                        if let Some(r) = v.as_gc_ref() { child_refs.push(r); }
-                    }
-                }
-                Some(HeapObj::Proxy(px)) => {
-                    child_refs.push(px.target);
-                    if let Some(h) = px.handler { child_refs.push(h); }
-                }
-                Some(HeapObj::ProxyRevoker(pr)) => {
-                    child_refs.push(*pr);
-                }
-                Some(HeapObj::PrivateBrand(pb)) => {
-                    for &(k, v) in &pb.entries {
-                        child_refs.push(k);
-                        if let Some(vr) = v.as_gc_ref() { child_refs.push(vr); }
-                    }
-                    if let Some(m) = pb.method { child_refs.push(m); }
-                    if let Some(g) = pb.get { child_refs.push(g); }
-                    if let Some(s) = pb.set { child_refs.push(s); }
-                }
-                Some(HeapObj::AutoAccessorFn(af)) => {
-                    child_refs.push(af.storage);
-                    if let Some(p) = af.proto { child_refs.push(p); }
-                }
-                Some(HeapObj::DecoratorList(dl)) => {
-                    for &(recv, fn_ref) in dl {
-                        if let Some(r) = recv.as_gc_ref() { child_refs.push(r); }
-                        child_refs.push(fn_ref);
-                    }
-                }
-                Some(HeapObj::SuperRef(sr)) => {
-                    if let Some(cr) = sr.receiver.as_obj() {
-                        child_refs.push(cr);
-                    }
-                    if let Some(p) = sr.proto {
-                        child_refs.push(p);
-                    }
-                }
-                Some(HeapObj::RegExp(re)) => {
-                    if let Some(p) = re.proto { child_refs.push(p); }
-                    if let Some(props) = &re.props {
-                        for (_, d) in props.iter() {
-                            match d.kind {
-                                PropKind::Data { value, .. } => {
-                                    if let Some(cr) = value.as_gc_ref() { child_refs.push(cr); }
-                                }
-                                PropKind::Accessor { get, set } => {
-                                    if let Some(gr) = get { child_refs.push(gr); }
-                                    if let Some(sr) = set { child_refs.push(sr); }
-                                }
-                            }
-                        }
-                    }
-                }
-                Some(HeapObj::Native(_)) | Some(HeapObj::BigInt(_)) | None => {}
             }
-            for cr in &child_refs {
-                self.mark_ref(*cr);
+            for cr in child_refs.drain(..) {
+                self.mark_ref(cr);
             }
         }
     }
 
-    /// Run a full precise mark-and-sweep collection from the explicit root set.
-    pub fn collect(&mut self, root_refs: &[GcRef], root_values: &[JsValue]) {
+    /// Run a full precise mark-and-sweep collection of objects and strings from the explicit
+    /// root set. Strings that are roots themselves must already be marked in `strings`.
+    pub fn collect(&mut self, strings: &mut StringPool, root_refs: &[GcRef]) {
         self.mark_stack.clear();
         self.weak_maps.clear();
 
         for &r in root_refs {
             self.mark_ref(r);
         }
-        for &v in root_values {
-            self.mark_value(v);
-        }
-        self.drain_mark_stack();
+        self.drain_mark_stack(strings);
 
         // Ephemeron fixpoint loop for reachable WeakMaps.
         if !self.weak_maps.is_empty() {
@@ -1945,7 +2003,9 @@ impl Heap {
                             _ => unreachable!(),
                         };
                         if self.slots[k.0 as usize].marked {
-                            if let Some(vr) = v.as_obj() {
+                            if let Some(sr) = v.as_str() {
+                                strings.mark(sr);
+                            } else if let Some(vr) = v.as_gc_ref() {
                                 if !self.slots[vr.0 as usize].marked {
                                     self.mark_ref(vr);
                                     changed = true;
@@ -1955,7 +2015,7 @@ impl Heap {
                     }
                 }
                 if changed {
-                    self.drain_mark_stack();
+                    self.drain_mark_stack(strings);
                 }
             }
 
@@ -1996,6 +2056,7 @@ impl Heap {
         self.live_count = live;
         self.gc_threshold = (live * 2).max(live + 8192);
         self.total_collections += 1;
+        strings.sweep();
     }
 }
 

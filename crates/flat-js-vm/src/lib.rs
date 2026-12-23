@@ -793,7 +793,9 @@ mod tests {
     use std::cell::Cell;
     use std::rc::Rc;
 
-    use crate::heap::{Heap, HeapObj, JsArray, JsWeakMap, NativeFinalizer};
+    use crate::heap::{
+        Heap, HeapObj, JsArray, JsObject, JsWeakMap, NativeFinalizer, PropDesc, PropKey, StringPool,
+    };
     use crate::value::{GcRef, JsValue, StrRef, CANONICAL_NAN_BITS, QNAN_TAG_BASE};
     use crate::vm::{StepResult, Vm};
 
@@ -862,7 +864,7 @@ mod tests {
         assert_eq!(heap.live_count(), 2);
         assert!(!dropped.get());
 
-        heap.collect(&[kept], &[]);
+        heap.collect(&mut StringPool::new(), &[kept]);
         assert_eq!(heap.live_count(), 1);
         assert!(heap.is_live(kept));
         assert!(!heap.is_live(dead));
@@ -884,7 +886,7 @@ mod tests {
         wm.set(key_dead, JsValue::from_obj(val_dead));
         let wm_ref = heap.alloc(HeapObj::WeakMap(wm));
 
-        heap.collect(&[wm_ref, key_live], &[]);
+        heap.collect(&mut StringPool::new(), &[wm_ref, key_live]);
 
         assert!(heap.is_live(wm_ref));
         assert!(heap.is_live(key_live));
@@ -897,6 +899,54 @@ mod tests {
             HeapObj::WeakMap(wm) => assert_eq!(wm.entries.len(), 2),
             _ => unreachable!(),
         }
+    }
+
+    #[test]
+    fn string_pool_hash_composes_under_concat() {
+        let mut pool = StringPool::new();
+        let parts = ["", "a", "ab", "\u{e9}", "\u{4e2d}", "x\u{4e2d}\u{e9}", "\0", "\0\0"];
+        for a in parts {
+            for b in parts {
+                let (ra, rb) = (pool.intern_str(a), pool.intern_str(b));
+                let joined = pool.concat(ra, rb);
+                assert_eq!(joined, pool.intern_str(&format!("{a}{b}")), "{a:?} + {b:?}");
+                assert_eq!(pool.get(joined).to_rust_string(), format!("{a}{b}"));
+            }
+        }
+    }
+
+    #[test]
+    fn gc_sweeps_strings_but_keeps_every_reachable_kind() {
+        let mut heap = Heap::new();
+        let mut pool = StringPool::new();
+        let pinned = pool.intern_str("pinned");
+        pool.pin_all();
+        let dead = pool.intern_str("dead");
+        let key = pool.intern_str("key");
+        let val = pool.intern_str("val");
+        let weak_val = pool.intern_str("weak-val");
+        let weak_dead = pool.intern_str("weak-dead");
+
+        let mut obj = JsObject::new(None);
+        obj.props.push((PropKey::Str(key), PropDesc::data(JsValue::from_str(val))));
+        let obj = heap.alloc(HeapObj::Object(obj));
+        let dead_key = heap.alloc(HeapObj::Array(JsArray::new(None)));
+        let mut wm = JsWeakMap::new(None);
+        wm.set(obj, JsValue::from_str(weak_val));
+        wm.set(dead_key, JsValue::from_str(weak_dead));
+        let wm = heap.alloc(HeapObj::WeakMap(wm));
+
+        heap.collect(&mut pool, &[obj, wm]);
+
+        assert_eq!(pool.len(), 4);
+        for (r, s) in [(pinned, "pinned"), (key, "key"), (val, "val"), (weak_val, "weak-val")] {
+            assert_eq!(pool.get(r).to_rust_string(), s);
+            assert_eq!(pool.intern_str(s), r, "live strings must stay interned");
+        }
+        // A freed slot is reused, and the old content interns afresh.
+        let again = pool.intern_str("dead");
+        assert!([dead, weak_dead].contains(&again));
+        assert_eq!(pool.len(), 5);
     }
 
     #[test]

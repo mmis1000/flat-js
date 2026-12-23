@@ -15,7 +15,8 @@ use crate::value::{GcRef, JsValue, StrRef};
 use crate::vm::{ArrayCallbackFrame, CallFrame, FrameType, NativeContinuation, ResolveKind, TryFrame, TryState, Vm, VmError};
 
 const MAGIC: [u8; 4] = *b"FJVM";
-const VERSION: u32 = 1;
+/// Version 2 added freed string-pool slots; version 1 snapshots remain readable.
+const VERSION: u32 = 2;
 
 struct Writer {
     buf: Vec<u8>,
@@ -149,15 +150,17 @@ impl Vm {
         }
 
         // 2. Interned string pool
-        w.u32(self.strings.strings.len() as u32);
-        for s in &self.strings.strings {
+        let slots = self.strings.slots();
+        w.u32(slots.len() as u32);
+        for s in slots {
             match s {
-                JsString::Latin1(bytes) => {
+                None => w.u8(2),
+                Some(JsString::Latin1(bytes)) => {
                     w.u8(0);
                     w.u32(bytes.len() as u32);
                     w.buf.extend_from_slice(bytes);
                 }
-                JsString::Utf16(units) => {
+                Some(JsString::Utf16(units)) => {
                     w.u8(1);
                     w.u32(units.len() as u32);
                     for &u in units {
@@ -472,7 +475,7 @@ impl Vm {
     /// Restore a VM from a binary snapshot produced by `Vm::snapshot`.
     pub fn restore(bytes: &[u8]) -> Result<Self, VmError> {
         let mut r = Reader::new(bytes);
-        if r.take(4)? != MAGIC || r.u32()? != VERSION {
+        if r.take(4)? != MAGIC || !(1..=VERSION).contains(&r.u32()?) {
             return Err(VmError::SnapshotError);
         }
 
@@ -495,7 +498,7 @@ impl Vm {
         for _ in 0..pool_len {
             vm.pool.push(r.val()?);
         }
-        vm.pool_refs = vm.pool.iter().filter_map(|v| v.as_gc_ref()).collect();
+        vm.pool_refs = vm.pool.iter().copied().filter(|v| v.is_str() || v.as_gc_ref().is_some()).collect();
 
         // 2. String pool (replace in exact index order)
         let str_len = r.u32()? as usize;
@@ -504,22 +507,26 @@ impl Vm {
             match r.u8()? {
                 0 => {
                     let n = r.u32()? as usize;
-                    let b = r.take(n)?.to_vec();
-                    let units: Vec<u16> = b.iter().map(|&c| c as u16).collect();
-                    vm.strings.intern_utf16(&units);
+                    vm.strings.push_slot(Some(JsString::Latin1(r.take(n)?.to_vec())));
                 }
                 1 => {
                     let n = r.u32()? as usize;
                     let mut units = Vec::with_capacity(n);
                     for _ in 0..n { units.push(r.u16()?); }
-                    vm.strings.intern_utf16(&units);
+                    vm.strings.push_slot(Some(JsString::Utf16(units)));
                 }
+                2 => vm.strings.push_slot(None),
                 _ => return Err(VmError::SnapshotError),
             }
         }
 
         // Snapshots from builds with fewer well-known strings order the pool differently.
-        vm.wk = WellKnownStrings::new(&mut vm.strings);
+        let wk = WellKnownStrings::new(&mut vm.strings);
+        if wk != vm.wk {
+            // They may lie past the permanent prefix, where string GC would free them.
+            vm.strings.pin_all();
+            vm.wk = wk;
+        }
 
         // 3. Heap arena slots
         vm.heap.reset();

@@ -24,7 +24,7 @@ use crate::heap::{
     ENV_PARAM, ENV_VAR, Heap, HeapObj, JsArray,
     JsAutoAccessorFn, JsEnv, JsFn, JsGenerator, JsIterKind, JsIterator, JsObject, JsPrivateBrand,
     JsPromise, JsPromiseCombinator, JsPromiseResolver, JsProxy, JsRegExp, JsSuperRef,
-    PromiseReaction, PropDesc, PropKey, PropKind, StringPool, SymbolTable, TypedArrayKind,
+    PromiseReaction, PropDesc, PropKey, PropKind, StringPool, SymbolTable, Tracer, TypedArrayKind,
     COMB_ALL, COMB_ALL_SETTLED, COMB_ANY, COMB_RACE, GEN_COMPLETED, GEN_EXECUTING,
     GEN_RESUME_NEXT, GEN_RESUME_RETURN, GEN_RESUME_THROW, GEN_SUSPENDED_START,
     GEN_SUSPENDED_YIELD, PROMISE_FULFILLED, PROMISE_PENDING, PROMISE_REJECTED, SLOT_FN_NAME,
@@ -185,8 +185,8 @@ pub struct CompiledProgram {
     pub pool: Vec<JsValue>,
     pub source_utf16: Vec<u16>,
     pub fn_spans: Vec<(usize, u32, u32)>,
-    /// GC references held by `pool`, so root collection need not walk every pool word.
-    pub(crate) pool_refs: Vec<GcRef>,
+    /// Strings and GC references held by `pool`, so root collection need not walk every pool word.
+    pub(crate) pool_refs: Vec<JsValue>,
     /// Lazily computed by `analyze_arguments_use`; empty until then.
     pub(crate) args_unused: Vec<bool>,
 }
@@ -892,7 +892,7 @@ pub struct Vm {
     pub(crate) code_len: usize,
     pub(crate) pool: Vec<JsValue>,
     /// Main-program counterparts of `CompiledProgram::{pool_refs, args_unused}`.
-    pub(crate) pool_refs: Vec<GcRef>,
+    pub(crate) pool_refs: Vec<JsValue>,
     args_unused: Vec<bool>,
     pub(crate) main_source_utf16: Vec<u16>,
     pub(crate) main_fn_spans: Vec<(usize, u32, u32)>,
@@ -960,8 +960,249 @@ pub struct Vm {
     name_scratch: Vec<StrRef>,
     flag_scratch: Vec<u8>,
     pub(crate) root_refs_scratch: Vec<GcRef>,
+    #[cfg(feature = "gc-stress")]
+    gc_stress_tick: u32,
     arg_scratch: Vec<JsValue>,
     global_cache: [GlobalHint; GLOBAL_CACHE_LEN],
+}
+
+/// Trace execution state that a running or debugger-suspended VM keeps outside its registers.
+pub(crate) fn trace_suspended_state(
+    t: &mut Tracer,
+    frames: &[CallFrame],
+    try_frames: &[TryFrame],
+    conts: &[NativeContinuation],
+    gen_callers: &[GenCallerFrame],
+    microtasks: &VecDeque<Microtask>,
+    host_call: Option<&PendingHostCall>,
+) {
+    for f in frames {
+        t.obj(f.scope);
+        if let FrameType::CompileSetProto(p) | FrameType::PromiseExecutor(p) = f.kind {
+            t.obj(p);
+        } else if let FrameType::OverrideReturn(v) = f.kind {
+            t.val(v);
+        } else if let FrameType::DerivedClassInit { proto, ctor, .. } = f.kind {
+            t.opt(proto);
+            t.opt(ctor);
+        }
+        t.val(f.saved_eval_result);
+        t.val(f.this_val);
+        t.val(f.callee);
+    }
+    for tf in try_frames {
+        t.try_frame(tf);
+    }
+    for cont in conts {
+        match cont {
+            NativeContinuation::ArrayCallback(cf) => {
+                t.obj(cf.array_ref);
+                t.obj(cf.callback);
+                t.obj(cf.caller_scope);
+                t.opt(cf.result_arr);
+                t.val(cf.this_arg);
+                t.val(cf.acc);
+                t.val(cf.caller_this_val);
+                t.val(cf.caller_callee);
+            }
+            NativeContinuation::ClassInit(cif) => {
+                t.obj(cif.receiver);
+                t.obj(cif.caller_scope);
+                t.val(cif.caller_this_val);
+                t.val(cif.caller_callee);
+                for it in &cif.items {
+                    match it {
+                        ClassInitItem::Field { name, storage, initializer } => {
+                            t.val(*name);
+                            t.opt(*storage);
+                            t.obj(*initializer);
+                        }
+                        ClassInitItem::PrivateBrandInstall { brand } => t.obj(*brand),
+                        ClassInitItem::StaticBlock { block_fn } => t.obj(*block_fn),
+                    }
+                }
+            }
+            NativeContinuation::YieldStarNext(ys) => {
+                t.obj(ys.gen_ref);
+                t.obj(ys.caller_scope);
+                t.val(ys.target);
+                t.val(ys.resume_val);
+                t.val(ys.caller_this_val);
+                t.val(ys.caller_callee);
+            }
+            NativeContinuation::ArraySpread(sc) => {
+                t.obj(sc.dst_arr);
+                t.obj(sc.caller_scope);
+                t.val(sc.iterable);
+                t.val(sc.iter_obj);
+                t.val(sc.step_res);
+                t.val(sc.caller_this_val);
+                t.val(sc.caller_callee);
+            }
+            NativeContinuation::DisposableMethod(dm) => {
+                t.obj(dm.caller_scope);
+                t.val(dm.val);
+                t.val(dm.caller_this_val);
+                t.val(dm.caller_callee);
+            }
+            NativeContinuation::DisposeResource(dc) => {
+                t.obj(dc.caller_scope);
+                t.val(dc.caller_this_val);
+                t.val(dc.caller_callee);
+            }
+            NativeContinuation::ObjectRest(orc) => {
+                t.obj(orc.out);
+                t.obj(orc.caller_scope);
+                t.val(orc.src);
+                for &(k, g) in &orc.pending {
+                    t.key(k);
+                    t.obj(g);
+                }
+                for &k in orc.excluded.iter().chain(&orc.proxy_keys) {
+                    t.key(k);
+                }
+                t.opt(orc.proxy_target);
+                t.opt(orc.proxy_handler);
+                t.val(orc.caller_this_val);
+                t.val(orc.caller_callee);
+            }
+            NativeContinuation::InstanceOfCheck(ic) => {
+                t.obj(ic.caller_scope);
+                t.val(ic.left);
+                t.val(ic.right);
+                t.val(ic.caller_this_val);
+                t.val(ic.caller_callee);
+            }
+            NativeContinuation::WithUnscopables(wu) => {
+                t.obj(wu.wo);
+                t.str(wu.name);
+                t.opt(wu.env_parent);
+                t.val(wu.set_val);
+                t.val(wu.set_result_val);
+                t.obj(wu.caller_scope);
+                t.val(wu.caller_this_val);
+                t.val(wu.caller_callee);
+            }
+            NativeContinuation::ReflectSet(rs) => {
+                t.obj(rs.receiver_proxy);
+                t.val(rs.key);
+                t.val(rs.val);
+                t.obj(rs.caller_scope);
+                t.val(rs.caller_this_val);
+                t.val(rs.caller_callee);
+            }
+            NativeContinuation::IterWrapResult(iw) => {
+                t.obj(iw.caller_scope);
+                t.val(iw.caller_this_val);
+                t.val(iw.caller_callee);
+            }
+            NativeContinuation::IterClose(ic) => {
+                t.val(ic.iter_val);
+                t.obj(ic.caller_scope);
+                t.val(ic.caller_this_val);
+                t.val(ic.caller_callee);
+            }
+            NativeContinuation::ToPrimitive(tp) => {
+                t.val(tp.orig);
+                t.obj(tp.caller_scope);
+                t.val(tp.caller_this_val);
+                t.val(tp.caller_callee);
+                if let Some(uc) = &tp.then_update {
+                    t.val(uc.target);
+                    t.val(uc.key);
+                    t.val(uc.result_val);
+                    t.obj(uc.caller_scope);
+                    t.val(uc.caller_this_val);
+                    t.val(uc.caller_callee);
+                }
+            }
+            NativeContinuation::UpdateOp(uc) => {
+                t.val(uc.target);
+                t.val(uc.key);
+                t.val(uc.result_val);
+                t.obj(uc.caller_scope);
+                t.val(uc.caller_this_val);
+                t.val(uc.caller_callee);
+            }
+            NativeContinuation::ProxyCallTrap(pc) => {
+                t.obj(pc.p_target);
+                t.obj(pc.handler);
+                t.obj(pc.caller_scope);
+                t.val(pc.this_val);
+                t.val(pc.new_target);
+                t.vals(&pc.args);
+                t.val(pc.caller_this_val);
+                t.val(pc.caller_callee);
+            }
+            NativeContinuation::CreateClassProto(cc) => {
+                t.val(cc.ctor_val);
+                t.obj(cc.super_ref);
+                t.val(cc.name_val);
+                t.obj(cc.caller_scope);
+                t.val(cc.caller_this_val);
+                t.val(cc.caller_callee);
+            }
+            NativeContinuation::CallAfterGet(cag) => {
+                t.val(cag.receiver);
+                t.opt(cag.cache_wrapper);
+                t.obj(cag.caller_scope);
+                t.val(cag.caller_this_val);
+                t.val(cag.caller_callee);
+            }
+            NativeContinuation::SettleThenGetter(stg) => {
+                t.obj(stg.promise_ref);
+                t.obj(stg.thenable);
+                t.obj(stg.caller_scope);
+                t.val(stg.caller_this_val);
+                t.val(stg.caller_callee);
+            }
+            NativeContinuation::PromiseResolveCtor(prc) => {
+                t.val(prc.awaited);
+                if let Some((rp, _, _)) = prc.async_from_sync { t.obj(rp); }
+                t.obj(prc.caller_scope);
+                t.val(prc.caller_this_val);
+                t.val(prc.caller_callee);
+            }
+            NativeContinuation::ApplyDecorators(dc) => {
+                t.obj(dc.ctor_ref);
+                t.obj(dc.result_ctor);
+                t.obj(dc.metadata);
+                t.obj(dc.cur_el_fn);
+                t.obj(dc.caller_scope);
+                t.val(dc.cname);
+                t.val(dc.caller_this_val);
+                t.val(dc.caller_callee);
+                for &(recv, f) in &dc.class_decorators {
+                    t.val(recv);
+                    t.obj(f);
+                }
+                for el in &dc.elements {
+                    t.val(el.name);
+                    t.obj(el.fn_ref);
+                    for &(recv, f) in &el.decorators {
+                        t.val(recv);
+                        t.obj(f);
+                    }
+                }
+            }
+        }
+    }
+    for gc in gen_callers {
+        t.obj(gc.gen_ref);
+        t.obj(gc.caller_scope);
+        t.val(gc.caller_this_val);
+        t.val(gc.caller_callee);
+    }
+    for mt in microtasks {
+        t.val(mt.value);
+        t.reaction(&mt.reaction);
+    }
+    if let Some(hc) = host_call {
+        t.val(hc.this_val);
+        for &a in &hc.args {
+            t.val(a);
+        }
+    }
 }
 
 impl Vm {
@@ -969,6 +1210,8 @@ impl Vm {
         let mut strings = StringPool::new();
         let symbols = SymbolTable::new(&mut strings);
         let wk = WellKnownStrings::new(&mut strings);
+        // `wk` and the well-known symbol descriptions are held outside the traced roots.
+        strings.pin_all();
         let mut heap = Heap::new();
         let root_env = heap.alloc(HeapObj::Env(JsEnv::new(None, &[])));
         heap.get_env_mut(root_env).env_kind = ENV_GLOBAL;
@@ -1044,6 +1287,8 @@ impl Vm {
 
             flag_scratch: Vec::with_capacity(16),
             root_refs_scratch: Vec::with_capacity(128),
+            #[cfg(feature = "gc-stress")]
+            gc_stress_tick: 0,
             arg_scratch: Vec::with_capacity(16),
             global_cache: [GlobalHint::default(); GLOBAL_CACHE_LEN],
         };
@@ -1119,8 +1364,7 @@ impl Vm {
         let saved_gen_callers = core::mem::take(&mut self.gen_callers);
         let saved_microtasks = core::mem::take(&mut self.microtasks);
         let saved_pending_host = self.pending_host_call.take();
-        let saved_gc_threshold = self.heap.gc_threshold();
-        self.heap.set_gc_threshold(usize::MAX);
+        let saved_gc_suspended = core::mem::replace(&mut self.heap.gc_suspended, true);
 
         let new_realm_id = self.realms.len() as u16;
         self.realms[saved_realm as usize] = self.realm;
@@ -1191,7 +1435,7 @@ impl Vm {
         self.gen_callers = saved_gen_callers;
         self.microtasks = saved_microtasks;
         self.pending_host_call = saved_pending_host;
-        self.heap.set_gc_threshold(saved_gc_threshold);
+        self.heap.gc_suspended = saved_gc_suspended;
 
         new_global
     }
@@ -1305,7 +1549,10 @@ impl Vm {
         self.stop_at_pc = body_offset;
         self.new_target = JsValue::UNDEFINED;
 
+        // The caller's stack and frames are parked in the locals above, out of the GC's sight.
+        let saved_gc_suspended = core::mem::replace(&mut self.heap.gc_suspended, true);
         let res = self.step(1_000_000);
+        self.heap.gc_suspended = saved_gc_suspended;
         let new_scope = self.scope;
 
         // Restore live VM execution state unconditionally
@@ -1731,7 +1978,9 @@ impl Vm {
             (&mut ep.pool, &mut ep.pool_refs)
         };
         pool[pos] = val;
-        refs.extend(val.as_gc_ref());
+        if val.is_str() || val.as_gc_ref().is_some() {
+            refs.push(val);
+        }
         val
     }
 
@@ -1978,335 +2227,118 @@ impl Vm {
         }
     }
 
+    #[inline(always)]
+    fn gc_due(&mut self) -> bool {
+        #[cfg(feature = "gc-stress")]
+        {
+            self.gc_stress_tick = self.gc_stress_tick.wrapping_add(1);
+            if self.gc_stress_tick % 32 == 0 {
+                return !self.heap.gc_suspended;
+            }
+        }
+        (self.heap.should_collect() || self.strings.should_collect()) && !self.heap.gc_suspended
+    }
+
     /// Trigger a precise mark-and-sweep GC from all explicit VM roots.
     pub fn collect_garbage(&mut self) {
-        self.root_refs_scratch.clear();
-        self.realm.push_roots(&mut self.root_refs_scratch);
+        let mut refs = core::mem::take(&mut self.root_refs_scratch);
+        refs.clear();
+        let mut t = Tracer { refs: &mut refs, strings: &mut self.strings };
+        self.realm.push_roots(t.refs);
         for r in &self.realms {
-            r.push_roots(&mut self.root_refs_scratch);
-            self.root_refs_scratch.push(r.root_env);
+            r.push_roots(t.refs);
+            t.obj(r.root_env);
         }
-        self.root_refs_scratch.push(self.root_env);
-        self.root_refs_scratch.push(self.scope);
-        for f in &self.frames {
-            self.root_refs_scratch.push(f.scope);
-            if let FrameType::CompileSetProto(p) | FrameType::PromiseExecutor(p) = f.kind {
-                self.root_refs_scratch.push(p);
-            } else if let FrameType::OverrideReturn(v) = f.kind {
-                if let Some(r) = v.as_gc_ref() {
-                    self.root_refs_scratch.push(r);
-                }
-            } else if let FrameType::DerivedClassInit { proto, ctor, .. } = f.kind {
-                if let Some(p) = proto {
-                    self.root_refs_scratch.push(p);
-                }
-                if let Some(c) = ctor {
-                    self.root_refs_scratch.push(c);
-                }
-            }
-            if let Some(r) = f.this_val.as_obj() { self.root_refs_scratch.push(r); }
-            if let Some(r) = f.callee.as_obj() { self.root_refs_scratch.push(r); }
-        }
+        t.obj(self.root_env);
+        t.obj(self.scope);
         if let Some(pc) = &self.pending_compile {
-            if let Some(p) = pc.override_proto {
-                self.root_refs_scratch.push(p);
-            }
+            t.opt(pc.override_proto);
         }
-        self.collect_debug_saved_roots();
-        for tf in &self.try_frames {
-            self.root_refs_scratch.push(tf.saved_scope);
-            if let Some(r) = tf.value.as_obj() { self.root_refs_scratch.push(r); }
-            if let Some(r) = tf.saved_eval_result.as_obj() { self.root_refs_scratch.push(r); }
+        trace_suspended_state(
+            &mut t,
+            &self.frames,
+            &self.try_frames,
+            &self.continuations,
+            &self.gen_callers,
+            &self.microtasks,
+            self.pending_host_call.as_ref(),
+        );
+        if let Some(s) = &self.debug_saved_state {
+            s.trace_roots(&mut t);
+        }
+        for &desc in self.symbols.descriptions.iter().flatten() {
+            t.str(desc);
+        }
+        for &name in self.global_lex_names.iter().chain(&self.global_var_names) {
+            t.str(name);
         }
         for m in &self.modules {
-            self.root_refs_scratch.push(m.module_env);
-            if let Some(ms) = m.module_scope { self.root_refs_scratch.push(ms); }
-            if let Some(ns) = m.namespace { self.root_refs_scratch.push(ns); }
-            if let Some(dns) = m.deferred_namespace { self.root_refs_scratch.push(dns); }
-            if let Some(er) = m.eval_error.as_gc_ref() { self.root_refs_scratch.push(er); }
-            self.root_refs_scratch.push(m.meta);
+            t.obj(m.module_env);
+            t.opt(m.module_scope);
+            t.opt(m.namespace);
+            t.opt(m.deferred_namespace);
+            t.val(m.eval_error);
+            t.obj(m.meta);
         }
-        for cont in &self.continuations {
-            match cont {
-                NativeContinuation::ArrayCallback(cf) => {
-                    self.root_refs_scratch.push(cf.array_ref);
-                    self.root_refs_scratch.push(cf.callback);
-                    self.root_refs_scratch.push(cf.caller_scope);
-                    if let Some(r) = cf.result_arr { self.root_refs_scratch.push(r); }
-                    if let Some(r) = cf.this_arg.as_gc_ref() { self.root_refs_scratch.push(r); }
-                    if let Some(r) = cf.acc.as_gc_ref() { self.root_refs_scratch.push(r); }
-                    if let Some(r) = cf.caller_this_val.as_gc_ref() { self.root_refs_scratch.push(r); }
-                    if let Some(r) = cf.caller_callee.as_gc_ref() { self.root_refs_scratch.push(r); }
-                }
-                NativeContinuation::ClassInit(cif) => {
-                    self.root_refs_scratch.push(cif.receiver);
-                    self.root_refs_scratch.push(cif.caller_scope);
-                    if let Some(r) = cif.caller_this_val.as_gc_ref() { self.root_refs_scratch.push(r); }
-                    if let Some(r) = cif.caller_callee.as_gc_ref() { self.root_refs_scratch.push(r); }
-                    for it in &cif.items {
-                        match it {
-                            ClassInitItem::Field { name, storage, initializer } => {
-                                if let Some(r) = name.as_gc_ref() { self.root_refs_scratch.push(r); }
-                                if let Some(s) = storage { self.root_refs_scratch.push(*s); }
-                                self.root_refs_scratch.push(*initializer);
-                            }
-                            ClassInitItem::PrivateBrandInstall { brand } => self.root_refs_scratch.push(*brand),
-                            ClassInitItem::StaticBlock { block_fn } => self.root_refs_scratch.push(*block_fn),
-                        }
-                    }
-                }
-                NativeContinuation::YieldStarNext(ys) => {
-                    self.root_refs_scratch.push(ys.gen_ref);
-                    self.root_refs_scratch.push(ys.caller_scope);
-                    if let Some(r) = ys.target.as_gc_ref() { self.root_refs_scratch.push(r); }
-                    if let Some(r) = ys.resume_val.as_gc_ref() { self.root_refs_scratch.push(r); }
-                    if let Some(r) = ys.caller_this_val.as_gc_ref() { self.root_refs_scratch.push(r); }
-                    if let Some(r) = ys.caller_callee.as_gc_ref() { self.root_refs_scratch.push(r); }
-                }
-                NativeContinuation::ArraySpread(sc) => {
-                    self.root_refs_scratch.push(sc.dst_arr);
-                    self.root_refs_scratch.push(sc.caller_scope);
-                    if let Some(r) = sc.iterable.as_gc_ref() { self.root_refs_scratch.push(r); }
-                    if let Some(r) = sc.iter_obj.as_gc_ref() { self.root_refs_scratch.push(r); }
-                    if let Some(r) = sc.step_res.as_gc_ref() { self.root_refs_scratch.push(r); }
-                    if let Some(r) = sc.caller_this_val.as_gc_ref() { self.root_refs_scratch.push(r); }
-                    if let Some(r) = sc.caller_callee.as_gc_ref() { self.root_refs_scratch.push(r); }
-                }
-                NativeContinuation::DisposableMethod(dm) => {
-                    self.root_refs_scratch.push(dm.caller_scope);
-                    if let Some(r) = dm.val.as_gc_ref() { self.root_refs_scratch.push(r); }
-                    if let Some(r) = dm.caller_this_val.as_gc_ref() { self.root_refs_scratch.push(r); }
-                    if let Some(r) = dm.caller_callee.as_gc_ref() { self.root_refs_scratch.push(r); }
-                }
-                NativeContinuation::DisposeResource(dc) => {
-                    self.root_refs_scratch.push(dc.caller_scope);
-                    if let Some(r) = dc.caller_this_val.as_gc_ref() { self.root_refs_scratch.push(r); }
-                    if let Some(r) = dc.caller_callee.as_gc_ref() { self.root_refs_scratch.push(r); }
-                }
-                NativeContinuation::ObjectRest(orc) => {
-                    self.root_refs_scratch.push(orc.out);
-                    self.root_refs_scratch.push(orc.caller_scope);
-                    if let Some(r) = orc.src.as_gc_ref() { self.root_refs_scratch.push(r); }
-                    for (_, g) in &orc.pending { self.root_refs_scratch.push(*g); }
-                    if let Some(r) = orc.proxy_target { self.root_refs_scratch.push(r); }
-                    if let Some(r) = orc.proxy_handler { self.root_refs_scratch.push(r); }
-                    if let Some(r) = orc.caller_this_val.as_gc_ref() { self.root_refs_scratch.push(r); }
-                    if let Some(r) = orc.caller_callee.as_gc_ref() { self.root_refs_scratch.push(r); }
-                }
-                NativeContinuation::InstanceOfCheck(ic) => {
-                    self.root_refs_scratch.push(ic.caller_scope);
-                    if let Some(r) = ic.left.as_gc_ref() { self.root_refs_scratch.push(r); }
-                    if let Some(r) = ic.right.as_gc_ref() { self.root_refs_scratch.push(r); }
-                    if let Some(r) = ic.caller_this_val.as_gc_ref() { self.root_refs_scratch.push(r); }
-                    if let Some(r) = ic.caller_callee.as_gc_ref() { self.root_refs_scratch.push(r); }
-                }
-                NativeContinuation::WithUnscopables(wu) => {
-                    self.root_refs_scratch.push(wu.wo);
-                    if let Some(ep) = wu.env_parent { self.root_refs_scratch.push(ep); }
-                    if let Some(r) = wu.set_val.as_gc_ref() { self.root_refs_scratch.push(r); }
-                    if let Some(r) = wu.set_result_val.as_gc_ref() { self.root_refs_scratch.push(r); }
-                    self.root_refs_scratch.push(wu.caller_scope);
-                    if let Some(r) = wu.caller_this_val.as_gc_ref() { self.root_refs_scratch.push(r); }
-                    if let Some(r) = wu.caller_callee.as_gc_ref() { self.root_refs_scratch.push(r); }
-                }
-                NativeContinuation::ReflectSet(rs) => {
-                    self.root_refs_scratch.push(rs.receiver_proxy);
-                    if let Some(r) = rs.key.as_gc_ref() { self.root_refs_scratch.push(r); }
-                    if let Some(r) = rs.val.as_gc_ref() { self.root_refs_scratch.push(r); }
-                    self.root_refs_scratch.push(rs.caller_scope);
-                    if let Some(r) = rs.caller_this_val.as_gc_ref() { self.root_refs_scratch.push(r); }
-                    if let Some(r) = rs.caller_callee.as_gc_ref() { self.root_refs_scratch.push(r); }
-                }
-                NativeContinuation::IterWrapResult(iw) => {
-                    self.root_refs_scratch.push(iw.caller_scope);
-                    if let Some(r) = iw.caller_this_val.as_gc_ref() { self.root_refs_scratch.push(r); }
-                    if let Some(r) = iw.caller_callee.as_gc_ref() { self.root_refs_scratch.push(r); }
-                }
-                NativeContinuation::IterClose(ic) => {
-                    if let Some(r) = ic.iter_val.as_gc_ref() { self.root_refs_scratch.push(r); }
-                    self.root_refs_scratch.push(ic.caller_scope);
-                    if let Some(r) = ic.caller_this_val.as_gc_ref() { self.root_refs_scratch.push(r); }
-                    if let Some(r) = ic.caller_callee.as_gc_ref() { self.root_refs_scratch.push(r); }
-                }
-                NativeContinuation::ToPrimitive(tp) => {
-                    if let Some(r) = tp.orig.as_gc_ref() { self.root_refs_scratch.push(r); }
-                    self.root_refs_scratch.push(tp.caller_scope);
-                    if let Some(r) = tp.caller_this_val.as_gc_ref() { self.root_refs_scratch.push(r); }
-                    if let Some(r) = tp.caller_callee.as_gc_ref() { self.root_refs_scratch.push(r); }
-                    if let Some(uc) = &tp.then_update {
-                        if let Some(r) = uc.target.as_gc_ref() { self.root_refs_scratch.push(r); }
-                        if let Some(r) = uc.key.as_gc_ref() { self.root_refs_scratch.push(r); }
-                        if let Some(r) = uc.result_val.as_gc_ref() { self.root_refs_scratch.push(r); }
-                        self.root_refs_scratch.push(uc.caller_scope);
-                        if let Some(r) = uc.caller_this_val.as_gc_ref() { self.root_refs_scratch.push(r); }
-                        if let Some(r) = uc.caller_callee.as_gc_ref() { self.root_refs_scratch.push(r); }
-                    }
-                }
-                NativeContinuation::UpdateOp(uc) => {
-                    if let Some(r) = uc.target.as_gc_ref() { self.root_refs_scratch.push(r); }
-                    if let Some(r) = uc.key.as_gc_ref() { self.root_refs_scratch.push(r); }
-                    if let Some(r) = uc.result_val.as_gc_ref() { self.root_refs_scratch.push(r); }
-                    self.root_refs_scratch.push(uc.caller_scope);
-                    if let Some(r) = uc.caller_this_val.as_gc_ref() { self.root_refs_scratch.push(r); }
-                    if let Some(r) = uc.caller_callee.as_gc_ref() { self.root_refs_scratch.push(r); }
-                }
-                NativeContinuation::ProxyCallTrap(pc) => {
-                    self.root_refs_scratch.push(pc.p_target);
-                    self.root_refs_scratch.push(pc.handler);
-                    self.root_refs_scratch.push(pc.caller_scope);
-                    if let Some(r) = pc.this_val.as_gc_ref() { self.root_refs_scratch.push(r); }
-                    if let Some(r) = pc.new_target.as_gc_ref() { self.root_refs_scratch.push(r); }
-                    for a in &pc.args { if let Some(r) = a.as_gc_ref() { self.root_refs_scratch.push(r); } }
-                    if let Some(r) = pc.caller_this_val.as_gc_ref() { self.root_refs_scratch.push(r); }
-                    if let Some(r) = pc.caller_callee.as_gc_ref() { self.root_refs_scratch.push(r); }
-                }
-                NativeContinuation::CreateClassProto(cc) => {
-                    if let Some(r) = cc.ctor_val.as_gc_ref() { self.root_refs_scratch.push(r); }
-                    self.root_refs_scratch.push(cc.super_ref);
-                    if let Some(r) = cc.name_val.as_gc_ref() { self.root_refs_scratch.push(r); }
-                    self.root_refs_scratch.push(cc.caller_scope);
-                    if let Some(r) = cc.caller_this_val.as_gc_ref() { self.root_refs_scratch.push(r); }
-                    if let Some(r) = cc.caller_callee.as_gc_ref() { self.root_refs_scratch.push(r); }
-                }
-                NativeContinuation::CallAfterGet(cag) => {
-                    if let Some(r) = cag.receiver.as_gc_ref() { self.root_refs_scratch.push(r); }
-                    if let Some(w) = cag.cache_wrapper { self.root_refs_scratch.push(w); }
-                    self.root_refs_scratch.push(cag.caller_scope);
-                    if let Some(r) = cag.caller_this_val.as_gc_ref() { self.root_refs_scratch.push(r); }
-                    if let Some(r) = cag.caller_callee.as_gc_ref() { self.root_refs_scratch.push(r); }
-                }
-                NativeContinuation::SettleThenGetter(stg) => {
-                    self.root_refs_scratch.push(stg.promise_ref);
-                    self.root_refs_scratch.push(stg.thenable);
-                    self.root_refs_scratch.push(stg.caller_scope);
-                    if let Some(r) = stg.caller_this_val.as_gc_ref() { self.root_refs_scratch.push(r); }
-                    if let Some(r) = stg.caller_callee.as_gc_ref() { self.root_refs_scratch.push(r); }
-                }
-                NativeContinuation::PromiseResolveCtor(prc) => {
-                    if let Some(r) = prc.awaited.as_gc_ref() { self.root_refs_scratch.push(r); }
-                    if let Some((rp, _, _)) = prc.async_from_sync { self.root_refs_scratch.push(rp); }
-                    self.root_refs_scratch.push(prc.caller_scope);
-                    if let Some(r) = prc.caller_this_val.as_gc_ref() { self.root_refs_scratch.push(r); }
-                    if let Some(r) = prc.caller_callee.as_gc_ref() { self.root_refs_scratch.push(r); }
-                }
-                NativeContinuation::ApplyDecorators(dc) => {
-                    self.root_refs_scratch.push(dc.ctor_ref);
-                    self.root_refs_scratch.push(dc.result_ctor);
-                    self.root_refs_scratch.push(dc.metadata);
-                    self.root_refs_scratch.push(dc.cur_el_fn);
-                    self.root_refs_scratch.push(dc.caller_scope);
-                    if let Some(r) = dc.cname.as_gc_ref() { self.root_refs_scratch.push(r); }
-                    if let Some(r) = dc.caller_this_val.as_gc_ref() { self.root_refs_scratch.push(r); }
-                    if let Some(r) = dc.caller_callee.as_gc_ref() { self.root_refs_scratch.push(r); }
-                    for &(recv, f) in &dc.class_decorators {
-                        if let Some(r) = recv.as_gc_ref() { self.root_refs_scratch.push(r); }
-                        self.root_refs_scratch.push(f);
-                    }
-                    for el in &dc.elements {
-                        if let Some(r) = el.name.as_gc_ref() { self.root_refs_scratch.push(r); }
-                        self.root_refs_scratch.push(el.fn_ref);
-                        for &(recv, f) in &el.decorators {
-                            if let Some(r) = recv.as_gc_ref() { self.root_refs_scratch.push(r); }
-                            self.root_refs_scratch.push(f);
-                        }
-                    }
-                }
-            }
-        }
-        for gc in &self.gen_callers {
-            self.root_refs_scratch.push(gc.gen_ref);
-            self.root_refs_scratch.push(gc.caller_scope);
-            if let Some(r) = gc.caller_this_val.as_gc_ref() { self.root_refs_scratch.push(r); }
-            if let Some(r) = gc.caller_callee.as_gc_ref() { self.root_refs_scratch.push(r); }
-        }
-        if let Some(t) = self.active_microtask_target {
-            self.root_refs_scratch.push(t);
-        }
+        t.opt(self.active_microtask_target);
         for (ctor, items) in self.class_static_inits.iter().chain(self.class_instance_inits.iter()) {
-            self.root_refs_scratch.push(*ctor);
+            t.obj(*ctor);
             for it in items {
                 match it {
                     ClassInitItem::Field { name, storage, initializer } => {
-                        if let Some(r) = name.as_gc_ref() { self.root_refs_scratch.push(r); }
-                        if let Some(s) = storage { self.root_refs_scratch.push(*s); }
-                        self.root_refs_scratch.push(*initializer);
+                        t.val(*name);
+                        t.opt(*storage);
+                        t.obj(*initializer);
                     }
-                    ClassInitItem::PrivateBrandInstall { brand } => self.root_refs_scratch.push(*brand),
-                    ClassInitItem::StaticBlock { block_fn } => self.root_refs_scratch.push(*block_fn),
+                    ClassInitItem::PrivateBrandInstall { brand } => t.obj(*brand),
+                    ClassInitItem::StaticBlock { block_fn } => t.obj(*block_fn),
                 }
             }
         }
         for (ctor, ds) in &self.decorations {
-            self.root_refs_scratch.push(*ctor);
-            self.root_refs_scratch.push(ds.metadata);
-            self.root_refs_scratch.push(ds.result_ctor);
+            t.obj(*ctor);
+            t.obj(ds.metadata);
+            t.obj(ds.result_ctor);
             for &(recv, f) in ds.class_decorators.iter().chain(ds.pending.iter()) {
-                if let Some(r) = recv.as_gc_ref() { self.root_refs_scratch.push(r); }
-                self.root_refs_scratch.push(f);
+                t.val(recv);
+                t.obj(f);
             }
             for el in &ds.elements {
-                if let Some(r) = el.name.as_gc_ref() { self.root_refs_scratch.push(r); }
-                self.root_refs_scratch.push(el.fn_ref);
+                t.val(el.name);
+                t.obj(el.fn_ref);
                 for &(recv, f) in &el.decorators {
-                    if let Some(r) = recv.as_gc_ref() { self.root_refs_scratch.push(r); }
-                    self.root_refs_scratch.push(f);
+                    t.val(recv);
+                    t.obj(f);
                 }
             }
         }
         for (_, list) in &self.disposables {
             for &(v, m, _, _) in list {
-                if let Some(r) = v.as_gc_ref() { self.root_refs_scratch.push(r); }
-                if let Some(mr) = m { self.root_refs_scratch.push(mr); }
-            }
-        }
-        for mt in &self.microtasks {
-            if let Some(r) = mt.value.as_gc_ref() { self.root_refs_scratch.push(r); }
-            match mt.reaction {
-                PromiseReaction::Then { target_promise, on_fulfilled, on_rejected } => {
-                    self.root_refs_scratch.push(target_promise);
-                    if let Some(f) = on_fulfilled { self.root_refs_scratch.push(f); }
-                    if let Some(f) = on_rejected { self.root_refs_scratch.push(f); }
-                }
-                PromiseReaction::ResumeAsync { gen_ref } | PromiseReaction::AsyncGenDrain { gen_ref } => {
-                    self.root_refs_scratch.push(gen_ref);
-                }
-                PromiseReaction::AsyncFromSyncWrap { result_p, .. } => {
-                    self.root_refs_scratch.push(result_p);
-                }
-                PromiseReaction::ResolveThenable { target_promise, thenable, then_fn } => {
-                    self.root_refs_scratch.push(target_promise);
-                    self.root_refs_scratch.push(thenable);
-                    self.root_refs_scratch.push(then_fn);
-                }
-                PromiseReaction::Combinator { combinator, .. } => {
-                    self.root_refs_scratch.push(combinator);
-                }
+                t.val(v);
+                t.opt(m);
             }
         }
         for v in [self.eval_result, self.this_val, self.callee, self.last_result, self.last_error, self.new_target] {
-            if let Some(r) = v.as_gc_ref() { self.root_refs_scratch.push(r); }
+            t.val(v);
         }
         if let Some(nt) = self.pending_new_target {
-            if let Some(r) = nt.as_gc_ref() { self.root_refs_scratch.push(r); }
+            t.val(nt);
         }
         for &(_, _, _, tr) in &self.template_cache {
-            self.root_refs_scratch.push(tr);
+            t.obj(tr);
         }
         for &v in &self.temp_roots {
-            if let Some(r) = v.as_obj() { self.root_refs_scratch.push(r); }
+            t.val(v);
         }
-        if let Some(hc) = &self.pending_host_call {
-            if let Some(r) = hc.this_val.as_obj() { self.root_refs_scratch.push(r); }
-            for &a in &hc.args {
-                if let Some(r) = a.as_obj() { self.root_refs_scratch.push(r); }
-            }
-        }
-        self.root_refs_scratch.extend_from_slice(&self.pool_refs);
+        t.vals(&self.pool_refs);
         for ep in &self.extra_programs {
-            self.root_refs_scratch.extend_from_slice(&ep.pool_refs);
+            t.vals(&ep.pool_refs);
         }
-        let sp = self.sp;
-        self.heap.collect(&self.root_refs_scratch, &self.stack[..sp]);
+        t.vals(&self.stack[..self.sp]);
+        self.heap.collect(&mut self.strings, &refs);
+        self.root_refs_scratch = refs;
+        // A freed `StrRef` may come to mean another name.
+        self.global_cache = [GlobalHint::default(); GLOBAL_CACHE_LEN];
     }
 
     #[inline(always)]
@@ -13291,6 +13323,10 @@ impl Vm {
     /// Opcode 11 (`EnterFunction`) at `self.pc`: build the activation's environment.
     #[inline(never)]
     fn enter_function(&mut self) -> Result<(), JsValue> {
+        // First, while every operand is still a root on the stack.
+        if self.gc_due() {
+            self.collect_garbage();
+        }
         let op_pc = self.pc;
         let mut sp = self.sp;
         let mut scope = self.scope;
@@ -13310,10 +13346,6 @@ impl Vm {
         let simple_param_list = self.is_truthy(self.stack[sp]);
         sp -= 1;
         let param_count = self.stack[sp].to_i32_fast();
-        if self.heap.should_collect() {
-            self.sp = sp;
-            self.collect_garbage();
-        }
         let is_global_script = scope == self.root_env && ((self.is_top_level && !self.is_eval) || self.is_script_eval);
         let new_scope = if is_global_script {
             self.instantiate_global_declarations()?
@@ -13831,6 +13863,28 @@ impl Vm {
             }};
         }
 
+        // GC safepoint. Only use it where every live value is reachable from `self` (as the
+        // first thing in an opcode, or once its operands are consumed): a `StrRef` or `GcRef`
+        // held in a Rust local is not a root.
+        macro_rules! maybe_gc {
+            () => {
+                if self.gc_due() {
+                    sync_to_self!();
+                    self.collect_garbage();
+                }
+            };
+        }
+
+        // Loops need a safepoint too: a body such as `s += x` never enters a scope.
+        macro_rules! jump_to {
+            ($addr:expr, $op_pc:expr) => {{
+                pc = $addr;
+                if pc < $op_pc {
+                    maybe_gc!();
+                }
+            }};
+        }
+
         loop {
             if watch_pc {
                 if pc == usize::MAX {
@@ -13908,14 +13962,14 @@ impl Vm {
                 6 | 7 => {
                     sp -= 2;
                     if self.is_truthy(self.stack[sp + 1]) == (op == 7) {
-                        pc = self.stack[sp].to_i32_fast() as usize;
+                        jump_to!(self.stack[sp].to_i32_fast() as usize, op_pc);
                     }
                     continue;
                 }
                 // 8: Jump
                 8 => {
                     sp -= 1;
-                    pc = self.stack[sp].to_i32_fast() as usize;
+                    jump_to!(self.stack[sp].to_i32_fast() as usize, op_pc);
                     continue;
                 }
                 // 9: JumpIfAndKeep | 10: JumpIfNotAndKeep
@@ -13947,11 +14001,8 @@ impl Vm {
                 }
                 // 12: EnterScope | 13: EnterBodyScope
                 12 | 13 => {
+                    maybe_gc!();
                     self.pop_names_and_flags(&mut sp);
-                    if self.heap.should_collect() {
-                        sync_to_self!();
-                        self.collect_garbage();
-                    }
                     let mut env = JsEnv::new_with_flags(Some(scope), &self.name_scratch, &self.flag_scratch);
                     if op == 13 {
                         env.env_kind = ENV_VAR;
@@ -14079,10 +14130,7 @@ impl Vm {
                 }
                 // 73: ArrayLiteral | 74: ObjectLiteral
                 73 | 74 => {
-                    if self.heap.should_collect() {
-                        sync_to_self!();
-                        self.collect_garbage();
-                    }
+                    maybe_gc!();
                     let obj = if op == 73 {
                         HeapObj::Array(JsArray::new(Some(self.realm.array_proto)))
                     } else {
@@ -14190,9 +14238,12 @@ impl Vm {
             }};
         }
 
+        // GC safepoint. Only use it where every live value is reachable from `self` (as the
+        // first thing in an opcode, or once its operands are consumed): a `StrRef` or `GcRef`
+        // held in a Rust local is not a root.
         macro_rules! maybe_gc {
             () => {
-                if self.heap.should_collect() {
+                if self.gc_due() {
                     sync_to_self!();
                     self.collect_garbage();
                 }
@@ -15048,6 +15099,7 @@ impl Vm {
                 }
                 // 43: DefineFunction
                 43 => {
+                    maybe_gc!();
                     // Stack: [..., name, expectedArgCount, entry, bodyOffset, fnType]
                     let fn_type = self.stack[sp - 1].to_i32_fast() as u8;
                     let body_offset = self.stack[sp - 2].to_i32_fast() as usize;
@@ -15071,7 +15123,6 @@ impl Vm {
                     } else {
                         self.wk.empty
                     };
-                    maybe_gc!();
                     let mut fn_props = Vec::with_capacity(3);
                     prop_list_define(
                         &mut fn_props,

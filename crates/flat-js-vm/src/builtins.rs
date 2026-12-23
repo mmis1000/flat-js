@@ -13,7 +13,7 @@ use crate::value::{
     js_number_to_string, js_string_to_number, to_int32_f64, to_uint32_f64, GcRef, JsValue, StrRef,
 };
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct WellKnownStrings {
     pub empty: StrRef,
     pub length: StrRef,

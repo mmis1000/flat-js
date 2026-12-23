@@ -14,6 +14,8 @@ unicode-normalization = "0.1"
 [features]
 default = []
 unicode-full = ["regress/utf16"]
+# Test-only: collect at every 32nd GC safepoint and trap on any use of a freed string.
+gc-stress = []
 
 [profile.release]
 opt-level = 3
