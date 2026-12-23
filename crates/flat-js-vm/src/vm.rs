@@ -1081,6 +1081,10 @@ impl Vm {
         id
     }
 
+    pub fn module_prog_id(&self, mod_id: u32) -> usize {
+        self.modules.get(mod_id as usize).map_or(0, |m| m.prog_id)
+    }
+
     pub fn module_load_bytecode(&mut self, mod_id: u32, body_offset: usize, end: usize) -> Result<i32, VmError> {
         let idx = mod_id as usize;
         if idx >= self.modules.len() {

@@ -87,6 +87,7 @@ export interface RustVmExports {
     vm_snapshot_ptr(handle: number): number
     vm_module_alloc(handle: number, urlLen: number): number
     vm_module_load_bytecode(handle: number, modId: number, bodyOffset: number, end: number): number
+    vm_module_prog_id(handle: number, modId: number): number
     vm_module_bind_import(handle: number, modId: number, targetModId: number, localLen: number, exportLen: number): void
     vm_module_finish_namespace(handle: number, modId: number, count: number): void
     vm_module_start_evaluate(handle: number, modId: number): number
@@ -170,7 +171,6 @@ export class RustVmSession {
     readonly handle: number
     private readonly hostHandlers = new Map<number, RustHostHandler>()
     private nextHostId = 100
-    private nextExtraProgId = 1
     private readonly compileFn?: (src: string, flags: number, hasPrivate: (name: string) => boolean) => number[]
     private hostYieldCheck: (() => boolean) | null = null
 
@@ -225,7 +225,6 @@ export class RustVmSession {
         }
         const st = this.exp.vm_prepare_extra(this.handle, words.length)
         if (st === VM_STATUS.DONE) {
-            this.nextExtraProgId++
             this.attachCurrentProgramSource(source, fnSpans)
         }
         return st
@@ -240,11 +239,8 @@ export class RustVmSession {
         for (let i = 0; i < words.length; i++) {
             this.exp.vm_put_extra_word(this.handle, i, words[i])
         }
-        const progId = this.nextExtraProgId
         const status = this.exp.vm_module_load_bytecode(this.handle, modId, bodyOffset, words.length)
-        if (status === VM_STATUS.DONE || status === VM_STATUS.THROWN) {
-            this.nextExtraProgId++
-        }
+        const progId = this.exp.vm_module_prog_id(this.handle, modId)
         return { status, progId }
     }
 
@@ -460,9 +456,7 @@ export class RustVmSession {
             for (let i = 0; i < words.length; i++) {
                 this.exp.vm_compile_put_word(this.handle, i, words[i])
             }
-            if (this.exp.vm_compile_finish(this.handle, words.length) === VM_STATUS.DONE) {
-                this.nextExtraProgId++
-            }
+            this.exp.vm_compile_finish(this.handle, words.length)
         } catch (err) {
             const msg = err instanceof Error ? err.message : String(err)
             const len = this.writeIoString(msg)

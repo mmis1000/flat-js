@@ -579,6 +579,14 @@ pub extern "C" fn vm_module_load_bytecode(handle: u32, mod_id: u32, body_offset:
     }
 }
 
+/// Return the VM's `prog_id` assigned to `mod_id` after `vm_module_load_bytecode`.
+#[no_mangle]
+pub extern "C" fn vm_module_prog_id(handle: u32, mod_id: u32) -> u32 {
+    unsafe {
+        get_slot_mut(handle).map_or(0, |s| s.vm.module_prog_id(mod_id) as u32)
+    }
+}
+
 /// Bind an imported identifier on `mod_id`'s `module_env` to `(target_mod_id, export_name)`.
 /// Names are in `io_buf[0..local_len]` and `io_buf[local_len..local_len+export_len]`.
 /// If `export_len == 0`, binds `local_name` to `target_mod_id`'s namespace object.
