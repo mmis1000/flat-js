@@ -1,7 +1,11 @@
 /**
  * TypeScript host adapter for the `flat-js-vm` Rust linear-memory WebAssembly VM
- * including its debugger introspection & REPL evaluation protocol.
+ * including its native ES module FFI, debugger introspection, and REPL evaluation protocol.
  */
+
+import type { DebugInfo } from '../src/compiler'
+import { compileModule, type CompiledModule, type ModuleRequest } from '../src/modules'
+import { resolveFile, type SourceFile } from './module-project'
 
 export const VM_STATUS = {
     DONE: 0,
@@ -81,6 +85,14 @@ export interface RustVmExports {
     vm_gc_live_count(handle: number): number
     vm_snapshot(handle: number): number
     vm_snapshot_ptr(handle: number): number
+    vm_module_alloc(handle: number, urlLen: number): number
+    vm_module_load_bytecode(handle: number, modId: number, bodyOffset: number, end: number): number
+    vm_module_bind_import(handle: number, modId: number, targetModId: number, localLen: number, exportLen: number): void
+    vm_module_finish_namespace(handle: number, modId: number, count: number): void
+    vm_module_start_evaluate(handle: number, modId: number): number
+    vm_module_mark_finished(handle: number, modId: number, failed: number): void
+    vm_module_set_deps(handle: number, modId: number, hasTla: number, depCount: number): void
+    vm_module_bind_deferred_import(handle: number, modId: number, targetModId: number, localLen: number): void
     vm_set_debug_enabled(handle: number, enabled: number): void
     vm_current_prog_id(handle: number): number
     vm_current_pc(handle: number): number
@@ -158,6 +170,7 @@ export class RustVmSession {
     readonly handle: number
     private readonly hostHandlers = new Map<number, RustHostHandler>()
     private nextHostId = 100
+    private nextExtraProgId = 1
     private readonly compileFn?: (src: string, flags: number, hasPrivate: (name: string) => boolean) => number[]
     private hostYieldCheck: (() => boolean) | null = null
 
@@ -211,10 +224,100 @@ export class RustVmSession {
             this.exp.vm_put_extra_word(this.handle, i, words[i])
         }
         const st = this.exp.vm_prepare_extra(this.handle, words.length)
+        if (st === VM_STATUS.DONE) {
+            this.nextExtraProgId++
+            this.attachCurrentProgramSource(source, fnSpans)
+        }
+        return st
+    }
+
+    moduleAlloc(url: string): number {
+        const len = this.writeIoString(url)
+        return this.exp.vm_module_alloc(this.handle, len)
+    }
+
+    moduleLoadBytecode(modId: number, words: number[], bodyOffset: number): { status: number; progId: number } {
+        for (let i = 0; i < words.length; i++) {
+            this.exp.vm_put_extra_word(this.handle, i, words[i])
+        }
+        const progId = this.nextExtraProgId
+        const status = this.exp.vm_module_load_bytecode(this.handle, modId, bodyOffset, words.length)
+        if (status === VM_STATUS.DONE || status === VM_STATUS.THROWN) {
+            this.nextExtraProgId++
+        }
+        return { status, progId }
+    }
+
+    moduleBindImport(modId: number, targetModId: number, localName: string, exportName: string | null): void {
+        const lBytes = enc.encode(localName)
+        if (exportName === null) {
+            const ptr = this.exp.vm_io_buf_alloc(this.handle, lBytes.length)
+            new Uint8Array(this.exp.memory.buffer, ptr, lBytes.length).set(lBytes)
+            this.exp.vm_module_bind_import(this.handle, modId, targetModId, lBytes.length, 0)
+            return
+        }
+        const eBytes = enc.encode(exportName)
+        const ptr = this.exp.vm_io_buf_alloc(this.handle, lBytes.length + eBytes.length)
+        const mem = new Uint8Array(this.exp.memory.buffer, ptr, lBytes.length + eBytes.length)
+        mem.set(lBytes, 0)
+        mem.set(eBytes, lBytes.length)
+        this.exp.vm_module_bind_import(this.handle, modId, targetModId, lBytes.length, eBytes.length)
+    }
+
+    moduleBindDeferredImport(modId: number, targetModId: number, localName: string): void {
+        const lBytes = enc.encode(localName)
+        const ptr = this.exp.vm_io_buf_alloc(this.handle, lBytes.length)
+        new Uint8Array(this.exp.memory.buffer, ptr, lBytes.length).set(lBytes)
+        this.exp.vm_module_bind_deferred_import(this.handle, modId, targetModId, lBytes.length)
+    }
+
+    moduleFinishNamespace(
+        modId: number,
+        entries: Array<{ exportName: string; targetModId: number; targetLocalName: string }>
+    ): void {
+        const encoded = entries.map(item => ({
+            eBytes: enc.encode(item.exportName),
+            tModId: item.targetModId,
+            tBytes: enc.encode(item.targetLocalName),
+        }))
+        let totalBytes = 0
+        for (const item of encoded) totalBytes += 12 + item.eBytes.length + item.tBytes.length
+        const ptr = this.exp.vm_io_buf_alloc(this.handle, totalBytes)
+        const mem = new Uint8Array(this.exp.memory.buffer, ptr, totalBytes)
+        const dv = new DataView(this.exp.memory.buffer, ptr, totalBytes)
+        let off = 0
+        for (const item of encoded) {
+            dv.setUint32(off, item.eBytes.length, true)
+            dv.setUint32(off + 4, item.tModId, true)
+            dv.setUint32(off + 8, item.tBytes.length, true)
+            off += 12
+            mem.set(item.eBytes, off)
+            off += item.eBytes.length
+            mem.set(item.tBytes, off)
+            off += item.tBytes.length
+        }
+        this.exp.vm_module_finish_namespace(this.handle, modId, encoded.length)
+    }
+
+    moduleSetDeps(modId: number, hasTla: boolean, depModIds: number[]): void {
+        const ptr = this.exp.vm_io_buf_alloc(this.handle, depModIds.length * 4)
+        const dv = new DataView(this.exp.memory.buffer, ptr, depModIds.length * 4)
+        for (let i = 0; i < depModIds.length; i++) dv.setUint32(i * 4, depModIds[i], true)
+        this.exp.vm_module_set_deps(this.handle, modId, hasTla ? 1 : 0, depModIds.length)
+    }
+
+    moduleStartEvaluate(modId: number): number {
+        return this.exp.vm_module_start_evaluate(this.handle, modId)
+    }
+
+    moduleMarkFinished(modId: number, failed: boolean): void {
+        this.exp.vm_module_mark_finished(this.handle, modId, failed ? 1 : 0)
+    }
+
+    attachCurrentProgramSource(source?: string, fnSpans?: Int32Array | number[]): void {
         if (source && fnSpans && fnSpans.length > 0 && typeof this.exp.vm_set_current_program_source === 'function') {
             this.attachSource(source, fnSpans)
         }
-        return st
     }
 
     private attachSource(source: string, fnSpans: Int32Array | number[]): void {
@@ -357,7 +460,9 @@ export class RustVmSession {
             for (let i = 0; i < words.length; i++) {
                 this.exp.vm_compile_put_word(this.handle, i, words[i])
             }
-            this.exp.vm_compile_finish(this.handle, words.length)
+            if (this.exp.vm_compile_finish(this.handle, words.length) === VM_STATUS.DONE) {
+                this.nextExtraProgId++
+            }
         } catch (err) {
             const msg = err instanceof Error ? err.message : String(err)
             const len = this.writeIoString(msg)
@@ -427,4 +532,222 @@ export class RustVmSession {
             this.exp.vm_debug_eval_exit(this.handle)
         }
     }
+}
+
+export interface LoadedRustModule {
+    id: string
+    vmModId: number
+    progId: number
+    compiled: CompiledModule
+}
+
+export interface LinkedRustProject {
+    order: LoadedRustModule[]
+    progMap: Map<number, { name: string; info: DebugInfo }>
+}
+
+const AMBIGUOUS_EXPORT = Symbol('ambiguous')
+
+interface GraphNode {
+    id: string
+    compiled: CompiledModule
+    deps: Map<ModuleRequest, GraphNode>
+    vmModId: number
+    progId: number
+}
+
+type ResolvedBinding = { rec: GraphNode; name: string | null } | typeof AMBIGUOUS_EXPORT | null
+
+/**
+ * Compile, link, and instantiate an ES module project natively inside a `RustVmSession`
+ * using the VM's `vm_module_*` FFI (live module bindings, exotic namespaces, per-module `progId`).
+ */
+export function linkAndLoadRustModules(
+    session: RustVmSession,
+    files: SourceFile[],
+    entryId: string
+): LinkedRustProject {
+    const fileMap = new Map<string, SourceFile>()
+    for (const f of files) fileMap.set(f.name, f)
+
+    const nodes = new Map<string, GraphNode>()
+    const orderNodes: GraphNode[] = []
+    const visited = new Set<string>()
+
+    const loadNode = (id: string): GraphNode => {
+        const existing = nodes.get(id)
+        if (existing) return existing
+        const file = fileMap.get(id)
+        if (!file) throw new Error('Missing file ' + id)
+        let compiled: CompiledModule
+        try {
+            compiled = compileModule(file.code, { range: true })
+        } catch (err) {
+            throw new Error(id + ' — ' + String(err))
+        }
+        if (compiled.hasAwait) {
+            throw new Error('Use an async function for await in the step debugger')
+        }
+        const node: GraphNode = {
+            id,
+            compiled,
+            deps: new Map(),
+            vmModId: -1,
+            progId: -1,
+        }
+        nodes.set(id, node)
+        for (const req of compiled.requests) {
+            const targetId = resolveFile(req.specifier, id)
+            if (!fileMap.has(targetId)) {
+                throw new Error(id + ' cannot import ' + req.specifier)
+            }
+            node.deps.set(req, loadNode(targetId))
+        }
+        return node
+    }
+
+    const root = loadNode(entryId)
+
+    const visitPostOrder = (node: GraphNode) => {
+        if (visited.has(node.id)) return
+        visited.add(node.id)
+        for (const req of node.compiled.requests) {
+            const dep = node.deps.get(req)
+            if (dep) visitPostOrder(dep)
+        }
+        orderNodes.push(node)
+    }
+    visitPostOrder(root)
+
+    const resolveExport = (rec: GraphNode, exportName: string, seen = new Set<string>()): ResolvedBinding => {
+        const key = rec.id + '\0' + exportName
+        if (seen.has(key)) return null
+        seen.add(key)
+        const direct = rec.compiled.exports.get(exportName)
+        if (direct !== undefined) {
+            if (typeof direct === 'string') return { rec, name: direct }
+            const dep = rec.deps.get(direct.request)
+            if (!dep) return null
+            if (direct.name === null) return { rec: dep, name: null }
+            return resolveExport(dep, direct.name, seen)
+        }
+        if (exportName === 'default') return null
+        let found: { rec: GraphNode; name: string | null } | null = null
+        for (const req of rec.compiled.stars) {
+            const dep = rec.deps.get(req)
+            if (!dep) continue
+            const res = resolveExport(dep, exportName, seen)
+            if (res === AMBIGUOUS_EXPORT) return AMBIGUOUS_EXPORT
+            if (res) {
+                if (!found) found = res
+                else if (found.rec !== res.rec || found.name !== res.name) return AMBIGUOUS_EXPORT
+            }
+        }
+        return found
+    }
+
+    const collectExportedNames = (rec: GraphNode, seen = new Set<GraphNode>()): Set<string> => {
+        if (seen.has(rec)) return new Set()
+        seen.add(rec)
+        const names = new Set<string>(rec.compiled.exports.keys())
+        for (const req of rec.compiled.stars) {
+            const dep = rec.deps.get(req)
+            if (!dep) continue
+            for (const n of collectExportedNames(dep, seen)) {
+                if (n !== 'default') names.add(n)
+            }
+        }
+        return names
+    }
+
+    // Validate all static imports before touching VM state
+    for (const rec of orderNodes) {
+        for (const [localName, ref] of rec.compiled.imports.entries()) {
+            const dep = rec.deps.get(ref.request)
+            if (!dep) throw new Error(`Missing dependency ${ref.request.specifier} in ${rec.id}`)
+            if (ref.name !== null) {
+                const res = resolveExport(dep, ref.name)
+                if (res === AMBIGUOUS_EXPORT) {
+                    throw new SyntaxError(`Ambiguous indirect export '${ref.name}' imported as '${localName}' in ${rec.id}`)
+                }
+                if (!res) {
+                    throw new SyntaxError(`The requested module '${ref.request.specifier}' does not provide an export named '${ref.name}'`)
+                }
+            }
+        }
+    }
+
+    // 1. Allocate module records in the Rust VM
+    for (const rec of orderNodes) {
+        rec.vmModId = session.moduleAlloc(rec.id)
+    }
+
+    // 2. Load each module's bytecode and hoist its declarations up to bodyOffset
+    for (const rec of orderNodes) {
+        const { status, progId } = session.moduleLoadBytecode(rec.vmModId, rec.compiled.program, rec.compiled.bodyOffset)
+        if (status === VM_STATUS.THROWN) {
+            throw new Error(`Module instantiation error in ${rec.id}: ${session.formatError()}`)
+        }
+        if (status !== VM_STATUS.DONE) {
+            throw new Error(`Failed to load module bytecode for ${rec.id}`)
+        }
+        rec.progId = progId
+    }
+
+    // 3. Finalize module namespace objects
+    for (const rec of orderNodes) {
+        const names = [...collectExportedNames(rec)].sort()
+        const entries: Array<{ exportName: string; targetModId: number; targetLocalName: string }> = []
+        for (const ename of names) {
+            const res = resolveExport(rec, ename)
+            if (!res || res === AMBIGUOUS_EXPORT) continue
+            entries.push({
+                exportName: ename,
+                targetModId: res.rec.vmModId,
+                targetLocalName: res.name === null ? '' : res.name,
+            })
+        }
+        session.moduleFinishNamespace(rec.vmModId, entries)
+    }
+
+    // 4. Register dependencies and live import bindings on each module_env
+    for (const rec of orderNodes) {
+        const eagerDeps: number[] = []
+        for (const req of rec.compiled.requests) {
+            if (req.phase === 'defer') continue
+            const dep = rec.deps.get(req)
+            if (dep) eagerDeps.push(dep.vmModId)
+        }
+        session.moduleSetDeps(rec.vmModId, !!rec.compiled.hasAwait, eagerDeps)
+
+        for (const [localName, ref] of rec.compiled.imports.entries()) {
+            const dep = rec.deps.get(ref.request)!
+            if (ref.name === null) {
+                if (ref.request.phase === 'defer') {
+                    session.moduleBindDeferredImport(rec.vmModId, dep.vmModId, localName)
+                } else {
+                    session.moduleBindImport(rec.vmModId, dep.vmModId, localName, null)
+                }
+            } else {
+                const res = resolveExport(dep, ref.name)
+                if (!res || res === AMBIGUOUS_EXPORT) continue
+                session.moduleBindImport(rec.vmModId, res.rec.vmModId, localName, res.name)
+            }
+        }
+    }
+
+    const progMap = new Map<number, { name: string; info: DebugInfo }>()
+    const order: LoadedRustModule[] = orderNodes.map(rec => {
+        if (rec.compiled.debugInfo) {
+            progMap.set(rec.progId, { name: rec.id, info: rec.compiled.debugInfo })
+        }
+        return {
+            id: rec.id,
+            vmModId: rec.vmModId,
+            progId: rec.progId,
+            compiled: rec.compiled,
+        }
+    })
+
+    return { order, progMap }
 }

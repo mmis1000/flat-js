@@ -239,7 +239,6 @@ import RustDebugger from './components/rust-debugger.vue'
 import GameCanvas from './components/game-canvas.vue'
 import { useWorkspace } from './workspace'
 import { arenaExample, entryName, sourceFile } from './module-project'
-import { BundledLineOrigin, bundleModulesForRustVmWithMap, rewriteImportedIdentifiers } from './rust-module-linker'
 import { compile } from '../src'
 import type { DebugInfo } from '../src/compiler'
 import { getProgramFunctionSpans, getProgramSource } from '../src/compiler/shared'
@@ -248,6 +247,8 @@ import { CODE_SNIPPETS, CodeSnippet } from './game/code-snippets'
 import { createTickWaiter } from './game/tick-waiter'
 import { resetVmMathRandom, vmMathRandom } from './vm-deterministic-math'
 import {
+    linkAndLoadRustModules,
+    LoadedRustModule,
     loadRustVmModule,
     RustDebugBinding,
     RustDebugFrame,
@@ -259,27 +260,20 @@ import wasmUrl from '../lib/wasm-lab/core-rust-linear.wasm'
 
 type State = 'play' | 'paused' | 'idle'
 
-function emptyDebugInfo(): DebugInfo {
-    return {
-        sourceMap: [],
-        internals: [],
-        scopeDebugMap: new Map(),
-        codeLength: 0,
-    }
-}
-
-function sameSourceMapPos(
+function sameSourceLoc(
+    progA: number,
     a: [number, number, number, number] | undefined,
+    progB: number,
     b: [number, number, number, number] | undefined
 ): boolean {
-    return a === b || (
+    return progA === progB && (a === b || (
         a !== undefined
         && b !== undefined
         && a[0] === b[0]
         && a[1] === b[1]
         && a[2] === b[2]
         && a[3] === b[3]
-    )
+    ))
 }
 
 const HOST_PREAMBLE_SOURCE = `
@@ -314,7 +308,6 @@ export default defineComponent({
             replText: '',
             state: 'idle' as State,
             refreshKey: Math.random(),
-            debugInfo: emptyDebugInfo(),
             highlights: [] as [number, number, number, number][],
             debugFrames: [] as RustDebugFrame[],
             debugScopes: [] as RustDebugScope[],
@@ -338,8 +331,9 @@ export default defineComponent({
             mobileBottomTab: 'game' as 'game' | 'output',
             mobileGameOptionsOpen: false,
             highlightRafId: 0,
-            bundledLineMap: [] as Array<BundledLineOrigin | null>,
-            bundledModuleImports: {} as Record<string, Record<string, string>>,
+            moduleOrder: [] as LoadedRustModule[],
+            moduleIndex: 0,
+            progMap: new Map<number, { name: string; info: DebugInfo }>(),
         }
     },
     computed: {
@@ -398,36 +392,47 @@ export default defineComponent({
             else points.add(lineNumber)
             this.currentFile.breakpoints = [...points].sort((a, b) => a - b)
         },
-        getPosAtPc(pc: number): [number, number, number, number] | undefined {
-            return this.debugInfo.sourceMap[pc]
+        getPosAtPc(progId: number, pc: number): [number, number, number, number] | undefined {
+            return this.progMap.get(progId)?.info.sourceMap[pc]
         },
-        isInternalAtPc(pc: number): boolean {
-            return this.debugInfo.internals[pc] ?? true
+        isInternalAtPc(progId: number, pc: number): boolean {
+            const section = this.progMap.get(progId)
+            if (!section) return true
+            return section.info.internals[pc] ?? true
         },
-        mapSourcePos(pos: [number, number, number, number] | undefined): { file: string; range: [number, number, number, number] } | null {
+        mapSourcePos(progId: number, pos: [number, number, number, number] | undefined): { file: string; range: [number, number, number, number] } | null {
             if (!pos) return null
+            const section = this.progMap.get(progId)
+            if (!section) return null
             const [r1, c1, r2, c2] = pos
-            if (this.bundledLineMap.length > 0) {
-                const startOrigin = this.bundledLineMap[r1]
-                if (!startOrigin) return null
-                const endOrigin = this.bundledLineMap[r2]
-                const endLine = endOrigin && endOrigin.file === startOrigin.file ? endOrigin.line : startOrigin.line
-                return {
-                    file: startOrigin.file,
-                    range: [startOrigin.line + 1, endLine === startOrigin.line ? c1 + 1 : 1, endLine + 1, endLine === startOrigin.line ? c2 + 1 : 1000],
-                }
-            }
-            const fileName = this.files[0]?.name ?? entryName
-            return { file: fileName, range: [r1 + 1, c1 + 1, r2 + 1, c2 + 1] }
+            return { file: section.name, range: [r1 + 1, c1 + 1, r2 + 1, c2 + 1] }
         },
-        getBreakpointLinesInPos(pos: [number, number, number, number] | undefined): string[] {
-            const mapped = this.mapSourcePos(pos)
+        getBreakpointLinesInPos(progId: number, pos: [number, number, number, number] | undefined): string[] {
+            const mapped = this.mapSourcePos(progId, pos)
             if (!mapped) return []
             const targetFile = this.files.find(f => f.name === mapped.file)
             if (!targetFile) return []
             return targetFile.breakpoints
                 .filter(line => line >= mapped.range[0] && line <= mapped.range[2])
                 .map(line => mapped.file + ':' + line)
+        },
+        startCurrentModule(session: Pick<RustVmSession, 'moduleStartEvaluate' | 'attachCurrentProgramSource'>): boolean {
+            const mod = this.moduleOrder[this.moduleIndex]
+            if (!mod) return false
+            if (session.moduleStartEvaluate(mod.vmModId) !== 0) return false
+            const srcText = getProgramSource(mod.compiled.program)
+            const spans = getProgramFunctionSpans(mod.compiled.program)
+            session.attachCurrentProgramSource(srcText, spans)
+            return true
+        },
+        advanceModuleOnDone(session: Pick<RustVmSession, 'moduleMarkFinished' | 'moduleStartEvaluate' | 'attachCurrentProgramSource'>): boolean {
+            const current = this.moduleOrder[this.moduleIndex]
+            if (current) session.moduleMarkFinished(current.vmModId, false)
+            if (this.moduleIndex + 1 < this.moduleOrder.length) {
+                this.moduleIndex++
+                return this.startCurrentModule(session)
+            }
+            return false
         },
         loadObjectProps(refId: number): RustDebugBinding[] {
             return this.session ? this.session.getObjectProps(refId) : []
@@ -458,17 +463,19 @@ export default defineComponent({
             }
             this.debugScopes = session.getScopes(this.selectedFrameIndex)
             const activeFrame = frames[this.selectedFrameIndex]
+            const progId = activeFrame ? activeFrame.progId : session.getCurrentProgId()
             const pc = activeFrame ? activeFrame.pc : session.getCurrentPc()
-            let pos = this.getPosAtPc(pc)
-            if ((!pos || this.isInternalAtPc(pc)) && activeFrame && !activeFrame.active) {
-                for (let i = Math.min(pc, this.debugInfo.sourceMap.length - 1); i >= 0; i--) {
-                    if (this.debugInfo.sourceMap[i] && !this.debugInfo.internals[i]) {
-                        pos = this.debugInfo.sourceMap[i]
+            let pos = this.getPosAtPc(progId, pc)
+            const section = this.progMap.get(progId)
+            if (section && (!pos || this.isInternalAtPc(progId, pc)) && activeFrame && !activeFrame.active) {
+                for (let i = Math.min(pc, section.info.sourceMap.length - 1); i >= 0; i--) {
+                    if (section.info.sourceMap[i] && !section.info.internals[i]) {
+                        pos = section.info.sourceMap[i]
                         break
                     }
                 }
             }
-            const mapped = this.mapSourcePos(pos)
+            const mapped = this.mapSourcePos(progId, pos)
             if (mapped) {
                 if (this.active !== mapped.file) {
                     this.active = mapped.file
@@ -500,13 +507,13 @@ export default defineComponent({
                 this.session.dispose()
                 this.session = null
             }
-            this.debugInfo = emptyDebugInfo()
+            this.moduleOrder = []
+            this.moduleIndex = 0
+            this.progMap = new Map()
             this.debugFrames = []
             this.debugScopes = []
             this.highlights = []
             this.highlighted = ''
-            this.bundledLineMap = []
-            this.bundledModuleImports = {}
             this.selectedFrameIndex = 0
         },
         releaseVmResources() {
@@ -614,26 +621,13 @@ export default defineComponent({
                     }
                 }
 
-                const isMulti = this.selectedSnippetId === 'modules' || this.files.length > 1
-                let entrySource: string
-                if (isMulti) {
-                    const bundled = bundleModulesForRustVmWithMap(this.files, entryName)
-                    entrySource = bundled.code
-                    this.bundledLineMap = bundled.lineMap
-                    this.bundledModuleImports = bundled.moduleImports
-                } else {
-                    entrySource = this.files[0].code
-                    this.bundledLineMap = []
-                    this.bundledModuleImports = {}
-                }
-                const [program, info] = compile(entrySource, { range: true })
-                this.debugInfo = info
-                const srcText = getProgramSource(program)
-                const spans = getProgramFunctionSpans(program)
-                const st = session.loadExtraProgram(program, srcText, spans)
-                if (st !== VM_STATUS.DONE) {
+                const linked = linkAndLoadRustModules(session, this.files, entryName)
+                this.moduleOrder = linked.order
+                this.moduleIndex = 0
+                this.progMap = linked.progMap
+                if (!this.startCurrentModule(session)) {
                     session.dispose()
-                    this.result += 'Failed to load bytecode into Rust VM\n'
+                    this.result += 'Failed to start entry module in Rust VM\n'
                     return false
                 }
                 this.session = session
@@ -649,10 +643,20 @@ export default defineComponent({
             if (!session) return false
             let guard = 0
             while (guard++ < 200000) {
+                const progId = session.getCurrentProgId()
                 const pc = session.getCurrentPc()
-                if (this.getPosAtPc(pc) && !this.isInternalAtPc(pc)) return true
+                if (this.getPosAtPc(progId, pc) && !this.isInternalAtPc(progId, pc)) return true
                 const st = session.step(1)
-                if (st === VM_STATUS.DONE || st === VM_STATUS.THROWN || st === VM_STATUS.ERROR) {
+                if (st === VM_STATUS.DONE) {
+                    if (this.advanceModuleOnDone(session)) continue
+                    return false
+                }
+                if (st === VM_STATUS.THROWN) {
+                    const cur = this.moduleOrder[this.moduleIndex]
+                    if (cur) session.moduleMarkFinished(cur.vmModId, true)
+                    return false
+                }
+                if (st === VM_STATUS.ERROR) {
                     return false
                 }
                 if (st === VM_STATUS.DEBUGGER_PAUSE) {
@@ -693,8 +697,9 @@ export default defineComponent({
                 }
             }
 
+            const startProgId = session.getCurrentProgId()
             const startPc = session.getCurrentPc()
-            const startPos = this.getPosAtPc(startPc)
+            const startPos = this.getPosAtPc(startProgId, startPc)
             const startDepth = session.getFrameCount()
             let guard = 0
             let done = false
@@ -712,14 +717,27 @@ export default defineComponent({
                         return
                     }
                 }
-                if (st === VM_STATUS.DONE || st === VM_STATUS.ERROR) {
-                    if (st === VM_STATUS.ERROR) {
-                        this.result += `VM Error: ${session.formatVmError()}\n`
+                if (st === VM_STATUS.DONE) {
+                    if (this.advanceModuleOnDone(session)) {
+                        const nextProgId = session.getCurrentProgId()
+                        const nextPc = session.getCurrentPc()
+                        const nextPos = this.getPosAtPc(nextProgId, nextPc)
+                        if (!this.isInternalAtPc(nextProgId, nextPc) && !sameSourceLoc(nextProgId, nextPos, startProgId, startPos)) {
+                            break
+                        }
+                        continue
                     }
                     done = true
                     break
                 }
+                if (st === VM_STATUS.ERROR) {
+                    this.result += `VM Error: ${session.formatVmError()}\n`
+                    done = true
+                    break
+                }
                 if (st === VM_STATUS.THROWN) {
+                    const cur = this.moduleOrder[this.moduleIndex]
+                    if (cur) session.moduleMarkFinished(cur.vmModId, true)
                     this.result += `Uncaught: ${session.formatError()}\n`
                     done = true
                     break
@@ -727,11 +745,12 @@ export default defineComponent({
                 if (st === VM_STATUS.DEBUGGER_PAUSE) {
                     break
                 }
+                const progId = session.getCurrentProgId()
                 const pc = session.getCurrentPc()
-                const pos = this.getPosAtPc(pc)
+                const pos = this.getPosAtPc(progId, pc)
                 const depth = session.getFrameCount()
                 const deeper = !stepIn && depth > startDepth
-                if (!deeper && !this.isInternalAtPc(pc) && !sameSourceMapPos(pos, startPos)) {
+                if (!deeper && !this.isInternalAtPc(progId, pc) && !sameSourceLoc(progId, pos, startProgId, startPos)) {
                     break
                 }
             }
@@ -757,9 +776,10 @@ export default defineComponent({
                 return
             }
 
-            let prevPos = this.getPosAtPc(session.getCurrentPc())
+            let prevProgId = session.getCurrentProgId()
+            let prevPos = this.getPosAtPc(prevProgId, session.getCurrentPc())
             const ignoredLines = new Set<string>(
-                resumedFromPause ? this.getBreakpointLinesInPos(prevPos) : []
+                resumedFromPause ? this.getBreakpointLinesInPos(prevProgId, prevPos) : []
             )
 
             const TICK_MS = 1000 / TICKS_PER_SECOND
@@ -810,10 +830,36 @@ export default defineComponent({
                                 break
                             }
                             if (st === VM_STATUS.DONE) {
+                                if (this.advanceModuleOnDone(session)) {
+                                    const nextProgId = session.getCurrentProgId()
+                                    const nextPc = session.getCurrentPc()
+                                    if (!this.isInternalAtPc(nextProgId, nextPc)) {
+                                        const nextPos = this.getPosAtPc(nextProgId, nextPc)
+                                        if (!sameSourceLoc(nextProgId, nextPos, prevProgId, prevPos)) {
+                                            const bpLines = this.getBreakpointLinesInPos(nextProgId, nextPos)
+                                            if (ignoredLines.size > 0 && !bpLines.some(l => ignoredLines.has(l))) {
+                                                ignoredLines.clear()
+                                            }
+                                            prevProgId = nextProgId
+                                            prevPos = nextPos
+                                            if (bpLines.some(l => !ignoredLines.has(l))) {
+                                                highlightChanged = true
+                                                this.pause()
+                                                break
+                                            }
+                                            highlightChanged = true
+                                            highlightChangedBatch = true
+                                            this.scheduleDebugHighlight()
+                                        }
+                                    }
+                                    continue
+                                }
                                 finished = true
                                 break
                             }
                             if (st === VM_STATUS.THROWN) {
+                                const cur = this.moduleOrder[this.moduleIndex]
+                                if (cur) session.moduleMarkFinished(cur.vmModId, true)
                                 this.result += `Uncaught: ${session.formatError()}\n`
                                 finished = true
                                 break
@@ -828,14 +874,16 @@ export default defineComponent({
                                 this.pause()
                                 break
                             }
+                            const progId = session.getCurrentProgId()
                             const pc = session.getCurrentPc()
-                            if (!this.isInternalAtPc(pc)) {
-                                const pos = this.getPosAtPc(pc)
-                                if (!sameSourceMapPos(pos, prevPos)) {
-                                    const bpLines = this.getBreakpointLinesInPos(pos)
+                            if (!this.isInternalAtPc(progId, pc)) {
+                                const pos = this.getPosAtPc(progId, pc)
+                                if (!sameSourceLoc(progId, pos, prevProgId, prevPos)) {
+                                    const bpLines = this.getBreakpointLinesInPos(progId, pos)
                                     if (ignoredLines.size > 0 && !bpLines.some(l => ignoredLines.has(l))) {
                                         ignoredLines.clear()
                                     }
+                                    prevProgId = progId
                                     prevPos = pos
                                     if (bpLines.some(l => !ignoredLines.has(l))) {
                                         highlightChanged = true
@@ -919,18 +967,9 @@ export default defineComponent({
                 return
             }
 
-            const activeFrame = this.debugFrames[this.selectedFrameIndex]
-            const frameFile = (activeFrame && this.mapSourcePos(this.getPosAtPc(activeFrame.pc))?.file)
-                || this.highlighted
-                || this.active
-            const importMap = this.bundledModuleImports[frameFile]
-            const evalSource = importMap
-                ? rewriteImportedIdentifiers(text, new Map(Object.entries(importMap)))
-                : text
-
             let evalWords: number[]
             try {
-                [evalWords] = compile(evalSource, { evalMode: true })
+                [evalWords] = compile(text, { evalMode: true })
             } catch (err) {
                 this.printError(err)
                 return
