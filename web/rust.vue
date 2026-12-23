@@ -241,7 +241,6 @@ import { useWorkspace } from './workspace'
 import { arenaExample, entryName, sourceFile } from './module-project'
 import { compile } from '../src'
 import type { DebugInfo } from '../src/compiler'
-import { getProgramFunctionSpans, getProgramSource } from '../src/compiler/shared'
 import { createSimulationSession, Sim, SimulationRunner, StageMode, TICKS_PER_SECOND } from './game/sim'
 import { CODE_SNIPPETS, CodeSnippet } from './game/code-snippets'
 import { createTickWaiter } from './game/tick-waiter'
@@ -433,16 +432,12 @@ export default defineComponent({
                 .filter(line => line >= mapped.range[0] && line <= mapped.range[2])
                 .map(line => mapped.file + ':' + line)
         },
-        startCurrentModule(session: Pick<RustVmSession, 'moduleStartEvaluate' | 'attachCurrentProgramSource'>): boolean {
+        startCurrentModule(session: Pick<RustVmSession, 'moduleStartEvaluate'>): boolean {
             const mod = this.moduleOrder[this.moduleIndex]
             if (!mod) return false
-            if (session.moduleStartEvaluate(mod.vmModId) !== 0) return false
-            const srcText = getProgramSource(mod.compiled.program)
-            const spans = getProgramFunctionSpans(mod.compiled.program)
-            session.attachCurrentProgramSource(srcText, spans)
-            return true
+            return session.moduleStartEvaluate(mod.vmModId) === 0
         },
-        advanceModuleOnDone(session: Pick<RustVmSession, 'moduleMarkFinished' | 'moduleStartEvaluate' | 'attachCurrentProgramSource'>): boolean {
+        advanceModuleOnDone(session: Pick<RustVmSession, 'moduleMarkFinished' | 'moduleStartEvaluate'>): boolean {
             const current = this.moduleOrder[this.moduleIndex]
             if (current) session.moduleMarkFinished(current.vmModId, false)
             if (this.moduleIndex + 1 < this.moduleOrder.length) {

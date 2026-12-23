@@ -23,7 +23,8 @@ export interface RustVmWasmExports {
     vm_free(handle: number): void
     vm_put_word(handle: number, idx: number, word: number): void
     vm_prepare(handle: number, end: number): number
-    vm_set_current_program_source?(handle: number, srcLen: number, spanCount: number): void
+    vm_set_program_source?(handle: number, progId: number, srcLen: number, spanCount: number): void
+    vm_current_prog_id?(handle: number): number
     vm_step(handle: number, fuel: number): number
     vm_result_bits(handle: number): bigint
     vm_result_f64(handle: number): number
@@ -143,8 +144,8 @@ export class RustVmSession {
         return id
     }
 
-    private attachProgramSource(words: number[]): void {
-        if (typeof this.exp.vm_set_current_program_source !== 'function') return
+    private attachProgramSource(progId: number, words: number[]): void {
+        if (typeof this.exp.vm_set_program_source !== 'function') return
         const src = getProgramSource(words)
         const spans = getProgramFunctionSpans(words)
         if (!src || !spans || spans.length === 0) return
@@ -155,7 +156,7 @@ export class RustVmSession {
         const mem = new Uint8Array(this.exp.memory.buffer, ptr, total)
         mem.set(srcBytes, 0)
         mem.set(spanBytes, srcBytes.length)
-        this.exp.vm_set_current_program_source(this.handle, srcBytes.length, (spans.length / 3) | 0)
+        this.exp.vm_set_program_source(this.handle, progId, srcBytes.length, (spans.length / 3) | 0)
     }
 
     loadSource(source: string): void {
@@ -167,7 +168,7 @@ export class RustVmSession {
         if (rc !== 0) {
             throw new Error(`vm_prepare failed with code ${rc}`)
         }
-        this.attachProgramSource(words)
+        this.attachProgramSource(0, words)
     }
 
     step(fuel: number = 0x7fffffff): number {
@@ -218,7 +219,8 @@ export class RustVmSession {
                     if (this.exp.vm_compile_finish(this.handle, words.length) !== 0) {
                         throw new Error('vm_compile_finish failed')
                     }
-                    this.attachProgramSource(words)
+                    const evalProgId = typeof this.exp.vm_current_prog_id === 'function' ? this.exp.vm_current_prog_id(this.handle) : 0
+                    this.attachProgramSource(evalProgId, words)
                 } catch (err: any) {
                     const msgBytes = textEncoder.encode(String(err?.message || err))
                     const msgPtr = this.exp.vm_io_buf_alloc(this.handle, msgBytes.length)

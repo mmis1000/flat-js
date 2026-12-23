@@ -155,9 +155,10 @@ pub extern "C" fn vm_prepare_extra(handle: u32, end: u32) -> i32 {
 }
 
 /// Attaches UTF-8 source text and static `(bytecode_offset, utf16_start, utf16_end)` triples
-/// from `io_buf` to the currently active program (`prog_id`) for lazy `Function.prototype.toString()`.
+/// Attaches source text and function spans from `io_buf` to the specified `prog_id`
+/// for lazy `Function.prototype.toString()`.
 #[no_mangle]
-pub extern "C" fn vm_set_current_program_source(handle: u32, src_len: u32, span_count: u32) {
+pub extern "C" fn vm_set_program_source(handle: u32, prog_id: u32, src_len: u32, span_count: u32) {
     unsafe {
         if let Some(slot) = get_slot_mut(handle) {
             let slen = src_len as usize;
@@ -191,7 +192,7 @@ pub extern "C" fn vm_set_current_program_source(handle: u32, src_len: u32, span_
                     spans.push((pc, s, e));
                     off += 12;
                 }
-                slot.vm.set_current_program_source(src_utf16, spans);
+                slot.vm.set_program_source(prog_id as usize, src_utf16, spans);
             }
         }
     }

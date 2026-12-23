@@ -1042,11 +1042,11 @@ impl Vm {
             .define_own_str_prop(self.realm.global_obj, k, PropDesc::data(value));
     }
 
-    pub fn set_current_program_source(&mut self, source_utf16: Vec<u16>, fn_spans: Vec<(usize, u32, u32)>) {
-        if self.prog_id == 0 {
+    pub fn set_program_source(&mut self, prog_id: usize, source_utf16: Vec<u16>, fn_spans: Vec<(usize, u32, u32)>) {
+        if prog_id == 0 {
             self.main_source_utf16 = source_utf16;
             self.main_fn_spans = fn_spans;
-        } else if let Some(ep) = self.extra_programs.get_mut(self.prog_id - 1) {
+        } else if let Some(ep) = self.extra_programs.get_mut(prog_id - 1) {
             ep.source_utf16 = source_utf16;
             ep.fn_spans = fn_spans;
         }

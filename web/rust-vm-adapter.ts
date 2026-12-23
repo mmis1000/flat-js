@@ -4,6 +4,7 @@
  */
 
 import type { DebugInfo } from '../src/compiler'
+import { getProgramFunctionSpans, getProgramSource } from '../src/compiler/shared'
 import { compileModule, type CompiledModule, type ModuleRequest } from '../src/modules'
 import { resolveFile, type SourceFile } from './module-project'
 
@@ -57,7 +58,7 @@ export interface RustVmExports {
     vm_prepare(handle: number, end: number): number
     vm_put_extra_word(handle: number, idx: number, word: number): void
     vm_prepare_extra(handle: number, end: number): number
-    vm_set_current_program_source(handle: number, srcLen: number, spanCount: number): void
+    vm_set_program_source(handle: number, progId: number, srcLen: number, spanCount: number): void
     vm_step(handle: number, fuel: number): number
     vm_drain_microtasks(handle: number, fuel: number): number
     vm_result_bits(handle: number): bigint
@@ -213,8 +214,8 @@ export class RustVmSession {
             this.exp.vm_put_word(this.handle, i, words[i])
         }
         const st = this.exp.vm_prepare(this.handle, words.length)
-        if (source && fnSpans && fnSpans.length > 0 && typeof this.exp.vm_set_current_program_source === 'function') {
-            this.attachSource(source, fnSpans)
+        if (st === VM_STATUS.DONE) {
+            this.setProgramSource(0, source, fnSpans)
         }
         return st
     }
@@ -225,7 +226,7 @@ export class RustVmSession {
         }
         const st = this.exp.vm_prepare_extra(this.handle, words.length)
         if (st === VM_STATUS.DONE) {
-            this.attachCurrentProgramSource(source, fnSpans)
+            this.setProgramSource(this.getCurrentProgId(), source, fnSpans)
         }
         return st
     }
@@ -235,12 +236,21 @@ export class RustVmSession {
         return this.exp.vm_module_alloc(this.handle, len)
     }
 
-    moduleLoadBytecode(modId: number, words: number[], bodyOffset: number): { status: number; progId: number } {
+    moduleLoadBytecode(
+        modId: number,
+        words: number[],
+        bodyOffset: number,
+        source?: string,
+        fnSpans?: Int32Array | number[]
+    ): { status: number; progId: number } {
         for (let i = 0; i < words.length; i++) {
             this.exp.vm_put_extra_word(this.handle, i, words[i])
         }
         const status = this.exp.vm_module_load_bytecode(this.handle, modId, bodyOffset, words.length)
         const progId = this.exp.vm_module_prog_id(this.handle, modId)
+        if (status === VM_STATUS.DONE) {
+            this.setProgramSource(progId, source, fnSpans)
+        }
         return { status, progId }
     }
 
@@ -310,13 +320,8 @@ export class RustVmSession {
         this.exp.vm_module_mark_finished(this.handle, modId, failed ? 1 : 0)
     }
 
-    attachCurrentProgramSource(source?: string, fnSpans?: Int32Array | number[]): void {
-        if (source && fnSpans && fnSpans.length > 0 && typeof this.exp.vm_set_current_program_source === 'function') {
-            this.attachSource(source, fnSpans)
-        }
-    }
-
-    private attachSource(source: string, fnSpans: Int32Array | number[]): void {
+    setProgramSource(progId: number, source?: string, fnSpans?: Int32Array | number[]): void {
+        if (!source || !fnSpans || fnSpans.length === 0) return
         const srcBytes = enc.encode(source)
         const spansArr = fnSpans instanceof Int32Array ? fnSpans : new Int32Array(fnSpans)
         const spanBytes = new Uint8Array(spansArr.buffer, spansArr.byteOffset, spansArr.byteLength)
@@ -325,7 +330,7 @@ export class RustVmSession {
         const mem = new Uint8Array(this.exp.memory.buffer, ptr, total)
         mem.set(srcBytes, 0)
         mem.set(spanBytes, srcBytes.length)
-        this.exp.vm_set_current_program_source(this.handle, srcBytes.length, (spansArr.length / 3) | 0)
+        this.exp.vm_set_program_source(this.handle, progId, srcBytes.length, (spansArr.length / 3) | 0)
     }
 
     setDebugEnabled(enabled: boolean): void {
@@ -456,7 +461,9 @@ export class RustVmSession {
             for (let i = 0; i < words.length; i++) {
                 this.exp.vm_compile_put_word(this.handle, i, words[i])
             }
-            this.exp.vm_compile_finish(this.handle, words.length)
+            if (this.exp.vm_compile_finish(this.handle, words.length) === VM_STATUS.DONE) {
+                this.setProgramSource(this.getCurrentProgId(), getProgramSource(words), getProgramFunctionSpans(words))
+            }
         } catch (err) {
             const msg = err instanceof Error ? err.message : String(err)
             const len = this.writeIoString(msg)
@@ -502,6 +509,7 @@ export class RustVmSession {
         if (enterStatus !== VM_STATUS.DONE) {
             return { ok: false, error: 'Failed to prepare REPL eval program' }
         }
+        this.setProgramSource(this.getCurrentProgId(), getProgramSource(words), getProgramFunctionSpans(words))
         try {
             while (true) {
                 const st = this.step(50000)
@@ -672,9 +680,15 @@ export function linkAndLoadRustModules(
         rec.vmModId = session.moduleAlloc(rec.id)
     }
 
-    // 2. Load each module's bytecode and hoist its declarations up to bodyOffset
+    // 2. Load each module's bytecode, attach its source + fn spans to its progId, and hoist declarations
     for (const rec of orderNodes) {
-        const { status, progId } = session.moduleLoadBytecode(rec.vmModId, rec.compiled.program, rec.compiled.bodyOffset)
+        const { status, progId } = session.moduleLoadBytecode(
+            rec.vmModId,
+            rec.compiled.program,
+            rec.compiled.bodyOffset,
+            getProgramSource(rec.compiled.program),
+            getProgramFunctionSpans(rec.compiled.program)
+        )
         if (status === VM_STATUS.THROWN) {
             throw new Error(`Module instantiation error in ${rec.id}: ${session.formatError()}`)
         }
