@@ -169,6 +169,7 @@ export default defineComponent({
             renderer: null as THREE.WebGLRenderer | null,
             playerLight: null as THREE.PointLight | null,
             resizeObserver: null as ResizeObserver | null,
+            resizeRafId: 0,
             animationFrameId: 0,
             lastPixelRatio: 1,
             raycaster: raw(new THREE.Raycaster()),
@@ -492,7 +493,13 @@ export default defineComponent({
             scene.add(this.rotateIntentArrow)
 
             this.resizeObserver = new ResizeObserver(() => {
-                this.resizeSurfaces()
+                if (this.resizeRafId) {
+                    return
+                }
+                this.resizeRafId = requestAnimationFrame(() => {
+                    this.resizeRafId = 0
+                    this.resizeSurfaces()
+                })
             })
             this.resizeObserver.observe(wrapper)
             this.resizeSurfaces()
@@ -500,6 +507,10 @@ export default defineComponent({
 
         destroy3D() {
             cancelAnimationFrame(this.animationFrameId)
+            if (this.resizeRafId) {
+                cancelAnimationFrame(this.resizeRafId)
+                this.resizeRafId = 0
+            }
             this.clearOccludedWalls()
 
             const wrapper = this.$refs.wrapper as HTMLDivElement | undefined

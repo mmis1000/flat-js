@@ -686,12 +686,17 @@ export default defineComponent({
     flex-direction: column;
     min-height: 0;
     min-width: 0;
+    overflow: hidden;
     border: 1px solid #222;
 }
 .pane-content {
-    flex: 1;
+    flex: 1 1 auto;
+    min-width: 0;
     min-height: 0;
-    overflow: auto;
+    overflow: hidden;
+}
+.area-debug .pane-content {
+    overflow-y: auto;
 }
 .pane-title {
     display: flex;
@@ -745,8 +750,16 @@ export default defineComponent({
     background: #2b475e;
 }
 .game-pane {
-    flex: 1;
+    flex: 1 1 0;
     min-height: 0;
+    min-width: 0;
+    padding: 10px;
+    box-sizing: border-box;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    background: #02090d;
+    overflow: hidden;
     position: relative;
 }
 .result-pane {
