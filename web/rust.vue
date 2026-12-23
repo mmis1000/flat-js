@@ -48,6 +48,7 @@
                     <span>Code</span>
                     <span class="wasm-badge">Rust WASM</span>
                     <nav class="app-links" aria-label="Project links">
+                        <a href="./rust-repl.html">REPL</a>
                         <a href="./">JS VM</a>
                         <a href="https://github.com/mmis1000/flat-js" target="_blank" rel="noopener noreferrer">GitHub</a>
                         <a href="./example/">Examples</a>

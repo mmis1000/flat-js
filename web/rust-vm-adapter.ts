@@ -497,6 +497,21 @@ export class RustVmSession {
         }
     }
 
+    drainMicrotasks(fuel: number): VmStepStatus {
+        while (true) {
+            const st = this.exp.vm_drain_microtasks(this.handle, fuel) as VmStepStatus
+            if (st === VM_STATUS.HOST_CALL) {
+                this.handleHostCall()
+                continue
+            }
+            if (st === VM_STATUS.COMPILE_REQUEST) {
+                this.handleCompileRequest()
+                continue
+            }
+            return st
+        }
+    }
+
     /**
      * Evaluate a compiled eval program inside a paused frame's lexical scope
      * without disturbing the suspended execution state.
