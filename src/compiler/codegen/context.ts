@@ -245,17 +245,12 @@ export function createCodegenContext(
             }
 
             if (ts.isBinaryExpression(current)) {
+                // Only targets that codegen always resolves by name at runtime belong here.
+                // Arithmetic compound assignments use static slots whenever one is available.
                 switch (current.operatorToken.kind) {
                     case ts.SyntaxKind.AmpersandAmpersandEqualsToken:
                     case ts.SyntaxKind.BarBarEqualsToken:
                     case ts.SyntaxKind.QuestionQuestionEqualsToken:
-                    case ts.SyntaxKind.PercentEqualsToken:
-                    case ts.SyntaxKind.AmpersandEqualsToken:
-                    case ts.SyntaxKind.BarEqualsToken:
-                    case ts.SyntaxKind.CaretEqualsToken:
-                    case ts.SyntaxKind.LessThanLessThanEqualsToken:
-                    case ts.SyntaxKind.GreaterThanGreaterThanEqualsToken:
-                    case ts.SyntaxKind.AsteriskAsteriskEqualsToken:
                         preserveAssignmentTargetNames(map, current.left)
                         break
                     case ts.SyntaxKind.EqualsToken:

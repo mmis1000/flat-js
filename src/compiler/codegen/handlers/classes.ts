@@ -280,7 +280,8 @@ export function generateClasses(node: ts.Node, flag: number, ctx: CodegenContext
     if (ts.isClassDeclaration(node) && !node.name && ctx.anonymousDefault) {
         const res = generateClassValue(node, flag, ctx, 'default')
         const localName = ctx.anonymousDefault
-        const staticAccess = ctx.tryResolveStaticAccess(node, localName)
+        // The binding is written after the class scope is left, so resolve it from outside.
+        const staticAccess = ctx.tryResolveStaticAccess(node.parent, localName)
         if (staticAccess) {
             return [
                 ...res,
@@ -289,7 +290,7 @@ export function generateClasses(node: ts.Node, flag: number, ctx: CodegenContext
                 op(OpCode.Pop)
             ]
         }
-        const runtimeName = ctx.getVariableRuntimeName(node, localName)
+        const runtimeName = ctx.getVariableRuntimeName(node.parent, localName)
         return [
             op(OpCode.GetRecord),
             op(OpCode.Literal, 2, [runtimeName]),

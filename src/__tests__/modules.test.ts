@@ -1,5 +1,6 @@
 import { createModuleLoader, compileModule } from '../index'
 import { snapshotModules, restoreModules } from '../serialization'
+import { getProgramFunctionSpans } from '../compiler/shared'
 
 function host(sources: Record<string, string>) {
     return { globalThis: Object.create(globalThis), load: (id: string) => sources[id] }
@@ -154,4 +155,35 @@ test('a non-extensible global retains lexical bindings between scripts without c
     expect(Object.hasOwn(options.globalThis, 'n')).toBe(false)
     expect(() => loader.runScript('step = 1', 'immutable')).toThrow(TypeError)
     expect(() => loader.runScript('let n', 'duplicate')).toThrow(SyntaxError)
+})
+
+test('anonymous default classes with their own scope initialize the default binding', async () => {
+    const loader = createModuleLoader(host({
+        base: "export default class extends (await Promise.resolve(Array)) { size() { return this.length } }",
+        priv: "export default class { #x = 3; get() { return this.#x } }",
+    }))
+    const { default: Base } = await loader.import('base')
+    expect(Base.name).toBe('default')
+    expect(new Base(4).size()).toBe(4)
+    const { default: Priv } = await loader.import('priv')
+    expect(new Priv().get()).toBe(3)
+})
+
+test('awaited object literals and new import.meta() parse without moving source positions', async () => {
+    const source = [
+        'export let count = 0',
+        'for (await { a() {} }; await { b() {} }; await { c() {} }) { count++; break }',
+        'export let error; try { new import.meta() } catch (e) { error = e }',
+        'export const { f } = await { f: function () { return "(" } }; export function after() { return 1 }',
+    ].join('\n')
+    const ns = await createModuleLoader(host({ a: source })).import('a')
+    expect(ns.count).toBe(1)
+    expect(ns.error).toBeInstanceOf(TypeError)
+
+    const { program } = compileModule(source)
+    const spans = getProgramFunctionSpans(program)!
+    const texts = Array.from({ length: spans.length / 3 }, (_, i) => source.slice(spans[i * 3 + 1], spans[i * 3 + 2]))
+    expect(texts).toEqual(expect.arrayContaining([
+        'a() {}', 'b() {}', 'c() {}', 'function () { return "(" }', 'function after() { return 1 }',
+    ]))
 })
