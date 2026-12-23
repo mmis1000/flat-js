@@ -704,7 +704,7 @@ export default defineComponent({
             let guard = 0
             let done = false
 
-            while (guard++ < 200000) {
+            while (guard++ < 20_000_000) {
                 const st = session.step(1)
                 if (sim.vmBarrierBlocksExecution()) {
                     drainVmBarrier()
@@ -722,7 +722,7 @@ export default defineComponent({
                         const nextProgId = session.getCurrentProgId()
                         const nextPc = session.getCurrentPc()
                         const nextPos = this.getPosAtPc(nextProgId, nextPc)
-                        if (!this.isInternalAtPc(nextProgId, nextPc) && !sameSourceLoc(nextProgId, nextPos, startProgId, startPos)) {
+                        if (nextPos && !this.isInternalAtPc(nextProgId, nextPc) && !sameSourceLoc(nextProgId, nextPos, startProgId, startPos)) {
                             break
                         }
                         continue
@@ -750,7 +750,7 @@ export default defineComponent({
                 const pos = this.getPosAtPc(progId, pc)
                 const depth = session.getFrameCount()
                 const deeper = !stepIn && depth > startDepth
-                if (!deeper && !this.isInternalAtPc(progId, pc) && !sameSourceLoc(progId, pos, startProgId, startPos)) {
+                if (!deeper && pos && !this.isInternalAtPc(progId, pc) && !sameSourceLoc(progId, pos, startProgId, startPos)) {
                     break
                 }
             }
@@ -835,7 +835,7 @@ export default defineComponent({
                                     const nextPc = session.getCurrentPc()
                                     if (!this.isInternalAtPc(nextProgId, nextPc)) {
                                         const nextPos = this.getPosAtPc(nextProgId, nextPc)
-                                        if (!sameSourceLoc(nextProgId, nextPos, prevProgId, prevPos)) {
+                                        if (nextPos && !sameSourceLoc(nextProgId, nextPos, prevProgId, prevPos)) {
                                             const bpLines = this.getBreakpointLinesInPos(nextProgId, nextPos)
                                             if (ignoredLines.size > 0 && !bpLines.some(l => ignoredLines.has(l))) {
                                                 ignoredLines.clear()
@@ -878,7 +878,7 @@ export default defineComponent({
                             const pc = session.getCurrentPc()
                             if (!this.isInternalAtPc(progId, pc)) {
                                 const pos = this.getPosAtPc(progId, pc)
-                                if (!sameSourceLoc(progId, pos, prevProgId, prevPos)) {
+                                if (pos && !sameSourceLoc(progId, pos, prevProgId, prevPos)) {
                                     const bpLines = this.getBreakpointLinesInPos(progId, pos)
                                     if (ignoredLines.size > 0 && !bpLines.some(l => ignoredLines.has(l))) {
                                         ignoredLines.clear()
