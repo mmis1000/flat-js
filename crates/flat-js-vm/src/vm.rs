@@ -2881,6 +2881,58 @@ impl Vm {
             ));
         }
         let Some(r) = target.as_obj() else {
+            let prim_proto = if target.is_number() {
+                Some(self.realm.number_proto)
+            } else if target.is_str() {
+                Some(self.realm.string_proto)
+            } else if target.is_bool() {
+                Some(self.realm.boolean_proto)
+            } else if target.is_sym() {
+                Some(self.realm.symbol_proto)
+            } else if target.is_bigint() {
+                Some(self.realm.bigint_proto)
+            } else {
+                None
+            };
+            if let Some(proto) = prim_proto {
+                let k = self.to_property_key(key);
+                if let Some(d) = self.lookup_proto_prop(Some(proto), k) {
+                    match d.kind {
+                        PropKind::Accessor { set: Some(setter), .. } => {
+                            return Ok(PropSet::Setter(setter, target, val));
+                        }
+                        PropKind::Accessor { set: None, .. } | PropKind::Data { writable: false, .. } => {
+                            if self.strict {
+                                return Err(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Cannot assign to read only or getter-only property"));
+                            }
+                            return Ok(PropSet::Done);
+                        }
+                        PropKind::Data { writable: true, .. } => {}
+                    }
+                } else if let Some(pr) = self.find_proto_proxy(proto, k) {
+                    if let HeapObj::Proxy(px) = self.heap.get(pr) {
+                        let (p_target, p_handler) = (px.target, px.handler);
+                        let Some(handler) = p_handler else {
+                            return Err(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Cannot perform 'set' on a proxy that has been revoked"));
+                        };
+                        let k_set = self.strings.intern_str("set");
+                        if let Some(PropDesc { kind: PropKind::Data { value: tv, .. }, .. }) = self.lookup_proto_prop(Some(handler), PropKey::Str(k_set)) {
+                            if let Some(trap) = tv.as_obj() {
+                                if !tv.is_nullish() {
+                                    return Ok(PropSet::ProxyTrap {
+                                        trap,
+                                        handler,
+                                        target: p_target,
+                                        key,
+                                        val,
+                                        receiver: target,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if self.strict {
                 return Err(make_error_obj(
                     &mut self.heap,
@@ -11482,6 +11534,21 @@ impl Vm {
                                             configurable: false,
                                         },
                                     );
+                                } else if (fl & SLOT_FUNC_DECL) != 0 {
+                                    let is_cfg = self.heap.own_props(self.realm.global_obj)
+                                        .and_then(|p| prop_list_get(p, PropKey::Str(name)))
+                                        .map_or(false, |d| d.configurable);
+                                    if is_cfg {
+                                        self.heap.define_own_str_prop(
+                                            self.realm.global_obj,
+                                            name,
+                                            PropDesc {
+                                                kind: PropKind::Data { value: JsValue::UNDEFINED, writable: true },
+                                                enumerable: true,
+                                                configurable: false,
+                                            },
+                                        );
+                                    }
                                 }
                                 self.heap.get_env_mut(self.root_env).push_binding(name, existing_val.unwrap_or(JsValue::UNDEFINED), fl);
                             } else {
@@ -11659,7 +11726,7 @@ impl Vm {
                                         self.heap.get_env_mut(self.root_env).push_binding(
                                             name,
                                             existing_val.unwrap_or(JsValue::UNDEFINED),
-                                            0,
+                                            SLOT_VAR | SLOT_DELETABLE,
                                         );
                                     }
                                 } else if self.heap.get_env(var_env).resolve_index(name).is_none() {
@@ -15190,6 +15257,7 @@ impl Vm {
                 }
                 // 125: PrefixTilde (~)
                 125 => {
+                    ensure_primitive!(sp - 1, "number", op_pc);
                     let v = self.stack[sp - 1];
                     if let Some(br) = v.as_bigint() {
                         let not = match self.heap.get(br) {
@@ -15197,6 +15265,16 @@ impl Vm {
                             _ => JsBigInt::zero(),
                         };
                         self.stack[sp - 1] = JsValue::from_bigint(self.heap.alloc(HeapObj::BigInt(not)));
+                    } else if v.is_sym() {
+                        let err = make_error_obj(
+                            &mut self.heap,
+                            &mut self.strings,
+                            &self.wk,
+                            self.realm.type_error_proto,
+                            "TypeError",
+                            "Cannot convert a Symbol value to a number",
+                        );
+                        handle_throw!(err);
                     } else {
                         let i = if v.is_int32() { v.as_i32_unchecked() } else { to_int32_f64(value_to_f64(v, &self.strings)) };
                         self.stack[sp - 1] = JsValue::from_i32(!i);
@@ -15445,22 +15523,7 @@ impl Vm {
                 // 137: Yield
                 137 => {
                     sp -= 1;
-                    let mut yielded_val = self.stack[sp];
-                    let is_ag_cur = self.gen_callers.last().map_or(false, |gc| {
-                        matches!(self.heap.get(gc.gen_ref), HeapObj::Generator(g) if g.is_async_gen)
-                    });
-                    if is_ag_cur {
-                        if let Some(pr) = yielded_val.as_obj() {
-                            if let HeapObj::Promise(p) = self.heap.get(pr) {
-                                if p.state == PROMISE_REJECTED {
-                                    let reason = p.result;
-                                    handle_throw!(reason);
-                                } else if p.state == PROMISE_FULFILLED {
-                                    yielded_val = p.result;
-                                }
-                            }
-                        }
-                    }
+                    let yielded_val = self.stack[sp];
                     let gc = self.gen_callers.pop().expect("yield outside generator");
                     let saved_stack = self.stack[gc.gen_sp_base..sp].to_vec();
                     let saved_try_frames: Vec<TryFrame> = self.try_frames.drain(gc.gen_try_base..).map(|mut tf| {
