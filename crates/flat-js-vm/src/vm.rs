@@ -217,6 +217,7 @@ pub(crate) enum FrameType {
     DerivedClassInit { proto: Option<GcRef>, ctor: Option<GcRef>, bind_this: bool },
     ModuleEval(u32),
     ProxyConstructCheck,
+    OverrideReturn(JsValue),
 }
 
 const YS_STAGE_STEP: u8 = 0;
@@ -888,6 +889,8 @@ impl Vm {
         let saved_gen_callers = core::mem::take(&mut self.gen_callers);
         let saved_microtasks = core::mem::take(&mut self.microtasks);
         let saved_pending_host = self.pending_host_call.take();
+        let saved_gc_threshold = self.heap.gc_threshold();
+        self.heap.set_gc_threshold(usize::MAX);
 
         let new_realm_id = self.realms.len() as u16;
         self.realms[saved_realm as usize] = self.realm;
@@ -958,6 +961,7 @@ impl Vm {
         self.gen_callers = saved_gen_callers;
         self.microtasks = saved_microtasks;
         self.pending_host_call = saved_pending_host;
+        self.heap.set_gc_threshold(saved_gc_threshold);
 
         new_global
     }
@@ -1648,6 +1652,10 @@ impl Vm {
             self.root_refs_scratch.push(f.scope);
             if let FrameType::CompileSetProto(p) = f.kind {
                 self.root_refs_scratch.push(p);
+            } else if let FrameType::OverrideReturn(v) = f.kind {
+                if let Some(r) = v.as_gc_ref() {
+                    self.root_refs_scratch.push(r);
+                }
             } else if let FrameType::DerivedClassInit { proto, ctor, .. } = f.kind {
                 if let Some(p) = proto {
                     self.root_refs_scratch.push(p);
@@ -2576,6 +2584,9 @@ impl Vm {
                 let k = self.to_property_key(key);
                 if let PropKey::Str(sr) = k {
                     if self.strings.get(sr).to_rust_string() == "lastIndex" {
+                        if let Some(d) = self.heap.own_props(r).and_then(|p| prop_list_get(p, k)).copied() {
+                            return Ok(self.desc_to_prop_get(d, target));
+                        }
                         return Ok(PropGet::Value(JsValue::from_i32(li as i32)));
                     }
                 }
@@ -3221,9 +3232,41 @@ impl Vm {
                 let k = self.to_property_key(key);
                 if let PropKey::Str(sr) = k {
                     if self.strings.get(sr).to_rust_string() == "lastIndex" {
+                        let writable = self.heap.own_props(r)
+                            .and_then(|p| prop_list_get(p, k))
+                            .map_or(true, |d| match d.kind {
+                                PropKind::Data { writable, .. } => writable,
+                                _ => true,
+                            });
+                        if !writable {
+                            if self.strict {
+                                return Err(make_error_obj(
+                                    &mut self.heap,
+                                    &mut self.strings,
+                                    &self.wk,
+                                    self.realm.type_error_proto,
+                                    "TypeError",
+                                    "Cannot assign to read only property 'lastIndex'",
+                                ));
+                            }
+                            return Ok(PropSet::Done);
+                        }
                         let li = value_to_f64(val, &self.strings).max(0.0) as usize;
                         if let HeapObj::RegExp(re) = self.heap.get_mut(r) {
                             re.last_index = li;
+                        }
+                        if let Some(props) = self.heap.own_props_mut(r) {
+                            if let Some(d) = crate::heap::prop_list_get_mut(props, k) {
+                                if let PropKind::Data { ref mut value, .. } = d.kind {
+                                    *value = val;
+                                }
+                            } else {
+                                prop_list_define(props, k, PropDesc {
+                                    kind: PropKind::Data { value: val, writable: true },
+                                    enumerable: false,
+                                    configurable: false,
+                                });
+                            }
                         }
                         return Ok(PropSet::Done);
                     }
@@ -4033,6 +4076,7 @@ impl Vm {
             }
             return None;
         }
+        let effective = if let FrameType::OverrideReturn(v) = caller.kind { v } else { effective };
         let mut derived_init_after: Option<GcRef> = None;
         let mut derived_bind_this = false;
         if let FrameType::CompileSetProto(proto_ref) = caller.kind {
@@ -9600,7 +9644,7 @@ impl Vm {
 
     fn set_function_name_for_key(&mut self, fn_ref: GcRef, key: PropKey, prefix: &str) {
         let should_set = match self.heap.get(fn_ref) {
-            HeapObj::Fn(f) => f.name == self.wk.empty,
+            HeapObj::Fn(f) => !prefix.is_empty() || f.name == self.wk.empty,
             _ => false,
         };
         if !should_set {
@@ -11388,9 +11432,10 @@ impl Vm {
                             continue;
                         }
                     }
+                    let result_val = if op == 28 { val } else { target };
                     match self.set_property_or_env(target, key, val, false) {
                         Ok(PropSet::Done) => {
-                            self.stack[sp] = if op == 28 { val } else { target };
+                            self.stack[sp] = result_val;
                             sp += 1;
                         }
                         Ok(PropSet::Setter(setter, recv, sval)) => {
@@ -11398,6 +11443,7 @@ impl Vm {
                             self.ensure_stack(arg_start + 2);
                             self.stack[arg_start] = sval;
                             sp = arg_start + 1;
+                            let saved_flen = self.frames.len();
                             sync_to_self!();
                             match self.invoke_callable(
                                 JsValue::from_obj(setter),
@@ -11408,7 +11454,17 @@ impl Vm {
                                 INVOKE_APPLY,
                                 false,
                             ) {
-                                CallOutcome::EnteredFrame | CallOutcome::Returned => {
+                                CallOutcome::EnteredFrame => {
+                                    if let Some(f) = self.frames.get_mut(saved_flen) {
+                                        if f.kind == FrameType::Normal {
+                                            f.kind = FrameType::OverrideReturn(result_val);
+                                        }
+                                    }
+                                    sync_from_self!();
+                                }
+                                CallOutcome::Returned => {
+                                    self.stack[arg_start] = result_val;
+                                    self.sp = arg_start + 1;
                                     sync_from_self!();
                                 }
                                 CallOutcome::HostCall(id) => return StepResult::HostCall(id),
@@ -11424,6 +11480,7 @@ impl Vm {
                             self.stack[arg_start + 2] = pv;
                             self.stack[arg_start + 3] = receiver;
                             sp = arg_start + 4;
+                            let saved_flen = self.frames.len();
                             sync_to_self!();
                             match self.invoke_callable(
                                 JsValue::from_obj(trap),
@@ -11434,7 +11491,17 @@ impl Vm {
                                 INVOKE_APPLY,
                                 false,
                             ) {
-                                CallOutcome::EnteredFrame | CallOutcome::Returned => {
+                                CallOutcome::EnteredFrame => {
+                                    if let Some(f) = self.frames.get_mut(saved_flen) {
+                                        if f.kind == FrameType::Normal {
+                                            f.kind = FrameType::OverrideReturn(result_val);
+                                        }
+                                    }
+                                    sync_from_self!();
+                                }
+                                CallOutcome::Returned => {
+                                    self.stack[arg_start] = result_val;
+                                    self.sp = arg_start + 1;
                                     sync_from_self!();
                                 }
                                 CallOutcome::HostCall(id) => return StepResult::HostCall(id),
@@ -11859,6 +11926,17 @@ impl Vm {
                     sp -= 5;
                     let name = if name_val.is_str() {
                         name_val.as_str_unchecked()
+                    } else if name_val.is_sym() {
+                        let sid = name_val.as_sym_unchecked();
+                        match self.symbols.description(sid) {
+                            Some(dsr) => {
+                                let d = self.strings.get(dsr).to_rust_string();
+                                self.strings.intern_str(&format!("[{d}]"))
+                            }
+                            None => self.wk.empty,
+                        }
+                    } else if !name_val.is_undefined() && !name_val.is_null() {
+                        self.to_str_key(name_val)
                     } else {
                         self.wk.empty
                     };
@@ -13716,63 +13794,186 @@ impl Vm {
                 }
                 // 99, 102, 105, 108, 111: Dynamic compound assignments
                 99 | 102 | 105 | 108 | 111 => {
+                    if op == 99 {
+                        ensure_primitive!(sp - 2, "default", op_pc);
+                        ensure_primitive!(sp - 1, "default", op_pc);
+                    } else {
+                        ensure_numeric!(sp - 2, op_pc);
+                        ensure_numeric!(sp - 1, op_pc);
+                    }
                     sp -= 4;
                     let target = self.stack[sp];
                     let key = self.stack[sp + 1];
                     let a = self.stack[sp + 2];
                     let b = self.stack[sp + 3];
-                    let res = match op {
-                        99 => match self.js_add(a, b) {
+                    let res = if op == 99 {
+                        match self.js_add(a, b) {
                             Ok(v) => v,
                             Err(err) => handle_throw!(err),
-                        },
-                        102 => JsValue::from_f64(value_to_f64(a, &self.strings) - value_to_f64(b, &self.strings)),
-                        105 => JsValue::from_f64(value_to_f64(a, &self.strings) / value_to_f64(b, &self.strings)),
-                        108 => JsValue::from_f64(value_to_f64(a, &self.strings) * value_to_f64(b, &self.strings)),
-                        111 => {
-                            let au = to_uint32_f64(value_to_f64(a, &self.strings));
-                            let bu = to_uint32_f64(value_to_f64(b, &self.strings)) & 0x1F;
-                            JsValue::from_number((au >> bu) as f64)
                         }
-                        _ => unreachable!(),
+                    } else if a.is_bigint() || b.is_bigint() {
+                        let bi_op = match op {
+                            102 => 80,
+                            105 => 96,
+                            108 => 95,
+                            111 => {
+                                let err = make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "BigInts have no unsigned right shift, use >> instead");
+                                handle_throw!(err);
+                            }
+                            _ => unreachable!(),
+                        };
+                        match self.bigint_binop(a, b, bi_op) {
+                            Ok(v) => v,
+                            Err(err) => handle_throw!(err),
+                        }
+                    } else {
+                        match op {
+                            102 => JsValue::from_f64(value_to_f64(a, &self.strings) - value_to_f64(b, &self.strings)),
+                            105 => JsValue::from_f64(value_to_f64(a, &self.strings) / value_to_f64(b, &self.strings)),
+                            108 => JsValue::from_f64(value_to_f64(a, &self.strings) * value_to_f64(b, &self.strings)),
+                            111 => {
+                                let au = to_uint32_f64(value_to_f64(a, &self.strings));
+                                let bu = to_uint32_f64(value_to_f64(b, &self.strings)) & 0x1F;
+                                JsValue::from_number((au >> bu) as f64)
+                            }
+                            _ => unreachable!(),
+                        }
                     };
-                    if let Err(err) = self.set_property_or_env(target, key, res, false) {
-                        handle_throw!(err);
+                    match self.set_property_or_env(target, key, res, false) {
+                        Ok(PropSet::Done) => {
+                            self.stack[sp] = res;
+                            sp += 1;
+                        }
+                        Ok(PropSet::Setter(setter, recv, sval)) => {
+                            let arg_start = sp;
+                            self.ensure_stack(arg_start + 2);
+                            self.stack[arg_start] = sval;
+                            sp = arg_start + 1;
+                            let saved_flen = self.frames.len();
+                            sync_to_self!();
+                            match self.invoke_callable(
+                                JsValue::from_obj(setter),
+                                recv,
+                                arg_start,
+                                1,
+                                arg_start,
+                                INVOKE_APPLY,
+                                false,
+                            ) {
+                                CallOutcome::EnteredFrame => {
+                                    if let Some(f) = self.frames.get_mut(saved_flen) {
+                                        if f.kind == FrameType::Normal {
+                                            f.kind = FrameType::OverrideReturn(res);
+                                        }
+                                    }
+                                    sync_from_self!();
+                                }
+                                CallOutcome::Returned => {
+                                    self.stack[arg_start] = res;
+                                    self.sp = arg_start + 1;
+                                    sync_from_self!();
+                                }
+                                CallOutcome::HostCall(id) => return StepResult::HostCall(id),
+                                CallOutcome::CompileRequest => return StepResult::CompileRequest,
+                                CallOutcome::Throw(err) => handle_throw!(err),
+                            }
+                        }
+                        Ok(PropSet::ProxyTrap { trap, handler, target: pt, key: pk, val: pv, receiver }) => {
+                            let arg_start = sp;
+                            self.ensure_stack(arg_start + 5);
+                            self.stack[arg_start] = JsValue::from_obj(pt);
+                            self.stack[arg_start + 1] = pk;
+                            self.stack[arg_start + 2] = pv;
+                            self.stack[arg_start + 3] = receiver;
+                            sp = arg_start + 4;
+                            let saved_flen = self.frames.len();
+                            sync_to_self!();
+                            match self.invoke_callable(
+                                JsValue::from_obj(trap),
+                                JsValue::from_obj(handler),
+                                arg_start,
+                                4,
+                                arg_start,
+                                INVOKE_APPLY,
+                                false,
+                            ) {
+                                CallOutcome::EnteredFrame => {
+                                    if let Some(f) = self.frames.get_mut(saved_flen) {
+                                        if f.kind == FrameType::Normal {
+                                            f.kind = FrameType::OverrideReturn(res);
+                                        }
+                                    }
+                                    sync_from_self!();
+                                }
+                                CallOutcome::Returned => {
+                                    self.stack[arg_start] = res;
+                                    self.sp = arg_start + 1;
+                                    sync_from_self!();
+                                }
+                                CallOutcome::HostCall(id) => return StepResult::HostCall(id),
+                                CallOutcome::CompileRequest => return StepResult::CompileRequest,
+                                CallOutcome::Throw(err) => handle_throw!(err),
+                            }
+                        }
+                        Err(err) => handle_throw!(err),
                     }
-                    self.stack[sp] = res;
-                    sp += 1;
                 }
                 // 100, 101, 103, 104, 106, 107, 109, 110, 112, 113: Static compound assignments
                 100 | 101 | 103 | 104 | 106 | 107 | 109 | 110 | 112 | 113 => {
+                    if matches!(op, 100 | 101) {
+                        ensure_primitive!(sp - 2, "default", op_pc);
+                        ensure_primitive!(sp - 1, "default", op_pc);
+                    } else {
+                        ensure_numeric!(sp - 2, op_pc);
+                        ensure_numeric!(sp - 1, op_pc);
+                    }
                     let b = self.stack[sp - 1];
                     let a = self.stack[sp - 2];
                     let idx = self.stack[sp - 3].to_i32_fast() as usize;
                     let depth = self.stack[sp - 4].to_i32_fast() as u32;
                     sp -= 4;
 
-                    let res = match op {
-                        100 | 101 => match self.js_add(a, b) {
+                    let res = if matches!(op, 100 | 101) {
+                        match self.js_add(a, b) {
                             Ok(v) => v,
                             Err(err) => handle_throw!(err),
-                        },
-                        103 | 104 => {
-                            if JsValue::both_int32(a, b) {
-                                match a.as_i32_unchecked().checked_sub(b.as_i32_unchecked()) {
-                                    Some(v) => JsValue::from_i32(v),
-                                    None => JsValue::from_f64(a.as_i32_unchecked() as f64 - b.as_i32_unchecked() as f64),
-                                }
-                            } else {
-                                JsValue::from_f64(value_to_f64(a, &self.strings) - value_to_f64(b, &self.strings))
+                        }
+                    } else if a.is_bigint() || b.is_bigint() {
+                        let bi_op = match op {
+                            103 | 104 => 80,
+                            106 | 107 => 96,
+                            109 | 110 => 95,
+                            112 | 113 => {
+                                let err = make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "BigInts have no unsigned right shift, use >> instead");
+                                handle_throw!(err);
                             }
+                            _ => unreachable!(),
+                        };
+                        match self.bigint_binop(a, b, bi_op) {
+                            Ok(v) => v,
+                            Err(err) => handle_throw!(err),
                         }
-                        106 | 107 => JsValue::from_f64(value_to_f64(a, &self.strings) / value_to_f64(b, &self.strings)),
-                        109 | 110 => JsValue::from_f64(value_to_f64(a, &self.strings) * value_to_f64(b, &self.strings)),
-                        112 | 113 => {
-                            let au = to_uint32_f64(value_to_f64(a, &self.strings));
-                            let bu = to_uint32_f64(value_to_f64(b, &self.strings)) & 0x1F;
-                            JsValue::from_number((au >> bu) as f64)
+                    } else {
+                        match op {
+                            103 | 104 => {
+                                if JsValue::both_int32(a, b) {
+                                    match a.as_i32_unchecked().checked_sub(b.as_i32_unchecked()) {
+                                        Some(v) => JsValue::from_i32(v),
+                                        None => JsValue::from_f64(a.as_i32_unchecked() as f64 - b.as_i32_unchecked() as f64),
+                                    }
+                                } else {
+                                    JsValue::from_f64(value_to_f64(a, &self.strings) - value_to_f64(b, &self.strings))
+                                }
+                            }
+                            106 | 107 => JsValue::from_f64(value_to_f64(a, &self.strings) / value_to_f64(b, &self.strings)),
+                            109 | 110 => JsValue::from_f64(value_to_f64(a, &self.strings) * value_to_f64(b, &self.strings)),
+                            112 | 113 => {
+                                let au = to_uint32_f64(value_to_f64(a, &self.strings));
+                                let bu = to_uint32_f64(value_to_f64(b, &self.strings)) & 0x1F;
+                                JsValue::from_number((au >> bu) as f64)
+                            }
+                            _ => unreachable!(),
                         }
-                        _ => unreachable!(),
                     };
 
                     let env_ref = if depth == 0 { scope } else { self.heap.env_outer(scope, depth) };

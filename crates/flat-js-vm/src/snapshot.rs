@@ -394,6 +394,7 @@ impl Vm {
                 }
                 FrameType::ModuleEval(mid) => { w.u8(5); w.u32(mid); }
                 FrameType::ProxyConstructCheck => { w.u8(6); }
+                FrameType::OverrideReturn(v) => { w.u8(7); w.val(v); }
             }
             w.u32(f.prog_id as u32);
             w.u32(f.pc as u32);
@@ -771,6 +772,7 @@ impl Vm {
                 }
                 5 => FrameType::ModuleEval(r.u32()?),
                 6 => FrameType::ProxyConstructCheck,
+                7 => FrameType::OverrideReturn(r.val()?),
                 _ => return Err(VmError::SnapshotError),
             };
             vm.frames.push(CallFrame {

@@ -504,6 +504,15 @@ pub fn prop_list_get(props: &PropList, key: PropKey) -> Option<&PropDesc> {
     None
 }
 
+pub fn prop_list_get_mut(props: &mut PropList, key: PropKey) -> Option<&mut PropDesc> {
+    for (k, d) in props.iter_mut() {
+        if *k == key {
+            return Some(d);
+        }
+    }
+    None
+}
+
 pub fn prop_list_set_data(props: &mut PropList, key: PropKey, value: JsValue) {
     for (k, d) in props.iter_mut() {
         if *k == key {
@@ -1091,6 +1100,17 @@ impl JsRegExp {
         if unicode_sets { canon_flags.push('v'); }
         if sticky { canon_flags.push('y'); }
         let flg_ref = strings.intern_str(&canon_flags);
+        let li_key = strings.intern_str("lastIndex");
+        let mut props = Vec::with_capacity(1);
+        prop_list_define(
+            &mut props,
+            PropKey::Str(li_key),
+            PropDesc {
+                kind: PropKind::Data { value: JsValue::from_i32(0), writable: true },
+                enumerable: false,
+                configurable: false,
+            },
+        );
         Ok(Self {
             regex,
             source: src_ref,
@@ -1103,7 +1123,7 @@ impl JsRegExp {
             dot_all,
             unicode,
             proto,
-            props: None,
+            props: Some(Box::new(props)),
         })
     }
 }
@@ -1195,6 +1215,11 @@ impl Heap {
     #[inline(always)]
     pub fn total_collections(&self) -> usize {
         self.total_collections
+    }
+
+    #[inline(always)]
+    pub fn gc_threshold(&self) -> usize {
+        self.gc_threshold
     }
 
     pub fn set_gc_threshold(&mut self, threshold: usize) {

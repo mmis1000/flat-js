@@ -7396,8 +7396,8 @@ fn regexp_exec_impl(
     let found: Option<FoundMatch> = if !unicode && !hay.is_ascii() {
         let u16_units: Vec<u16> = hay.encode_utf16().collect();
         if start_pos > u16_units.len() {
-            if let HeapObj::RegExp(re) = heap.get_mut(re_ref) {
-                if global || sticky { re.last_index = 0; }
+            if global || sticky {
+                sync_regexp_last_index(heap, strings, re_ref, 0);
             }
             return Ok(JsValue::NULL);
         }
@@ -7426,8 +7426,8 @@ fn regexp_exec_impl(
         }
     } else {
         if start_pos > hay.len() {
-            if let HeapObj::RegExp(re) = heap.get_mut(re_ref) {
-                if global || sticky { re.last_index = 0; }
+            if global || sticky {
+                sync_regexp_last_index(heap, strings, re_ref, 0);
             }
             return Ok(JsValue::NULL);
         }
@@ -7460,9 +7460,7 @@ fn regexp_exec_impl(
     match found {
         Some((start, end, groups, named)) => {
             if global || sticky {
-                if let HeapObj::RegExp(re) = heap.get_mut(re_ref) {
-                    re.last_index = end;
-                }
+                sync_regexp_last_index(heap, strings, re_ref, end);
             }
             let mut arr = JsArray::new(Some(realm.array_proto));
             let mut idx_arr_opt = if has_indices { Some(JsArray::new(Some(realm.array_proto))) } else { None };
@@ -7537,11 +7535,23 @@ fn regexp_exec_impl(
         }
         None => {
             if global || sticky {
-                if let HeapObj::RegExp(re) = heap.get_mut(re_ref) {
-                    re.last_index = 0;
-                }
+                sync_regexp_last_index(heap, strings, re_ref, 0);
             }
             Ok(JsValue::NULL)
+        }
+    }
+}
+
+fn sync_regexp_last_index(heap: &mut Heap, strings: &mut StringPool, re_ref: GcRef, new_li: usize) {
+    let li_key = PropKey::Str(strings.intern_str("lastIndex"));
+    if let HeapObj::RegExp(re) = heap.get_mut(re_ref) {
+        re.last_index = new_li;
+        if let Some(props) = re.props.as_mut() {
+            if let Some(d) = crate::heap::prop_list_get_mut(props, li_key) {
+                if let PropKind::Data { ref mut value, .. } = d.kind {
+                    *value = JsValue::from_i32(new_li as i32);
+                }
+            }
         }
     }
 }
