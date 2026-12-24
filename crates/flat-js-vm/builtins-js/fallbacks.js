@@ -384,8 +384,8 @@
     arrayFallback("join", ARG_OBJ | THIS_NOT_ARRAY | HOLES | ELEM_OBJ, function (separator) {
         return joinWith(toObj(this), separator, toStr);
     });
-    def(arrProto, "toLocaleString", function toLocaleString() {
-        return joinWith(toObj(this), ",", function (v) { return toStr(v.toLocaleString()); }); // observable
+    def(arrProto, "toLocaleString", function toLocaleString(locales, options) {
+        return joinWith(toObj(this), ",", function (v) { return toStr(v.toLocaleString(locales, options)); }); // observable
     }, 0);
 
     // --- Function.prototype.apply, Reflect.apply, Reflect.construct with an array-like list ---
@@ -639,6 +639,18 @@
         };
         markAll(true);
         return get;
+    };
+    // GetPrototypeFromConstructor for the classes of such a global. `prototypeOf` makes the global if necessary.
+    const { realmHook, realmProto } = __vm__;
+    __vm__.lib.lazyPrototypes = (hook, prototypeOf) => {
+        __vm__.defineRootHook(hook, prototypeOf);
+        return (newTarget, kind) => {
+            const proto = newTarget.prototype;
+            if (isObj(proto)) return proto;
+            realmProto(newTarget, undefined); // Throws for a revoked proxy
+            const other = realmHook(newTarget, hook);
+            return other(kind);
+        };
     };
     // `this` is the native function that was called
     __vm__.defineRootHook("[loadGlobals]", function () {

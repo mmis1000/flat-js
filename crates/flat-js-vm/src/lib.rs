@@ -1,12 +1,16 @@
 //! Linear-memory WebAssembly / Rust execution backend for `flat-js`.
 
+pub mod agents;
 pub mod bigint;
 mod bridge;
+mod text;
 pub mod builtins;
 pub mod debug;
 pub mod heap;
 pub mod limits;
-pub mod intl;
+pub mod intl_data;
+pub mod locale;
+pub mod locale_data;
 pub mod precompiled_builtins;
 pub mod regexp;
 pub mod temporal;
@@ -28,6 +32,8 @@ pub const STATUS_COMPILE_REQUEST: i32 = 4;
 pub const STATUS_DEBUGGER_PAUSE: i32 = 5;
 /// JS read the clock (`Date.now()`, `new Date()`, `Temporal.Now`). Reply with `vm_host_return_f64` in epoch milliseconds.
 pub const STATUS_TIME_REQUEST: i32 = 6;
+/// `Atomics.wait` waits for another VM of the instance. `vm_step` goes on once that is over.
+pub const STATUS_WAITING: i32 = 7;
 pub const STATUS_ERROR: i32 = -1;
 
 // --- Single-instance Benchmark ABI (matches `scripts/wasm-prototype/bench-core.mjs`) ---
@@ -93,15 +99,15 @@ pub extern "C" fn vm_new() -> u32 {
             vm: Vm::new(),
             io_buf: Vec::new(),
         };
-        for (i, slot) in table.iter_mut().enumerate() {
-            if slot.is_none() {
-                *slot = Some(entry);
-                return i as u32;
-            }
+        let id = table.iter().position(Option::is_none).unwrap_or(table.len());
+        if id == table.len() {
+            table.push(None);
         }
-        let id = table.len() as u32;
-        table.push(Some(entry));
-        id
+        table[id] = Some(entry);
+        if let Some(slot) = &mut table[id] {
+            slot.vm.heap.agent = id as u32;
+        }
+        id as u32
     }
 }
 
@@ -111,8 +117,69 @@ pub extern "C" fn vm_free(handle: u32) {
         let table = &mut *VM_TABLE.0.get();
         if let Some(slot) = table.get_mut(handle as usize) {
             *slot = None;
+            agents::leave(handle);
         }
     }
+}
+
+// --- Several VMs that share memory ---
+
+/// Let `Atomics.wait` stop a VM. The host then runs the others in turns.
+#[no_mangle]
+pub extern "C" fn vm_set_can_block(handle: u32, enabled: u32) {
+    unsafe {
+        if let Some(slot) = get_slot_mut(handle) {
+            slot.vm.heap.can_block = enabled != 0;
+        }
+    }
+}
+
+/// When the next `Atomics.wait` or `waitAsync` of a VM times out, by the clock that the host supplies.
+/// Infinity if only another VM can end them, and -1 if there are none.
+#[no_mangle]
+pub extern "C" fn vm_wait_deadline(handle: u32) -> f64 {
+    agents::deadline(handle)
+}
+
+/// End the waits whose time is over. If there are any, the promises of `waitAsync` settle in the next `vm_drain_microtasks`.
+#[no_mangle]
+pub extern "C" fn vm_expire_waits(handle: u32, now: f64) -> u32 {
+    agents::expire(handle, now)
+}
+
+/// Whether another VM or the time ended a wait of this one, so that it can go on
+#[no_mangle]
+pub extern "C" fn vm_has_ended_waits(handle: u32) -> u32 {
+    agents::has_ended(handle) as u32
+}
+
+/// Take the memory of a `SharedArrayBuffer` that is an argument of the pending host call. Returns a number for `vm_host_return_shared`, or -1.
+#[no_mangle]
+pub extern "C" fn vm_host_call_arg_shared(handle: u32, idx: u32) -> i32 {
+    unsafe {
+        let Some(slot) = get_slot_mut(handle) else { return -1; };
+        let buffer = slot.vm.pending_host_call().and_then(|p| p.args.get(idx as usize)).and_then(|v| v.as_obj());
+        match buffer.map(|r| slot.vm.heap.get(r)) {
+            Some(heap::HeapObj::ArrayBuffer(b)) => agents::send(&b.data, b.max_byte_length).map_or(-1, |id| id as i32),
+            _ => -1,
+        }
+    }
+}
+
+/// Return a `SharedArrayBuffer` for memory from another VM as the result of the pending host call.
+#[no_mangle]
+pub extern "C" fn vm_host_return_shared(handle: u32, id: u32) -> i32 {
+    unsafe {
+        let (Some(slot), Some((data, max))) = (get_slot_mut(handle), agents::receive(id)) else { return -1; };
+        let buffer = slot.vm.shared_buffer(data, max);
+        slot.vm.resume_host_return(buffer).map_or(-1, |_| 0)
+    }
+}
+
+/// The host does not need this memory any more.
+#[no_mangle]
+pub extern "C" fn vm_release_shared(id: u32) {
+    agents::drop_parcel(id);
 }
 
 #[no_mangle]
@@ -229,13 +296,14 @@ pub extern "C" fn vm_seed_random(handle: u32, seed: u64) {
 pub extern "C" fn vm_step(handle: u32, fuel: u32) -> i32 {
     unsafe {
         match get_slot_mut(handle) {
-            Some(slot) => match { limits::start_slice(); slot.vm.step(fuel) } {
+            Some(slot) => match { limits::start_slice(); if !slot.vm.resume_wait() { return STATUS_WAITING; } slot.vm.step(fuel) } {
                 StepResult::Done(v) => {
                     slot.vm.last_result = v;
                     STATUS_DONE
                 }
                 StepResult::Yielded => STATUS_YIELD_FUEL,
                 StepResult::HostCall(vm::HOST_ID_TIME) => STATUS_TIME_REQUEST,
+                StepResult::HostCall(vm::HOST_ID_WAIT) => STATUS_WAITING,
                 StepResult::HostCall(_) => STATUS_HOST_CALL,
                 StepResult::CompileRequest => STATUS_COMPILE_REQUEST,
                 StepResult::DebuggerPause => STATUS_DEBUGGER_PAUSE,
@@ -621,10 +689,11 @@ pub extern "C" fn vm_gc_live_count(handle: u32) -> u32 {
 pub extern "C" fn vm_drain_microtasks(handle: u32, fuel: u32) -> i32 {
     unsafe {
         match get_slot_mut(handle) {
-            Some(slot) => match { limits::start_slice(); slot.vm.drain_microtasks(fuel) } {
+            Some(slot) => match { limits::start_slice(); if !slot.vm.resume_wait() { return STATUS_WAITING; } slot.vm.drain_microtasks(fuel) } {
                 StepResult::Done(_) => STATUS_DONE,
                 StepResult::Yielded => STATUS_YIELD_FUEL,
                 StepResult::HostCall(vm::HOST_ID_TIME) => STATUS_TIME_REQUEST,
+                StepResult::HostCall(vm::HOST_ID_WAIT) => STATUS_WAITING,
                 StepResult::HostCall(_) => STATUS_HOST_CALL,
                 StepResult::CompileRequest => STATUS_COMPILE_REQUEST,
                 StepResult::DebuggerPause => STATUS_DEBUGGER_PAUSE,

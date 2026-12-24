@@ -853,6 +853,8 @@ pub(crate) struct ArrayCallbackFrame {
 
 /// `PendingHostCall::host_id` when the VM needs the current time. The host replies with epoch milliseconds.
 pub const HOST_ID_TIME: u32 = u32::MAX;
+/// The same when the VM waits for another one
+pub const HOST_ID_WAIT: u32 = u32::MAX - 1;
 
 #[derive(Clone, Debug)]
 pub struct PendingHostCall {
@@ -1918,6 +1920,39 @@ impl Vm {
         Ok(())
     }
 
+    /// Goes on after `Atomics.wait` if that is over. Returns whether the VM can run.
+    pub fn resume_wait(&mut self) -> bool {
+        if !self.pending_host_call.as_ref().is_some_and(|p| p.host_id == HOST_ID_WAIT) {
+            return true;
+        }
+        let Some((_, timed_out)) = crate::agents::next_ended(self.heap.agent, false) else { return false };
+        let result = JsValue::from_str(self.strings.intern_str(if timed_out { "timed-out" } else { "ok" }));
+        self.resume_host_return(result).is_ok()
+    }
+
+    /// A `SharedArrayBuffer` for memory that another VM may use too
+    pub fn shared_buffer(&mut self, data: crate::agents::Bytes, max_byte_length: Option<usize>) -> JsValue {
+        let proto = Some(self.realm.sab_proto);
+        JsValue::from_obj(self.heap.alloc(HeapObj::ArrayBuffer(crate::heap::JsArrayBuffer { data, max_byte_length, shared: true, detached: false, immutable: false, proto })))
+    }
+
+    fn next_microtask(&mut self) -> Option<Microtask> {
+        // Another VM, or the time, can end the waits of `Atomics.waitAsync`
+        while !self.heap.wait_resolvers.is_empty() {
+            let Some((id, timed_out)) = crate::agents::next_ended(self.heap.agent, true) else { break };
+            let Some(at) = self.heap.wait_resolvers.iter().position(|r| r.0 == id) else { continue };
+            let (_, resolve) = self.heap.wait_resolvers.remove(at);
+            let value = JsValue::from_str(self.strings.intern_str(if timed_out { "timed-out" } else { "ok" }));
+            let target_promise = self.alloc_promise(0, JsValue::UNDEFINED);
+            self.microtasks.push_back(Microtask {
+                reaction: PromiseReaction::Then { target_promise, on_fulfilled: resolve.as_obj(), on_rejected: None },
+                is_rejected: false,
+                value,
+            });
+        }
+        self.microtasks.pop_front()
+    }
+
     /// Resume after `StepResult::HostCall` by throwing a JS error value.
     pub fn resume_host_throw(&mut self, err: JsValue) -> StepResult {
         if self.pending_host_call.take().is_none() {
@@ -2393,6 +2428,9 @@ impl Vm {
             t.val(nt);
         }
         t.opt(self.pending_instance_proto);
+        for &(_, resolve) in &self.heap.wait_resolvers {
+            t.val(resolve);
+        }
         for m in &self.heap.last_matches {
             t.str(m.input);
             t.str(m.subject);
@@ -9587,6 +9625,15 @@ impl Vm {
                     self.pending_host_call = Some(PendingHostCall { host_id: HOST_ID_TIME, this_val: JsValue::UNDEFINED, args: Vec::new(), ret_dst });
                     return CallOutcome::HostCall(HOST_ID_TIME);
                 }
+                if id == crate::builtins::B_VM_ATOMICS_WAIT && self.heap.can_block
+                    && crate::builtins::is_wait_value(&self.heap, &self.stack[arg_start..arg_start + arg_count]) {
+                    let args = &self.stack[arg_start..arg_start + 3];
+                    if let Some(HeapObj::ArrayBuffer(b)) = args[0].as_obj().map(|r| self.heap.get(r)) {
+                        crate::agents::wait(&b.data, args[1].to_f64() as usize, self.heap.agent, 0, args[2].to_f64());
+                    }
+                    self.pending_host_call = Some(PendingHostCall { host_id: HOST_ID_WAIT, this_val: JsValue::UNDEFINED, args: Vec::new(), ret_dst });
+                    return CallOutcome::HostCall(HOST_ID_WAIT);
+                }
                 if invoke_type == INVOKE_CONSTRUCT && eff_new_target != callee_val {
                     if let Some(hook) = eff_new_target.as_obj()
                         .filter(|&nt| self.has_exotic_prototype(nt))
@@ -11405,7 +11452,7 @@ impl Vm {
                 other => return other,
             }
         }
-        while let Some(mt) = self.microtasks.pop_front() {
+        while let Some(mt) = self.next_microtask() {
             match mt.reaction {
                 PromiseReaction::Then { target_promise, on_fulfilled, on_rejected } => {
                     let handler = if mt.is_rejected { on_rejected } else { on_fulfilled };

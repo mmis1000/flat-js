@@ -1450,7 +1450,7 @@ impl JsWeakMap {
 
 /// Raw linear-memory `ArrayBuffer`.
 pub struct JsArrayBuffer {
-    pub data: Vec<u8>,
+    pub data: crate::agents::Bytes,
     pub max_byte_length: Option<usize>,
     /// `SharedArrayBuffer`
     pub shared: bool,
@@ -2106,6 +2106,13 @@ pub struct Heap {
     pub resolver_props: PropList,
     /// One entry per realm that has matched a RegExp
     pub last_matches: Vec<crate::regexp::LastMatch>,
+    /// Which of the VMs of this instance it is
+    pub agent: u32,
+    /// Whether `Atomics.wait` stops the VM until another one wakes it. Alone, it would wait for ever.
+    pub can_block: bool,
+    /// The functions that settle the promises of `Atomics.waitAsync`, by the number of the call
+    pub wait_resolvers: Vec<(u32, JsValue)>,
+    pub last_wait: u32,
 }
 
 impl Heap {
@@ -2124,6 +2131,10 @@ impl Heap {
             random_state: 0,
             resolver_props: Vec::new(),
             last_matches: Vec::new(),
+            agent: 0,
+            can_block: false,
+            wait_resolvers: Vec::new(),
+            last_wait: 0,
         }
     }
 

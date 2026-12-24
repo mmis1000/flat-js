@@ -262,20 +262,27 @@ console.log([...range(1, 10)])
 
 const HOST_SETUP = `(host, publish) => {
     const { stringify } = JSON
+    const toText = String
+    const { print, clear } = host
     const format = value => {
         if (typeof value === 'object' && value !== null) {
             try { return stringify(value, null, 2) } catch {}
         }
-        return String(value)
+        return toText(value)
     }
-    const write = (...args) => host.print(args.map(format).join(' '))
-    publish('clear', host.clear)
-    publish('print', function print(...args) { write(...args) })
+    // Later scripts can replace array methods and iterators, so this uses neither
+    const write = args => {
+        let text = ''
+        for (let i = 0; i < args.length; i++) text += (i > 0 ? ' ' : '') + format(args[i])
+        print(text)
+    }
+    publish('clear', clear)
+    publish('print', function print(...args) { write(args) })
     publish('console', {
-        log(...args) { write(...args) },
-        info(...args) { write(...args) },
-        warn(...args) { write(...args) },
-        error(...args) { write(...args) },
+        log(...args) { write(args) },
+        info(...args) { write(args) },
+        warn(...args) { write(args) },
+        error(...args) { write(args) },
     })
 }`
 

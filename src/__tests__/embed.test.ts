@@ -118,13 +118,13 @@ describe('scripts', () => {
 
 describe('private state', () => {
     const setup = `(() => {
+        const { apply } = Reflect
         const handlers = { __proto__: null }
         let count = 0
         __host__.trigger = args => {
             const results = []
             for (let i = 0; i < count; i++) {
-                const handler = handlers[i]
-                results[i] = handler(...args)
+                results[i] = apply(handlers[i], undefined, args)
             }
             return results
         }
@@ -165,6 +165,19 @@ describe('private state', () => {
         session.evaluateSync('__host__.trigger = 5', { privileged: true })
         expect(session.evaluateSync('[__host__.trigger, __host__.fake, caught.length]', { privileged: true })).toEqual([5, undefined, 0])
         expect(session.evaluateSync('__host__')).toEqual({ fake: true })
+    })
+
+    test('the guest cannot intercept the arguments of a handler', () => {
+        const session = start()
+        session.evaluateSync(setup, { privileged: true })
+        session.evaluateSync(`
+            globalThis.log = []
+            onEvent((a, b) => { log[log.length] = a + b })
+            Array.prototype[Symbol.iterator] = function () { log[log.length] = 'caught'; return { next: () => ({ done: true }) } }
+            Reflect.apply = Function.prototype.apply = Function.prototype.call = () => { log[log.length] = 'called' }
+        `)
+        session.evaluateSync('__host__.trigger(__args__)', { privileged: true, args: [1, 2] })
+        expect(session.evaluateSync('log.join()')).toBe('3')
     })
 
     test('the guest cannot reach the handlers of others', () => {
@@ -575,5 +588,34 @@ describe('compilers', () => {
             worker.close()
         }
         await expect(worker.script('1', 'x')).rejects.toThrow(/closed/)
+    })
+})
+
+describe('Atomics.waitAsync', () => {
+    const wait = (ms: string) => `Atomics.waitAsync(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ${ms}).value`
+
+    test('it times out', async () => {
+        const session = start()
+        const began = Date.now()
+        expect(await session.evaluate(`Promise.all([${wait('60')}, ${wait('20')}]).then(r => r.join())`)).toBe('timed-out,timed-out')
+        expect(Date.now() - began).toBeGreaterThanOrEqual(50)
+    })
+
+    test('a wait that ends in time does not time out', async () => {
+        const session = start({ globals: ['timers'] })
+        expect(await session.evaluate(`
+            const a = new Int32Array(new SharedArrayBuffer(4))
+            const { value } = Atomics.waitAsync(a, 0, 0, 1000)
+            setTimeout(() => { globalThis.woken = Atomics.notify(a, 0) }, 5)
+            value.then(result => result + woken)
+        `)).toBe('ok1')
+        await session.idle()
+    })
+
+    test('idle() waits for the time but not for a wait without end', async () => {
+        const session = start()
+        session.evaluateSync(`globalThis.log = []; ${wait('20')}.then(r => log.push(r)); ${wait('Infinity')}.then(r => log.push(r)); 0`)
+        await session.idle()
+        expect(session.evaluateSync('log.join()')).toBe('timed-out')
     })
 })

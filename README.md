@@ -135,13 +135,11 @@ A sync call may also be answered later: the script stays paused, and only `evalu
 
 ```js
 session.evaluateSync(`(() => {
+  const { apply } = Reflect
   const handlers = { __proto__: null }
   let count = 0
   __host__.trigger = args => {
-    for (let i = 0; i < count; i++) {
-      const handler = handlers[i]
-      handler(...args)
-    }
+    for (let i = 0; i < count; i++) apply(handlers[i], undefined, args)
   }
   globalThis.onEvent = handler => { handlers[count++] = handler }
 })()`, { privileged: true })
@@ -152,7 +150,7 @@ session.evaluateSync('__host__.trigger(__args__)', { privileged: true, args: [{ 
 
 `args` passes values to a script, which sees them as the array `__args__`. With `privileged` it also sees `__host__`, one object that all privileged scripts of the session share. Both are constants of that script, not globals, so other scripts, `eval` and `new Function` cannot reach them. Never set `privileged` for untrusted code, and do not hand `__host__` to a guest function. Variables that a privileged script declares at its top level are still global, so wrap it in a function.
 
-The example is careful because the guest can change built-ins: `push`, array iterators or a setter on `Array.prototype` would reveal a normal array, and `handlers[i]()` would pass `handlers` as `this`.
+The example is careful because the guest can change built-ins: `push`, array iterators or a setter on `Array.prototype` would reveal a normal array, and `handlers[i]()` would pass `handlers` as `this`. `handler(...args)` is not safe either, because the spread calls `Array.prototype[Symbol.iterator]`. A rest parameter such as `(...args) => {}` does not.
 
 ### Limits
 

@@ -52,6 +52,8 @@ export interface VmExports {
     vm_module_finish_namespace(vm: number, module: number, count: number): void
     vm_module_set_deps(vm: number, module: number, hasAwait: number, count: number, asyncCount: number): void
     vm_switch_realm(vm: number, realm: number): number
+    vm_wait_deadline(vm: number): number
+    vm_expire_waits(vm: number, now: number): number
 }
 
 /** The answer of `vm_step` and `vm_drain_microtasks` */

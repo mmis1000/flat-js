@@ -3481,7 +3481,8 @@
             return i;
         };
 
-        // This agent is the only one, so plain element reads and writes are atomic
+        // Another agent can run between two instructions, but not during a read or write of an element
+        const { atomicsSwap } = __vm__;
         const revalidate = function (ta, i) {
             const len = vmTaInfo(ta, 0);
             if (len < 0) throw new TypeErrorCtor("TypedArray buffer is detached");
@@ -3507,8 +3508,9 @@
                 const i = validateAtomic(typedArray, index, false, true);
                 const v = toElement(typedArray, value);
                 revalidate(typedArray, i);
-                const old = typedArray[i];
-                typedArray[i] = op(old, typeof v === "number" ? v | 0 : v);
+                let old;
+                do old = typedArray[i];
+                while (!atomicsSwap(typedArray, i, old, old, op(old, typeof v === "number" ? v | 0 : v)));
                 return old;
             }, 3);
             __vm__.setMeta(AtomicsObj[name], name, 3, false);
@@ -3524,10 +3526,9 @@
             const expected = toElement(typedArray, expectedValue);
             const replacement = toElement(typedArray, replacementValue);
             revalidate(typedArray, i);
-            const old = typedArray[i];
-            // Compare as elements: 65535 matches -1 in an Int16Array
-            typedArray[i] = expected;
-            typedArray[i] = typedArray[i] === old ? replacement : old;
+            let old;
+            do old = typedArray[i];
+            while (!atomicsSwap(typedArray, i, old, expected, replacement));
             return old;
         }, 4);
         const bigIntAsIntN = BigInt.asIntN;
@@ -3535,9 +3536,9 @@
         const byteOffsetOf = function (ta, i) {
             return vmTaInfo(ta, 1) + i * (isBigIntTA(ta) ? 8 : 4);
         };
-        // Pending `waitAsync` calls, oldest first
-        let waiters = null;
-        // Returns "not-equal", "timed-out", or undefined when the caller has to wait
+        const { atomicsWait, atomicsWaitAsync, atomicsNotify } = __vm__;
+        const dateNow = Date.now;
+        // Returns "not-equal", "timed-out", or where the caller has to wait
         const startWait = function (ta, index, value, timeout) {
             if (!isValidAtomicTA(ta, true)) {
                 throw new TypeErrorCtor("Atomics.wait requires an Int32Array or BigInt64Array");
@@ -3547,44 +3548,30 @@
             const i = validateAtomic(ta, index, true);
             const v = isBigIntTA(ta) ? toBigInt(value) : value | 0;
             const t = +timeout;
+            // Reading the clock can stop this agent, so that comes before looking at the value
+            const deadline = t > 0 && t < Infinity ? dateNow() + t : Infinity;
             if (ta[i] !== (typeof v === "bigint" ? bigIntAsIntN(64, v) : v)) return "not-equal";
-            return t <= 0 ? "timed-out" : { __proto__: null, buffer, at: byteOffsetOf(ta, i), resolve: undefined, next: null };
+            return t <= 0 ? "timed-out" : { __proto__: null, buffer, at: byteOffsetOf(ta, i), deadline, v };
         };
         def(Atomics, "wait", function wait(typedArray, index, value, timeout) {
             const res = startWait(typedArray, index, value, timeout);
-            // Nobody else could wake this agent
-            return typeof res === "string" ? res : "timed-out";
+            return typeof res === "string" ? res : atomicsWait(res.buffer, res.at, res.deadline, res.v);
         }, 4);
         def(Atomics, "waitAsync", function waitAsync(typedArray, index, value, timeout) {
             const res = startWait(typedArray, index, value, timeout);
             if (typeof res === "string") return { async: false, value: res };
-            const promise = new PromiseCtor((resolve) => { res.resolve = resolve; });
-            if (waiters === null) waiters = res;
-            else {
-                let last = waiters;
-                while (last.next !== null) last = last.next;
-                last.next = res;
-            }
+            let waits;
+            const promise = new PromiseCtor((resolve) => { waits = atomicsWaitAsync(res.buffer, res.at, res.deadline, res.v, resolve); });
+            if (!waits) return { async: false, value: "not-equal" };
             return { async: true, value: promise };
         }, 4);
         def(Atomics, "notify", function notify(typedArray, index, count) {
             const i = validateAtomic(typedArray, index, true);
-            const max = count === undefined ? Infinity : toIntOrInf(count);
-            const buffer = vmCall(taBufferOf, typedArray);
-            const at = byteOffsetOf(typedArray, i);
-            let woken = 0;
-            let prev = null;
-            for (let w = waiters; w !== null && woken < max; w = w.next) {
-                if (w.buffer !== buffer || w.at !== at) {
-                    prev = w;
-                    continue;
-                }
-                if (prev === null) waiters = w.next;
-                else prev.next = w.next;
-                woken++;
-                (0, w.resolve)("ok");
-            }
-            return woken;
+            let max = Infinity;
+            if (count !== undefined) max = toIntOrInf(count);
+            const woken = atomicsNotify(vmCall(taBufferOf, typedArray), byteOffsetOf(typedArray, i), max);
+            for (let k = 1; k < woken.length; k++) (0, woken[k])("ok");
+            return woken[0];
         }, 3);
     }
 

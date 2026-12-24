@@ -129,6 +129,9 @@ const FUEL = 50_000
 /** A session gives other work of the host a chance this often. */
 const TURN_MS = 10
 
+/** The timer for the first promise of `Atomics.waitAsync` that times out. The guest numbers its own timers from 0. */
+const WAIT_TIMER = -1
+
 const nextTurn = () => new Promise<void>(resolve => { setTimeout(resolve, 0) })
 
 export class Session {
@@ -541,6 +544,8 @@ export class Session {
     #startTimer(id: number, ms: number, every?: number) {
         const fire = () => {
             const timer = this.#timers.get(id)!
+            // The clock of the VM can be another one, but this much time has passed
+            if (id === WAIT_TIMER) this.#guard(vm => vm.vm_expire_waits(VM, vm.vm_wait_deadline(VM)))
             if (every === undefined) {
                 this.#timers.delete(id)
             } else {
@@ -824,8 +829,16 @@ export class Session {
                     this.#dispatch(vm, job, ['error'])
                 } else {
                     this.#current = undefined
+                    this.#watchWaits(vm)
                 }
         }
+    }
+
+    /** Come back when a promise of `Atomics.waitAsync` times out */
+    #watchWaits(vm: VmExports) {
+        const deadline = vm.vm_wait_deadline(VM)
+        this.#stopTimer(WAIT_TIMER)
+        if (deadline >= 0 && deadline < Infinity) this.#startTimer(WAIT_TIMER, Math.max(0, deadline - (this.#options.now ?? Date.now)()))
     }
 
     #finishError(error: GuestError) {

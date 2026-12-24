@@ -14,7 +14,7 @@ const srcPaths = [
     path.resolve(__dirname, '../crates/flat-js-vm/builtins-js/intl.js'),
 ]
 // Intl is a partial implementation that doesn't follow this rule yet
-const unchecked = ['intl.js']
+const unchecked = []
 let problemCount = 0
 for (const p of srcPaths) {
     if (unchecked.includes(path.basename(p))) continue

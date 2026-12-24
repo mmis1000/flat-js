@@ -112,6 +112,15 @@ impl JsRegExp {
     }
 
     /// Call `f` for each match from code unit `start` on, until it returns false.
+    pub fn is_match(&self, s: &JsString) -> bool {
+        let mut found = false;
+        self.each_match(s, 0, |_| {
+            found = true;
+            false
+        });
+        found
+    }
+
     fn each_match(&self, s: &JsString, start: usize, f: impl FnMut(&regress::Match) -> bool) {
         crate::limits::metered(|| self.each_match_unmetered(s, start, f));
     }

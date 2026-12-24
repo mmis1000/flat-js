@@ -1,5 +1,6 @@
 //! Realm intrinsics and leaf native Rust builtins (100% non-reentrant).
 
+use crate::agents::Bytes;
 use crate::bigint::JsBigInt;
 use crate::heap::{
     CLS_ARGUMENTS, CLS_DATE, CLS_FIN_REG, CLS_NONE, CLS_RECORD, CLS_WEAKREF,
@@ -138,16 +139,6 @@ pub struct Realm {
     pub typed_array_protos: [GcRef; 11],
     pub data_view_proto: GcRef,
     pub weakref_proto: GcRef,
-    pub intl_locale_proto: GcRef,
-    pub intl_collator_proto: GcRef,
-    pub intl_numfmt_proto: GcRef,
-    pub intl_dtfmt_proto: GcRef,
-    pub intl_plural_proto: GcRef,
-    pub intl_list_proto: GcRef,
-    pub intl_rtf_proto: GcRef,
-    pub intl_dn_proto: GcRef,
-    pub intl_seg_proto: GcRef,
-    pub intl_dur_proto: GcRef,
     pub iterator_proto: GcRef,
     pub array_iterator_proto: GcRef,
     pub map_iterator_proto: GcRef,
@@ -199,16 +190,6 @@ impl Realm {
             self.typed_array_proto,
             self.data_view_proto,
             self.weakref_proto,
-            self.intl_locale_proto,
-            self.intl_collator_proto,
-            self.intl_numfmt_proto,
-            self.intl_dtfmt_proto,
-            self.intl_plural_proto,
-            self.intl_list_proto,
-            self.intl_rtf_proto,
-            self.intl_dn_proto,
-            self.intl_seg_proto,
-            self.intl_dur_proto,
             self.iterator_proto,
             self.array_iterator_proto,
             self.map_iterator_proto,
@@ -588,30 +569,10 @@ pub const B_ATOMICS_WAIT: u16 = 360;
 pub const B_ATOMICS_NOTIFY: u16 = 361;
 pub const B_FIN_REG_CTOR: u16 = 362;
 pub const B_FIN_REG_NOOP: u16 = 363;
-pub const B_INTL_GET_CANON_LOCALES: u16 = 364;
-pub const B_INTL_SUPPORTED_VALUES_OF: u16 = 365;
-pub const B_INTL_SUPPORTED_LOCALES_OF: u16 = 366;
-pub const B_INTL_LOCALE_CTOR: u16 = 367;
-pub const B_INTL_LOCALE_TO_STRING: u16 = 368;
-pub const B_INTL_COLLATOR_CTOR: u16 = 369;
-pub const B_INTL_COLLATOR_COMPARE: u16 = 370;
-pub const B_INTL_NUMFMT_CTOR: u16 = 371;
-pub const B_INTL_NUMFMT_FORMAT: u16 = 372;
-pub const B_INTL_DTFMT_CTOR: u16 = 373;
-pub const B_INTL_DTFMT_FORMAT: u16 = 374;
-pub const B_INTL_PLURAL_CTOR: u16 = 375;
-pub const B_INTL_PLURAL_SELECT: u16 = 376;
-pub const B_INTL_LIST_CTOR: u16 = 377;
-pub const B_INTL_LIST_FORMAT: u16 = 378;
-pub const B_INTL_RTF_CTOR: u16 = 379;
-pub const B_INTL_RTF_FORMAT: u16 = 380;
-pub const B_INTL_DN_CTOR: u16 = 381;
-pub const B_INTL_DN_OF: u16 = 382;
-pub const B_INTL_SEG_CTOR: u16 = 383;
-pub const B_INTL_SEG_SEGMENT: u16 = 384;
-pub const B_INTL_DUR_CTOR: u16 = 385;
-pub const B_INTL_DUR_FORMAT: u16 = 386;
-pub const B_INTL_RESOLVED_OPTIONS: u16 = 387;
+pub const B_VM_LOCALE_TAG: u16 = 364;
+pub const B_VM_LIKELY_SUBTAGS: u16 = 365;
+pub const B_VM_LOCALE_DATA: u16 = 366;
+pub const B_VM_INTL_DATA: u16 = 367;
 pub const B_VM_MAKE_RECORD: u16 = 392;
 pub const B_VM_RECORD_OF: u16 = 393;
 pub const B_VM_FIND_ZONE: u16 = 394;
@@ -680,6 +641,22 @@ pub const B_VM_REGEXP_LAST: u16 = 480;
 pub const B_VM_REGEXP_SET_INPUT: u16 = 481;
 pub const B_VM_REGEXP_INIT: u16 = 482;
 pub const B_VM_REGEXP_IS_LEGACY: u16 = 483;
+/// `regexpTest(R, S)`: whether it matches anywhere, without changing what `RegExp.$1` and the like show
+pub const B_VM_REGEXP_TEST: u16 = 368;
+/// `collate(name, options, a, b)`: -1, 0 or 1. The bits of the options are the sensitivity (2), ignorePunctuation, numeric, caseFirst (2).
+pub const B_VM_COLLATE: u16 = 369;
+/// `segments(kind, string)`: twice the end of each segment, plus one if it is a word
+pub const B_VM_SEGMENTS: u16 = 370;
+/// `localeCase(string, language, isUpper)`: the string to change the case of instead
+pub const B_VM_LOCALE_CASE: u16 = 371;
+/// `atomicsWait(buffer, byte, deadline, value)`: "ok", "timed-out" or "not-equal"
+pub const B_VM_ATOMICS_WAIT: u16 = 372;
+/// `atomicsWaitAsync(buffer, byte, deadline, value, resolve)`: whether it waits, because the element has that value
+pub const B_VM_ATOMICS_WAIT_ASYNC: u16 = 373;
+/// `atomicsNotify(buffer, byte, count)`: how many wake up, then the functions that settle the promises of this VM
+pub const B_VM_ATOMICS_NOTIFY: u16 = 374;
+/// `atomicsSwap(typedArray, index, old, expected, replacement)`: false if the element is not `old`. If that is `expected` too, it changes.
+pub const B_VM_ATOMICS_SWAP: u16 = 375;
 pub const B_AB_TRANSFER_IMMUTABLE: u16 = 484;
 pub const B_AB_IMMUTABLE_GET: u16 = 485;
 pub const B_VM_NEW_REALM: u16 = 486;
@@ -734,16 +711,6 @@ pub fn is_native_constructor(id: u16) -> bool {
             | B_ITERATOR_CTOR
             | B_DISP_STACK_CTOR
             | B_FIN_REG_CTOR
-            | B_INTL_LOCALE_CTOR
-            | B_INTL_COLLATOR_CTOR
-            | B_INTL_NUMFMT_CTOR
-            | B_INTL_DTFMT_CTOR
-            | B_INTL_PLURAL_CTOR
-            | B_INTL_LIST_CTOR
-            | B_INTL_RTF_CTOR
-            | B_INTL_DN_CTOR
-            | B_INTL_SEG_CTOR
-            | B_INTL_DUR_CTOR
             | B_TYPED_ARRAY_BASE_CTOR
             | B_INT8_ARRAY_CTOR
             | B_UINT8_ARRAY_CTOR
@@ -1573,51 +1540,6 @@ pub fn init_realm(
         );
     }
 
-    // Intl (ECMA-402)
-    let intl_obj = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
-    let intl_tag = strings.intern_str("Intl");
-    heap.define_own_prop(intl_obj, PropKey::Sym(SYM_TO_STRING_TAG), PropDesc::readonly(JsValue::from_str(intl_tag), false, true));
-    def_method(heap, strings, function_proto, intl_obj, "getCanonicalLocales", B_INTL_GET_CANON_LOCALES, 1);
-    def_method(heap, strings, function_proto, intl_obj, "supportedValuesOf", B_INTL_SUPPORTED_VALUES_OF, 1);
-
-    let intl_locale_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
-    let intl_locale_ctor = make_native_fn(heap, strings, function_proto, B_INTL_LOCALE_CTOR, "Locale", 1);
-    wire_ctor(heap, wk, intl_locale_ctor, intl_locale_proto);
-    def_method(heap, strings, function_proto, intl_locale_proto, "toString", B_INTL_LOCALE_TO_STRING, 0);
-    def_method(heap, strings, function_proto, intl_locale_proto, "maximize", B_ITER_SELF, 0);
-    def_method(heap, strings, function_proto, intl_locale_proto, "minimize", B_ITER_SELF, 0);
-    let k_loc = strings.intern_str("Locale");
-    heap.define_own_str_prop(intl_obj, k_loc, PropDesc::method(JsValue::from_obj(intl_locale_ctor), false));
-
-    let intl_collator_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
-    let intl_numfmt_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
-    let intl_dtfmt_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
-    let intl_plural_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
-    let intl_list_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
-    let intl_rtf_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
-    let intl_dn_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
-    let intl_seg_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
-    let intl_dur_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
-    for (name, ctor_id, proto, main_method, main_id, main_len) in [
-        ("Collator", B_INTL_COLLATOR_CTOR, intl_collator_proto, "compare", B_INTL_COLLATOR_COMPARE, 2),
-        ("NumberFormat", B_INTL_NUMFMT_CTOR, intl_numfmt_proto, "format", B_INTL_NUMFMT_FORMAT, 1),
-        ("DateTimeFormat", B_INTL_DTFMT_CTOR, intl_dtfmt_proto, "format", B_INTL_DTFMT_FORMAT, 1),
-        ("PluralRules", B_INTL_PLURAL_CTOR, intl_plural_proto, "select", B_INTL_PLURAL_SELECT, 1),
-        ("ListFormat", B_INTL_LIST_CTOR, intl_list_proto, "format", B_INTL_LIST_FORMAT, 1),
-        ("RelativeTimeFormat", B_INTL_RTF_CTOR, intl_rtf_proto, "format", B_INTL_RTF_FORMAT, 2),
-        ("DisplayNames", B_INTL_DN_CTOR, intl_dn_proto, "of", B_INTL_DN_OF, 1),
-        ("Segmenter", B_INTL_SEG_CTOR, intl_seg_proto, "segment", B_INTL_SEG_SEGMENT, 1),
-        ("DurationFormat", B_INTL_DUR_CTOR, intl_dur_proto, "format", B_INTL_DUR_FORMAT, 1),
-    ] {
-        let ctor = make_native_fn(heap, strings, function_proto, ctor_id, name, 0);
-        wire_ctor(heap, wk, ctor, proto);
-        def_method(heap, strings, function_proto, ctor, "supportedLocalesOf", B_INTL_SUPPORTED_LOCALES_OF, 1);
-        def_method(heap, strings, function_proto, proto, "resolvedOptions", B_INTL_RESOLVED_OPTIONS, 0);
-        def_method(heap, strings, function_proto, proto, main_method, main_id, main_len);
-        let kn = strings.intern_str(name);
-        heap.define_own_str_prop(intl_obj, kn, PropDesc::method(JsValue::from_obj(ctor), false));
-    }
-
     // %ThrowTypeError% + Function.prototype.{caller, arguments}
     let throw_type_error = make_native_fn(heap, strings, function_proto, B_THROW_TYPE_ERROR, "", 0);
     heap.define_own_str_prop(throw_type_error, wk.length, PropDesc::readonly(JsValue::from_i32(0), false, false));
@@ -1714,7 +1636,6 @@ pub fn init_realm(
         ("SharedArrayBuffer", JsValue::from_obj(sab_ctor)),
         ("Atomics", JsValue::from_obj(atomics_obj)),
         ("FinalizationRegistry", JsValue::from_obj(fin_reg_ctor)),
-        ("Intl", JsValue::from_obj(intl_obj)),
         ("encodeURI", JsValue::from_obj(encode_uri_fn)),
         ("decodeURI", JsValue::from_obj(decode_uri_fn)),
         ("encodeURIComponent", JsValue::from_obj(encode_uric_fn)),
@@ -1753,16 +1674,6 @@ pub fn init_realm(
         typed_array_protos,
         data_view_proto,
         weakref_proto,
-        intl_locale_proto,
-        intl_collator_proto,
-        intl_numfmt_proto,
-        intl_dtfmt_proto,
-        intl_plural_proto,
-        intl_list_proto,
-        intl_rtf_proto,
-        intl_dn_proto,
-        intl_seg_proto,
-        intl_dur_proto,
         iterator_proto,
         array_iterator_proto,
         map_iterator_proto,
@@ -4335,6 +4246,68 @@ pub fn call_leaf_builtin(
             Some(HeapObj::RegExp(re)) => JsValue::from_str(re.flags),
             _ => JsValue::UNDEFINED,
         }),
+        B_VM_REGEXP_TEST => Ok(JsValue::from_bool(match (arg(0).as_obj().map(|r| heap.get(r)), arg(1).as_str()) {
+            (Some(HeapObj::RegExp(re)), Some(s)) => re.is_match(strings.get(s)),
+            _ => false,
+        })),
+        B_VM_COLLATE => {
+            let bits = value_to_f64(arg(1), strings) as u32;
+            let options = crate::text::Options { sensitivity: bits & 3, ignores_punctuation: bits & 4 != 0, numeric: bits & 8 != 0, case_first: bits >> 4 };
+            let text = |i| arg(i).as_str().map(|s| strings.get(s).to_utf16()).unwrap_or_default();
+            let name = String::from_utf16_lossy(&text(0));
+            Ok(JsValue::from_i32(crate::text::compare(&name, &text(2), &text(3), &options) as i32))
+        }
+        B_VM_SEGMENTS => {
+            let units = arg(1).as_str().map(|s| strings.get(s).to_utf16()).unwrap_or_default();
+            let ends = crate::text::segments(value_to_f64(arg(0), strings) as u32, &units);
+            let values: Vec<JsValue> = ends.into_iter().map(|(end, is_word)| JsValue::from_number((end * 2 + is_word as u32) as f64)).collect();
+            Ok(JsValue::from_obj(heap.alloc(HeapObj::Array(JsArray::from_vec(values, Some(realm.array_proto))))))
+        }
+        // The VM is alone, or `vm.rs` would have stopped it
+        B_VM_ATOMICS_WAIT => Ok(JsValue::from_str(strings.intern_str(if is_wait_value(heap, args) { "timed-out" } else { "not-equal" }))),
+        B_VM_ATOMICS_SWAP => {
+            let Some(HeapObj::TypedArray(t)) = arg(0).as_obj().map(|r| heap.get(r)) else { return Ok(JsValue::TRUE) };
+            let (kind, size, buffer) = (t.kind, t.kind.elem_size(), t.buffer);
+            let at = t.byte_offset + arg(1).to_f64() as usize * size;
+            let [old, expected, replacement] = [2, 3, 4].map(|i| elem_bytes(heap, kind, arg(i)));
+            let HeapObj::ArrayBuffer(b) = heap.get_mut(buffer) else { return Ok(JsValue::TRUE) };
+            let Some(element) = b.data.get_mut(at..at + size) else { return Ok(JsValue::TRUE) };
+            if *element != old[..size] {
+                return Ok(JsValue::FALSE);
+            }
+            if old == expected {
+                element.copy_from_slice(&replacement[..size]);
+            }
+            Ok(JsValue::TRUE)
+        }
+        B_VM_ATOMICS_WAIT_ASYNC => {
+            if !is_wait_value(heap, args) {
+                return Ok(JsValue::FALSE);
+            }
+            heap.last_wait += 1;
+            let id = heap.last_wait;
+            heap.wait_resolvers.push((id, arg(4)));
+            if let Some(HeapObj::ArrayBuffer(b)) = arg(0).as_obj().map(|r| heap.get(r)) {
+                crate::agents::wait(&b.data, arg(1).to_f64() as usize, heap.agent, id, arg(2).to_f64());
+            }
+            Ok(JsValue::TRUE)
+        }
+        B_VM_ATOMICS_NOTIFY => {
+            let Some(HeapObj::ArrayBuffer(b)) = arg(0).as_obj().map(|r| heap.get(r)) else { return Ok(JsValue::UNDEFINED) };
+            let (count, own) = crate::agents::notify(&b.data, arg(1).to_f64() as usize, heap.agent, arg(2).to_f64());
+            let mut result = vec![JsValue::from_number(count as f64)];
+            for id in own {
+                if let Some(at) = heap.wait_resolvers.iter().position(|r| r.0 == id) {
+                    result.push(heap.wait_resolvers.remove(at).1);
+                }
+            }
+            Ok(JsValue::from_obj(heap.alloc(HeapObj::Array(JsArray::from_vec(result, Some(realm.array_proto))))))
+        }
+        B_VM_LOCALE_CASE => {
+            let text = |i| arg(i).as_str().map(|s| strings.get(s).to_utf16()).unwrap_or_default();
+            let result = crate::text::locale_case(&text(0), &String::from_utf16_lossy(&text(1)), arg(2) == JsValue::TRUE);
+            Ok(JsValue::from_str(strings.intern_utf16(&result)))
+        }
         B_VM_REGEXP_MATCH => crate::regexp::regexp_match(args, heap, strings, wk, realm),
         B_VM_REGEXP_SCAN => Ok(crate::regexp::regexp_scan(args, heap, strings, realm)),
         B_REFLECT_HAS => {
@@ -5787,7 +5760,7 @@ pub fn call_leaf_builtin(
             let shared = id == B_SAB_CTOR;
             let proto = if shared { realm.sab_proto } else { realm.array_buffer_proto };
             Ok(JsValue::from_obj(heap.alloc(HeapObj::ArrayBuffer(JsArrayBuffer {
-                data: vec![0u8; len],
+                data: Bytes::new(vec![0u8; len], shared),
                 max_byte_length,
                 shared,
                 detached: false,
@@ -5878,10 +5851,10 @@ pub fn call_leaf_builtin(
             }
             let HeapObj::ArrayBuffer(ab) = heap.get_mut(r) else { unreachable!() };
             ab.detached = true;
-            let mut data = core::mem::take(&mut ab.data);
+            let mut data = ab.data.take();
             data.resize(new_len, 0);
             Ok(JsValue::from_obj(heap.alloc(HeapObj::ArrayBuffer(JsArrayBuffer {
-                data,
+                data: Bytes::Own(data),
                 max_byte_length,
                 shared: false,
                 detached: false,
@@ -5933,7 +5906,7 @@ pub fn call_leaf_builtin(
                     lookup_data_prop_chain(heap, sp, PropKey::Str(wk.prototype)).and_then(|p| p.as_obj())
                 })
                 .unwrap_or(default_proto);
-            Ok(JsValue::from_obj(heap.alloc(HeapObj::ArrayBuffer(JsArrayBuffer { data, max_byte_length: None, shared: is_sab, detached: false, immutable: false, proto: Some(out_proto) }))))
+            Ok(JsValue::from_obj(heap.alloc(HeapObj::ArrayBuffer(JsArrayBuffer { data: Bytes::new(data, is_sab), max_byte_length: None, shared: is_sab, detached: false, immutable: false, proto: Some(out_proto) }))))
         }
         B_MAP_SIZE_GET => {
             if let Some(r) = this_val.as_obj() {
@@ -6132,7 +6105,7 @@ pub fn call_leaf_builtin(
                     }
                     _ => vec![0u8; new_len * esize],
                 };
-                let new_buf = heap.alloc(HeapObj::ArrayBuffer(JsArrayBuffer { data: bytes, max_byte_length: None, shared: false, detached: false, immutable: false, proto: Some(realm.array_buffer_proto) }));
+                let new_buf = heap.alloc(HeapObj::ArrayBuffer(JsArrayBuffer { data: Bytes::Own(bytes), max_byte_length: None, shared: false, detached: false, immutable: false, proto: Some(realm.array_buffer_proto) }));
                 Ok(JsValue::from_obj(heap.alloc(HeapObj::TypedArray(JsTypedArray {
                     buffer: new_buf,
                     kind,
@@ -6508,7 +6481,7 @@ pub fn call_leaf_builtin(
                             }
                         }
                         let buf = heap.alloc(HeapObj::ArrayBuffer(JsArrayBuffer {
-                            data,
+                            data: Bytes::Own(data),
                             max_byte_length: None,
                             shared: false,
                             detached: false,
@@ -6572,7 +6545,7 @@ pub fn call_leaf_builtin(
                             }
                         }
                         let buf = heap.alloc(HeapObj::ArrayBuffer(JsArrayBuffer {
-                            data,
+                            data: Bytes::Own(data),
                             max_byte_length: None,
                             shared: false,
                             detached: false,
@@ -6600,7 +6573,7 @@ pub fn call_leaf_builtin(
             let length = length as usize;
             data.resize(length * esize, 0);
             let buf = heap.alloc(HeapObj::ArrayBuffer(JsArrayBuffer {
-                data,
+                data: Bytes::Own(data),
                 max_byte_length: None,
                 shared: false,
                 detached: false,
@@ -6871,102 +6844,28 @@ pub fn call_leaf_builtin(
         }
         B_FIN_REG_NOOP => Ok(JsValue::UNDEFINED),
 
-        // --- Intl (ECMA-402) ---
-        B_INTL_GET_CANON_LOCALES | B_INTL_SUPPORTED_LOCALES_OF => {
-            crate::intl::intl_get_canonical_locales(arg(0), heap, strings, wk, realm)
-        }
-        B_INTL_SUPPORTED_VALUES_OF => {
-            crate::intl::intl_supported_values_of(arg(0), heap, strings, wk, realm)
-        }
-        B_INTL_LOCALE_CTOR => {
-            crate::intl::intl_locale_ctor(arg(0), realm.intl_locale_proto, heap, strings, wk, realm)
-        }
-        B_INTL_LOCALE_TO_STRING => {
-            let v = this_val
-                .as_obj()
-                .and_then(|r| match heap.get(r) {
-                    HeapObj::Object(o) => o.primitive,
-                    _ => None,
-                })
-                .unwrap_or(JsValue::from_str(wk.empty));
-            Ok(v)
-        }
-        B_INTL_COLLATOR_CTOR => crate::intl::intl_make_service_instance(arg(0), realm.intl_collator_proto, heap, strings, wk, realm),
-        B_INTL_NUMFMT_CTOR => crate::intl::intl_make_service_instance(arg(0), realm.intl_numfmt_proto, heap, strings, wk, realm),
-        B_INTL_DTFMT_CTOR => crate::intl::intl_make_service_instance(arg(0), realm.intl_dtfmt_proto, heap, strings, wk, realm),
-        B_INTL_PLURAL_CTOR => crate::intl::intl_make_service_instance(arg(0), realm.intl_plural_proto, heap, strings, wk, realm),
-        B_INTL_LIST_CTOR => crate::intl::intl_make_service_instance(arg(0), realm.intl_list_proto, heap, strings, wk, realm),
-        B_INTL_RTF_CTOR => crate::intl::intl_make_service_instance(arg(0), realm.intl_rtf_proto, heap, strings, wk, realm),
-        B_INTL_DN_CTOR => crate::intl::intl_make_service_instance(arg(0), realm.intl_dn_proto, heap, strings, wk, realm),
-        B_INTL_SEG_CTOR => crate::intl::intl_make_service_instance(arg(0), realm.intl_seg_proto, heap, strings, wk, realm),
-        B_INTL_DUR_CTOR => crate::intl::intl_make_service_instance(arg(0), realm.intl_dur_proto, heap, strings, wk, realm),
-        B_INTL_RESOLVED_OPTIONS => {
-            let loc = this_val
-                .as_obj()
-                .and_then(|r| match heap.get(r) {
-                    HeapObj::Object(o) => o.primitive,
-                    _ => None,
-                })
-                .unwrap_or_else(|| JsValue::from_str(strings.intern_str("en")));
-            let mut out = JsObject::new(Some(realm.object_proto));
-            let k = PropKey::Str(strings.intern_str("locale"));
-            prop_list_define(&mut out.props, k, PropDesc::data(loc));
-            Ok(JsValue::from_obj(heap.alloc(HeapObj::Object(out))))
-        }
-        B_INTL_COLLATOR_COMPARE => {
-            let a = value_to_string(arg(0), heap, strings, wk);
-            let b = value_to_string(arg(1), heap, strings, wk);
-            let ord = strings.get(a).cmp_utf16(strings.get(b));
-            Ok(JsValue::from_i32(match ord { core::cmp::Ordering::Less => -1, core::cmp::Ordering::Equal => 0, core::cmp::Ordering::Greater => 1 }))
-        }
-        B_INTL_NUMFMT_FORMAT => Ok(crate::intl::intl_format_number(arg(0), strings)),
-        B_INTL_DTFMT_FORMAT => {
-            let sr = value_to_string(arg(0), heap, strings, wk);
-            Ok(JsValue::from_str(sr))
-        }
-        B_INTL_PLURAL_SELECT => Ok(crate::intl::intl_plural_select(arg(0), strings)),
-        B_INTL_LIST_FORMAT => {
-            let mut parts = Vec::new();
-            if let Some(r) = arg(0).as_obj() {
-                if let HeapObj::Array(a) = heap.get(r) {
-                    let elems = a.elements.clone();
-                    for el in elems {
-                        let sr = value_to_string(el, heap, strings, wk);
-                        parts.push(strings.get(sr).to_rust_string());
-                    }
-                }
-            }
-            let s = match parts.len() {
-                0 => String::new(),
-                1 => parts[0].clone(),
-                2 => format!("{} and {}", parts[0], parts[1]),
-                n => format!("{}, and {}", parts[..n - 1].join(", "), parts[n - 1]),
-            };
-            Ok(JsValue::from_str(strings.intern_str(&s)))
-        }
-        B_INTL_RTF_FORMAT => {
-            let n = value_to_f64(arg(0), strings);
-            let unit_sr = value_to_string(arg(1), heap, strings, wk);
-            let unit = strings.get(unit_sr).to_rust_string();
-            let s = if n < 0.0 { format!("{} {} ago", -n, unit) } else { format!("in {} {}", n, unit) };
-            Ok(JsValue::from_str(strings.intern_str(&s)))
-        }
-        B_INTL_DN_OF => {
-            let sr = value_to_string(arg(0), heap, strings, wk);
-            Ok(JsValue::from_str(sr))
-        }
-        B_INTL_SEG_SEGMENT => {
-            let sr = value_to_string(arg(0), heap, strings, wk);
-            Ok(JsValue::from_obj(heap.alloc(HeapObj::Iterator(JsIterator {
-                kind: JsIterKind::String(sr),
-                index: 0,
-                done: false,
-                proto: Some(realm.string_iterator_proto),
-            }))))
-        }
-        B_INTL_DUR_FORMAT => Ok(JsValue::from_str(wk.empty)),
-
         // --- For temporal.js and intl.js ---
+        B_VM_LOCALE_TAG => {
+            // __vm__.localeTag(tag): the canonical form, or undefined
+            let tag = arg(0).as_str().map(|s| strings.get(s).to_rust_string()).unwrap_or_default();
+            Ok(crate::locale::canonicalize(&tag).map_or(JsValue::UNDEFINED, |t| JsValue::from_str(strings.intern_str(&t))))
+        }
+        B_VM_LIKELY_SUBTAGS => {
+            // __vm__.likelySubtags(canonicalTag, add)
+            let tag = arg(0).as_str().map(|s| strings.get(s).to_rust_string()).unwrap_or_default();
+            let tag = crate::locale::change_likely_subtags(&tag, arg(1) == JsValue::TRUE);
+            Ok(JsValue::from_str(strings.intern_str(&tag)))
+        }
+        B_VM_INTL_DATA => {
+            // __vm__.intlData(section): JSON, or undefined
+            let name = arg(0).as_str().map(|s| strings.get(s).to_rust_string()).unwrap_or_default();
+            Ok(crate::intl_data::section(&name).map_or(JsValue::UNDEFINED, |t| JsValue::from_str(strings.intern_str(&t))))
+        }
+        B_VM_LOCALE_DATA => {
+            // __vm__.localeData(table, key): a string, or undefined
+            let [table, key] = [arg(0), arg(1)].map(|v| v.as_str().map(|s| strings.get(s).to_rust_string()).unwrap_or_default());
+            Ok(crate::locale::data(&table, &key).map_or(JsValue::UNDEFINED, |t| JsValue::from_str(strings.intern_str(&t))))
+        }
         B_VM_MAKE_RECORD => {
             // __vm__.makeRecord(proto, record): an object whose internal slots are the properties of `record`
             let mut object = JsObject::new(arg(0).as_obj());
@@ -7706,6 +7605,25 @@ impl<'a> JsonParser<'a> {
         }
         Err("Unterminated string")
     }
+}
+
+/// A number or BigInt as an element of a typed array
+fn elem_bytes(heap: &Heap, kind: TypedArrayKind, value: JsValue) -> [u8; 8] {
+    if let Some(HeapObj::BigInt(big)) = value.as_bigint().map(|r| heap.get(r)) {
+        return big.to_i64_wrapping().to_le_bytes();
+    }
+    let mut bytes = [0; 8];
+    write_ta_elem_f64(&mut bytes, 0, kind, value.to_f64());
+    bytes
+}
+
+/// Whether the element that `atomicsWait` or `atomicsWaitAsync` got still has the value
+pub fn is_wait_value(heap: &Heap, args: &[JsValue]) -> bool {
+    let [buffer, at, _, value, ..] = *args else { return false };
+    let Some(HeapObj::ArrayBuffer(b)) = buffer.as_obj().map(|r| heap.get(r)) else { return false };
+    let (kind, size) = if value.is_bigint() { (TypedArrayKind::BigInt64, 8) } else { (TypedArrayKind::Int32, 4) };
+    let at = at.to_f64() as usize;
+    b.data.get(at..at + size) == Some(&elem_bytes(heap, kind, value)[..size])
 }
 
 fn write_ta_elem_f64(data: &mut [u8], off: usize, kind: TypedArrayKind, f: f64) {
@@ -8459,6 +8377,10 @@ pub fn make_stdlib_internals(
     def_method(heap, strings, function_proto, obj, "makeRecord", B_VM_MAKE_RECORD, 2);
     def_method(heap, strings, function_proto, obj, "recordOf", B_VM_RECORD_OF, 2);
     def_method(heap, strings, function_proto, obj, "findZone", B_VM_FIND_ZONE, 2);
+    def_method(heap, strings, function_proto, obj, "localeTag", B_VM_LOCALE_TAG, 1);
+    def_method(heap, strings, function_proto, obj, "likelySubtags", B_VM_LIKELY_SUBTAGS, 2);
+    def_method(heap, strings, function_proto, obj, "localeData", B_VM_LOCALE_DATA, 2);
+    def_method(heap, strings, function_proto, obj, "intlData", B_VM_INTL_DATA, 1);
     def_method(heap, strings, function_proto, obj, "zoneOffset", B_VM_ZONE_OFFSET, 2);
     def_method(heap, strings, function_proto, obj, "zoneTransition", B_VM_ZONE_TRANSITION, 2);
     def_method(heap, strings, function_proto, obj, "calendarDate", B_VM_CALENDAR_DATE, 2);
@@ -8497,6 +8419,14 @@ pub fn make_stdlib_internals(
     def_method(heap, strings, function_proto, obj, "promiseThen", B_VM_PROMISE_THEN, 3);
     def_method(heap, strings, function_proto, obj, "regexpFlags", B_VM_REGEXP_FLAGS, 1);
     def_method(heap, strings, function_proto, obj, "regexpMatch", B_VM_REGEXP_MATCH, 3);
+    def_method(heap, strings, function_proto, obj, "regexpTest", B_VM_REGEXP_TEST, 2);
+    def_method(heap, strings, function_proto, obj, "collate", B_VM_COLLATE, 4);
+    def_method(heap, strings, function_proto, obj, "segments", B_VM_SEGMENTS, 2);
+    def_method(heap, strings, function_proto, obj, "localeCase", B_VM_LOCALE_CASE, 3);
+    def_method(heap, strings, function_proto, obj, "atomicsSwap", B_VM_ATOMICS_SWAP, 5);
+    def_method(heap, strings, function_proto, obj, "atomicsWait", B_VM_ATOMICS_WAIT, 4);
+    def_method(heap, strings, function_proto, obj, "atomicsWaitAsync", B_VM_ATOMICS_WAIT_ASYNC, 5);
+    def_method(heap, strings, function_proto, obj, "atomicsNotify", B_VM_ATOMICS_NOTIFY, 3);
     def_method(heap, strings, function_proto, obj, "regexpScan", B_VM_REGEXP_SCAN, 4);
     def_method(heap, strings, function_proto, obj, "regexpLast", B_VM_REGEXP_LAST, 1);
     def_method(heap, strings, function_proto, obj, "regexpSetInput", B_VM_REGEXP_SET_INPUT, 1);

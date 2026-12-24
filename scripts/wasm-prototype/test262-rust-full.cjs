@@ -51,6 +51,140 @@ function __t262_import(spec, kind, attrType) {
     return { __vmModId: Number(payload.slice(4)) };
 }
 `
+    // The rest of $262.agent. All agents are VMs of one instance, which take turns, and time is virtual.
+    const agentPrelude = `
+if (typeof $262 === 'undefined') globalThis.$262 = {};
+$262.agent = {
+    start: function (s) { __t262_agent(0, s) },
+    broadcast: function (sab) { __t262_agent(1, sab) },
+    receiveBroadcast: function (f) { f(__t262_agent(2)) },
+    report: function (s) { __t262_agent(3, String(s)) },
+    getReport: function () { return __t262_agent(4) },
+    sleep: function (ms) { __t262_agent(5, ms) },
+    monotonicNow: function () { return Date.now() },
+    leaving: function () {},
+};
+`
+    const UNDEFINED_BITS = 0xfff8_0003_0000_0000n
+    /** How many instructions an agent runs before the next one does */
+    const TURN = 20_000
+    const NULL_BITS = 0xfff8_0002_0000_0000n
+    function defineAgentCall(h) {
+        const bytes = enc.encode('__t262_agent')
+        const ptr = exp.vm_io_buf_alloc(h, bytes.length)
+        new Uint8Array(exp.memory.buffer, ptr, bytes.length).set(bytes)
+        exp.vm_define_host_global(h, bytes.length, 6)
+    }
+    function createCluster(mainHandle) {
+        let clock = Date.now()
+        // `resume` is what an agent waits for: it answers the pending host call and returns true once it can
+        const main = { h: mainHandle, seen: 0, resume: undefined }
+        const agents = [main]
+        const parcels = []
+        const reports = []
+        const text = (h, i) => {
+            const length = exp.vm_host_call_arg_string(h, i)
+            return decodeSource(new Uint8Array(exp.memory.buffer, exp.vm_io_buf_ptr(h), length))
+        }
+        const reply = (h, value) => {
+            if (typeof value !== 'string') return exp.vm_host_return_bits(h, UNDEFINED_BITS)
+            const bytes = enc.encode(value)
+            const ptr = exp.vm_io_buf_alloc(h, bytes.length)
+            new Uint8Array(exp.memory.buffer, ptr, bytes.length).set(bytes)
+            exp.vm_host_return_string(h, bytes.length)
+        }
+        const start = (source) => {
+            const h = exp.vm_new()
+            const agent = { h, seen: parcels.length, resume: undefined, draining: false }
+            exp.vm_set_can_block(h, 1)
+            defineAgentCall(h)
+            const [words] = compile(agentPrelude + source, { evalMode: true })
+            words.forEach((word, i) => exp.vm_put_word(h, i, word))
+            if (exp.vm_prepare(h, words.length) !== 0) throw new Error('vm_prepare of an agent failed')
+            agents.push(agent)
+        }
+        /** Answer `__t262_agent`, or note what has to happen first */
+        const call = (agent) => {
+            const { h } = agent
+            const op = Number(exp.vm_host_call_arg_bits(h, 0) & 0xffff_ffffn)
+            if (op === 0) {
+                start(text(h, 1))
+            } else if (op === 1) {
+                parcels.push(exp.vm_host_call_arg_shared(h, 1))
+                const count = parcels.length
+                agent.resume = () => agents.every(a => a === agent || a.isDone || a.seen >= count) && (reply(h), true)
+                return
+            } else if (op === 2) {
+                agent.resume = () => agent.seen < parcels.length && (exp.vm_host_return_shared(h, parcels[agent.seen++]), true)
+                return
+            } else if (op === 3) {
+                reports.push(text(h, 1))
+            } else if (op === 4) {
+                return reports.length ? reply(h, reports.shift()) : exp.vm_host_return_bits(h, NULL_BITS)
+            } else if (op === 5) {
+                agent.until = clock + Number(text(h, 1))
+                agent.resume = () => clock >= agent.until && (agent.until = undefined, reply(h), true)
+                return
+            }
+            reply(h)
+        }
+        const tryResume = (agent) => {
+            if (!agent.resume?.()) return false
+            agent.resume = undefined
+            return true
+        }
+        /** Run an agent for a while. Returns whether it did anything. */
+        const run = (agent) => {
+            if (agent.isDone) return false
+            if (agent.resume && !tryResume(agent)) return false
+            const { h } = agent
+            const status = agent.draining ? exp.vm_drain_microtasks(h, TURN) : exp.vm_step(h, TURN)
+            switch (status) {
+                case 0:
+                    if (!agent.draining) {
+                        agent.draining = true
+                        return true
+                    }
+                    if (exp.vm_wait_deadline(h) < 0 && !exp.vm_has_ended_waits(h)) agent.isDone = true
+                    return false
+                case 1:
+                    // Time passes for the others while one is busy
+                    clock++
+                    return true
+                case 2:
+                    call(agent)
+                    return true
+                case 6:
+                    exp.vm_host_return_f64(h, ++clock)
+                    return true
+                case 7: return false
+            }
+            // An error ends an agent, as it would a thread
+            agent.isDone = true
+            return true
+        }
+        return {
+            main, call,
+            get blocked() { return main.resume !== undefined },
+            readClock: () => ++clock,
+            /** Give the other agents a turn. Time only passes if nobody can run. Returns whether anything can still happen. */
+            runOthers() {
+                let isActive = tryResume(main)
+                for (const agent of [...agents]) if (agent !== main && run(agent)) isActive = true
+                for (const agent of agents) exp.vm_expire_waits(agent.h, clock)
+                if (tryResume(main) || exp.vm_has_ended_waits(mainHandle) || isActive) return true
+                const next = Math.min(...agents.filter(a => !a.isDone).flatMap(a => [a.until ?? Infinity, exp.vm_wait_deadline(a.h)]).filter(t => t >= 0))
+                if (next === Infinity) return false
+                clock = Math.max(clock, next)
+                for (const agent of agents) exp.vm_expire_waits(agent.h, clock)
+                return true
+            },
+            dispose() {
+                for (const agent of agents) if (agent !== main) exp.vm_free(agent.h)
+                for (const id of parcels) exp.vm_release_shared(id)
+            },
+        }
+    }
     const baseHarness = `${loadHarness('sta.js')}\n${loadHarness('assert.js')}\n${$262Prelude}`
 
     const ROOT_IMPORT = `import("\\0root").then(
@@ -166,6 +300,7 @@ function __t262_import(spec, kind, attrType) {
         if (!isRaw) {
             if (isStrict && !isModule) preludeSrc += '"use strict";\n'
             preludeSrc += baseHarness
+            if (contents.includes('$262.agent')) preludeSrc += agentPrelude
             if (isAsync) {
                 preludeSrc += `var $DONE = globalThis.$DONE = function $DONE(err) { if (err) { __t262_done(1, err); } else { __t262_done(0); } };\n`
             }
@@ -196,7 +331,9 @@ function __t262_import(spec, kind, attrType) {
             return { ok: false, phase: 'parse', error: `${e.name || 'SyntaxError'}: ${e.message}` }
         }
 
+        const usesAgents = !isRaw && contents.includes('$262.agent')
         const h = exp.vm_new()
+        const cluster = usesAgents ? createCluster(h) : undefined
         try {
             if (typeof exp.vm_define_host_global === 'function') {
                 if (isAsync) {
@@ -222,6 +359,10 @@ function __t262_import(spec, kind, attrType) {
                     const rPtr = exp.vm_io_buf_alloc(h, rBytes.length)
                     new Uint8Array(exp.memory.buffer, rPtr, rBytes.length).set(rBytes)
                     exp.vm_define_host_global(h, rBytes.length, 4)
+                    if (usesAgents) {
+                        exp.vm_set_can_block(h, 1)
+                        defineAgentCall(h)
+                    }
                 }
             }
             const modRegistry = new Map()
@@ -422,18 +563,30 @@ function __t262_import(spec, kind, attrType) {
             let asyncDoneCalled = false
             let asyncFailed = false
             let asyncErrorMsg = 'AsyncTestFailure'
+            const fuel = cluster ? TURN : 500_000
             let draining = false
             let rootState = 'ModuleDidNotFinish'
             while (true) {
+                if (cluster?.blocked) {
+                    if (!cluster.runOthers()) return { ok: false, phase: 'runtime', error: 'All agents wait for ever' }
+                    if (cluster.blocked) continue
+                }
                 const st = draining
-                    ? exp.vm_drain_microtasks(h, 500_000)
-                    : exp.vm_step(h, 500_000)
-                totalFuel += 500_000
+                    ? exp.vm_drain_microtasks(h, fuel)
+                    : exp.vm_step(h, fuel)
+                totalFuel += fuel
                 if (st === 6) {
-                    exp.vm_host_return_f64(h, Date.now())
+                    exp.vm_host_return_f64(h, cluster ? cluster.readClock() : Date.now())
+                    cluster?.runOthers()
+                    continue
+                }
+                if (st === 7) {
+                    if (!cluster.runOthers()) return { ok: false, phase: 'runtime', error: 'All agents wait for ever' }
                     continue
                 }
                 if (st === 0) {
+                    // A promise of `Atomics.waitAsync` can still settle
+                    if (draining && cluster && !asyncDoneCalled && cluster.runOthers()) continue
                     if ((isAsync || linkedModules) && !draining && typeof exp.vm_drain_microtasks === 'function') {
                         draining = true
                         continue
@@ -448,6 +601,10 @@ function __t262_import(spec, kind, attrType) {
                 if (st === 1) {
                     if (totalFuel >= maxFuel) {
                         return { ok: false, phase: 'runtime', error: 'FuelExhausted' }
+                    }
+                    if (cluster) {
+                        cluster.readClock()
+                        cluster.runOthers()
                     }
                     continue
                 }
@@ -467,6 +624,9 @@ function __t262_import(spec, kind, attrType) {
                                 if (msg) asyncErrorMsg = `Async: ${msg}`
                             }
                         }
+                    } else if (hostId === 6) {
+                        cluster.call(cluster.main)
+                        continue
                     } else if (hostId === 5) {
                         const failed = Number(exp.vm_host_call_arg_bits(h, 0) & 0xffff_ffffn) !== 0
                         const elen = failed ? exp.vm_host_call_arg_string(h, 1) : 0
@@ -552,6 +712,7 @@ function __t262_import(spec, kind, attrType) {
                 return { ok: false, phase: 'runtime', error: dec.decode(new Uint8Array(exp.memory.buffer, eptr, elen)) }
             }
         } finally {
+            cluster?.dispose()
             exp.vm_free(h)
         }
     }

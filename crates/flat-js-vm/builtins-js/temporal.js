@@ -6,7 +6,7 @@
 (function () {
     "use strict";
     // Captured before user code can replace them; see scripts/check-vm-builtins.cjs
-    const { isObj, toStr, toPrim, protoFor } = __vm__.lib;
+    const { isObj, toStr, toPrim, createData } = __vm__.lib;
     const vmCall = __vm__.call;
     const vmDefineBuiltin = __vm__.defineBuiltin;
     const defineAccessor = __vm__.defineAccessor;
@@ -47,6 +47,12 @@
     const SyntaxErrorCtor = SyntaxError;
     const objectProto = Object.prototype;
 
+    const protos = { __proto__: null };
+    const protoFor = __vm__.lib.lazyPrototypes("[temporalPrototype]", (kind) => {
+        getTemporal();
+        return protos[kind];
+    });
+
     // Everything below runs when a program first uses Temporal
     function load() {
         const DAY_NS = 86400000000000n;
@@ -75,7 +81,7 @@
         for (let i = 0; i < UNIT_KEYS.length; i++) {
             UNIT_NAMES[UNIT_KEYS[i]] = i;
             UNIT_NAMES[UNIT_KEYS[i] + "s"] = i;
-            FIELDS[i] = UNIT_KEYS[i] + "s";
+            createData(FIELDS, i, UNIT_KEYS[i] + "s");
         }
         // Nanoseconds of the units from day on
         const UNIT_NS = [0n, 0n, 0n, DAY_NS, 3600000000000n, 60000000000n, 1000000000n, 1000000n, 1000n, 1n];
@@ -657,12 +663,12 @@
             let hasYear = false;
             for (let i = 0; i < calendarNames.length; i++) {
                 if (calendarNames[i] === "year") hasYear = true;
-                names[count++] = calendarNames[i];
+                createData(names, count++, calendarNames[i]);
             }
-            for (let i = 0; i < otherNames.length; i++) names[count++] = otherNames[i];
+            for (let i = 0; i < otherNames.length; i++) createData(names, count++, otherNames[i]);
             if (hasYear && cal.eras !== undefined) {
-                names[count++] = "era";
-                names[count++] = "eraYear";
+                createData(names, count++, "era");
+                createData(names, count++, "eraYear");
             }
             vmCall(arrSort, names);
             const result = objectCreate(null);
@@ -1193,12 +1199,11 @@
 
         const DATE = 1, TIME = 2, DATE_TIME = 3, YEAR_MONTH = 4, MONTH_DAY = 5, INSTANT = 6, ZONED = 7, DURATION = 8;
         const KIND_NAMES = ["", "PlainDate", "PlainTime", "PlainDateTime", "PlainYearMonth", "PlainMonthDay", "Instant", "ZonedDateTime", "Duration"];
-        const protos = [];
         function make(kind, record) {
             return makeRecord(protos[kind], record);
         }
         function construct(newTarget, kind, record) {
-            return makeRecord(protoFor(newTarget, protos[kind]), record);
+            return makeRecord(protoFor(newTarget, kind), record);
         }
         // The slots of `this`
         function slots(value, kind) {
