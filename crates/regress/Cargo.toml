@@ -1,0 +1,20 @@
+# regress 0.10.5 (https://github.com/ridiculousfish/regress), changed only as described in CHANGES.md.
+[package]
+name = "regress"
+version = "0.10.5"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[features]
+default = ["backend-pikevm", "std"]
+backend-pikevm = []
+index-positions = []
+pattern = []
+prohibit-unsafe = []
+std = ["memchr/std"]
+utf16 = []
+
+[dependencies]
+hashbrown = "0.16.0"
+memchr = { version = "2.4.0", default-features = false }

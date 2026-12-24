@@ -1,15 +1,20 @@
+/**
+ * A small synchronous wrapper around the Rust VM, for tests and tools. It has no limits and passes only primitives.
+ * `embed/` has the API for embedding.
+ */
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { compile } from './compiler'
-import { getProgramFunctionSpans, getProgramSource } from './compiler/shared'
+import { describeProgram, type Bytecode } from './embed/bytecode'
+import { compiler } from './embed/compiler'
+import { instantiate, loadImage, readText, saveImage, VM, VmStatus, writeIo, writeText, type VmExports } from './embed/image'
 
-export const RUST_VM_STATUS_DONE = 0
-export const RUST_VM_STATUS_YIELD_FUEL = 1
-export const RUST_VM_STATUS_HOST_CALL = 2
-export const RUST_VM_STATUS_THROWN = 3
-export const RUST_VM_STATUS_COMPILE_REQUEST = 4
-export const RUST_VM_STATUS_TIME_REQUEST = 6
-export const RUST_VM_STATUS_ERROR = -1
+export const RUST_VM_STATUS_DONE = VmStatus.Done
+export const RUST_VM_STATUS_YIELD_FUEL = VmStatus.Yielded
+export const RUST_VM_STATUS_HOST_CALL = VmStatus.HostCall
+export const RUST_VM_STATUS_THROWN = VmStatus.Thrown
+export const RUST_VM_STATUS_COMPILE_REQUEST = VmStatus.CompileRequest
+export const RUST_VM_STATUS_TIME_REQUEST = VmStatus.TimeRequest
+export const RUST_VM_STATUS_ERROR = VmStatus.Error
 
 const QNAN_TAG_BASE = 0xfff8000000000000n
 const TAG_INT32 = 0n
@@ -18,91 +23,42 @@ const TAG_NULL = 2n
 const TAG_UNDEFINED = 3n
 const TAG_STR = 6n
 
-export interface RustVmWasmExports {
-    memory: WebAssembly.Memory
-    vm_new(): number
-    vm_free(handle: number): void
-    vm_put_word(handle: number, idx: number, word: number): void
-    vm_prepare(handle: number, end: number): number
-    vm_set_program_source?(handle: number, progId: number, srcLen: number, spanCount: number): void
-    vm_current_prog_id?(handle: number): number
-    vm_seed_random(handle: number, seed: bigint): void
-    vm_step(handle: number, fuel: number): number
-    vm_result_bits(handle: number): bigint
-    vm_result_f64(handle: number): number
-    vm_format_result(handle: number): number
-    vm_format_error(handle: number): number
-    vm_format_vm_error(handle: number): number
-    vm_compile_source(handle: number): number
-    vm_compile_flags?(handle: number): number
-    vm_compile_put_word(handle: number, idx: number, word: number): void
-    vm_compile_finish(handle: number, end: number): number
-    vm_compile_fail(handle: number, msgLen: number): number
-    vm_io_buf_ptr(handle: number): number
-    vm_io_buf_alloc(handle: number, len: number): number
-    vm_define_host_global(handle: number, nameLen: number, hostId: number): void
-    vm_host_call_id(handle: number): number
-    vm_host_call_argc(handle: number): number
-    vm_host_call_arg_bits(handle: number, idx: number): bigint
-    vm_host_return_bits(handle: number, bits: bigint): number
-    vm_host_return_f64(handle: number, v: number): number
-    vm_snapshot(handle: number): number
-    vm_snapshot_ptr(handle: number): number
-    vm_restore_from_io_buf(scratchHandle: number, len: number): number
-    vm_gc_live_count(handle: number): number
-    vm_drain_microtasks(handle: number, fuel: number): number
-}
+const f64View = new Float64Array(1)
+const u64View = new BigUint64Array(f64View.buffer)
 
-let cachedInstance: RustVmWasmExports | null = null
-const textEncoder = new TextEncoder()
-const textDecoder = new TextDecoder()
-const f64Buf = new ArrayBuffer(8)
-const f64View = new Float64Array(f64Buf)
-const u64View = new BigUint64Array(f64Buf)
+const modules = new Map<string, WebAssembly.Module>()
 
-export function loadRustVmWasm(
+export function loadRustVmModule(
     wasmPath: string = resolve(__dirname, '../lib/wasm-lab/core-rust-linear.wasm'),
-): RustVmWasmExports {
-    if (!cachedInstance) {
-        const bytes = readFileSync(wasmPath)
-        const mod = new WebAssembly.Module(bytes)
-        const inst = new WebAssembly.Instance(mod)
-        cachedInstance = inst.exports as unknown as RustVmWasmExports
+): WebAssembly.Module {
+    let known = modules.get(wasmPath)
+    if (!known) {
+        known = new WebAssembly.Module(readFileSync(wasmPath))
+        modules.set(wasmPath, known)
     }
-    return cachedInstance
+    return known
 }
 
-export function decodeNanBoxedPrimitive(
-    bits: bigint,
-    formatString?: () => string,
-): unknown {
+/** `describe` supplies the value for strings and objects. */
+export function decodeNanBoxedPrimitive(bits: bigint, describe: (isString: boolean) => unknown = () => undefined): unknown {
     const u = BigInt.asUintN(64, bits)
     if (u < QNAN_TAG_BASE) {
         u64View[0] = u
         return f64View[0]
     }
-    const tag = (u >> 32n) & 0x7ffffn
     const payload = Number(u & 0xffffffffn)
-    if (tag === TAG_INT32) {
-        return payload | 0
+    const tag = (u >> 32n) & 0x7ffffn
+    switch (tag) {
+        case TAG_INT32: return payload | 0
+        case TAG_BOOL: return payload !== 0
+        case TAG_NULL: return null
+        case TAG_UNDEFINED: return undefined
     }
-    if (tag === TAG_BOOL) {
-        return payload !== 0
-    }
-    if (tag === TAG_NULL) {
-        return null
-    }
-    if (tag === TAG_UNDEFINED) {
-        return undefined
-    }
-    if (tag === TAG_STR && formatString) {
-        return formatString()
-    }
-    return formatString ? formatString() : u
+    return describe(tag === TAG_STR)
 }
 
+/** Anything but a number, boolean or null becomes `undefined`. */
 export function encodeNanBoxedPrimitive(val: unknown): bigint {
-    if (val === undefined) return QNAN_TAG_BASE | (TAG_UNDEFINED << 32n)
     if (val === null) return QNAN_TAG_BASE | (TAG_NULL << 32n)
     if (typeof val === 'boolean') return QNAN_TAG_BASE | (TAG_BOOL << 32n) | (val ? 1n : 0n)
     if (typeof val === 'number') {
@@ -125,228 +81,183 @@ export interface RustVmHostOptions {
     randomSeed?: bigint
 }
 
-function randomSeed(): bigint {
-    const half = () => BigInt(Math.floor(Math.random() * 2 ** 32))
-    return (half() << 32n) | half()
-}
-
 export class RustVmSession {
-    readonly exp: RustVmWasmExports
-    handle: number
-    private hostFns = new Map<number, HostCapabilityFn>()
-    private nextHostId = 1
-    private readonly now: () => number
+    readonly exp: VmExports
+    private readonly hostFns = new Map<string, HostCapabilityFn>()
+    /** Names of the host functions, by id */
+    private hostNames: string[] = []
 
-    constructor(wasmPath?: string, existingHandle?: number, options: RustVmHostOptions = {}) {
-        this.exp = loadRustVmWasm(wasmPath)
-        this.handle = existingHandle ?? this.exp.vm_new()
-        this.now = options.now ?? Date.now
-        const seed = options.randomSeed ?? (existingHandle === undefined ? randomSeed() : undefined)
-        if (seed !== undefined) this.exp.vm_seed_random(this.handle, seed)
-    }
-
-    dispose(): void {
-        if (this.handle >= 0) {
-            this.exp.vm_free(this.handle)
-            this.handle = -1
+    constructor(
+        private readonly wasmPath?: string,
+        private readonly options: RustVmHostOptions = {},
+        image?: Uint8Array,
+    ) {
+        const module = loadRustVmModule(wasmPath)
+        if (image) {
+            const { vm, extra } = loadImage(module, image)
+            this.exp = vm
+            this.hostNames = JSON.parse(extra)
+        } else {
+            this.exp = instantiate(module)
         }
+        const seed = options.randomSeed ?? (image ? undefined : crypto.getRandomValues(new BigUint64Array(1))[0])
+        if (seed !== undefined) this.exp.vm_seed_random(VM, seed)
     }
 
-    defineHostCapability(name: string, fn: HostCapabilityFn): number {
-        const id = this.nextHostId++
-        this.hostFns.set(id, fn)
-        const nameBytes = textEncoder.encode(name)
-        const ptr = this.exp.vm_io_buf_alloc(this.handle, nameBytes.length)
-        new Uint8Array(this.exp.memory.buffer, ptr, nameBytes.length).set(nameBytes)
-        this.exp.vm_define_host_global(this.handle, nameBytes.length, id)
-        return id
+    /** Each session has a WebAssembly instance of its own, which is freed with the session. */
+    dispose(): void {}
+
+    /**
+     * Define a global function that calls `fn`. Its strings, numbers, booleans and null arrive as they are, anything
+     * else as `undefined`. If `fn` throws, so does the call.
+     */
+    defineHostCapability(name: string, fn: HostCapabilityFn): void {
+        this.hostFns.set(name, fn)
+        if (this.hostNames.includes(name)) return
+        this.exp.vm_define_host_global(VM, writeText(this.exp, name), this.hostNames.push(name) - 1)
     }
 
-    private attachProgramSource(progId: number, words: number[]): void {
-        if (typeof this.exp.vm_set_program_source !== 'function') return
-        const src = getProgramSource(words)
-        const spans = getProgramFunctionSpans(words)
-        if (!src || !spans || spans.length === 0) return
-        const srcBytes = textEncoder.encode(src)
-        const spanBytes = new Uint8Array(spans.buffer, spans.byteOffset, spans.byteLength)
-        const total = srcBytes.length + spanBytes.length
-        const ptr = this.exp.vm_io_buf_alloc(this.handle, total)
-        const mem = new Uint8Array(this.exp.memory.buffer, ptr, total)
-        mem.set(srcBytes, 0)
-        mem.set(spanBytes, srcBytes.length)
-        this.exp.vm_set_program_source(this.handle, progId, srcBytes.length, (spans.length / 3) | 0)
-    }
-
+    /** Load a script. Earlier scripts must have finished; what they defined stays. */
     loadSource(source: string): void {
-        const [words] = compile(source, { evalMode: true })
-        for (let i = 0; i < words.length; i++) {
-            this.exp.vm_put_word(this.handle, i, words[i])
-        }
-        const rc = this.exp.vm_prepare(this.handle, words.length)
-        if (rc !== 0) {
-            throw new Error(`vm_prepare failed with code ${rc}`)
-        }
-        this.attachProgramSource(0, words)
+        const code = compiler.script(source, 'script')
+        code.words.forEach((word, i) => this.exp.vm_put_extra_word(VM, i, word))
+        const rc = this.exp.vm_prepare_extra(VM, code.words.length)
+        if (rc !== 0) throw new Error(`Loading the script failed with code ${rc}`)
+        this.describe(code)
     }
 
+    private describe(code: Bytecode) {
+        describeProgram(this.exp, this.exp.vm_current_prog_id(VM), code)
+    }
+
+    /** Run for a while and return a status. The caller handles host calls and compile requests. */
     step(fuel: number = 0x7fffffff): number {
         while (true) {
-            const status = this.exp.vm_step(this.handle, fuel >>> 0)
-            if (status !== RUST_VM_STATUS_TIME_REQUEST) return status
-            this.exp.vm_host_return_f64(this.handle, this.now())
+            const status = this.exp.vm_step(VM, fuel >>> 0)
+            if (status !== VmStatus.TimeRequest) return status
+            this.answer(status)
         }
     }
 
     runToCompletion(fuelPerSlice: number = 100_000): unknown {
+        this.finish(this.run(() => this.step(fuelPerSlice)))
+        return this.readResult()
+    }
+
+    /** Run all promise callbacks. */
+    drainMicrotasks(fuelPerSlice: number = 1_000_000): number {
+        return this.run(() => this.exp.vm_drain_microtasks(VM, fuelPerSlice >>> 0))
+    }
+
+    private run(slice: () => number): number {
         while (true) {
-            const status = this.step(fuelPerSlice)
-            if (status === RUST_VM_STATUS_DONE) {
-                return this.readResult()
+            const status = slice()
+            if (!this.answer(status)) return status
+        }
+    }
+
+    private finish(status: number) {
+        if (status === VmStatus.Done) return
+        if (status === VmStatus.Thrown) throw new Error(this.readErrorString())
+        const reason = readText(this.exp, this.exp.vm_format_vm_error(VM))
+        throw new Error(`Rust VM execution error (status=${status}: ${reason})`)
+    }
+
+    /** Do what the VM paused for. Returns false if it did not pause. */
+    private answer(status: number): boolean {
+        switch (status) {
+            case VmStatus.Yielded:
+                return true
+            case VmStatus.TimeRequest:
+                this.exp.vm_host_return_f64(VM, (this.options.now ?? Date.now)())
+                return true
+            case VmStatus.HostCall:
+                this.callHost()
+                return true
+            case VmStatus.CompileRequest:
+                this.compileEval()
+                return true
+        }
+        return false
+    }
+
+    private callHost() {
+        const vm = this.exp
+        const name = this.hostNames[vm.vm_host_call_id(VM)]
+        const fn = this.hostFns.get(name)
+        if (!fn) throw new Error(`Missing host capability ${name}`)
+        const args = Array.from({ length: vm.vm_host_call_argc(VM) }, (_, i) =>
+            decodeNanBoxedPrimitive(vm.vm_host_call_arg_bits(VM, i), isString =>
+                (isString ? readText(vm, vm.vm_host_call_arg_string(VM, i)) : undefined)))
+        let result: unknown
+        try {
+            result = fn(...args)
+        } catch (error) {
+            const { name, message } = error instanceof Error ? error : new Error(String(error))
+            const [nameBytes, messageBytes] = [name, message].map(text => new TextEncoder().encode(text))
+            writeIo(vm, nameBytes, messageBytes)
+            if (vm.vm_host_throw(VM, nameBytes.length, messageBytes.length) === VmStatus.Thrown) {
+                this.finish(VmStatus.Thrown)
             }
-            if (status === RUST_VM_STATUS_YIELD_FUEL) {
-                continue
-            }
-            if (status === RUST_VM_STATUS_HOST_CALL) {
-                const hostId = this.exp.vm_host_call_id(this.handle)
-                const fn = this.hostFns.get(hostId)
-                if (!fn) {
-                    throw new Error(`Missing host capability for id ${hostId}`)
-                }
-                const argc = this.exp.vm_host_call_argc(this.handle)
-                const args: unknown[] = []
-                for (let i = 0; i < argc; i++) {
-                    const bits = this.exp.vm_host_call_arg_bits(this.handle, i)
-                    args.push(decodeNanBoxedPrimitive(bits))
-                }
-                const ret = fn(...args)
-                this.exp.vm_host_return_bits(this.handle, encodeNanBoxedPrimitive(ret))
-                continue
-            }
-            if (status === RUST_VM_STATUS_COMPILE_REQUEST) {
-                const len = this.exp.vm_compile_source(this.handle)
-                const ptr = this.exp.vm_io_buf_ptr(this.handle)
-                const src = textDecoder.decode(new Uint8Array(this.exp.memory.buffer, ptr, len))
-                const flags = typeof this.exp.vm_compile_flags === 'function' ? this.exp.vm_compile_flags(this.handle) : 0
-                try {
-                    const [words] = compile(src, {
-                        evalMode: true,
-                        runtimeEval: (flags & 1) !== 0,
-                        withStrict: (flags & 2) !== 0,
-                        allowDirectEvalNewTarget: (flags & 4) !== 0,
-                        allowDirectEvalSuperProperty: (flags & 8) !== 0,
-                    })
-                    for (let i = 0; i < words.length; i++) {
-                        this.exp.vm_compile_put_word(this.handle, i, words[i])
-                    }
-                    if (this.exp.vm_compile_finish(this.handle, words.length) !== 0) {
-                        throw new Error('vm_compile_finish failed')
-                    }
-                    const evalProgId = typeof this.exp.vm_current_prog_id === 'function' ? this.exp.vm_current_prog_id(this.handle) : 0
-                    this.attachProgramSource(evalProgId, words)
-                } catch (err: any) {
-                    const msgBytes = textEncoder.encode(String(err?.message || err))
-                    const msgPtr = this.exp.vm_io_buf_alloc(this.handle, msgBytes.length)
-                    new Uint8Array(this.exp.memory.buffer, msgPtr, msgBytes.length).set(msgBytes)
-                    const failStatus = this.exp.vm_compile_fail(this.handle, msgBytes.length)
-                    if (failStatus === RUST_VM_STATUS_THROWN) {
-                        throw new Error(this.readErrorString())
-                    }
-                }
-                continue
-            }
-            if (status === RUST_VM_STATUS_THROWN) {
-                throw new Error(this.readErrorString())
-            }
-            const errLen = this.exp.vm_format_vm_error(this.handle)
-            const errPtr = this.exp.vm_io_buf_ptr(this.handle)
-            const errStr = textDecoder.decode(new Uint8Array(this.exp.memory.buffer, errPtr, errLen))
-            throw new Error(`Rust VM execution error (status=${status}: ${errStr})`)
+            return
+        }
+        if (typeof result === 'string') vm.vm_host_return_string(VM, writeText(vm, result))
+        else vm.vm_host_return_bits(VM, encodeNanBoxedPrimitive(result))
+    }
+
+    private compileEval() {
+        const vm = this.exp
+        const source = readText(vm, vm.vm_compile_source(VM))
+        const flags = vm.vm_compile_flags(VM)
+        const privateNames = (source.match(/#[\p{ID_Continue}$]+/gu) ?? [])
+            .filter(name => vm.vm_has_private_name(VM, writeText(vm, name)) !== 0)
+        try {
+            const code = compiler.eval(source, { flags, privateNames })
+            code.words.forEach((word, i) => vm.vm_compile_put_word(VM, i, word))
+            if (vm.vm_compile_finish(VM, code.words.length) !== 0) throw new Error('vm_compile_finish failed')
+            this.describe(code)
+        } catch (error) {
+            const message = error instanceof Error ? error.message : String(error)
+            if (vm.vm_compile_fail(VM, writeText(vm, message)) === VmStatus.Thrown) this.finish(VmStatus.Thrown)
         }
     }
 
     readResult(): unknown {
-        const bits = this.exp.vm_result_bits(this.handle)
-        return decodeNanBoxedPrimitive(bits, () => {
-            const len = this.exp.vm_format_result(this.handle)
-            const ptr = this.exp.vm_io_buf_ptr(this.handle)
-            return textDecoder.decode(new Uint8Array(this.exp.memory.buffer, ptr, len))
-        })
+        return decodeNanBoxedPrimitive(this.exp.vm_result_bits(VM), () => readText(this.exp, this.exp.vm_format_result(VM)))
     }
 
     readErrorString(): string {
-        const len = this.exp.vm_format_error(this.handle)
-        const ptr = this.exp.vm_io_buf_ptr(this.handle)
-        return textDecoder.decode(new Uint8Array(this.exp.memory.buffer, ptr, len))
+        return readText(this.exp, this.exp.vm_format_error(VM))
     }
 
+    /** Save the VM between two steps. The image only works with the same build of the VM. */
     snapshot(): Uint8Array {
-        const len = this.exp.vm_snapshot(this.handle)
-        const ptr = this.exp.vm_snapshot_ptr(this.handle)
-        return new Uint8Array(this.exp.memory.buffer, ptr, len).slice()
+        return saveImage(loadRustVmModule(this.wasmPath), this.exp, JSON.stringify(this.hostNames))
     }
 
-    static restore(bytes: Uint8Array, hostFns?: Map<number, HostCapabilityFn>, wasmPath?: string, options?: RustVmHostOptions): RustVmSession {
-        const exp = loadRustVmWasm(wasmPath)
-        const scratch = exp.vm_new()
-        try {
-            const ptr = exp.vm_io_buf_alloc(scratch, bytes.length)
-            new Uint8Array(exp.memory.buffer, ptr, bytes.length).set(bytes)
-            const newHandle = exp.vm_restore_from_io_buf(scratch, bytes.length)
-            if (newHandle === 0xffffffff) {
-                throw new Error('Failed to restore Rust VM snapshot')
-            }
-            const sess = new RustVmSession(wasmPath, newHandle, options)
-            if (hostFns) {
-                for (const [k, v] of hostFns) {
-                    sess.hostFns.set(k, v)
-                }
-            }
-            return sess
-        } finally {
-            exp.vm_free(scratch)
-        }
+    /** Host functions are found by name. */
+    static restore(
+        image: Uint8Array,
+        hostFns: Record<string, HostCapabilityFn> = {},
+        options?: RustVmHostOptions,
+        wasmPath?: string,
+    ): RustVmSession {
+        const session = new RustVmSession(wasmPath, options, image)
+        for (const [name, fn] of Object.entries(hostFns)) session.defineHostCapability(name, fn)
+        return session
     }
 
     gcLiveCount(): number {
-        return this.exp.vm_gc_live_count(this.handle)
-    }
-
-    drainMicrotasks(fuel: number = 1_000_000): number {
-        while (true) {
-            const status = this.exp.vm_drain_microtasks(this.handle, fuel >>> 0)
-            if (status === RUST_VM_STATUS_TIME_REQUEST) {
-                this.exp.vm_host_return_f64(this.handle, this.now())
-                continue
-            }
-            if (status === RUST_VM_STATUS_HOST_CALL) {
-                const hostId = this.exp.vm_host_call_id(this.handle)
-                const fn = this.hostFns.get(hostId)
-                if (!fn) throw new Error(`Missing host capability for id ${hostId}`)
-                const argc = this.exp.vm_host_call_argc(this.handle)
-                const args: unknown[] = []
-                for (let i = 0; i < argc; i++) {
-                    args.push(decodeNanBoxedPrimitive(this.exp.vm_host_call_arg_bits(this.handle, i)))
-                }
-                const ret = fn(...args)
-                this.exp.vm_host_return_bits(this.handle, encodeNanBoxedPrimitive(ret))
-                continue
-            }
-            return status
-        }
+        return this.exp.vm_gc_live_count(VM)
     }
 }
 
-export function evalRustVm(source: string, hostCapabilities?: Record<string, HostCapabilityFn>, options?: RustVmHostOptions): unknown {
-    const sess = new RustVmSession(undefined, undefined, options)
-    try {
-        if (hostCapabilities) {
-            for (const [name, fn] of Object.entries(hostCapabilities)) {
-                sess.defineHostCapability(name, fn)
-            }
-        }
-        sess.loadSource(source)
-        return sess.runToCompletion()
-    } finally {
-        sess.dispose()
-    }
+/** Run a script and its promise callbacks, and return its completion value as a primitive or as text. */
+export function evalRustVm(source: string, hostCapabilities: Record<string, HostCapabilityFn> = {}, options?: RustVmHostOptions): unknown {
+    const session = new RustVmSession(undefined, options)
+    for (const [name, fn] of Object.entries(hostCapabilities)) session.defineHostCapability(name, fn)
+    session.loadSource(source)
+    const result = session.runToCompletion()
+    session.drainMicrotasks()
+    return result
 }

@@ -151,6 +151,11 @@ export function compileModule(source: string, debug: { range?: boolean } = {}): 
             }
         }
     }
+    // Exporting an imported name exports the binding of the other module
+    for (const [name, local] of exports) {
+        const imported = typeof local === 'string' ? imports.get(local) : undefined
+        if (imported && imported.request.phase === 'evaluation') exports.set(name, imported)
+    }
     // TypeScript misparses these valid Module expressions unless they are parenthesized.
     const groupRanges: [number, number][] = []
     let hasAwait = false

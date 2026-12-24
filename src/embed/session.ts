@@ -1,0 +1,899 @@
+import { describeProgram, type Bytecode } from './bytecode'
+import { decode, decodeThrown, encode, GuestError, type Encoded } from './codec'
+import type { Compiler } from './compiler'
+import { instantiate, loadImage, readText, saveImage, VM, VmStatus, writeText, type VmExports } from './image'
+import { jsonModuleSource, ModuleRegistry, type Graph, type ModuleRecord } from './modules'
+import { prelude } from './prelude'
+
+export type GlobalName = 'console' | 'timers' | 'queueMicrotask' | 'structuredClone' | 'encoding' | 'url'
+export type ConsoleLevel = 'debug' | 'log' | 'info' | 'warn' | 'error' | 'trace'
+
+const ALL_GLOBALS: GlobalName[] = ['console', 'timers', 'queueMicrotask', 'structuredClone', 'encoding', 'url']
+
+export interface Limits {
+    /** Time that one script, module or callback may run, without the time it waits for the host. Default: no limit */
+    timeMs?: number
+    /** Bytes that the VM may use in total, about 10 MB of which are its own. Default: 256 MB */
+    memoryBytes?: number
+    /** How deep calls may nest. The script can catch the error. Default: 10,000 */
+    callDepth?: number
+    /** Native work of a single operation such as a regular expression match, in units of a few nanoseconds. Default: 4e8 */
+    operationUnits?: number
+    /** Characters in one source text, also for `eval`. Default: 5,000,000 */
+    sourceLength?: number
+    /** Bytes in one message to the host, such as the arguments of a host call. Default: 16 MB */
+    messageBytes?: number
+    /** Deferred host calls, imports and timers that may be pending at a time. Default: 10,000 */
+    pending?: number
+}
+
+export interface ModuleLoader {
+    /** The URL of a module. The default resolves relative specifiers against the referrer. */
+    resolve?(specifier: string, referrer: string): string
+    /** The source or bytecode of a module. `type` is the import attribute, such as `json`. */
+    load(url: string, type: string): string | Bytecode | Promise<string | Bytecode>
+}
+
+export interface SessionOptions {
+    /** The compiled `flat-js-vm.wasm` */
+    wasm: WebAssembly.Module
+    /** Turns source into bytecode. Without it the session runs only bytecode, and has no `eval`. */
+    compiler?: Compiler
+    /** Whether guest code may use `eval` and `new Function`. Default: true */
+    allowEval?: boolean
+    /** Web globals to define. `true` stands for all of them. Default: none */
+    globals?: boolean | GlobalName[]
+    limits?: Limits
+    modules?: ModuleLoader
+    /** Clock of the guest in epoch milliseconds. Default: `Date.now` */
+    now?: () => number
+    /** Seed of `Math.random`. Default: random, or for a restored session the state it was saved with */
+    randomSeed?: bigint
+    onHostCall?: (call: HostCall) => void
+    /** Default: the console of the host */
+    onConsole?: (level: ConsoleLevel, args: unknown[]) => void
+    /** Called for errors that no caller gets: rejections without a handler, and errors in timers. Default: `console.error` */
+    onUnhandledError?: (error: GuestError) => void
+}
+
+export interface HostCall {
+    callId: number
+    name: string
+    args: unknown[]
+    /** Whether the guest has a promise and goes on, instead of waiting for the answer */
+    deferred: boolean
+}
+
+export type SessionErrorCode = 'time' | 'memory' | 'work' | 'crash' | 'closed'
+
+/** The session is over and cannot run anything any more. Other sessions are not affected. */
+export class SessionError extends Error {
+    readonly code: SessionErrorCode
+    constructor(code: SessionErrorCode, message: string) {
+        super(message)
+        this.name = 'SessionError'
+        this.code = code
+    }
+}
+
+type Job = {
+    /** Identifies who waits for the result */
+    id?: number
+    /** Milliseconds that it ran so far */
+    spent: number
+} & (
+    | { kind: 'script'; code?: Bytecode }
+    /** For the dispatcher in `guest/kernel.js` */
+    | { kind: 'message'; text: string }
+    /** Put a loaded graph into the VM, then answer the `import()` with this id or evaluate it */
+    | { kind: 'link'; root: string; graph: Graph; importId?: number }
+)
+
+/** What the VM does for the current job */
+type Stage = 'main' | 'result' | 'error' | 'drain' | 'rejection'
+
+type SavedState = {
+    calls: [number, { name: string; args: Encoded; deferred: boolean }][]
+    timers: [number, { left: number; every?: number }][]
+    imports: [number, [string, string, string]][]
+    records: ModuleRecord[]
+    results: number[]
+    nextId: number
+    messages: { id?: number; text: string }[]
+    current?: { id?: number; spent: number }
+    stage: Stage
+    waiting?: Waiting
+}
+type Waiting = { kind: 'call'; callId: number } | { kind: 'compile' }
+type Outcome = { resolve(value: unknown): void; reject(error: unknown): void }
+
+const HOST_FUNCTION = 1
+/** The VM's representation of `undefined` */
+const UNDEFINED = 0xfff8_0003_0000_0000n
+const FUEL = 50_000
+/** A session gives other work of the host a chance this often. */
+const TURN_MS = 10
+
+const nextTurn = () => new Promise<void>(resolve => { setTimeout(resolve, 0) })
+
+export class Session {
+    #vm: VmExports | undefined
+    #dead: SessionError | undefined
+    readonly #options: SessionOptions
+    readonly #limits: Required<Limits>
+    readonly #modules: ModuleRegistry
+    #onHostCall: ((call: HostCall) => void) | undefined
+
+    #queue: Job[] = []
+    #current: Job | undefined
+    #stage: Stage = 'main'
+    /** What the VM is paused for */
+    #waiting: Waiting | undefined
+    /** A status to handle before running on */
+    #status: number | undefined
+    #running = false
+    #pumping = false
+
+    #nextId = 1
+    #results = new Map<number, Outcome>()
+    #calls = new Map<number, { name: string; args: Encoded; deferred: boolean }>()
+    #imports = new Map<number, [specifier: string, type: string, referrer: string]>()
+    #timers = new Map<number, { handle: ReturnType<typeof setTimeout>; due: number; every?: number }>()
+    #idleWaiters: Outcome[] = []
+
+    /** Results of evaluations that had not finished when a restored session was saved */
+    readonly unfinished: Promise<unknown>[] = []
+
+    constructor(options: SessionOptions, image?: Uint8Array) {
+        this.#options = options
+        this.#onHostCall = options.onHostCall
+        this.#limits = {
+            timeMs: Infinity,
+            memoryBytes: 256 * 1024 * 1024,
+            callDepth: 10_000,
+            operationUnits: 4e8,
+            sourceLength: 5_000_000,
+            messageBytes: 16 * 1024 * 1024,
+            pending: 10_000,
+            ...options.limits,
+        }
+        const hooks = {
+            resolve: (specifier: string, referrer: string) => (options.modules?.resolve ?? resolveUrl)(specifier, referrer),
+            load: (url: string, type: string) => this.#loadModule(url, type),
+        }
+        if (image) {
+            const { vm, extra } = loadImage(options.wasm, image)
+            const state = JSON.parse(extra) as SavedState
+            this.#vm = vm
+            this.#modules = new ModuleRegistry(hooks, state.records)
+            this.#applyLimits(vm)
+            if (options.randomSeed !== undefined) vm.vm_seed_random(VM, options.randomSeed)
+            this.#resume(state)
+        } else {
+            this.#modules = new ModuleRegistry(hooks)
+            this.#vm = instantiate(options.wasm)
+            this.#boot(this.#vm)
+        }
+    }
+
+    /** Continue from a snapshot. Host functions keep working by name; `pendingHostCalls` lists the calls to answer. */
+    static restore(image: Uint8Array, options: SessionOptions): Session {
+        return new Session(options, image)
+    }
+
+    // --- Setup ---
+
+    #applyLimits(vm: VmExports) {
+        const { callDepth, memoryBytes, operationUnits } = this.#limits
+        vm.vm_set_limits(VM, callDepth, Math.min(memoryBytes, 0xffff_ffff), operationUnits)
+    }
+
+    #boot(vm: VmExports) {
+        this.#applyLimits(vm)
+        vm.vm_seed_random(VM, this.#options.randomSeed ?? crypto.getRandomValues(new BigUint64Array(1))[0])
+        vm.vm_define_host_global(VM, writeText(vm, '__flatjs_host'), HOST_FUNCTION)
+        prelude.words.forEach((word, i) => vm.vm_put_extra_word(VM, i, word))
+        for (const i of prelude.negativeZeros) vm.vm_put_extra_word(VM, i, -0)
+        let status: number = vm.vm_prepare_extra(VM, prelude.words.length)
+        if (status === VmStatus.Done) {
+            do status = vm.vm_step(VM, FUEL)
+            while (status === VmStatus.Yielded)
+        }
+        if (status !== VmStatus.Done || vm.vm_install_bridge(VM) !== 0) {
+            const reason = status === VmStatus.Thrown ? readText(vm, vm.vm_format_error(VM)) : `status ${status}`
+            throw new Error(`The prelude failed: ${reason}`)
+        }
+        vm.vm_track_errors(VM, 1)
+        const { globals } = this.#options
+        const names = globals === true ? ALL_GLOBALS : globals || []
+        if (names.length > 0) this.#send(['globals', ...names])
+    }
+
+    #resume(state: SavedState) {
+        this.#nextId = state.nextId
+        this.#calls = new Map(state.calls)
+        for (const id of state.results) {
+            const result = this.#outcome(id)
+            result.catch(() => {})
+            this.unfinished.push(result)
+        }
+        this.#queue = state.messages.map(message => ({ kind: 'message', spent: 0, ...message }))
+        this.#stage = state.stage
+        if (state.current) this.#current = { kind: 'message', text: '', ...state.current }
+        if (state.waiting?.kind === 'compile') this.#status = VmStatus.CompileRequest
+        else this.#waiting = state.waiting
+        for (const [id, { left, every }] of state.timers) this.#startTimer(id, left, every)
+        for (const [id, request] of state.imports) this.#import(id, ...request)
+        this.#schedule()
+    }
+
+    // --- Running code ---
+
+    /**
+     * Run a script and return its completion value. If that is a promise, wait for it. A value that cannot be
+     * passed to the host, such as a function, becomes `undefined`.
+     */
+    evaluate(source: string | Bytecode, options: { name?: string } = {}): Promise<unknown> {
+        return this.#attempt(() => {
+            this.#assertAlive()
+            const job: Job = { kind: 'script', id: this.#nextId++, spent: 0 }
+            const result = this.#outcome(job.id!)
+            const fail = (error: unknown) => {
+                this.#queue = this.#queue.filter(other => other !== job)
+                this.#settle(job.id!, false, asGuestError(error))
+                this.#schedule()
+            }
+            try {
+                const code = this.#compile(source, options.name)
+                if (isPromise(code)) code.then(done => { job.code = done; this.#schedule() }, fail)
+                else job.code = code
+                this.#queue.push(job)
+            } catch (error) {
+                fail(error)
+            }
+            this.#schedule()
+            return result
+        })
+    }
+
+    /**
+     * Like `evaluate`, but return the value right away. It fails if the script waits for the host: for a sync host
+     * call that `onHostCall` did not answer, or for a promise that did not settle.
+     */
+    evaluateSync(source: string | Bytecode, options: { name?: string } = {}): unknown {
+        this.#assertAlive()
+        if (this.#running || this.#waiting) throw new Error('The session is busy; use evaluate()')
+        let code: Bytecode | Promise<Bytecode>
+        try {
+            code = this.#compile(source, options.name)
+        } catch (error) {
+            throw asGuestError(error)
+        }
+        if (isPromise(code)) {
+            code.catch(() => {})
+            throw new Error('The compiler is asynchronous; use evaluate()')
+        }
+        const id = this.#nextId++
+        let outcome: { value: unknown } | { error: unknown } | undefined
+        this.#results.set(id, {
+            resolve: value => { outcome = { value } },
+            reject: error => { outcome = { error } },
+        })
+        const job: Job = { kind: 'script', id, spent: 0, code }
+        this.#queue.push(job)
+        this.#run(Infinity)
+        if (this.#queue.includes(job)) {
+            this.#queue = this.#queue.filter(other => other !== job)
+            this.#results.delete(id)
+            throw new Error('The session is busy; use evaluate()')
+        }
+        this.#schedule()
+        const settled = outcome as { value: unknown } | { error: unknown } | undefined
+        if (!settled) {
+            this.#results.set(id, { resolve() {}, reject() {} })
+            throw new Error(this.#waiting ? 'The script waits for the host; use evaluate()' : 'The promise did not settle; use evaluate()')
+        }
+        if ('error' in settled) throw settled.error
+        return settled.value
+    }
+
+    /** Run a module, and what it imports through `options.modules`. Resolves once it and its imports ran. */
+    evaluateModule(source: string | Bytecode, options: { url?: string } = {}): Promise<void> {
+        return this.#attempt(async () => {
+            this.#assertAlive()
+            const url = options.url ?? (typeof source === 'string' ? `flat-js:main/${this.#nextId++}` : source.name)
+            try {
+                const { root, graph } = await this.#modules.load(url, '', await this.#compileModule(source, url))
+                this.#assertAlive()
+                const id = this.#nextId++
+                const result = this.#outcome(id)
+                this.#queue.push({ kind: 'link', id, spent: 0, root, graph })
+                this.#schedule()
+                await result
+            } catch (error) {
+                throw error instanceof SessionError ? error : asGuestError(error)
+            }
+        })
+    }
+
+    #compile(source: string | Bytecode, name = 'script'): Bytecode | Promise<Bytecode> {
+        if (typeof source !== 'string') return source
+        return this.#compilerFor(source).script(source, name)
+    }
+
+    #compileModule(source: string | Bytecode, url: string): Bytecode | Promise<Bytecode> {
+        if (typeof source !== 'string') return { ...source, name: url }
+        return this.#compilerFor(source).module(source, url)
+    }
+
+    #compilerFor(source: string): Compiler {
+        if (!this.#options.compiler) throw new Error('The session has no compiler and only runs bytecode')
+        if (source.length > this.#limits.sourceLength) throw new RangeError('The source is too long')
+        return this.#options.compiler
+    }
+
+    async #loadModule(url: string, type: string): Promise<Bytecode> {
+        const { modules } = this.#options
+        if (!modules) throw new TypeError(`Cannot load ${url}: the session has no module loader`)
+        if (type !== '' && type !== 'json') throw new TypeError(`Modules of type '${type}' are not supported`)
+        const source = await modules.load(url, type)
+        return this.#compileModule(type === 'json' && typeof source === 'string' ? jsonModuleSource(source) : source, url)
+    }
+
+    #attempt<T>(run: () => Promise<T>): Promise<T> {
+        try {
+            return run()
+        } catch (error) {
+            return Promise.reject(error)
+        }
+    }
+
+    #outcome(id: number): Promise<unknown> {
+        return new Promise((resolve, reject) => { this.#results.set(id, { resolve, reject }) })
+    }
+
+    #settle(id: number | undefined, ok: boolean, value: unknown) {
+        const outcome = id === undefined ? undefined : this.#results.get(id)
+        if (outcome) {
+            this.#results.delete(id!)
+            if (ok) outcome.resolve(value)
+            else outcome.reject(value)
+        } else if (!ok && id === undefined) {
+            this.#reportUnhandled(value as GuestError)
+        }
+    }
+
+    #reportUnhandled(error: GuestError) {
+        const report = this.#options.onUnhandledError ?? (e => console.error(e))
+        callHandler(() => report(error))
+    }
+
+    // --- Host functions ---
+
+    /**
+     * Give the guest `globalThis.host__<name>`. Calls arrive in `onHostCall`. A sync function pauses the guest
+     * until the call is answered. A deferred one returns a promise at once.
+     *
+     * Setup code should take the function and delete the global before untrusted code runs.
+     */
+    injectHostFunction(name: string, options: { deferred?: boolean } = {}): void {
+        this.#assertAlive()
+        this.#send(['inject', name, options.deferred ?? false])
+    }
+
+    onHostCall(handler: (call: HostCall) => void): void {
+        this.#onHostCall = handler
+    }
+
+    /** Return a value from a sync host function, or resolve the promise of a deferred one. Ignored if the session is over. */
+    resolveHostCall(callId: number, result?: unknown): void {
+        this.#answer(callId, true, result)
+    }
+
+    /** Throw an error from a sync host function, or reject the promise of a deferred one. */
+    rejectHostCall(callId: number, error: unknown): void {
+        this.#answer(callId, false, error)
+    }
+
+    /** Calls that the host has not answered */
+    get pendingHostCalls(): HostCall[] {
+        return [...this.#calls].map(([callId, { name, args, deferred }]) =>
+            ({ callId, name, args: decode(args) as unknown[], deferred }))
+    }
+
+    #answer(callId: number, ok: boolean, value: unknown) {
+        // The host may be busy with a call when the session ends
+        if (this.#dead) return
+        const call = this.#calls.get(callId)
+        if (!call) throw new Error(`There is no pending host call ${callId}`)
+        const encoded = encode(value)
+        this.#calls.delete(callId)
+        if (call.deferred) {
+            this.#send(['settle', callId, ok, encoded])
+        } else {
+            this.#waiting = undefined
+            this.#reply([ok, encoded])
+            this.#schedule()
+        }
+    }
+
+    /** Answer the message that the VM is paused for. */
+    #reply(answer?: Encoded) {
+        this.#guard(vm => {
+            if (answer === undefined) vm.vm_host_return_bits(VM, UNDEFINED)
+            else vm.vm_host_return_string(VM, writeText(vm, JSON.stringify(answer)))
+        })
+    }
+
+    #send(message: Encoded[]) {
+        this.#queue.push({ kind: 'message', text: JSON.stringify(message), spent: 0 })
+        this.#schedule()
+    }
+
+    #receiveCall(vm: VmExports) {
+        const length = vm.vm_host_call_arg_string(VM, 0)
+        if (length > this.#limits.messageBytes) {
+            const [name, message] = ['RangeError', 'The message to the host is too long'].map(s => new TextEncoder().encode(s))
+            const bytes = new Uint8Array([...name, ...message])
+            new Uint8Array(vm.memory.buffer, vm.vm_io_buf_alloc(VM, bytes.length), bytes.length).set(bytes)
+            const status = vm.vm_host_throw(VM, name.length, message.length)
+            if (status !== VmStatus.Yielded) this.#status = status
+            return
+        }
+        const message = JSON.parse(readText(vm, length)) as any[]
+        switch (message[0]) {
+            case 'call': {
+                const [, name, callId, deferred, args] = message
+                if (deferred) {
+                    if (this.#isFull()) return
+                    this.#reply()
+                } else {
+                    this.#waiting = { kind: 'call', callId }
+                }
+                this.#calls.set(callId, { name, args, deferred })
+                try {
+                    if (!this.#onHostCall) throw new Error(`The host does not handle calls of ${name}`)
+                    this.#onHostCall({ name, callId, deferred, args: decode(args) as unknown[] })
+                } catch (error) {
+                    if (this.#dead) return
+                    if (this.#calls.has(callId)) this.#answer(callId, false, error instanceof Error ? error : new Error(String(error)))
+                }
+                return
+            }
+            case 'settled': {
+                const [, id, ok, value] = message
+                this.#reply()
+                if (this.#results.has(id)) this.#settle(id, ok, ok ? decode(value) : decodeThrown(value))
+                return
+            }
+            case 'console': {
+                const [, level, args] = message
+                this.#reply()
+                const values = decode(args) as unknown[]
+                const print = this.#options.onConsole ?? ((l, v) => console[l](...v))
+                callHandler(() => print(level, values))
+                return
+            }
+            case 'timer': {
+                const [, id, ms, repeat] = message
+                if (this.#isFull()) return
+                this.#reply()
+                this.#startTimer(id, ms, repeat ? ms : undefined)
+                return
+            }
+            case 'clear':
+                this.#reply()
+                this.#stopTimer(message[1])
+                return
+            case 'import': {
+                const [, id, specifier, type, referrer] = message
+                if (this.#isFull()) return
+                this.#reply()
+                this.#import(id, specifier, type, referrer)
+                return
+            }
+            case 'url':
+                this.#reply([true, urlParts(() => new URL(message[1], message[2]))])
+                return
+            case 'url-set':
+                this.#reply([true, urlParts(() => {
+                    const url = new URL(message[1])
+                    ;(url as any)[message[2]] = message[3]
+                    return url
+                })])
+                return
+            default:
+                this.#reply()
+        }
+    }
+
+    /** Whether the guest has too many things pending. If so, its message was answered with an error. */
+    #isFull(): boolean {
+        const pending = this.#timers.size + this.#imports.size + this.#calls.size
+        if (pending < this.#limits.pending) return false
+        this.#reply([false, encode(new RangeError('Too many timers and host calls are pending'))])
+        return true
+    }
+
+    #startTimer(id: number, ms: number, every?: number) {
+        const fire = () => {
+            const timer = this.#timers.get(id)!
+            if (every === undefined) {
+                this.#timers.delete(id)
+            } else {
+                timer.due = Date.now() + every
+                timer.handle = setTimeout(fire, every)
+            }
+            // An interval that is slower than its period skips turns
+            const text = JSON.stringify(['fire', id])
+            if (!this.#queue.some(job => job.kind === 'message' && job.text === text)) this.#send(['fire', id])
+        }
+        this.#timers.set(id, { handle: setTimeout(fire, ms), due: Date.now() + ms, every })
+    }
+
+    #stopTimer(id: number) {
+        const timer = this.#timers.get(id)
+        if (!timer) return
+        clearTimeout(timer.handle)
+        this.#timers.delete(id)
+    }
+
+    #import(id: number, specifier: string, type: string, referrer: string) {
+        this.#imports.set(id, [specifier, type, referrer])
+        const load = async () => {
+            const url = this.#modules.hooks.resolve(specifier, referrer)
+            return this.#modules.load(url, type)
+        }
+        load().then(({ root, graph }) => {
+            if (this.#dead) return
+            this.#queue.push({ kind: 'link', spent: 0, root, graph, importId: id })
+            this.#schedule()
+        }, error => {
+            if (this.#dead) return
+            this.#imports.delete(id)
+            this.#send(['settle', id, false, encode(error instanceof Error ? error : new Error(String(error)))])
+        })
+    }
+
+    // --- The loop ---
+
+    #assertAlive(): VmExports {
+        if (this.#dead) throw this.#dead
+        return this.#vm!
+    }
+
+    /** Run something in the VM. If the VM crashes or exceeds a limit, the session ends. */
+    #guard<T>(run: (vm: VmExports) => T): T {
+        const vm = this.#assertAlive()
+        try {
+            return run(vm)
+        } catch (error) {
+            if (this.#dead) throw this.#dead
+            // The engine throws a RangeError if the native stack overflows
+            if (error instanceof WebAssembly.RuntimeError || error instanceof RangeError) {
+                if (vm.vm_allocation_failed()) this.#end('memory', 'The script used too much memory')
+                if (vm.vm_work_exceeded()) this.#end('work', 'A single operation did too much work')
+                this.#end('crash', `The VM crashed: ${error.message}`)
+            }
+            throw error
+        }
+    }
+
+    #end(code: SessionErrorCode, message: string): never {
+        this.#stop(new SessionError(code, message))
+        throw this.#dead
+    }
+
+    #stop(error: SessionError) {
+        this.#dead = error
+        this.#vm = undefined
+        for (const id of [...this.#timers.keys()]) this.#stopTimer(id)
+        this.#queue = []
+        this.#current = undefined
+        this.#calls.clear()
+        this.#imports.clear()
+        const outcomes = [...this.#results.values(), ...this.#idleWaiters]
+        this.#results.clear()
+        this.#idleWaiters = []
+        for (const outcome of outcomes) outcome.reject(error)
+    }
+
+    /** End the session and free its memory. Evaluations that have not finished fail. */
+    close(): void {
+        if (!this.#dead) this.#stop(new SessionError('closed', 'The session was closed'))
+    }
+
+    get closed(): boolean {
+        return this.#dead !== undefined
+    }
+
+    /** Memory in use in bytes */
+    get memoryUsed(): number {
+        return this.#assertAlive().vm_memory_used()
+    }
+
+    /** Resolves when nothing runs, and no host call, import or timer is pending. */
+    idle(): Promise<void> {
+        return new Promise<void>((resolve, reject) => {
+            if (this.#dead) return reject(this.#dead)
+            this.#idleWaiters.push({ resolve: () => resolve(), reject })
+            this.#checkIdle()
+        })
+    }
+
+    #checkIdle() {
+        if (this.#current || this.#queue.length || this.#calls.size || this.#imports.size || this.#timers.size) return
+        const waiters = this.#idleWaiters
+        this.#idleWaiters = []
+        for (const waiter of waiters) waiter.resolve(undefined)
+    }
+
+    #schedule() {
+        if (this.#pumping || this.#dead) return
+        this.#pumping = true
+        void (async () => {
+            await Promise.resolve()
+            try {
+                while (!this.#dead && this.#run(TURN_MS) === 'more') await nextTurn()
+            } catch (error) {
+                // Whoever waits for a result has been told. Anything else is an error of a handler of the host.
+                if (error !== this.#dead) throw error
+            } finally {
+                this.#pumping = false
+                if (!this.#dead) this.#checkIdle()
+            }
+        })()
+    }
+
+    #run(budgetMs: number): 'idle' | 'blocked' | 'more' {
+        if (this.#running) return 'blocked'
+        this.#running = true
+        const end = performance.now() + budgetMs
+        try {
+            while (!this.#dead) {
+                if (this.#waiting) return 'blocked'
+                if (!this.#current) {
+                    const next = this.#queue[0]
+                    if (!next) return 'idle'
+                    // Its source is still being compiled
+                    if (next.kind === 'script' && !next.code) return 'blocked'
+                    this.#queue.shift()
+                    this.#begin(next)
+                    continue
+                }
+                this.#handle(this.#status ?? this.#slice(this.#current))
+                if (performance.now() >= end) return 'more'
+            }
+            return 'idle'
+        } catch (error) {
+            // For evaluateSync the limit that ended the session is in the outcome
+            if (error === this.#dead) return 'idle'
+            throw error
+        } finally {
+            this.#running = false
+        }
+    }
+
+    #begin(job: Job) {
+        this.#stage = 'main'
+        this.#guard(vm => {
+            if (job.kind === 'link') {
+                let id: number
+                try {
+                    id = this.#modules.instantiate(vm, job.root, job.graph)
+                } catch (error) {
+                    if (error instanceof WebAssembly.RuntimeError) throw error
+                    if (job.importId === undefined) return this.#settle(job.id, false, asGuestError(error))
+                    this.#imports.delete(job.importId)
+                    return this.#dispatch(vm, job, ['settle', job.importId, false, encode(error)])
+                }
+                if (job.importId === undefined) return this.#dispatch(vm, job, ['module', id])
+                this.#imports.delete(job.importId)
+                return this.#dispatch(vm, job, ['settle', job.importId, true, id])
+            }
+            if (job.kind === 'message') return this.#dispatch(vm, job, job.text)
+            const { words } = job.code!
+            words.forEach((word, i) => vm.vm_put_extra_word(VM, i, word))
+            if (vm.vm_prepare_extra(VM, words.length) !== 0) {
+                return this.#settle(job.id, false, new GuestError('Error', 'This is not valid bytecode', ''))
+            }
+            describeProgram(vm, vm.vm_current_prog_id(VM), job.code!)
+            this.#current = job
+        })
+    }
+
+    #dispatch(vm: VmExports, job: Job, message: string | Encoded[]) {
+        const text = typeof message === 'string' ? message : JSON.stringify(message)
+        if (vm.vm_call_dispatcher(VM, writeText(vm, text)) !== 0) throw new Error('The VM is not ready')
+        this.#current = job
+    }
+
+    #slice(job: Job): number {
+        return this.#guard(vm => {
+            const start = performance.now()
+            const status = this.#stage === 'drain' ? vm.vm_drain_microtasks(VM, FUEL) : vm.vm_step(VM, FUEL)
+            job.spent += performance.now() - start
+            if (job.spent > this.#limits.timeMs && status !== VmStatus.Done) this.#end('time', 'The script ran too long')
+            return status
+        })
+    }
+
+    #handle(status: number) {
+        this.#status = undefined
+        const job = this.#current!
+        this.#guard(vm => {
+            switch (status) {
+                case VmStatus.Yielded:
+                case VmStatus.DebuggerPause:
+                    return
+                case VmStatus.TimeRequest:
+                    vm.vm_host_return_f64(VM, (this.#options.now ?? Date.now)())
+                    return
+                case VmStatus.HostCall:
+                    return this.#receiveCall(vm)
+                case VmStatus.CompileRequest:
+                    return this.#compileEval(vm)
+                case VmStatus.Done:
+                    return this.#finishStage(vm, job)
+                case VmStatus.Thrown:
+                    // Describing the error may itself fail
+                    if (this.#stage === 'error' || this.#stage === 'rejection') {
+                        return this.#finishError(new GuestError('Error', 'The guest threw something that cannot be described', ''))
+                    }
+                    this.#stage = this.#stage === 'drain' ? 'rejection' : 'error'
+                    return this.#dispatch(vm, job, ['error'])
+            }
+            const reason = readText(vm, vm.vm_format_vm_error(VM))
+            if (reason.includes('Work')) this.#end('work', 'A single operation did too much work')
+            if (reason.includes('Memory')) this.#end('memory', 'The script used too much memory')
+            this.#end('crash', `The VM failed: ${reason}`)
+        })
+    }
+
+    #finishStage(vm: VmExports, job: Job) {
+        switch (this.#stage) {
+            case 'main':
+                if (job.id !== undefined) {
+                    this.#stage = 'result'
+                    this.#dispatch(vm, job, ['result', job.id])
+                } else {
+                    this.#stage = 'drain'
+                }
+                return
+            case 'result': {
+                const node = this.#readMessage(vm)
+                // A promise is reported by a message once it settles
+                if (!(Array.isArray(node) && node[0] === 'p')) this.#settle(job.id, true, node === undefined ? undefined : decode(node))
+                this.#stage = 'drain'
+                return
+            }
+            case 'error':
+            case 'rejection': {
+                const node = this.#readMessage(vm)
+                return this.#finishError(node === undefined ? new GuestError('Error', 'The error is too long for the host', '') : decodeThrown(node))
+            }
+            case 'drain':
+                if (vm.vm_take_rejection(VM)) {
+                    this.#stage = 'rejection'
+                    this.#dispatch(vm, job, ['error'])
+                } else {
+                    this.#current = undefined
+                }
+        }
+    }
+
+    #finishError(error: GuestError) {
+        const { id } = this.#current!
+        const isRejection = this.#stage === 'rejection'
+        this.#stage = 'drain'
+        this.#settle(isRejection ? undefined : id, false, error)
+    }
+
+    /** The JSON that the dispatcher returned, or undefined if it is too long */
+    #readMessage(vm: VmExports): Encoded | undefined {
+        const length = vm.vm_format_result(VM)
+        return length > this.#limits.messageBytes ? undefined : JSON.parse(readText(vm, length))
+    }
+
+    #compileEval(vm: VmExports) {
+        const source = readText(vm, vm.vm_compile_source(VM))
+        const flags = vm.vm_compile_flags(VM)
+        const fail = (vm: VmExports, error: unknown) => {
+            const status = vm.vm_compile_fail(VM, writeText(vm, error instanceof Error ? error.message : String(error)))
+            if (status !== VmStatus.Yielded) this.#status = status
+        }
+        const finish = (vm: VmExports, code: Bytecode) => {
+            code.words.forEach((word, i) => vm.vm_compile_put_word(VM, i, word))
+            if (vm.vm_compile_finish(VM, code.words.length) !== 0) return fail(vm, new Error('This is not valid bytecode'))
+            describeProgram(vm, vm.vm_current_prog_id(VM), code)
+        }
+        try {
+            if (this.#options.allowEval === false) throw new Error('The host does not allow code generation from strings')
+            const compiler = this.#compilerFor(source)
+            const names = new Set(Array.from(source.match(/#[\p{ID_Continue}$\u200c\u200d]+/gu) ?? []))
+            const privateNames = [...names].filter(name => vm.vm_has_private_name(VM, writeText(vm, name)) !== 0)
+            const code = compiler.eval(source, { flags, privateNames })
+            if (!isPromise(code)) return finish(vm, code)
+            this.#waiting = { kind: 'compile' }
+            const go = (next: () => void) => {
+                if (this.#dead) return
+                this.#waiting = undefined
+                try { next() } catch (error) { if (error !== this.#dead) throw error }
+                this.#schedule()
+            }
+            code.then(
+                done => go(() => this.#guard(vm => finish(vm, done))),
+                error => go(() => this.#guard(vm => fail(vm, error))),
+            )
+        } catch (error) {
+            if (error instanceof WebAssembly.RuntimeError) throw error
+            fail(vm, error)
+        }
+    }
+
+    // --- Snapshots ---
+
+    /**
+     * Save the whole session, also while it waits for the host. It cannot be saved from inside a handler, or while
+     * scripts that did not start yet are queued. A snapshot only works with the same build of the VM.
+     */
+    snapshot(): Uint8Array {
+        const vm = this.#assertAlive()
+        if (this.#running) throw new Error('The session is running')
+        const messages = this.#queue.flatMap(job => {
+            // It is still among the imports, and will be loaded again
+            if (job.kind === 'link' && job.importId !== undefined) return []
+            if (job.kind !== 'message') throw new Error('The session still has scripts to run')
+            return { id: job.id, text: job.text }
+        })
+        const state: SavedState = {
+            calls: [...this.#calls],
+            timers: [...this.#timers].map(([id, { due, every }]) => [id, { left: Math.max(0, due - Date.now()), every }]),
+            imports: [...this.#imports],
+            records: [...this.#modules.records.values()],
+            results: [...this.#results.keys()],
+            nextId: this.#nextId,
+            messages,
+            current: this.#current && { id: this.#current.id, spent: this.#current.spent },
+            stage: this.#stage,
+            waiting: this.#status === VmStatus.CompileRequest ? { kind: 'compile' } : this.#waiting,
+        }
+        return saveImage(this.#options.wasm, vm, JSON.stringify(state))
+    }
+}
+
+/** An error in a handler is a bug of the host. It must not stop the session half way. */
+function callHandler(run: () => void) {
+    try {
+        run()
+    } catch (error) {
+        queueMicrotask(() => { throw error })
+    }
+}
+
+function isPromise<T>(value: T | Promise<T>): value is Promise<T> {
+    return value instanceof Promise
+}
+
+/** Compile and link errors of the host reach the caller like errors that the guest threw. */
+function asGuestError(error: unknown): GuestError {
+    if (error instanceof GuestError) return error
+    if (error instanceof Error) return new GuestError(error.name, error.message, '', undefined, error.cause)
+    return new GuestError('Error', String(error), '', error)
+}
+
+function resolveUrl(specifier: string, referrer: string): string {
+    if (/^\.{0,2}\//.test(specifier)) return new URL(specifier, referrer).href
+    return URL.canParse(specifier) ? new URL(specifier).href : specifier
+}
+
+function urlParts(make: () => URL): Encoded {
+    let url: URL
+    try {
+        url = make()
+    } catch {
+        return null
+    }
+    const { href, origin, protocol, username, password, host, hostname, port, pathname, search, hash } = url
+    return encode({ href, origin, protocol, username, password, host, hostname, port, pathname, search, hash })
+}

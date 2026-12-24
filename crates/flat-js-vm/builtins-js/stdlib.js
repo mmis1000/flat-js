@@ -1678,6 +1678,7 @@
 
     function makeDynamicImport(kind) {
         return function dynamicImport(specifier, options) {
+            const referrer = __vm__.callerName();
             return new PromiseCtor(function (resolve, reject) {
                 let spec;
                 try {
@@ -1712,6 +1713,16 @@
                 }
                 if (kind === "source") {
                     reject(new SyntaxErrorCtor("import.source is not supported for specifier: " + spec));
+                    return;
+                }
+                const load = __vm__.hostImport;
+                if (load !== undefined) {
+                    promiseThen(promiseThen(load(spec, attrType, referrer), function (mid) {
+                        const job = evaluateVmModuleGraph(mid);
+                        const info = vmModInfo(mid);
+                        const ns = kind === "defer" && info[4] !== undefined ? info[4] : info[3];
+                        return slotOf(job) === "Promise" ? promiseThen(job, function () { return ns; }) : ns;
+                    }), resolve, reject);
                     return;
                 }
                 if (typeof realmGlobal.__t262_import === "function") {

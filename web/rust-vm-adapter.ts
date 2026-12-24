@@ -86,8 +86,6 @@ export interface RustVmExports {
     vm_host_return_f64(handle: number, v: number): number
     vm_host_return_new_realm_global(handle: number): number
     vm_gc_live_count(handle: number): number
-    vm_snapshot(handle: number): number
-    vm_snapshot_ptr(handle: number): number
     vm_module_alloc(handle: number, urlLen: number): number
     vm_module_load_bytecode(handle: number, modId: number, bodyOffset: number, end: number): number
     vm_module_prog_id(handle: number, modId: number): number

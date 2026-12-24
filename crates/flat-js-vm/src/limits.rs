@@ -1,0 +1,231 @@
+//! Limits on what a script may use.
+//!
+//! The host runs a VM in slices of `fuel` instructions, but one instruction can do a lot of native work. That
+//! work is counted here in units of roughly a nanosecond to ten: a slice ends early once it did
+//! `SLICE_WORK`, and a single operation that needs more than the limit is abandoned, which ends the run.
+//!
+//! The counters are per WebAssembly instance, so VMs that share an instance share its limits.
+
+use core::cell::Cell;
+
+/// Native work after which a slice ends, even if there is fuel left
+const SLICE_WORK: u64 = 4_000_000;
+/// An array or string this long makes a built-in worth counting
+pub const LONG: usize = 1000;
+const DEFAULT_OPERATION_LIMIT: u64 = 400_000_000;
+/// The heap may grow this far before its size alone triggers a collection
+const MIN_COLLECT_BYTES: usize = 48 << 20;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Exceeded {
+    /// One operation did more native work than allowed.
+    Work,
+    Memory,
+}
+
+thread_local! {
+    static WORK: Cell<u64> = const { Cell::new(0) };
+    static OPERATION_LIMIT: Cell<u64> = const { Cell::new(DEFAULT_OPERATION_LIMIT) };
+    static EXCEEDED: Cell<Option<Exceeded>> = const { Cell::new(None) };
+    static MEMORY_LIMIT: Cell<usize> = const { Cell::new(usize::MAX) };
+    static COLLECT_AT: Cell<usize> = const { Cell::new(MIN_COLLECT_BYTES) };
+}
+
+pub fn set_operation_limit(units: u64) {
+    OPERATION_LIMIT.set(units);
+}
+
+/// Count native work. False means that the operation must stop with any result: the run is over.
+#[inline]
+pub fn spend(units: u64) -> bool {
+    let work = WORK.get().saturating_add(units);
+    WORK.set(work);
+    if work <= OPERATION_LIMIT.get() {
+        return true;
+    }
+    exceed(EXCEEDED.get().unwrap_or(Exceeded::Work));
+    false
+}
+
+/// Count a linear search, which built-ins may do once for each of many keys. They have no way to stop half way,
+/// so this traps if it is too much. That ends the instance; `work_exceeded` tells the host why.
+#[inline(always)]
+pub fn scan(len: usize) {
+    if len >= LONG {
+        scan_long(len);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn scan_long(len: usize) {
+    if !spend(len as u64 / 8) {
+        panic!("too much work");
+    }
+}
+
+#[inline(always)]
+pub fn scanned<T>(list: &[T]) -> &[T] {
+    scan(list.len());
+    list
+}
+
+#[inline(always)]
+pub fn scanned_mut<T>(list: &mut [T]) -> &mut [T] {
+    scan(list.len());
+    list
+}
+
+/// Whether the slice should end because of native work or an exceeded limit
+#[inline(always)]
+pub fn slice_is_over() -> bool {
+    WORK.get() >= SLICE_WORK
+}
+
+/// Start counting for a new slice.
+pub fn start_slice() {
+    WORK.set(0);
+    EXCEEDED.set(None);
+}
+
+#[inline(always)]
+pub fn exceeded() -> bool {
+    EXCEEDED.get().is_some()
+}
+
+/// Run a regular expression match under what is left of the operation limit.
+pub fn metered<T>(run: impl FnOnce() -> T) -> T {
+    let allowed = OPERATION_LIMIT.get().saturating_sub(WORK.get()) / 4 + 1;
+    regress::budget::set(allowed);
+    let result = run();
+    let left = regress::budget::left();
+    // A step takes a few nanoseconds
+    spend((allowed - left).saturating_mul(4));
+    if left == 0 {
+        spend(OPERATION_LIMIT.get());
+    }
+    regress::budget::set(u64::MAX);
+    result
+}
+
+pub fn exceed(what: Exceeded) {
+    EXCEEDED.set(Some(what));
+    // Ends the slice, where the limit is noticed
+    WORK.set(WORK.get().max(SLICE_WORK));
+}
+
+pub fn take_exceeded() -> Option<Exceeded> {
+    EXCEEDED.take()
+}
+
+/// Allow this many live bytes. Allocations beyond it fail.
+pub fn set_memory_limit(bytes: usize) {
+    MEMORY_LIMIT.set(bytes);
+    COLLECT_AT.set(MIN_COLLECT_BYTES.min(collect_limit()));
+}
+
+/// Above this many bytes after a collection a run ends in an orderly way. The rest is a reserve, because an
+/// allocation that fails inside the VM crashes it.
+fn collect_limit() -> usize {
+    MEMORY_LIMIT.get() / 8 * 7
+}
+
+#[inline(always)]
+pub fn collection_is_due() -> bool {
+    memory::live() >= COLLECT_AT.get()
+}
+
+pub fn collection_done() {
+    let live = memory::live();
+    // Leaves room to grow before the next collection, so that a full heap does not collect all the time
+    if live >= MEMORY_LIMIT.get() / 4 * 3 {
+        exceed(Exceeded::Memory);
+    }
+    COLLECT_AT.set((live * 2).max(MIN_COLLECT_BYTES).min(collect_limit()));
+}
+
+/// Whether a buffer of this size fits
+pub fn fits(bytes: usize) -> bool {
+    memory::live().saturating_add(bytes) < collect_limit()
+}
+
+#[cfg(target_arch = "wasm32")]
+mod memory {
+    use super::MEMORY_LIMIT;
+    use core::cell::Cell;
+    use std::alloc::{GlobalAlloc, Layout, System};
+
+    thread_local! {
+        static LIVE: Cell<usize> = const { Cell::new(0) };
+        static FAILED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    struct Counting;
+
+    #[global_allocator]
+    static ALLOCATOR: Counting = Counting;
+
+    #[inline]
+    fn reserve(bytes: usize) -> bool {
+        let live = LIVE.get().saturating_add(bytes);
+        if live > MEMORY_LIMIT.get() {
+            FAILED.set(true);
+            return false;
+        }
+        LIVE.set(live);
+        true
+    }
+
+    // SAFETY: every call is passed on to `System`, or refused with a null pointer.
+    unsafe impl GlobalAlloc for Counting {
+        #[inline]
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            if !reserve(layout.size()) {
+                return core::ptr::null_mut();
+            }
+            System.alloc(layout)
+        }
+        #[inline]
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            if !reserve(layout.size()) {
+                return core::ptr::null_mut();
+            }
+            System.alloc_zeroed(layout)
+        }
+        #[inline]
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            LIVE.set(LIVE.get().wrapping_sub(layout.size()));
+            System.dealloc(ptr, layout)
+        }
+        #[inline]
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            if !reserve(new_size.saturating_sub(layout.size())) {
+                return core::ptr::null_mut();
+            }
+            let new = System.realloc(ptr, layout, new_size);
+            LIVE.set(LIVE.get().wrapping_sub(layout.size().saturating_sub(new_size)));
+            new
+        }
+    }
+
+    #[inline(always)]
+    pub fn live() -> usize {
+        LIVE.get()
+    }
+
+    pub fn allocation_failed() -> bool {
+        FAILED.get()
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+mod memory {
+    pub fn live() -> usize {
+        0
+    }
+    pub fn allocation_failed() -> bool {
+        false
+    }
+}
+
+pub use memory::{allocation_failed, live};

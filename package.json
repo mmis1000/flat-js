@@ -1,12 +1,43 @@
 {
   "name": "flat-js-next",
   "version": "1.0.1",
-  "description": "",
-  "main": "index.js",
+  "description": "JavaScript compiler and virtual machines, with an embeddable sandbox in WebAssembly",
+  "main": "./lib/index.js",
+  "types": "./lib/index.d.ts",
+  "exports": {
+    ".": "./lib/index.js",
+    "./embed": {
+      "node": "./lib/embed/node.js",
+      "default": "./lib/embed/index.js"
+    },
+    "./embed/runtime": "./lib/embed/runtime.js",
+    "./wasm": "./lib/wasm-lab/core-rust-linear.wasm",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib/index.js",
+    "lib/index.d.ts",
+    "lib/compiler.js",
+    "lib/compiler.d.ts",
+    "lib/modules.js",
+    "lib/modules.d.ts",
+    "lib/runtime.js",
+    "lib/runtime.d.ts",
+    "lib/compiler/**/*.js",
+    "lib/compiler/**/*.d.ts",
+    "lib/embed/**/*.js",
+    "lib/embed/**/*.d.ts",
+    "lib/runtime/**/*.js",
+    "lib/runtime/**/*.d.ts",
+    "lib/wasm-lab/core-rust-linear.wasm",
+    "crates/regress/LICENSE-*"
+  ],
   "scripts": {
     "build": "node ./scripts/build-runtime-inline.js",
     "build:tsc": "tsc --project ./src/tsconfig.json",
     "build:rust-vm": "node ./scripts/build-rust-vm.js",
+    "build:embed-prelude": "npm run build && node ./scripts/build-embed-prelude.cjs && npm run build",
+    "prepack": "npm run build && npm run build:rust-vm",
     "build:compiler-bundle": "npm run build && webpack --config webpack.config-compiler-bundle.js",
     "check:selfhost-compiler": "npm run build:compiler-bundle && node ./scripts/check-selfhost-compiler.js",
     "watch": "node ./scripts/build-runtime-inline.js --watch",
@@ -37,9 +68,7 @@
     "acorn": "^8.19.2",
     "acorn-import-phases": "^1.0.4",
     "terser": "^5.7.0",
-    "three": "^0.184.0",
-    "typescript": "~6.0.3",
-    "vue": "^3.5.33"
+    "typescript": "~6.0.3"
   },
   "devDependencies": {
     "@babel/preset-typescript": "^7.13.0",
@@ -60,8 +89,10 @@
     "test262": "github:tc39/test262",
     "test262-harness": "^6.5.0",
     "test262-stream": "^1.4.0",
+    "three": "^0.184.0",
     "ts-jest": "^29.2.5",
     "ts-loader": "^9.0.0",
+    "vue": "^3.5.33",
     "vue-loader": "^17.4.2",
     "vue-style-loader": "^4.1.3",
     "vue-tsc": "^3.2.7",

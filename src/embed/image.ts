@@ -1,0 +1,194 @@
+/** One WebAssembly instance per VM, and snapshots of a VM as an image of its memory. */
+export interface VmExports {
+    memory: WebAssembly.Memory
+    vm_new(): number
+    vm_put_word(vm: number, index: number, word: number): void
+    vm_prepare(vm: number, length: number): number
+    vm_put_extra_word(vm: number, index: number, word: number): void
+    vm_prepare_extra(vm: number, length: number): number
+    vm_set_program_source(vm: number, program: number, sourceLength: number, spanCount: number): void
+    vm_set_program_lines(vm: number, program: number, nameLength: number, count: number): void
+    vm_current_prog_id(vm: number): number
+    vm_seed_random(vm: number, seed: bigint): void
+    vm_step(vm: number, fuel: number): number
+    vm_drain_microtasks(vm: number, fuel: number): number
+    vm_result_bits(vm: number): bigint
+    vm_result_f64(vm: number): number
+    vm_format_result(vm: number): number
+    vm_format_error(vm: number): number
+    vm_format_vm_error(vm: number): number
+    vm_compile_source(vm: number): number
+    vm_compile_flags(vm: number): number
+    vm_has_private_name(vm: number, length: number): number
+    vm_compile_put_word(vm: number, index: number, word: number): void
+    vm_compile_finish(vm: number, length: number): number
+    vm_compile_fail(vm: number, messageLength: number): number
+    vm_io_buf_ptr(vm: number): number
+    vm_io_buf_alloc(vm: number, length: number): number
+    vm_define_host_global(vm: number, nameLength: number, hostId: number): void
+    vm_host_call_id(vm: number): number
+    vm_host_call_argc(vm: number): number
+    vm_host_call_arg_bits(vm: number, index: number): bigint
+    vm_host_call_arg_string(vm: number, index: number): number
+    vm_host_return_bits(vm: number, bits: bigint): number
+    vm_host_return_string(vm: number, length: number): number
+    vm_host_return_f64(vm: number, value: number): number
+    vm_host_throw(vm: number, classLength: number, messageLength: number): number
+    vm_gc_live_count(vm: number): number
+    vm_set_limits(vm: number, callDepth: number, memoryBytes: number, operationUnits: number): void
+    vm_memory_used(): number
+    vm_allocation_failed(): number
+    vm_work_exceeded(): number
+    vm_track_errors(vm: number, enabled: number): void
+    vm_take_rejection(vm: number): number
+    vm_install_bridge(vm: number): number
+    vm_call_dispatcher(vm: number, length: number): number
+    vm_module_alloc(vm: number, urlLength: number): number
+    vm_module_load_bytecode(vm: number, module: number, bodyOffset: number, length: number): number
+    vm_module_prog_id(vm: number, module: number): number
+    vm_module_bind_import(vm: number, module: number, target: number, localLength: number, exportLength: number): void
+    vm_module_bind_deferred_import(vm: number, module: number, target: number, localLength: number): void
+    vm_module_finish_namespace(vm: number, module: number, count: number): void
+    vm_module_set_deps(vm: number, module: number, hasAwait: number, count: number): void
+}
+
+/** The answer of `vm_step` and `vm_drain_microtasks` */
+export const VmStatus = {
+    Done: 0,
+    Yielded: 1,
+    HostCall: 2,
+    Thrown: 3,
+    CompileRequest: 4,
+    DebuggerPause: 5,
+    TimeRequest: 6,
+    Error: -1,
+} as const
+
+/** Each instance holds exactly one VM, which gets this handle. */
+export const VM = 0
+
+const encoder = new TextEncoder()
+const decoder = new TextDecoder()
+
+export function instantiate(module: WebAssembly.Module): VmExports {
+    const vm = new WebAssembly.Instance(module).exports as unknown as VmExports
+    if (vm.vm_new() !== VM) throw new Error('Unexpected VM handle')
+    return vm
+}
+
+/** Copy byte arrays into the VM's I/O buffer, one after the other. */
+export function writeIo(vm: VmExports, ...parts: Uint8Array[]): void {
+    let at = vm.vm_io_buf_alloc(VM, parts.reduce((sum, part) => sum + part.length, 0))
+    for (const part of parts) {
+        new Uint8Array(vm.memory.buffer, at, part.length).set(part)
+        at += part.length
+    }
+}
+
+/** Write a string into the VM's I/O buffer and return its length in bytes. */
+export function writeText(vm: VmExports, text: string): number {
+    const bytes = encoder.encode(text)
+    writeIo(vm, bytes)
+    return bytes.length
+}
+
+export function readText(vm: VmExports, length: number): string {
+    return decoder.decode(new Uint8Array(vm.memory.buffer, vm.vm_io_buf_ptr(VM), length))
+}
+
+const PAGE = 4096
+const WORDS = PAGE / 4
+const MAGIC = 0x4d494a46
+const VERSION = 1
+const HEADER_WORDS = 8
+
+/** Memory right after `vm_new`. It is the same for every instance of a module, so images leave it out. */
+const pristine = new WeakMap<WebAssembly.Module, { memory: Uint32Array; hash: [number, number] }>()
+
+function pristineMemory(module: WebAssembly.Module) {
+    let known = pristine.get(module)
+    if (!known) {
+        const memory = new Uint32Array(instantiate(module).memory.buffer.slice(0))
+        known = { memory, hash: checksum(memory) }
+        pristine.set(module, known)
+    }
+    return known
+}
+
+/** Every step is a bijection of the state, so any single changed word changes the result. */
+function checksum(words: Uint32Array): [number, number] {
+    let a = 0x9e3779b9
+    let b = 0x85ebca6b
+    for (let i = 0; i < words.length; i++) {
+        a = Math.imul(a ^ words[i], 0x01000193)
+        b = Math.imul((b << 13 | b >>> 19) ^ words[i], 0xcc9e2d51)
+    }
+    return [a >>> 0, b >>> 0]
+}
+
+function isSamePage(a: Uint32Array, b: Uint32Array, page: number): boolean {
+    const start = page * WORDS
+    const inside = start < b.length
+    for (let i = start; i < start + WORDS; i++) if (a[i] !== (inside ? b[i] : 0)) return false
+    return true
+}
+
+/**
+ * Save an instance that is not running. The image has everything: heap, stack, promises, pending calls.
+ * `extra` is stored along with it.
+ */
+export function saveImage(module: WebAssembly.Module, vm: VmExports, extra: string): Uint8Array {
+    const base = pristineMemory(module)
+    const memory = new Uint32Array(vm.memory.buffer)
+    const pages: number[] = []
+    for (let page = 0; page * WORDS < memory.length; page++) {
+        if (!isSamePage(memory, base.memory, page)) pages.push(page)
+    }
+    const text = encoder.encode(extra)
+    const textWords = Math.ceil(text.length / 4)
+    const out = new Uint32Array(HEADER_WORDS + textWords + pages.length * (WORDS + 1))
+    out.set([MAGIC, VERSION, ...base.hash, memory.length / WORDS, pages.length, text.length, 0])
+    new Uint8Array(out.buffer, HEADER_WORDS * 4).set(text)
+    out.set(pages, HEADER_WORDS + textWords)
+    let at = HEADER_WORDS + textWords + pages.length
+    for (const page of pages) {
+        out.set(memory.subarray(page * WORDS, (page + 1) * WORDS), at)
+        at += WORDS
+    }
+    const sum = checksum(out)
+    const image = new Uint8Array(out.byteLength + 8)
+    image.set(new Uint8Array(out.buffer))
+    image.set(new Uint8Array(new Uint32Array(sum).buffer), out.byteLength)
+    return image
+}
+
+/** Rebuild an instance from `saveImage`. Images that are damaged or come from another build are refused. */
+export function loadImage(module: WebAssembly.Module, image: Uint8Array): { vm: VmExports; extra: string } {
+    const damaged = () => new Error('The snapshot is damaged')
+    if (image.byteLength < HEADER_WORDS * 4 + 8 || image.byteLength % 4 !== 0) throw damaged()
+    // A copy, because the words must be aligned
+    const all = new Uint32Array(image.slice().buffer)
+    const words = all.subarray(0, all.length - 2)
+    const sum = checksum(words)
+    if (words[0] !== MAGIC || sum[0] !== all[all.length - 2] || sum[1] !== all[all.length - 1]) throw damaged()
+    const base = pristineMemory(module)
+    if (words[1] !== VERSION || words[2] !== base.hash[0] || words[3] !== base.hash[1]) {
+        throw new Error('The snapshot was made by another version of the VM')
+    }
+    const [memoryPages, pageCount, textLength] = words.subarray(4, 7)
+    const pagesAt = HEADER_WORDS + Math.ceil(textLength / 4)
+    let at = pagesAt + pageCount
+    if (words.length !== at + pageCount * WORDS) throw damaged()
+
+    const vm = instantiate(module)
+    const missing = memoryPages * PAGE - vm.memory.buffer.byteLength
+    if (missing > 0) vm.memory.grow(missing / 65536)
+    const memory = new Uint32Array(vm.memory.buffer)
+    for (const page of words.subarray(pagesAt, pagesAt + pageCount)) {
+        if (page >= memoryPages) throw damaged()
+        memory.set(words.subarray(at, at + WORDS), page * WORDS)
+        at += WORDS
+    }
+    const extra = decoder.decode(new Uint8Array(words.buffer, HEADER_WORDS * 4, textLength))
+    return { vm, extra }
+}

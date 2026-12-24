@@ -1,13 +1,14 @@
 //! Linear-memory WebAssembly / Rust execution backend for `flat-js`.
 
 pub mod bigint;
+mod bridge;
 pub mod builtins;
 pub mod debug;
 pub mod heap;
+pub mod limits;
 pub mod intl;
 pub mod precompiled_builtins;
 pub mod regexp;
-pub mod snapshot;
 pub mod temporal;
 pub mod value;
 pub mod vm;
@@ -69,7 +70,6 @@ pub extern "C" fn run(count: i32) -> f64 {
 struct VmSlot {
     vm: Vm,
     io_buf: Vec<u8>,
-    snap_buf: Vec<u8>,
 }
 
 struct VmTable(UnsafeCell<Vec<Option<VmSlot>>>);
@@ -85,11 +85,12 @@ unsafe fn get_slot_mut(handle: u32) -> Option<&'static mut VmSlot> {
 #[no_mangle]
 pub extern "C" fn vm_new() -> u32 {
     unsafe {
+        // Another VM of this instance may have left work behind
+        limits::start_slice();
         let table = &mut *VM_TABLE.0.get();
         let entry = VmSlot {
             vm: Vm::new(),
             io_buf: Vec::new(),
-            snap_buf: Vec::new(),
         };
         for (i, slot) in table.iter_mut().enumerate() {
             if slot.is_none() {
@@ -215,7 +216,7 @@ pub extern "C" fn vm_seed_random(handle: u32, seed: u64) {
 pub extern "C" fn vm_step(handle: u32, fuel: u32) -> i32 {
     unsafe {
         match get_slot_mut(handle) {
-            Some(slot) => match slot.vm.step(fuel) {
+            Some(slot) => match { limits::start_slice(); slot.vm.step(fuel) } {
                 StepResult::Done(v) => {
                     slot.vm.last_result = v;
                     STATUS_DONE
@@ -493,49 +494,105 @@ pub extern "C" fn vm_host_return_new_realm_global(handle: u32) -> i32 {
     }
 }
 
-/// Capture a binary snapshot of `handle` into its `snap_buf` and return the byte length.
+/// Limit how deep calls nest, how many bytes the instance allocates, and how much native work one operation does
+/// (see `limits`).
 #[no_mangle]
-pub extern "C" fn vm_snapshot(handle: u32) -> u32 {
+pub extern "C" fn vm_set_limits(handle: u32, max_depth: u32, memory_bytes: f64, operation_units: f64) {
     unsafe {
-        let Some(slot) = get_slot_mut(handle) else { return 0; };
-        slot.snap_buf = slot.vm.snapshot();
-        slot.snap_buf.len() as u32
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn vm_snapshot_ptr(handle: u32) -> *const u8 {
-    unsafe {
-        get_slot_mut(handle).map_or(core::ptr::null(), |s| s.snap_buf.as_ptr())
-    }
-}
-
-/// Restore a new VM from `io_buf[0..len]` of `scratch_handle`, returning the new VM handle (or `u32::MAX` on error).
-#[no_mangle]
-pub extern "C" fn vm_restore_from_io_buf(scratch_handle: u32, len: u32) -> u32 {
-    unsafe {
-        let bytes = match get_slot_mut(scratch_handle) {
-            Some(slot) => slot.io_buf[..len as usize].to_vec(),
-            None => return u32::MAX,
-        };
-        let Ok(restored) = Vm::restore(&bytes) else {
-            return u32::MAX;
-        };
-        let table = &mut *VM_TABLE.0.get();
-        let entry = VmSlot {
-            vm: restored,
-            io_buf: Vec::new(),
-            snap_buf: Vec::new(),
-        };
-        for (i, slot) in table.iter_mut().enumerate() {
-            if slot.is_none() {
-                *slot = Some(entry);
-                return i as u32;
-            }
+        if let Some(slot) = get_slot_mut(handle) {
+            slot.vm.set_limits(max_depth as usize, memory_bytes as usize, operation_units as u64);
         }
-        let id = table.len() as u32;
-        table.push(Some(entry));
-        id
+    }
+}
+
+/// Bytes in use in this instance
+#[no_mangle]
+pub extern "C" fn vm_memory_used() -> f64 {
+    limits::live() as f64
+}
+
+/// Whether the instance ran out of memory. If so, the trap that followed was that.
+#[no_mangle]
+pub extern "C" fn vm_allocation_failed() -> i32 {
+    limits::allocation_failed() as i32
+}
+
+/// Whether an operation did too much work. If so, the trap that followed was that.
+#[no_mangle]
+pub extern "C" fn vm_work_exceeded() -> i32 {
+    (limits::take_exceeded() == Some(limits::Exceeded::Work)) as i32
+}
+
+/// Give errors a `stack` and collect rejected promises for `vm_take_rejection`.
+#[no_mangle]
+pub extern "C" fn vm_track_errors(handle: u32, enabled: u32) {
+    unsafe {
+        if let Some(slot) = get_slot_mut(handle) {
+            slot.vm.track_errors = enabled != 0;
+        }
+    }
+}
+
+/// Take the next promise that was rejected without a handler. If there is one, its reason becomes the last error.
+#[no_mangle]
+pub extern "C" fn vm_take_rejection(handle: u32) -> i32 {
+    unsafe { get_slot_mut(handle).map_or(0, |slot| slot.vm.take_rejection() as i32) }
+}
+
+/// Name a program and give its positions, for error stacks. `io_buf` holds the UTF-8 name, then `count`
+/// ascending `(bytecode offset, line, column)` triples of u32.
+#[no_mangle]
+pub extern "C" fn vm_set_program_lines(handle: u32, prog_id: u32, name_len: u32, count: u32) {
+    unsafe {
+        let Some(slot) = get_slot_mut(handle) else { return };
+        let (name_len, count) = (name_len as usize, count as usize);
+        if slot.io_buf.len() < name_len + count * 12 {
+            return;
+        }
+        let name = String::from_utf8_lossy(&slot.io_buf[..name_len]).into_owned();
+        let word = |b: &[u8]| u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        let lines = slot.io_buf[name_len..name_len + count * 12]
+            .chunks_exact(12)
+            .map(|c| (word(c), word(&c[4..]), word(&c[8..])))
+            .collect();
+        slot.vm.set_program_lines(prog_id as usize, name, lines);
+    }
+}
+
+/// Take the last result, an array of two functions, as the bridge between host and guest: the dispatcher that
+/// `vm_call_dispatcher` runs, and the function that `import()` calls to load a module.
+#[no_mangle]
+pub extern "C" fn vm_install_bridge(handle: u32) -> i32 {
+    unsafe { get_slot_mut(handle).map_or(-1, |slot| if slot.vm.install_bridge() { 0 } else { -1 }) }
+}
+
+/// Prepare a call of the dispatcher with the string in `io_buf[..len]`, the last result and the last error.
+/// Only call this when nothing runs, and run it with `vm_step`.
+#[no_mangle]
+pub extern "C" fn vm_call_dispatcher(handle: u32, len: u32) -> i32 {
+    unsafe {
+        let Some(slot) = get_slot_mut(handle) else { return -1 };
+        let message = String::from_utf8_lossy(&slot.io_buf[..(len as usize).min(slot.io_buf.len())]).into_owned();
+        if slot.vm.call_dispatcher(&message) { 0 } else { -1 }
+    }
+}
+
+/// Answer the pending host call by throwing an error. `io_buf` holds its class and then its message.
+#[no_mangle]
+pub extern "C" fn vm_host_throw(handle: u32, class_len: u32, message_len: u32) -> i32 {
+    unsafe {
+        let Some(slot) = get_slot_mut(handle) else { return STATUS_ERROR };
+        let (class_len, end) = (class_len as usize, (class_len + message_len) as usize);
+        if slot.io_buf.len() < end {
+            return STATUS_ERROR;
+        }
+        let class = String::from_utf8_lossy(&slot.io_buf[..class_len]).into_owned();
+        let message = String::from_utf8_lossy(&slot.io_buf[class_len..end]).into_owned();
+        match slot.vm.throw_into_host_call(&class, &message) {
+            StepResult::Yielded => STATUS_YIELD_FUEL,
+            StepResult::Thrown(_) => STATUS_THROWN,
+            _ => STATUS_ERROR,
+        }
     }
 }
 
@@ -550,7 +607,7 @@ pub extern "C" fn vm_gc_live_count(handle: u32) -> u32 {
 pub extern "C" fn vm_drain_microtasks(handle: u32, fuel: u32) -> i32 {
     unsafe {
         match get_slot_mut(handle) {
-            Some(slot) => match slot.vm.drain_microtasks(fuel) {
+            Some(slot) => match { limits::start_slice(); slot.vm.drain_microtasks(fuel) } {
                 StepResult::Done(_) => STATUS_DONE,
                 StepResult::Yielded => STATUS_YIELD_FUEL,
                 StepResult::HostCall(vm::HOST_ID_TIME) => STATUS_TIME_REQUEST,
@@ -1012,31 +1069,6 @@ mod tests {
         let again = pool.intern_str("dead");
         assert!([dead, weak_dead].contains(&again));
         assert_eq!(pool.len(), 5);
-    }
-
-    #[test]
-    fn vm_fuel_stepping_and_binary_snapshot_restore() {
-        let mut vm = Vm::new();
-        let prog: [f64; 8] = [
-            1.0, 10.0, // push 10
-            1.0, 32.0, // push 32
-            79.0,      // add -> 42
-            17.0,      // save eval
-            44.0,      // return
-            8.0,       // code[7] = end
-        ];
-        vm.load_words(&prog).unwrap();
-
-        assert_eq!(vm.step(2), StepResult::Yielded);
-
-        // Snapshot mid-execution, restore into a brand new VM, and finish!
-        let snap = vm.snapshot();
-        let mut restored = Vm::restore(&snap).expect("snapshot restore failed");
-
-        match restored.step(10) {
-            StepResult::Done(v) => assert_eq!(v.to_f64(), 42.0),
-            other => panic!("expected Done(42), got {other:?}"),
-        }
     }
 
     #[test]

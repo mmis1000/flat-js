@@ -690,6 +690,8 @@ pub const B_MAP_VALUES: u16 = 452;
 pub const B_ERROR_PROTO_TO_STRING: u16 = 453;
 pub const B_VM_IS_MODULE_NS: u16 = 454;
 pub const B_VM_MOD_INFO: u16 = 455;
+/// Name of the program that called the running built-in
+pub const B_VM_CALLER_NAME: u16 = 478;
 pub const B_VM_MOD_SET_STATUS: u16 = 456;
 pub const B_VM_EXEC_MOD_BODY: u16 = 457;
 pub const B_VM_SET_FALLBACK: u16 = 458;
@@ -1910,7 +1912,7 @@ fn no_inherited_indices(heap: &Heap, strings: &StringPool, start: Option<GcRef>)
     false
 }
 
-fn lookup_data_prop_chain(heap: &Heap, start: GcRef, key: PropKey) -> Option<JsValue> {
+pub(crate) fn lookup_data_prop_chain(heap: &Heap, start: GcRef, key: PropKey) -> Option<JsValue> {
     let mut cur = Some(start);
     let mut guard = 0;
     while let Some(r) = cur {
@@ -4049,7 +4051,7 @@ pub fn call_leaf_builtin(
                 let n = args[0].to_f64();
                 if n >= 0.0 && n.is_finite() && n.fract() == 0.0 && n < 4294967296.0 {
                     let len = n as usize;
-                    if len > 4 * 1024 * 1024 {
+                    if len > 4 * 1024 * 1024 || !crate::limits::fits(len * size_of::<JsValue>()) {
                         return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Array length exceeds VM memory limit"));
                     }
                     arr.elements.resize(len, JsValue::EMPTY);
@@ -4415,7 +4417,8 @@ pub fn call_leaf_builtin(
             if base.is_empty() || count == 0.0 {
                 return Ok(JsValue::from_str(wk.empty));
             }
-            if count * (base.len() as f64) > 32.0 * 1024.0 * 1024.0 {
+            let size = count * base.len() as f64;
+            if size > 32.0 * 1024.0 * 1024.0 || !crate::limits::fits(size as usize * 2) {
                 return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Invalid string length"));
             }
             let s = base.repeat(count as usize);
@@ -4534,12 +4537,12 @@ pub fn call_leaf_builtin(
                 for (k, _) in props {
                     match k {
                         PropKey::Str(sr) => {
-                            if !str_keys.iter().any(|(existing, _)| *existing == sr) {
+                            if !crate::limits::scanned(&str_keys).iter().any(|(existing, _)| *existing == sr) {
                                 str_keys.push((sr, ()));
                             }
                         }
                         PropKey::Sym(id) => {
-                            if !sym_keys.contains(&id) {
+                            if !crate::limits::scanned(&sym_keys).contains(&id) {
                                 sym_keys.push(id);
                             }
                         }
@@ -4917,7 +4920,9 @@ pub fn call_leaf_builtin(
             if let Some(r) = this_val.as_obj() {
                 if let HeapObj::Array(a) = heap.get(r) {
                     let elems = a.elements.clone();
-                    flatten_array_into(&elems, depth, heap, &mut out);
+                    if !flatten_array_into(&elems, depth, 0, heap, &mut out) {
+                        return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Maximum call stack size exceeded"));
+                    }
                 }
             }
             Ok(JsValue::from_obj(heap.alloc(HeapObj::Array(JsArray::from_vec(out, Some(realm.array_proto))))))
@@ -5093,7 +5098,11 @@ pub fn call_leaf_builtin(
             let (hay, needle) = (strings.get(sr).to_utf16(), strings.get(nsr).to_utf16());
             let idx = hay.len().checked_sub(needle.len()).and_then(|last| {
                 let from = if pf.is_nan() { last } else { clamp_index(pf, last) };
-                (0..=from).rev().find(|&i| hay[i..i + needle.len()] == needle[..])
+                (0..=from).rev().find(|&i| {
+                    let same = needle.iter().zip(&hay[i..]).take_while(|(a, b)| a == b).count();
+                    crate::limits::scan(same * 4);
+                    same == needle.len()
+                })
             });
             Ok(JsValue::from_i32(idx.map_or(-1, |i| i as i32)))
         }
@@ -5457,7 +5466,7 @@ pub fn call_leaf_builtin(
                     };
                     for (k, v) in pairs {
                         let k = canonical_key(k);
-                        if let Some(e) = entries.iter_mut().find(|(ek, _)| same_value_zero_heap(*ek, k, heap)) {
+                        if let Some(e) = crate::limits::scanned_mut(&mut *entries).iter_mut().find(|(ek, _)| same_value_zero_heap(*ek, k, heap)) {
                             e.1 = v;
                         } else {
                             entries.push((k, v));
@@ -5490,7 +5499,7 @@ pub fn call_leaf_builtin(
             let k = canonical_key(arg(0));
             let v = arg(1);
             let pos = if let HeapObj::Map(m) = heap.get(r) {
-                m.entries.iter().position(|&(ek, _)| same_value_zero_heap(ek, k, heap))
+                crate::limits::scanned(&m.entries).iter().position(|&(ek, _)| same_value_zero_heap(ek, k, heap))
             } else { None };
             if let HeapObj::Map(m) = heap.get_mut(r) {
                 if let Some(idx) = pos {
@@ -5509,7 +5518,7 @@ pub fn call_leaf_builtin(
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Method Map.prototype.has called on incompatible receiver"));
             };
             let k = arg(0);
-            Ok(JsValue::from_bool(m.entries.iter().any(|&(ek, _)| same_value_zero_heap(ek, k, heap))))
+            Ok(JsValue::from_bool(crate::limits::scanned(&m.entries).iter().any(|&(ek, _)| same_value_zero_heap(ek, k, heap))))
         }
         B_MAP_DELETE => {
             let Some(r) = this_val.as_obj() else {
@@ -5520,7 +5529,7 @@ pub fn call_leaf_builtin(
             }
             let k = arg(0);
             let pos = if let HeapObj::Map(m) = heap.get(r) {
-                m.entries.iter().position(|&(ek, _)| same_value_zero_heap(ek, k, heap))
+                crate::limits::scanned(&m.entries).iter().position(|&(ek, _)| same_value_zero_heap(ek, k, heap))
             } else { None };
             if let Some(idx) = pos {
                 heap.delete_collection_entry(r, idx);
@@ -5549,7 +5558,7 @@ pub fn call_leaf_builtin(
                         let mut buf = [0u8; 4];
                         let cs = ch.encode_utf8(&mut buf);
                         let v = JsValue::from_str(strings.intern_str(cs));
-                        if !entries.iter().any(|&ev| same_value_zero_heap(ev, v, heap)) {
+                        if !crate::limits::scanned(&entries).iter().any(|&ev| same_value_zero_heap(ev, v, heap)) {
                             entries.push(v);
                         }
                     }
@@ -5569,7 +5578,7 @@ pub fn call_leaf_builtin(
                     };
                     for v in vals {
                         let v = canonical_key(v);
-                        if !entries.iter().any(|&ev| same_value_zero_heap(ev, v, heap)) {
+                        if !crate::limits::scanned(&entries).iter().any(|&ev| same_value_zero_heap(ev, v, heap)) {
                             entries.push(v);
                         }
                     }
@@ -5586,7 +5595,7 @@ pub fn call_leaf_builtin(
             }
             let v = canonical_key(arg(0));
             let exists = if let HeapObj::Set(s) = heap.get(r) {
-                s.entries.iter().any(|&ev| same_value_zero_heap(ev, v, heap))
+                crate::limits::scanned(&s.entries).iter().any(|&ev| same_value_zero_heap(ev, v, heap))
             } else { false };
             if !exists {
                 if let HeapObj::Set(s) = heap.get_mut(r) { s.entries.push(v); }
@@ -5601,7 +5610,7 @@ pub fn call_leaf_builtin(
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Method Set.prototype.has called on incompatible receiver"));
             };
             let v = arg(0);
-            Ok(JsValue::from_bool(s.entries.iter().any(|&ev| same_value_zero_heap(ev, v, heap))))
+            Ok(JsValue::from_bool(crate::limits::scanned(&s.entries).iter().any(|&ev| same_value_zero_heap(ev, v, heap))))
         }
         B_SET_DELETE => {
             let Some(r) = this_val.as_obj() else {
@@ -5612,7 +5621,7 @@ pub fn call_leaf_builtin(
             }
             let v = arg(0);
             let pos = if let HeapObj::Set(s) = heap.get(r) {
-                s.entries.iter().position(|&ev| same_value_zero_heap(ev, v, heap))
+                crate::limits::scanned(&s.entries).iter().position(|&ev| same_value_zero_heap(ev, v, heap))
             } else { None };
             if let Some(idx) = pos {
                 heap.delete_collection_entry(r, idx);
@@ -5640,33 +5649,33 @@ pub fn call_leaf_builtin(
                 B_SET_UNION => {
                     let mut out = lhs;
                     for v in rhs {
-                        if !out.iter().any(|&ev| same_value_zero_heap(ev, v, heap)) { out.push(v); }
+                        if !crate::limits::scanned(&out).iter().any(|&ev| same_value_zero_heap(ev, v, heap)) { out.push(v); }
                     }
                     Ok(JsValue::from_obj(heap.alloc(HeapObj::Set(JsSet { entries: out, ..JsSet::new(Some(realm.set_proto)) }))))
                 }
                 B_SET_INTERSECTION => {
-                    let out: Vec<JsValue> = lhs.into_iter().filter(|&v| rhs.iter().any(|&rv| same_value_zero_heap(v, rv, heap))).collect();
+                    let out: Vec<JsValue> = lhs.into_iter().filter(|&v| crate::limits::scanned(&rhs).iter().any(|&rv| same_value_zero_heap(v, rv, heap))).collect();
                     Ok(JsValue::from_obj(heap.alloc(HeapObj::Set(JsSet { entries: out, ..JsSet::new(Some(realm.set_proto)) }))))
                 }
                 B_SET_DIFFERENCE => {
-                    let out: Vec<JsValue> = lhs.into_iter().filter(|&v| !rhs.iter().any(|&rv| same_value_zero_heap(v, rv, heap))).collect();
+                    let out: Vec<JsValue> = lhs.into_iter().filter(|&v| !crate::limits::scanned(&rhs).iter().any(|&rv| same_value_zero_heap(v, rv, heap))).collect();
                     Ok(JsValue::from_obj(heap.alloc(HeapObj::Set(JsSet { entries: out, ..JsSet::new(Some(realm.set_proto)) }))))
                 }
                 B_SET_SYM_DIFF => {
-                    let mut out: Vec<JsValue> = lhs.iter().copied().filter(|&v| !rhs.iter().any(|&rv| same_value_zero_heap(v, rv, heap))).collect();
+                    let mut out: Vec<JsValue> = lhs.iter().copied().filter(|&v| !crate::limits::scanned(&rhs).iter().any(|&rv| same_value_zero_heap(v, rv, heap))).collect();
                     for v in rhs {
-                        if !lhs.iter().any(|&lv| same_value_zero_heap(v, lv, heap)) { out.push(v); }
+                        if !crate::limits::scanned(&lhs).iter().any(|&lv| same_value_zero_heap(v, lv, heap)) { out.push(v); }
                     }
                     Ok(JsValue::from_obj(heap.alloc(HeapObj::Set(JsSet { entries: out, ..JsSet::new(Some(realm.set_proto)) }))))
                 }
                 B_SET_IS_SUBSET => {
-                    Ok(JsValue::from_bool(lhs.iter().all(|&v| rhs.iter().any(|&rv| same_value_zero_heap(v, rv, heap)))))
+                    Ok(JsValue::from_bool(lhs.iter().all(|&v| crate::limits::scanned(&rhs).iter().any(|&rv| same_value_zero_heap(v, rv, heap)))))
                 }
                 B_SET_IS_SUPERSET => {
-                    Ok(JsValue::from_bool(rhs.iter().all(|&v| lhs.iter().any(|&lv| same_value_zero_heap(v, lv, heap)))))
+                    Ok(JsValue::from_bool(rhs.iter().all(|&v| crate::limits::scanned(&lhs).iter().any(|&lv| same_value_zero_heap(v, lv, heap)))))
                 }
                 _ => {
-                    Ok(JsValue::from_bool(!lhs.iter().any(|&v| rhs.iter().any(|&rv| same_value_zero_heap(v, rv, heap)))))
+                    Ok(JsValue::from_bool(!crate::limits::scanned(&lhs).iter().any(|&v| crate::limits::scanned(&rhs).iter().any(|&rv| same_value_zero_heap(v, rv, heap)))))
                 }
             }
         }
@@ -5879,6 +5888,9 @@ pub fn call_leaf_builtin(
                     }
                 }
             }
+            if !crate::limits::fits(len) {
+                return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Array buffer allocation failed"));
+            }
             let shared = id == B_SAB_CTOR;
             let proto = if shared { realm.sab_proto } else { realm.array_buffer_proto };
             Ok(JsValue::from_obj(heap.alloc(HeapObj::ArrayBuffer(JsArrayBuffer {
@@ -5925,6 +5937,9 @@ pub fn call_leaf_builtin(
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot resize a detached ArrayBuffer"));
             }
             let new_len = n as usize;
+            if !crate::limits::fits(new_len * 2) {
+                return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Array buffer allocation failed"));
+            }
             if let HeapObj::ArrayBuffer(ab) = heap.get_mut(r) {
                 ab.data.resize(new_len, 0);
             }
@@ -7337,7 +7352,7 @@ pub fn call_leaf_builtin(
             let sr = value_to_string(arg(0), heap, strings, wk);
             let units = strings.get(sr).to_utf16();
             let track = arg(1) == JsValue::TRUE;
-            let mut parser = JsonParser { units: &units, pos: 0, track };
+            let mut parser = JsonParser { units: &units, pos: 0, track, depth: 0 };
             let res = parser.parse_value(heap, strings, realm).and_then(|(v, node)| {
                 parser.skip_ws();
                 if parser.pos == units.len() { Ok(if track { node } else { v }) } else { Err("Unexpected token in JSON") }
@@ -7690,7 +7705,11 @@ struct JsonParser<'a> {
     pos: usize,
     /// Also build a tree of `[value, source text or children]` nodes for `JSON.parse` revivers.
     track: bool,
+    depth: usize,
 }
+
+/// `JSON.parse` and `Array.prototype.flat` recurse.
+const MAX_NESTING: usize = 2000;
 
 impl<'a> JsonParser<'a> {
     fn skip_ws(&mut self) {
@@ -7724,6 +7743,16 @@ impl<'a> JsonParser<'a> {
 
     /// Returns the value and, if `track` is set, its node.
     fn parse_value(&mut self, heap: &mut Heap, strings: &mut StringPool, realm: &Realm) -> Result<(JsValue, JsValue), &'static str> {
+        if self.depth == MAX_NESTING {
+            return Err("JSON is nested too deeply");
+        }
+        self.depth += 1;
+        let parsed = self.parse_nested(heap, strings, realm);
+        self.depth -= 1;
+        parsed
+    }
+
+    fn parse_nested(&mut self, heap: &mut Heap, strings: &mut StringPool, realm: &Realm) -> Result<(JsValue, JsValue), &'static str> {
         self.skip_ws();
         let start = self.pos;
         let value = match self.peek() {
@@ -7862,18 +7891,37 @@ fn write_ta_elem_f64(data: &mut [u8], off: usize, kind: TypedArrayKind, f: f64) 
     }
 }
 
-fn flatten_array_into(elems: &[JsValue], depth: usize, heap: &Heap, out: &mut Vec<JsValue>) {
+/// False if the arrays are nested too deeply
+fn flatten_array_into(elems: &[JsValue], depth: usize, level: usize, heap: &Heap, out: &mut Vec<JsValue>) -> bool {
+    use crate::limits;
+    if level > MAX_NESTING {
+        return false;
+    }
+    // Arrays that contain the same array several times can grow without bound
+    if !limits::spend(elems.len() as u64 + 1) {
+        return true;
+    }
+    if !limits::fits((out.len() + elems.len()) * 2 * size_of::<JsValue>()) {
+        limits::exceed(limits::Exceeded::Memory);
+        return true;
+    }
     for &e in elems {
+        if limits::exceeded() {
+            return true;
+        }
         if depth > 0 {
             if let Some(r) = e.as_obj() {
                 if let HeapObj::Array(a) = heap.get(r) {
-                    flatten_array_into(&a.elements, depth - 1, heap, out);
+                    if !flatten_array_into(&a.elements, depth - 1, level + 1, heap, out) {
+                        return false;
+                    }
                     continue;
                 }
             }
         }
         out.push(e);
     }
+    true
 }
 
 /// Round an f64 to the nearest IEEE-754 binary16 value (ties-to-even) and return it as f64.
@@ -8332,8 +8380,19 @@ fn find_units(hay: &crate::heap::JsString, needle: &crate::heap::JsString, from:
         let mut i = from;
         while i <= last {
             i += h[i..=last].iter().position(|&c| c == first)?;
-            if h[i..i + n.len()] == *n {
-                return Some(i);
+            if n.len() < 64 {
+                if h[i..i + n.len()] == *n {
+                    return Some(i);
+                }
+            } else {
+                match n.iter().zip(&h[i..]).position(|(a, b)| a != b) {
+                    None => return Some(i),
+                    Some(same) => {
+                        if !crate::limits::spend(same as u64 / 2 + 1) {
+                            return None;
+                        }
+                    }
+                }
             }
             i += 1;
         }
@@ -8564,6 +8623,12 @@ pub fn make_stdlib_internals(
     def_method(heap, strings, function_proto, obj, "isError", B_VM_IS_ERROR, 1);
     def_method(heap, strings, function_proto, obj, "isModuleNs", B_VM_IS_MODULE_NS, 1);
     def_method(heap, strings, function_proto, obj, "modInfo", B_VM_MOD_INFO, 1);
+    def_method(heap, strings, function_proto, obj, "callerName", B_VM_CALLER_NAME, 0);
+    // Set by `vm_install_bridge`
+    let host_import = PropKey::Str(strings.intern_str("hostImport"));
+    if let Some(props) = heap.own_props_mut(obj) {
+        prop_list_define(props, host_import, PropDesc::data(JsValue::UNDEFINED));
+    }
     def_method(heap, strings, function_proto, obj, "modSetStatus", B_VM_MOD_SET_STATUS, 3);
     def_method(heap, strings, function_proto, obj, "execModBody", B_VM_EXEC_MOD_BODY, 1);
     def_method(heap, strings, function_proto, obj, "markError", B_VM_MARK_ERROR, 1);

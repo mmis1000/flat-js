@@ -20,6 +20,8 @@ JavaScript bytecode compiler and interpreter: it compiles JS source to a flat op
 | Path | Role |
 |------|------|
 | `src/` | Compiler, opcode runtime, CLI entrypoint, and Jest tests (`npm run build` writes `lib/`). |
+| `src/embed/` | Embedding API for the Rust VM. |
+| `crates/` | The Rust VM, and the regular expression engine with a work budget added. |
 | `web/` | Vue 3 app: Monaco editor, debugger UI, optional **robot arena** (`web/game/sim.ts`, `web/components/game-canvas.vue`). |
 | `plan/` | Design notes, Test262 scan summaries, and VM state-serialization planning. |
 | `scripts/` | Build/test helpers, including runtime inline assembly and Test262 preprocessing. |
@@ -89,6 +91,98 @@ loader.import('main').then(ns => console.log(ns.n)) // 1
 - `snapshotModules(loader)` and `restoreModules(snapshot, host)` from `lib/serialization` preserve linked or evaluated source modules in one graph. The host supplies the global object on restore. Pending evaluations, failed modules, host data modules and unsupported VM state raise `UnsupportedSerializationError`.
 
 Run `node --js-immutable-arraybuffer scripts/test262-modules.js` on Node 26 after building to include the five byte-import cases. Hosts without immutable buffers report these separately. To target a directory, use `node scripts/test262-modules.js test/language/module-code`.
+
+## Embedding and sandboxing
+
+`flat-js-next/embed` runs scripts in the Rust VM. Each session is a WebAssembly instance of its own, and the VM has no access to the host except through what you add. Build it with `npm run build` and `npm run build:rust-vm`.
+
+```js
+const { createSession } = require('flat-js-next/embed')
+
+const session = createSession({
+  globals: true, // or some of 'console', 'timers', 'queueMicrotask', 'structuredClone', 'encoding', 'url'
+  limits: { timeMs: 1000, memoryBytes: 64 * 1024 * 1024 },
+})
+await session.evaluate('Promise.resolve(6 * 7)') // 42
+session.evaluateSync('[1, 2].map(x => x * 2)') // [2, 4]
+session.close()
+```
+
+Values are copied in both directions: plain objects, arrays, `Date`, `RegExp`, `Map`, `Set`, buffers, errors, BigInt and all other primitives except symbols. Errors that the script throws arrive as `GuestError` with the script's own stack.
+
+### Host functions
+
+```js
+session.injectHostFunction('random') // the script waits for the answer
+session.injectHostFunction('sleep', { deferred: true }) // the script gets a promise and goes on
+
+session.onHostCall(({ name, args, callId }) => {
+  if (name === 'random') session.resolveHostCall(callId, Math.random())
+  if (name === 'sleep') setTimeout(() => session.resolveHostCall(callId), args[0])
+})
+
+// They are globals named host__<name>. Take them away before untrusted code runs.
+session.evaluateSync(`(() => {
+  const sleep = globalThis.host__sleep
+  delete globalThis.host__sleep
+  globalThis.sleep = ms => sleep(Number(ms))
+})()`)
+```
+
+A sync call may also be answered later: the script stays paused, and only `evaluate` can be used. `rejectHostCall(callId, error)` throws the error in the script. `session.pendingHostCalls` lists the calls without an answer, and `await session.idle()` waits until nothing is pending. Arguments come from the script, so check them. Setup code should also keep the built-ins it uses in local constants, because later scripts can replace them. `fetch`, `crypto` and files are left to you.
+
+### Limits
+
+| Limit | Default | When exceeded |
+|---|---|---|
+| `timeMs`, for each script, module or callback | none | the session ends |
+| `memoryBytes` | 256 MB | the session ends; large buffers throw a `RangeError` first |
+| `operationUnits`, native work of one operation such as a regular expression match | 4e8, about a second | the session ends |
+| `callDepth` | 10,000 | `RangeError` in the script |
+| `sourceLength`, `messageBytes`, `pending` | 5,000,000, 16 MB, 10,000 | an error |
+
+Set `timeMs` for untrusted code. `evaluate` gives the host's event loop a turn about every 10 ms, while `evaluateSync` blocks. A session that ended fails with a `SessionError`, whose `code` is `time`, `memory`, `work`, `crash` or `closed`. Other sessions are not affected.
+
+Each evaluated script stays in memory until the session closes, so use a new session now and then instead of one for thousands of scripts.
+
+The compiler runs in the host, outside these limits. For untrusted source, let a worker thread do it, with limits of its own. `evaluateSync` cannot be used then:
+
+```js
+const compiler = createWorkerCompiler({ timeoutMs: 5000, memoryMb: 256 }) // share it between sessions
+const session = createSession({ compiler, allowEval: false })
+```
+
+### Modules
+
+```js
+const session = createSession({ modules: { load: url => readModule(url) } }) // source text, or a promise of it
+await session.evaluateModule('import { a } from "./a.js"', { url: 'app:/main.js' })
+```
+
+`modules.resolve(specifier, referrer)` replaces the default URL resolution. JSON modules need `with { type: 'json' }`.
+
+### Snapshots
+
+```js
+const image = session.snapshot()
+const copy = restoreSession(image, options)
+copy.pendingHostCalls // answer these; the evaluations that waited for them are in copy.unfinished
+```
+
+A snapshot holds everything, including paused scripts, promises, timers and modules. Pass the same options again. Damaged snapshots are refused, but the check is not a signature: only restore snapshots from a source you trust. They work only with the same build of the VM.
+
+### Browsers and bytecode
+
+Outside Node.js, pass the VM yourself: `createSession({ wasm: await WebAssembly.compileStreaming(fetch(url)) })`, where the file is `flat-js-next/wasm`.
+
+`flat-js-next/embed/runtime` has no compiler and does not load TypeScript. It runs bytecode that was built before:
+
+```js
+const bytes = serializeBytecode(compiler.script(source, 'name.js')) // from flat-js-next/embed
+new Session({ wasm }).evaluateSync(deserializeBytecode(bytes)) // from flat-js-next/embed/runtime
+```
+
+---
 
 ## CLI
 
@@ -173,7 +267,7 @@ Flat JS creates some function wrappers in the host realm and sets their `[[Proto
 
 For example, on V8 a native stack overflow can throw a host-realm `RangeError` before the wrapper body starts. Flat JS remaps some errors caught by its execution loop, but a direct host caller can still receive the original error. Stack overflow behavior varies by engine.
 
-**Flat JS does not provide a security sandbox.** Use a separate isolation boundary for untrusted code.
+**The TypeScript runtime does not provide a security sandbox.** It shares objects with the host. For untrusted code use the [embedding API](#embedding-and-sandboxing), which runs scripts in WebAssembly.
 
 ## Testing
 

@@ -2,6 +2,11 @@
 
 use core::cmp::Ordering;
 
+/// Quadratic algorithms count their steps. False means that the run is over and any result will do.
+fn spend(steps: u64) -> bool {
+    steps < crate::limits::LONG as u64 || crate::limits::spend(steps)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JsBigInt {
     /// `true` if strictly negative (0 always has `neg == false` and `limbs.is_empty()`).
@@ -100,6 +105,9 @@ impl JsBigInt {
             return None;
         }
         let mut acc = Self::zero();
+        if !spend((digits.len() as u64).pow(2) / 16) {
+            return Some(acc);
+        }
         for ch in digits.chars() {
             let d = ch.to_digit(radix)?;
             acc.mul_u32_add(radix, d);
@@ -141,10 +149,23 @@ impl JsBigInt {
         const DIGITS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
         let mut tmp = Self { neg: false, limbs: self.limbs.clone() };
         let mut buf = Vec::new();
-        while !tmp.is_zero() {
-            let (q, r) = tmp.div_rem_u32(radix);
-            buf.push(DIGITS[r as usize]);
+        // Take off as many digits at a time as fit into a limb
+        let mut chunk = radix;
+        let mut chunk_digits = 1;
+        while let Some(next) = chunk.checked_mul(radix) {
+            chunk = next;
+            chunk_digits += 1;
+        }
+        while !tmp.is_zero() && spend(tmp.limbs.len() as u64 * 4) {
+            let (q, mut r) = tmp.div_rem_u32(chunk);
             tmp = q;
+            for _ in 0..chunk_digits {
+                if r == 0 && tmp.is_zero() {
+                    break;
+                }
+                buf.push(DIGITS[(r % radix) as usize]);
+                r /= radix;
+            }
         }
         if self.neg {
             buf.push(b'-');
@@ -302,6 +323,9 @@ impl JsBigInt {
         if self.is_zero() || other.is_zero() {
             return Self::zero();
         }
+        if !spend(self.limbs.len() as u64 * other.limbs.len() as u64) {
+            return Self::zero();
+        }
         let mut out = vec![0u32; self.limbs.len() + other.limbs.len()];
         for (i, &a) in self.limbs.iter().enumerate() {
             let mut carry = 0u64;
@@ -337,6 +361,9 @@ impl JsBigInt {
         let mut q = Self::zero();
         let mut rem = Self::zero();
         let total_bits = self.limbs.len() * 32;
+        if !spend(total_bits as u64 * (other.limbs.len() as u64 * 2 + 30)) {
+            return Some((q, rem));
+        }
         for bit in (0..total_bits).rev() {
             rem = rem.shl_bits(1);
             if ((self.limbs[bit / 32] >> (bit % 32)) & 1) != 0 {

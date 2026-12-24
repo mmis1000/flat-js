@@ -33,6 +33,9 @@ pub struct JsRegExp {
     pub props: Option<Box<PropList>>,
 }
 
+/// `regress` handles nested groups and classes recursively.
+const MAX_NESTING: usize = 500;
+
 impl JsRegExp {
     pub fn compile(source: &[u16], flags_str: &str, strings: &mut StringPool, proto: Option<GcRef>) -> Result<Self, String> {
         let mut seen = [false; 8];
@@ -98,7 +101,11 @@ impl JsRegExp {
     }
 
     /// Call `f` for each match from code unit `start` on, until it returns false.
-    fn each_match(&self, s: &JsString, start: usize, mut f: impl FnMut(&regress::Match) -> bool) {
+    fn each_match(&self, s: &JsString, start: usize, f: impl FnMut(&regress::Match) -> bool) {
+        crate::limits::metered(|| self.each_match_unmetered(s, start, f));
+    }
+
+    fn each_match_unmetered(&self, s: &JsString, start: usize, mut f: impl FnMut(&regress::Match) -> bool) {
         let wide;
         let units: &[u16] = match s {
             JsString::Latin1(b) if b.is_ascii() => {
@@ -236,7 +243,12 @@ fn scan_groups(units: &[u16], unicode: bool, nested_classes: bool) -> Result<(Ve
                 i += 2;
                 continue;
             }
-            b'[' if class_depth == 0 || nested_classes => class_depth += 1,
+            b'[' if class_depth == 0 || nested_classes => {
+                class_depth += 1;
+                if class_depth > MAX_NESTING {
+                    return Err("Invalid regular expression: too deeply nested".to_string());
+                }
+            }
             b']' if class_depth > 0 => class_depth -= 1,
             _ if class_depth > 0 => {}
             b'|' => {
@@ -258,6 +270,9 @@ fn scan_groups(units: &[u16], unicode: bool, nested_classes: bool) -> Result<(Ve
                 }
                 disjunctions += 1;
                 path.push((disjunctions, 0));
+                if path.len() > MAX_NESTING {
+                    return Err("Invalid regular expression: too deeply nested".to_string());
+                }
             }
             _ => {}
         }

@@ -15,7 +15,7 @@ use crate::builtins::{
     B_ASYNC_GEN_NEXT, B_ASYNC_GEN_RETURN, B_ASYNC_GEN_THROW, B_GEN_NEXT, B_GEN_RETURN, B_GEN_THROW, B_GLOBAL_EVAL, B_ITER_NEXT, B_NUMBER_CTOR, B_OBJECT_PROTO_VALUE_OF,
     B_PROMISE_CTOR, B_PROMISE_THEN, B_PROXY_CTOR, B_PROXY_REVOCABLE, B_REFLECT_APPLY,
     B_REFLECT_CONSTRUCT, B_REFLECT_GET, B_REFLECT_SET, B_REGEXP_CTOR, B_STRING_CTOR, B_SYMBOL_CTOR, B_SYMBOL_FOR,
-    B_VM_CALL, B_VM_EVAL_DEFERRED_MOD, B_VM_EXEC_MOD_BODY, B_VM_MOD_INFO, B_VM_MOD_SET_STATUS,
+    B_AGGREGATE_ERROR_CTOR, B_ERROR_CTOR, B_VM_CALL, B_VM_EVAL_DEFERRED_MOD, B_VM_EXEC_MOD_BODY, B_VM_CALLER_NAME, B_VM_MOD_INFO, B_VM_MOD_SET_STATUS,
 };
 use crate::heap::{
     prop_list_define, prop_list_delete, prop_list_get, prop_list_get_mut, prop_list_set_data, ENV_GLOBAL,
@@ -183,10 +183,30 @@ pub struct CompiledProgram {
     pub pool: Vec<JsValue>,
     pub source_utf16: Vec<u16>,
     pub fn_spans: Vec<(usize, u32, u32)>,
+    /// Shown in error stacks and given to the host as the referrer of `import()`
+    pub(crate) name: String,
+    /// Ascending (pc, line, column); empty hides the program from error stacks
+    pub(crate) lines: Vec<(u32, u32, u32)>,
     /// Strings and GC references held by `pool`, so root collection need not walk every pool word.
     pub(crate) pool_refs: Vec<JsValue>,
     /// Lazily computed by `analyze_arguments_use`; empty until then.
     pub(crate) args_unused: Vec<bool>,
+}
+
+impl CompiledProgram {
+    fn new(code: Vec<i32>, negative_zero: Vec<bool>, pool: Vec<JsValue>) -> Self {
+        Self {
+            code,
+            negative_zero,
+            pool,
+            source_utf16: Vec::new(),
+            fn_spans: Vec::new(),
+            name: String::new(),
+            lines: Vec::new(),
+            pool_refs: Vec::new(),
+            args_unused: Vec::new(),
+        }
+    }
 }
 
 /// Find every `EnterFunction` (op 11) whose activation can skip its implicit `arguments` binding.
@@ -301,6 +321,8 @@ pub enum VmError {
     StackUnderflow,
     InvalidProgram,
     SnapshotError,
+    /// A limit from `limits` ended the run. The script cannot catch this.
+    LimitExceeded(crate::limits::Exceeded),
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -825,6 +847,9 @@ pub struct PendingHostCall {
     pub ret_dst: usize,
 }
 
+const DEFAULT_MAX_DEPTH: usize = 200_000;
+const MAX_NATIVE_DEPTH: u32 = 200;
+
 /// Entries in `Vm::global_cache`.
 const GLOBAL_CACHE_LEN: usize = 64;
 
@@ -950,6 +975,19 @@ pub struct Vm {
     pub(crate) try_base: usize,
     pub(crate) eval_result: JsValue,
     pub(crate) temp_roots: Vec<JsValue>,
+    /// The `__vm__` object of the built-ins
+    pub(crate) internals: GcRef,
+    /// See `vm_install_bridge`
+    pub(crate) dispatcher: JsValue,
+    /// Record error stacks and unhandled rejections.
+    pub track_errors: bool,
+    pub(crate) rejections: VecDeque<GcRef>,
+    /// Calls may nest this deep.
+    max_depth: usize,
+    /// How deep `invoke_callable` is nested, for bound functions and proxies that wrap each other
+    native_depth: u32,
+    /// What `step` left of its fuel when it last finished
+    fuel_left: u32,
     pub(crate) pending_host_call: Option<PendingHostCall>,
     pub(crate) last_result: JsValue,
     pub(crate) last_error: JsValue,
@@ -1281,6 +1319,13 @@ impl Vm {
             try_base: 0,
             eval_result: JsValue::UNDEFINED,
             temp_roots: Vec::new(),
+            internals: root_env,
+            dispatcher: JsValue::UNDEFINED,
+            track_errors: false,
+            rejections: VecDeque::new(),
+            max_depth: DEFAULT_MAX_DEPTH,
+            native_depth: 0,
+            fuel_left: 0,
             pending_host_call: None,
             last_result: JsValue::UNDEFINED,
             last_error: JsValue::UNDEFINED,
@@ -1312,11 +1357,12 @@ impl Vm {
             self.realm.function_proto,
             self.realm.object_proto,
         );
+        self.internals = internals;
         let vm_key = self.strings.intern_str("__vm__");
         let mut boot_env_obj = JsEnv::new(Some(self.root_env), &[vm_key]);
         boot_env_obj.set_slot(0, JsValue::from_obj(internals));
         let boot_env = self.heap.alloc(HeapObj::Env(boot_env_obj));
-        self.extra_programs.push(CompiledProgram { code, negative_zero, pool, source_utf16: Vec::new(), fn_spans: Vec::new(), pool_refs: Vec::new(), args_unused: Vec::new() });
+        self.extra_programs.push(CompiledProgram::new(code, negative_zero, pool));
         let prog_id = self.extra_programs.len();
         self.stdlib_prog_count = prog_id;
         self.prog_id = prog_id;
@@ -1522,7 +1568,7 @@ impl Vm {
         let code = core::mem::take(&mut self.staging_extra_code);
         let negative_zero = core::mem::take(&mut self.staging_extra_neg_zero);
         let pool = vec![JsValue::EMPTY; end];
-        self.extra_programs.push(CompiledProgram { code, negative_zero, pool, source_utf16: Vec::new(), fn_spans: Vec::new(), pool_refs: Vec::new(), args_unused: Vec::new() });
+        self.extra_programs.push(CompiledProgram::new(code, negative_zero, pool));
         let prog_id = self.extra_programs.len();
 
         // Save all live VM execution state so module_load_bytecode is 100% re-entrant
@@ -2060,7 +2106,7 @@ impl Vm {
         let code = core::mem::take(&mut self.staging_extra_code);
         let negative_zero = core::mem::take(&mut self.staging_extra_neg_zero);
         let pool = vec![JsValue::EMPTY; end];
-        self.extra_programs.push(CompiledProgram { code, negative_zero, pool, source_utf16: Vec::new(), fn_spans: Vec::new(), pool_refs: Vec::new(), args_unused: Vec::new() });
+        self.extra_programs.push(CompiledProgram::new(code, negative_zero, pool));
         let new_prog_id = self.extra_programs.len();
         self.prog_id = new_prog_id;
         self.pc = 0;
@@ -2070,12 +2116,22 @@ impl Vm {
 
     pub fn prepare_extra(&mut self, end: usize) -> Result<(), VmError> {
         let new_prog_id = self.compile_staged_extra_program(end)?;
+        self.enter_idle_state();
+        self.prog_id = new_prog_id;
+        Ok(())
+    }
+
+    /// Forget whatever ran, so that something new can start.
+    pub(crate) fn enter_idle_state(&mut self) {
+        self.active_microtask_running = false;
+        self.active_microtask_target = None;
+        self.active_thenable_reject = None;
+        self.native_depth = 0;
         self.sp = 0;
         self.frames.clear();
         self.try_frames.clear();
         self.continuations.clear();
         self.gen_callers.clear();
-        self.prog_id = new_prog_id;
         self.pc = 0;
         self.scope = self.root_env;
         self.arg_base = 0;
@@ -2094,9 +2150,9 @@ impl Vm {
         self.pending_host_call = None;
         self.pending_compile = None;
         self.last_vm_error = None;
+        self.last_error = JsValue::UNDEFINED;
         self.pending_new_target = None;
         self.new_target = JsValue::UNDEFINED;
-        Ok(())
     }
 
     pub fn pending_compile_source(&self) -> Option<&str> {
@@ -2126,7 +2182,7 @@ impl Vm {
         let code = pending.staging_code;
         let negative_zero = pending.staging_neg_zero;
         let pool = vec![JsValue::EMPTY; end];
-        self.extra_programs.push(CompiledProgram { code, negative_zero, pool, source_utf16: Vec::new(), fn_spans: Vec::new(), pool_refs: Vec::new(), args_unused: Vec::new() });
+        self.extra_programs.push(CompiledProgram::new(code, negative_zero, pool));
         let new_prog_id = self.extra_programs.len();
 
         // Push caller frame and enter the newly compiled eval/Function program
@@ -2227,6 +2283,7 @@ impl Vm {
     pub fn run_once(&mut self) -> Result<JsValue, VmError> {
         self.reset_execution();
         loop {
+            crate::limits::start_slice();
             match self.step(u32::MAX) {
                 StepResult::Done(v) => return Ok(v),
                 StepResult::Yielded => continue,
@@ -2249,7 +2306,7 @@ impl Vm {
     }
 
     #[inline(always)]
-    fn ensure_stack(&mut self, needed: usize) {
+    pub(crate) fn ensure_stack(&mut self, needed: usize) {
         if needed >= self.stack.len() {
             self.stack.resize((needed + 1).next_power_of_two(), JsValue::UNDEFINED);
         }
@@ -2264,7 +2321,7 @@ impl Vm {
                 return !self.heap.gc_suspended;
             }
         }
-        (self.heap.should_collect() || self.strings.should_collect()) && !self.heap.gc_suspended
+        (self.heap.should_collect() || self.strings.should_collect() || crate::limits::collection_is_due()) && !self.heap.gc_suspended
     }
 
     /// Trigger a precise mark-and-sweep GC from all explicit VM roots.
@@ -2347,8 +2404,12 @@ impl Vm {
                 t.opt(m);
             }
         }
-        for v in [self.eval_result, self.this_val, self.callee, self.last_result, self.last_error, self.new_target] {
+        for v in [self.eval_result, self.this_val, self.callee, self.last_result, self.last_error, self.new_target, self.dispatcher] {
             t.val(v);
+        }
+        t.obj(self.internals);
+        for &r in &self.rejections {
+            t.obj(r);
         }
         if let Some(nt) = self.pending_new_target {
             t.val(nt);
@@ -2368,6 +2429,38 @@ impl Vm {
         self.root_refs_scratch = refs;
         // A freed `StrRef` may come to mean another name.
         self.global_cache = [GlobalHint::default(); GLOBAL_CACHE_LEN];
+        crate::limits::collection_done();
+    }
+
+    /// End the slice after a lot of native work, or the run after exceeding a limit.
+    #[cold]
+    fn end_slice(&mut self) -> StepResult {
+        match crate::limits::take_exceeded() {
+            Some(what) => {
+                let err = VmError::LimitExceeded(what);
+                self.last_vm_error = Some(err);
+                StepResult::Error(err)
+            }
+            None => StepResult::Yielded,
+        }
+    }
+
+    /// Bytes and nested calls a script may use
+    pub fn set_limits(&mut self, max_depth: usize, memory_bytes: usize, operation_units: u64) {
+        self.max_depth = max_depth;
+        crate::limits::set_memory_limit(memory_bytes);
+        crate::limits::set_operation_limit(operation_units);
+    }
+
+    fn call_depth_error(&mut self) -> JsValue {
+        make_error_obj(
+            &mut self.heap,
+            &mut self.strings,
+            &self.wk,
+            self.realm.range_error_proto,
+            "RangeError",
+            "Maximum call stack size exceeded",
+        )
     }
 
     #[inline(always)]
@@ -2992,12 +3085,7 @@ impl Vm {
             } else {
                 format!("bits=0x{:x}", key.0)
             };
-            let cname = self.callee.as_obj().and_then(|r| match self.heap.get(r) {
-                HeapObj::Fn(f) => Some(self.strings.get(f.name).to_rust_string()),
-                HeapObj::NativeFn(nf) => Some(self.strings.get(nf.name).to_rust_string()),
-                _ => None,
-            }).unwrap_or_default();
-            let msg = format!("Cannot read properties of {tname} (reading '{kname}') at pc={} fn={cname}", self.pc);
+            let msg = format!("Cannot read properties of {tname} (reading '{kname}')");
             return Err(make_error_obj(
                 &mut self.heap,
                 &mut self.strings,
@@ -3012,7 +3100,7 @@ impl Vm {
                 let Some(tr) = target.as_obj() else {
                     return Err(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Invalid private field receiver"));
                 };
-                if let Some(&(_, v)) = pb.entries.iter().find(|(k, _)| *k == tr) {
+                if let Some(&(_, v)) = crate::limits::scanned(&pb.entries).iter().find(|(k, _)| *k == tr) {
                     if !pb.is_method_or_accessor {
                         return Ok(PropGet::Value(v));
                     }
@@ -3498,7 +3586,7 @@ impl Vm {
             if matches!(self.heap.get(br), HeapObj::PrivateBrand(_)) {
                 let (is_ma, set_fn, found) = match self.heap.get_mut(br) {
                     HeapObj::PrivateBrand(pb) => {
-                        if let Some(entry) = pb.entries.iter_mut().find(|(k, _)| *k == r) {
+                        if let Some(entry) = crate::limits::scanned_mut(&mut pb.entries).iter_mut().find(|(k, _)| *k == r) {
                             if !pb.is_method_or_accessor {
                                 entry.1 = val;
                                 return Ok(PropSet::Done);
@@ -4137,6 +4225,7 @@ impl Vm {
     /// Unwind the VM frames to handle a thrown JS exception.
     /// Returns `true` if caught/intercepted by a `TryFrame`, `false` if uncaught.
     pub(crate) fn throw_value(&mut self, value: JsValue) -> bool {
+        self.note_error(value);
         self.pending_new_target = None;
         loop {
             // Check if the current function frame has an active TryFrame
@@ -7854,7 +7943,7 @@ impl Vm {
                     }
                 }
                 2 => {
-                    while orc.proxy_key_idx < orc.proxy_keys.len() && orc.excluded.contains(&orc.proxy_keys[orc.proxy_key_idx]) {
+                    while orc.proxy_key_idx < orc.proxy_keys.len() && crate::limits::scanned(&orc.excluded).contains(&orc.proxy_keys[orc.proxy_key_idx]) {
                         orc.proxy_key_idx += 1;
                     }
                     if orc.proxy_key_idx >= orc.proxy_keys.len() {
@@ -8330,7 +8419,7 @@ impl Vm {
                     }
                 }
                 if let HeapObj::PrivateBrand(pb) = self.heap.get_mut(brand_ref) {
-                    if pb.entries.iter().any(|(k, _)| *k == receiver) {
+                    if crate::limits::scanned(&pb.entries).iter().any(|(k, _)| *k == receiver) {
                         return Err(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Cannot initialize private field twice on the same object"));
                     }
                     pb.entries.push((receiver, val));
@@ -8458,7 +8547,7 @@ impl Vm {
                 ClassInitItem::PrivateBrandInstall { brand } => {
                     let dup = match self.heap.get_mut(brand) {
                         HeapObj::PrivateBrand(pb) => {
-                            if pb.entries.iter().any(|(k, _)| *k == cif.receiver) {
+                            if crate::limits::scanned(&pb.entries).iter().any(|(k, _)| *k == cif.receiver) {
                                 true
                             } else {
                                 pb.entries.push((cif.receiver, JsValue::UNDEFINED));
@@ -8835,7 +8924,7 @@ impl Vm {
 
     /// Unified call invocation (JS function, native leaf builtin, callback builtin, or host trampoline).
     /// Returns `CallOutcome`.
-    fn invoke_callable(
+    pub(crate) fn invoke_callable(
         &mut self,
         callee_val: JsValue,
         this_val: JsValue,
@@ -8848,6 +8937,25 @@ impl Vm {
         if invoke_type == INVOKE_APPLY && self.try_enter_plain_function(callee_val, this_val, arg_start, arg_count, ret_dst) {
             return CallOutcome::EnteredFrame;
         }
+        if self.native_depth >= MAX_NATIVE_DEPTH {
+            return CallOutcome::Throw(self.call_depth_error());
+        }
+        self.native_depth += 1;
+        let outcome = self.dispatch_call(callee_val, this_val, arg_start, arg_count, ret_dst, invoke_type, direct_eval);
+        self.native_depth -= 1;
+        outcome
+    }
+
+    fn dispatch_call(
+        &mut self,
+        callee_val: JsValue,
+        this_val: JsValue,
+        arg_start: usize,
+        arg_count: usize,
+        ret_dst: usize,
+        invoke_type: u8,
+        direct_eval: bool,
+    ) -> CallOutcome {
         // Host capability trampoline!
         if callee_val.is_host() {
             let host_id = callee_val.as_host_unchecked();
@@ -8867,13 +8975,8 @@ impl Vm {
             self.pending_new_target.take().unwrap_or(JsValue::UNDEFINED)
         };
         let Some(cr) = callee_val.as_obj() else {
-            let fn_name = self.callee.as_obj().and_then(|r| match self.heap.get(r) {
-                HeapObj::Fn(f) => Some(self.strings.get(f.name).to_rust_string()),
-                HeapObj::NativeFn(nf) => Some(self.strings.get(nf.name).to_rust_string()),
-                _ => None,
-            }).unwrap_or_default();
             let val_s = self.format_value(callee_val);
-            let msg = format!("Value is not a function (got {}) at pc={} fn={}", val_s, self.pc, fn_name);
+            let msg = format!("Value is not a function (got {val_s})");
             let err = make_error_obj(
                 &mut self.heap,
                 &mut self.strings,
@@ -8931,7 +9034,7 @@ impl Vm {
                 if is_setter {
                     let v = if arg_count >= 1 { self.stack[arg_start] } else { JsValue::UNDEFINED };
                     if let HeapObj::PrivateBrand(pb) = self.heap.get_mut(storage) {
-                        if let Some(entry) = pb.entries.iter_mut().find(|(k, _)| *k == tr) {
+                        if let Some(entry) = crate::limits::scanned_mut(&mut pb.entries).iter_mut().find(|(k, _)| *k == tr) {
                             entry.1 = v;
                             self.sp = ret_dst;
                             self.ensure_stack(self.sp + 1);
@@ -8943,7 +9046,7 @@ impl Vm {
                     return CallOutcome::Throw(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Invalid accessor receiver"));
                 } else {
                     if let HeapObj::PrivateBrand(pb) = self.heap.get(storage) {
-                        if let Some(&(_, v)) = pb.entries.iter().find(|(k, _)| *k == tr) {
+                        if let Some(&(_, v)) = crate::limits::scanned(&pb.entries).iter().find(|(k, _)| *k == tr) {
                             self.sp = ret_dst;
                             self.ensure_stack(self.sp + 1);
                             self.stack[self.sp] = v;
@@ -9460,12 +9563,7 @@ impl Vm {
                 outcome
             }
             Dispatch::NotCallable => {
-                let fn_name = self.callee.as_obj().and_then(|r| match self.heap.get(r) {
-                    HeapObj::Fn(f) => Some(self.strings.get(f.name).to_rust_string()),
-                    HeapObj::NativeFn(nf) => Some(self.strings.get(nf.name).to_rust_string()),
-                    _ => None,
-                }).unwrap_or_default();
-                let msg = format!("Value is not a function (object) at pc={} fn={}", self.pc, fn_name);
+                let msg = String::from("Value is not a function (object)");
                 let err = make_error_obj(
                     &mut self.heap,
                     &mut self.strings,
@@ -10341,7 +10439,16 @@ impl Vm {
                     return self.invoke_callable(this_val, target_this, new_arg_start, expanded.len(), ret_dst, INVOKE_APPLY, false);
                 }
 
-                // Dynamic import / native module graph helpers: B_VM_MOD_INFO, B_VM_MOD_SET_STATUS, B_VM_EXEC_MOD_BODY
+                // Dynamic import / native module graph helpers: B_VM_CALLER_NAME, B_VM_MOD_INFO, B_VM_MOD_SET_STATUS, B_VM_EXEC_MOD_BODY
+                if id == B_VM_CALLER_NAME {
+                    let name = self.caller_program_name().unwrap_or("").to_string();
+                    let name = JsValue::from_str(self.strings.intern_str(&name));
+                    self.sp = ret_dst;
+                    self.ensure_stack(self.sp + 1);
+                    self.stack[self.sp] = name;
+                    self.sp += 1;
+                    return CallOutcome::Returned;
+                }
                 if id == B_VM_MOD_INFO {
                     let mid = if arg_count >= 1 { self.stack[arg_start].to_i32_fast() as usize } else { usize::MAX };
                     let out = if let Some(m) = self.modules.get(mid) {
@@ -10709,6 +10816,10 @@ impl Vm {
                     &self.realm,
                 );
                 self.arg_scratch = args;
+                self.count_native_work(this_val, &res);
+                if let (Ok(v), B_ERROR_CTOR..=B_AGGREGATE_ERROR_CTOR) = (&res, id) {
+                    self.note_error(*v);
+                }
                 match res {
                     Ok(v) => {
                         let final_v = if invoke_type == INVOKE_CONSTRUCT {
@@ -10765,13 +10876,18 @@ impl Vm {
     }
 
     fn alloc_promise(&mut self, state: u8, result: JsValue) -> GcRef {
-        self.heap.alloc(HeapObj::Promise(JsPromise {
+        let promise = self.heap.alloc(HeapObj::Promise(JsPromise {
             state,
             result,
             reactions: Vec::new(),
             proto: Some(self.realm.promise_proto),
             props: None,
-        }))
+            handled: false,
+        }));
+        if state == PROMISE_REJECTED {
+            self.note_rejection(promise);
+        }
+        promise
     }
 
     /// Resolves `promise` while the running frame is being suspended or left. Reading `value.then` through
@@ -10960,6 +11076,9 @@ impl Vm {
             }
             _ => return,
         };
+        if is_reject && reactions.is_empty() {
+            self.note_rejection(promise_ref);
+        }
         for reaction in reactions {
             self.microtasks.push_back(Microtask {
                 reaction,
@@ -11005,6 +11124,7 @@ impl Vm {
     fn attach_promise_reaction(&mut self, promise_ref: GcRef, reaction: PromiseReaction) {
         let settled = match self.heap.get_mut(promise_ref) {
             HeapObj::Promise(p) => {
+                p.handled = true;
                 if p.state == PROMISE_PENDING {
                     p.reactions.push(reaction);
                     None
@@ -11116,6 +11236,30 @@ impl Vm {
         }
     }
 
+    /// A built-in goes through its receiver, its first argument and its result about once.
+    #[inline]
+    fn count_native_work(&self, this_val: JsValue, res: &Result<JsValue, JsValue>) {
+        let len = |v: JsValue| {
+            if v.is_str() {
+                self.strings.len_of(v.as_str_unchecked())
+            } else if let Some(r) = v.as_obj() {
+                match self.heap.get(r) {
+                    HeapObj::Array(a) => a.elements.len(),
+                    HeapObj::TypedArray(a) => a.length,
+                    _ => 0,
+                }
+            } else {
+                0
+            }
+        };
+        let first = self.arg_scratch.first().copied().unwrap_or(JsValue::UNDEFINED);
+        let total = len(this_val) + len(first) + res.map_or(0, len);
+        if total > crate::limits::LONG {
+            // Most built-ins copy or look at a part only
+            crate::limits::spend(total as u64 / 4);
+        }
+    }
+
     /// Settle a promise with what a reaction handler returned. Reading `then` may enter a getter, which runs here.
     fn settle_from_microtask(&mut self, promise: GcRef, is_reject: bool, value: JsValue, fuel: u32) -> Option<StepResult> {
         self.sp = 0;
@@ -11145,6 +11289,7 @@ impl Vm {
 
     /// Drain all queued Promise / async-await microtasks up to `fuel` instructions.
     pub fn drain_microtasks(&mut self, mut fuel: u32) -> StepResult {
+        self.fuel_left = fuel;
         if self.active_microtask_running {
             match self.step(fuel) {
                 StepResult::Done(v) => {
@@ -11418,7 +11563,12 @@ impl Vm {
                     }
                 }
             }
-            if fuel > 1000 { fuel -= 1; }
+            // A script can queue callbacks forever, so running one costs something even if it is native.
+            fuel = self.fuel_left.min(fuel).saturating_sub(20);
+            if (fuel == 0 || crate::limits::slice_is_over()) && !self.microtasks.is_empty() {
+                return self.end_slice();
+            }
+            self.fuel_left = fuel;
         }
         StepResult::Done(self.last_result)
     }
@@ -11775,25 +11925,29 @@ impl Vm {
         }
     }
 
-    fn is_callable_ref(&self, r: GcRef) -> bool {
-        match self.heap.get(r) {
-            HeapObj::Fn(_)
-            | HeapObj::NativeFn(_)
-            | HeapObj::BoundFn(_)
-            | HeapObj::PromiseResolver(_)
-            | HeapObj::AutoAccessorFn(_) => true,
-            HeapObj::Proxy(p) => self.is_callable_ref(p.target),
-            _ => false,
+    fn is_callable_ref(&self, mut r: GcRef) -> bool {
+        loop {
+            match self.heap.get(r) {
+                HeapObj::Fn(_)
+                | HeapObj::NativeFn(_)
+                | HeapObj::BoundFn(_)
+                | HeapObj::PromiseResolver(_)
+                | HeapObj::AutoAccessorFn(_) => return true,
+                HeapObj::Proxy(p) => r = p.target,
+                _ => return false,
+            }
         }
     }
 
-    pub(crate) fn is_constructor_ref(&self, r: GcRef) -> bool {
-        match self.heap.get(r) {
-            HeapObj::Fn(f) => matches!(f.fn_type, 3 | 4 | 9 | FN_TYPE_DERIVED_CTOR),
-            HeapObj::NativeFn(nf) => is_native_constructor(nf.id),
-            HeapObj::BoundFn(bf) => self.is_constructor_ref(bf.target),
-            HeapObj::Proxy(p) => self.is_constructor_ref(p.target),
-            _ => false,
+    pub(crate) fn is_constructor_ref(&self, mut r: GcRef) -> bool {
+        loop {
+            match self.heap.get(r) {
+                HeapObj::Fn(f) => return matches!(f.fn_type, 3 | 4 | 9 | FN_TYPE_DERIVED_CTOR),
+                HeapObj::NativeFn(nf) => return is_native_constructor(nf.id),
+                HeapObj::BoundFn(bf) => r = bf.target,
+                HeapObj::Proxy(p) => r = p.target,
+                _ => return false,
+            }
         }
     }
 
@@ -12761,7 +12915,7 @@ impl Vm {
             let name = self.name_scratch[i];
             let fl = self.flag_scratch[i];
             if (fl & SLOT_LEXICAL) != 0 {
-                if self.global_lex_names.contains(&name) || self.global_var_names.contains(&name) {
+                if crate::limits::scanned(&self.global_lex_names).contains(&name) || crate::limits::scanned(&self.global_var_names).contains(&name) {
                     gdi_err = Some(make_error_obj(
                         &mut self.heap, &mut self.strings, &self.wk,
                         self.realm.syntax_error_proto, "SyntaxError",
@@ -12781,7 +12935,7 @@ impl Vm {
                     break;
                 }
             } else if (fl & SLOT_VAR) != 0 {
-                if self.global_lex_names.contains(&name) {
+                if crate::limits::scanned(&self.global_lex_names).contains(&name) {
                     gdi_err = Some(make_error_obj(
                         &mut self.heap, &mut self.strings, &self.wk,
                         self.realm.syntax_error_proto, "SyntaxError",
@@ -12838,12 +12992,12 @@ impl Vm {
             let name = self.name_scratch[i];
             let fl = self.flag_scratch[i];
             if (fl & SLOT_LEXICAL) != 0 {
-                if !self.global_lex_names.contains(&name) {
+                if !crate::limits::scanned(&self.global_lex_names).contains(&name) {
                     self.global_lex_names.push(name);
                 }
                 self.heap.get_env_mut(self.root_env).push_binding(name, JsValue::UNDEFINED, fl);
             } else if (fl & SLOT_VAR) != 0 {
-                if !self.global_var_names.contains(&name) {
+                if !crate::limits::scanned(&self.global_var_names).contains(&name) {
                     self.global_var_names.push(name);
                 }
                 let existing_val = self.heap.own_props(self.realm.global_obj)
@@ -12960,7 +13114,7 @@ impl Vm {
             }
             // Global eval: check global lexical conflicts & CanDeclareGlobalVar/Function
             if var_env == self.root_env {
-                if self.global_lex_names.contains(&name) {
+                if crate::limits::scanned(&self.global_lex_names).contains(&name) {
                     edi_err = Some(make_error_obj(
                         &mut self.heap, &mut self.strings, &self.wk,
                         self.realm.syntax_error_proto, "SyntaxError",
@@ -13094,17 +13248,12 @@ impl Vm {
         let mut args_obj = JsObject::new(Some(self.realm.object_proto));
         for i in 0..arg_count {
             let idx_k = self.strings.intern_str(&i.to_string());
-            prop_list_define(
-                &mut args_obj.props,
-                PropKey::Str(idx_k),
-                PropDesc::data(self.stack[arg_base + i]),
-            );
+            args_obj.props.push((PropKey::Str(idx_k), PropDesc::data(self.stack[arg_base + i])));
         }
-        prop_list_define(
-            &mut args_obj.props,
+        args_obj.props.push((
             PropKey::Str(self.wk.length),
             PropDesc::method(JsValue::from_i32(arg_count as i32), false),
-        );
+        ));
         args_obj.cls = crate::heap::CLS_ARGUMENTS;
         if let Some(iter_fn) = self.lookup_proto_prop(Some(self.realm.array_proto), PropKey::Sym(SYM_ITERATOR)) {
             if let PropKind::Data { value: iv, .. } = iter_fn.kind {
@@ -13128,7 +13277,7 @@ impl Vm {
                 let mut map: Vec<(PropKey, usize)> = Vec::with_capacity(mapped_len);
                 for i in (0..mapped_len).rev() {
                     let pk = param_keys[i];
-                    if !seen.contains(&pk) {
+                    if !crate::limits::scanned(&seen).contains(&pk) {
                         seen.push(pk);
                         let idx_k = self.strings.intern_str(&i.to_string());
                         map.push((PropKey::Str(idx_k), param_slots[i]));
@@ -13167,6 +13316,9 @@ impl Vm {
         self.strict = strict;
         // Errors below unwind from the instruction after this one.
         self.pc = op_pc + 1;
+        if self.frames.len() + self.gen_callers.len() > self.max_depth {
+            return Err(self.call_depth_error());
+        }
 
         self.pop_names_and_flags(&mut sp);
         sp -= 1;
@@ -13705,6 +13857,9 @@ impl Vm {
                 if self.gc_due() {
                     sync_to_self!();
                     self.collect_garbage();
+                    if crate::limits::exceeded() {
+                        return self.end_slice();
+                    }
                 }
             };
         }
@@ -13723,6 +13878,7 @@ impl Vm {
             if watch_pc {
                 if pc == usize::MAX {
                     sync_to_self!();
+                    self.fuel_left = fuel;
                     return StepResult::Done(if sp > 0 { self.stack[0] } else { JsValue::UNDEFINED });
                 }
                 if pc == self.stop_at_pc && self.frames.is_empty() {
@@ -13825,6 +13981,7 @@ impl Vm {
                     if let Err(err) = self.enter_function() {
                         if !self.throw_value(err) {
                             self.last_error = err;
+                            self.fuel_left = fuel;
                             return StepResult::Thrown(err);
                         }
                     } else {
@@ -14043,7 +14200,13 @@ impl Vm {
             self.scope = scope;
             match step_slow(self) {
                 StepResult::Yielded => {}
-                r => return r,
+                r => {
+                    self.fuel_left = fuel;
+                    return r;
+                }
+            }
+            if crate::limits::slice_is_over() {
+                return self.end_slice();
             }
             sync_from_self!();
         }
@@ -14080,6 +14243,9 @@ impl Vm {
                 if self.gc_due() {
                     sync_to_self!();
                     self.collect_garbage();
+                    if crate::limits::exceeded() {
+                        return self.end_slice();
+                    }
                 }
             };
         }
@@ -15638,7 +15804,7 @@ impl Vm {
                                         .collect();
                                     for i in present {
                                         let ks = self.strings.intern_str(&i.to_string());
-                                        if !seen.contains(&ks) {
+                                        if !crate::limits::scanned(&seen).contains(&ks) {
                                             seen.push(ks);
                                             idx_keys.push((i, ks));
                                         }
@@ -15648,7 +15814,7 @@ impl Vm {
                                     let live_len = ta.effective_length(&self.heap).unwrap_or(0);
                                     for i in 0..live_len {
                                         let ks = self.strings.intern_str(&i.to_string());
-                                        if !seen.contains(&ks) {
+                                        if !crate::limits::scanned(&seen).contains(&ks) {
                                             seen.push(ks);
                                             idx_keys.push((i as u32, ks));
                                         }
@@ -15660,7 +15826,7 @@ impl Vm {
                                             let slen = self.strings.get(pv.as_str_unchecked()).len();
                                             for i in 0..slen {
                                                 let ks = self.strings.intern_str(&i.to_string());
-                                                if !seen.contains(&ks) {
+                                                if !crate::limits::scanned(&seen).contains(&ks) {
                                                     seen.push(ks);
                                                     idx_keys.push((i as u32, ks));
                                                 }
@@ -16276,7 +16442,7 @@ impl Vm {
                         let units: Vec<u16> = self.strings.get(sr).to_utf16();
                         for (i, u) in units.into_iter().enumerate() {
                             let k = PropKey::Str(self.strings.intern_str(&i.to_string()));
-                            if !excluded.contains(&k) {
+                            if !crate::limits::scanned(&excluded).contains(&k) {
                                 let ch = JsValue::from_str(self.strings.intern_utf16(&[u]));
                                 prop_list_set_data(&mut out.props, k, ch);
                             }
@@ -16341,7 +16507,7 @@ impl Vm {
                             props.extend(str_props);
                             props.extend(sym_props);
                             for (k, d) in props {
-                                if d.enumerable && !excluded.contains(&k) {
+                                if d.enumerable && !crate::limits::scanned(&excluded).contains(&k) {
                                     match d.kind {
                                         PropKind::Data { value, .. } => {
                                             prop_list_set_data(&mut out.props, k, value);
@@ -16489,7 +16655,7 @@ impl Vm {
                     if let Some(br) = left.as_obj() {
                         if let HeapObj::PrivateBrand(pb) = self.heap.get(br) {
                             sp -= 1;
-                            let has = pb.entries.iter().any(|(k, _)| *k == rr);
+                            let has = crate::limits::scanned(&pb.entries).iter().any(|(k, _)| *k == rr);
                             self.stack[sp - 1] = JsValue::from_bool(has);
                             continue;
                         }
@@ -19760,7 +19926,7 @@ enum CoerceOutcome {
     Throw(JsValue),
 }
 
-enum CallOutcome {
+pub(crate) enum CallOutcome {
     EnteredFrame,
     Returned,
     HostCall(u32),

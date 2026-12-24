@@ -20,6 +20,21 @@ function expectSameAsNode(source: string) {
     }
 }
 
+test('several scripts, strings and host errors', () => {
+    const session = new RustVmSession()
+    session.defineHostCapability('shout', text => String(text).toUpperCase())
+    session.defineHostCapability('fail', () => { throw new TypeError('from the host') })
+    session.loadSource('function twice(x) { return x + x }')
+    session.runToCompletion()
+    session.loadSource('twice(shout("a")) + (() => { try { fail() } catch (e) { return e instanceof TypeError && e.message } })()')
+    expect(session.runToCompletion()).toBe('AAfrom the host')
+    session.loadSource('Promise.resolve().then(() => { globalThis.late = eval("1 + 1") })')
+    session.runToCompletion()
+    session.drainMicrotasks()
+    session.loadSource('late')
+    expect(session.runToCompletion()).toBe(2)
+})
+
 describe('Rust linear-memory Wasm VM conformance', () => {
     test('arithmetic, bitwise, shifts, exponentiation, and equality', () => {
         expectSameAsNode('1 + 2 * 3 - 4 / 2')
@@ -1045,7 +1060,7 @@ describe('Rust linear-memory Wasm VM conformance', () => {
         })
 
         test('the clock can be read from a microtask', () => {
-            const sess = new RustVmSession(undefined, undefined, { now: () => 42 })
+            const sess = new RustVmSession(undefined, { now: () => 42 })
             try {
                 const log: unknown[] = []
                 sess.defineHostCapability('record', (v) => { log.push(v); return undefined })
@@ -1071,7 +1086,7 @@ describe('Rust linear-memory Wasm VM conformance', () => {
         })
 
         test('a restored snapshot continues the same random sequence', () => {
-            const sess = new RustVmSession(undefined, undefined, { randomSeed: 9n })
+            const sess = new RustVmSession(undefined, { randomSeed: 9n })
             let restored: RustVmSession | undefined
             try {
                 sess.loadSource('let n = Math.random(); for (let i = 0; i < 5000; i++) n += Math.random(); n')

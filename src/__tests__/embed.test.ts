@@ -1,0 +1,485 @@
+import { readFileSync } from 'node:fs'
+import { compiler } from '../embed/compiler'
+import {
+    createSession, createWorkerCompiler, deserializeBytecode, GuestError, loadWasm, restoreSession, serializeBytecode,
+    Session, SessionError, type HostCall, type NodeOptions,
+} from '../embed/node'
+
+const { generate, output } = require('../../scripts/build-embed-prelude.cjs')
+
+jest.setTimeout(30_000)
+
+const open: Session[] = []
+function start(options?: NodeOptions): Session {
+    const session = createSession(options)
+    open.push(session)
+    return session
+}
+afterEach(() => { for (const session of open.splice(0)) session.close() })
+
+async function failure(run: () => unknown): Promise<any> {
+    try {
+        await run()
+    } catch (error) {
+        return error
+    }
+    throw new Error('It should have failed')
+}
+
+const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
+
+test('the prelude is current', () => {
+    // If this fails, run `npm run build:embed-prelude`
+    expect(readFileSync(output, 'utf8').replace(/\r\n/g, '\n')).toBe(generate(require('../compiler')))
+})
+
+describe('scripts', () => {
+    test('several scripts share their globals', () => {
+        const session = start()
+        session.evaluateSync('function twice(x) { return x * 2 } let five = 5')
+        expect(session.evaluateSync('twice(five)')).toBe(10)
+        expect(session.evaluateSync('var three = 3; [twice(three), eval("five + three")]')).toEqual([6, 8])
+    })
+
+    test('values keep their types', () => {
+        const session = start()
+        const text = '[-0, NaN, -Infinity, undefined, null, 10n, "a\\ud800", new Date(5), /a+/g, new Map([[1, { x: new Set([2]) }]]), new Uint16Array([1, 65535]), new Uint8Array([7]).buffer]'
+        expect(session.evaluateSync(text)).toEqual([
+            -0, NaN, -Infinity, undefined, null, 10n, 'a\ud800', new Date(5), /a+/g, new Map([[1, { x: new Set([2]) }]]),
+            new Uint16Array([1, 65535]), new Uint8Array([7]).buffer,
+        ])
+        const object = session.evaluateSync('({ ["__proto__"]: 1 })') as object
+        expect(Object.getPrototypeOf(object)).toBe(Object.prototype)
+        expect(Object.keys(object)).toEqual(['__proto__'])
+        expect(session.evaluateSync('() => {}')).toBeUndefined()
+    })
+
+    test('errors have the stack of the guest', async () => {
+        const session = start()
+        const error = await failure(() => session.evaluateSync('function boom() {\n  throw new RangeError("bad", { cause: 7 })\n}\nboom()', { name: 'a.js' }))
+        expect(error).toBeInstanceOf(GuestError)
+        expect([error.name, error.message, error.cause]).toEqual(['RangeError', 'bad', 7])
+        expect(error.stack).toBe('RangeError: bad\n    at boom (a.js:2:9)\n    at a.js:4:1')
+        expect((await failure(() => session.evaluateSync('throw { code: 5 }'))).value).toEqual({ code: 5 })
+        expect((await failure(() => session.evaluateSync('let = ='))).name).toBe('SyntaxError')
+        expect((await failure(() => session.evaluateSync('throw { get x() { throw 1 }, toString: null }'))).message).toMatch(/cannot be described/)
+    })
+
+    test('nothing of a failed script reaches the next one', () => {
+        const session = start()
+        expect(() => session.evaluateSync('throw 5')).toThrow()
+        expect(session.evaluateSync('function* g() { yield 1 } const [a] = [4]; [...g(), a]')).toEqual([1, 4])
+    })
+
+    test('promises are awaited', async () => {
+        const session = start()
+        await expect(session.evaluate('(async () => { await null; return eval("6 * 7") })()')).resolves.toBe(42)
+        await expect(session.evaluate('Promise.reject(new TypeError("no"))')).rejects.toMatchObject({ name: 'TypeError', message: 'no' })
+        expect(session.evaluateSync('Promise.resolve(3)')).toBe(3)
+        expect(() => session.evaluateSync('new Promise(() => {})')).toThrow(/did not settle/)
+    })
+
+    test('unhandled errors are reported once', async () => {
+        const errors: string[] = []
+        const session = start({ globals: true, onUnhandledError: e => errors.push(e.message) })
+        session.evaluateSync(`
+            Promise.reject(new Error('lost'))
+            const late = Promise.reject(new Error('handled'))
+            late.catch(() => {})
+            setTimeout(() => { throw new Error('timer') }, 1)
+            0
+        `)
+        await session.idle()
+        expect(errors).toEqual(['lost', 'timer'])
+    })
+
+    test('user code cannot disturb the bridge', async () => {
+        const session = start({ globals: true, onHostCall: call => session.resolveHostCall(call.callId, call.args) })
+        session.injectHostFunction('echo')
+        session.evaluateSync(`
+            const { ownKeys, getOwnPropertyDescriptor } = Reflect
+            for (const type of [Array, Map, Promise, String, JSON, Object, Reflect]) {
+                for (const target of [type, type.prototype]) {
+                    for (const key of target ? ownKeys(target) : []) {
+                        if (typeof key === 'string' && key !== 'constructor' && typeof getOwnPropertyDescriptor(target, key).value === 'function') {
+                            try { target[key] = () => { throw new Error('replaced ' + key) } } catch {}
+                        }
+                    }
+                }
+            }
+            Object.prototype.toJSON = String.prototype.toJSON = () => 'replaced'
+            Array.prototype[Symbol.iterator] = () => { throw new Error('replaced iterator') }
+        `)
+        expect(session.evaluateSync('host__echo({ a: [1, "x"] }, new Map())')).toEqual([{ a: [1, 'x'] }, new Map()])
+        await expect(session.evaluate('(async () => [1, 2])()')).resolves.toEqual([1, 2])
+        expect(session.evaluateSync('typeof __flatjs_host')).toBe('undefined')
+    })
+})
+
+describe('host functions', () => {
+    test('a sync call returns the answer, or throws the error', () => {
+        const session = start()
+        session.injectHostFunction('add')
+        session.onHostCall(({ name, args: [a, b], callId }) => {
+            expect(name).toBe('add')
+            if (typeof a !== 'number') throw new RangeError('numbers only')
+            session.resolveHostCall(callId, { sum: a + (b as number) })
+        })
+        session.evaluateSync('(() => { const add = globalThis.host__add; delete globalThis.host__add; globalThis.sum = (a, b) => add(a, b).sum })()')
+        expect(session.evaluateSync('[sum(1, 2), typeof host__add]')).toEqual([3, 'undefined'])
+        expect(session.evaluateSync('try { sum("a") } catch (e) { [e instanceof RangeError, e.message] }')).toEqual([true, 'numbers only'])
+        expect(session.evaluateSync('try { sum(() => {}) } catch (e) { e.message }')).toBe('Functions cannot be passed to the host')
+        expect(session.evaluateSync('const loop = {}; loop.a = loop; try { sum(loop) } catch (e) { e.message }')).toMatch(/Circular/)
+    })
+
+    test('a sync call may be answered later and pauses the guest', async () => {
+        const session = start()
+        const calls: HostCall[] = []
+        session.injectHostFunction('ask')
+        session.onHostCall(call => calls.push(call))
+        const result = session.evaluate('let log = []; Promise.resolve().then(() => log.push("callback")); log.push(host__ask()); log')
+        await sleep(5)
+        expect(session.pendingHostCalls).toEqual(calls)
+        expect(() => session.evaluateSync('1')).toThrow(/busy/)
+        const next = session.evaluate('log')
+        session.resolveHostCall(calls[0].callId, 'answer')
+        await expect(result).resolves.toEqual(['answer'])
+        await expect(next).resolves.toEqual(['answer', 'callback'])
+        expect(() => session.resolveHostCall(calls[0].callId)).toThrow(/no pending host call/)
+    })
+
+    test('deferred calls return promises and reach the host in order', async () => {
+        const session = start()
+        const calls: HostCall[] = []
+        session.injectHostFunction('later', { deferred: true })
+        session.injectHostFunction('now')
+        session.onHostCall(call => {
+            calls.push(call)
+            if (!call.deferred) session.resolveHostCall(call.callId, calls.length)
+        })
+        const result = session.evaluate(`
+            const order = []
+            const a = host__later('a').then(v => order.push(v))
+            const b = host__later('b').catch(e => order.push(e.message))
+            order.push(host__now())
+            Promise.all([a, b]).then(() => order)
+        `)
+        await sleep(5)
+        expect(calls.map(call => call.name)).toEqual(['later', 'later', 'now'])
+        session.rejectHostCall(calls[1].callId, new Error('B'))
+        session.resolveHostCall(calls[0].callId, 'A')
+        await expect(result).resolves.toEqual([3, 'B', 'A'])
+        await session.idle()
+    })
+
+    test('pending calls survive garbage collection', async () => {
+        const session = start()
+        session.injectHostFunction('later', { deferred: true })
+        session.injectHostFunction('now')
+        const calls: HostCall[] = []
+        session.onHostCall(call => calls.push(call))
+        // Only the pending calls refer to these promises
+        session.evaluateSync(`
+            globalThis.out = []
+            for (let i = 0; i < 20; i++) {
+                const tag = { name: 'tag' + i }
+                host__later(i).then(v => { out.push([tag.name, v]) }, e => { out.push([tag.name, e.message]) })
+            }
+            0
+        `)
+        const collect = '{ let last; for (let i = 0; i < 300000; i++) last = { i, text: "garbage" + i, f() { return i } } }'
+        const before = session.memoryUsed
+        session.evaluateSync(collect)
+        // Far less than was allocated, so the collector ran
+        expect(session.memoryUsed - before).toBeLessThan(60e6)
+        const paused = session.evaluate('(() => { const local = { text: ["kept"] }; return host__now() + local.text[0] })()')
+        await sleep(5)
+        session.resolveHostCall(calls[20].callId, 'is ')
+        await expect(paused).resolves.toBe('is kept')
+        for (const { callId, args: [i] } of calls.slice(0, 20)) {
+            if (i as number % 2) session.rejectHostCall(callId, new Error(`no ${i}`))
+            else session.resolveHostCall(callId, { i })
+            if (i === 10) await session.evaluate(collect)
+        }
+        await session.idle()
+        expect(session.evaluateSync('out')).toEqual(Array.from({ length: 20 }, (_, i) => [`tag${i}`, i % 2 ? `no ${i}` : { i }]))
+    })
+
+    test('without a handler calls fail', () => {
+        const session = start()
+        session.injectHostFunction('x')
+        expect(() => session.evaluateSync('host__x()')).toThrow(/does not handle/)
+    })
+})
+
+describe('globals', () => {
+    test('are not defined unless asked for', () => {
+        const names = ['console', 'setTimeout', 'queueMicrotask', 'structuredClone', 'TextEncoder', 'atob', 'URL']
+        const types = `[${names.map(name => `typeof ${name}`)}]`
+        expect(start().evaluateSync(types)).toEqual(names.map(() => 'undefined'))
+        expect(new Set(start({ globals: true }).evaluateSync(types) as string[])).toEqual(new Set(['object', 'function']))
+        expect(start({ globals: ['url'] }).evaluateSync('[typeof URL, typeof console]')).toEqual(['function', 'undefined'])
+    })
+
+    test('console', () => {
+        const lines: unknown[] = []
+        const session = start({ globals: ['console'], onConsole: (level, args) => lines.push([level, ...args]) })
+        session.evaluateSync('const loop = { f() {} }; loop.loop = loop; console.log("a", loop, Symbol("s")); console.assert(false, 1); console.assert(true)')
+        expect(lines).toEqual([
+            ['log', 'a', { f: '[Function: f]', loop: '[Circular]' }, 'Symbol(s)'],
+            ['error', 'Assertion failed', 1],
+        ])
+    })
+
+    test('timers and microtasks', async () => {
+        const session = start({ globals: true })
+        await expect(session.evaluate(`new Promise(done => {
+            const log = []
+            const dropped = setTimeout(() => log.push('dropped'), 1)
+            clearTimeout(dropped)
+            let turns = 0
+            const interval = setInterval(() => {
+                log.push(++turns)
+                if (turns === 2) { clearInterval(interval); setTimeout(done, 5, log) }
+            }, 2)
+            setTimeout((a, b) => log.push(a + b), 0, 'x', 'y')
+            queueMicrotask(() => log.push('micro'))
+            log.push('sync')
+        })`)).resolves.toEqual(['sync', 'micro', 'xy', 1, 2])
+        await session.idle()
+    })
+
+    test('structuredClone', () => {
+        const session = start({ globals: true })
+        expect(session.evaluateSync(`
+            const a = { list: [1, , 3], map: new Map([[{ k: 1 }, new Date(3)]]), bytes: new Uint8Array([1, 2, 3]).subarray(1), error: new TypeError('t') }
+            a.self = a
+            const b = structuredClone(a)
+            const failure = (() => { try { structuredClone({ f() {} }) } catch (e) { return e.name } })()
+            ;[b !== a, b.self === b, 1 in b.list, [...b.map][0], [...b.bytes], b.error instanceof TypeError, failure]
+        `)).toEqual([true, true, false, [{ k: 1 }, new Date(3)], [2, 3], true, 'DataCloneError'])
+    })
+
+    test('text and base64 agree with the host', () => {
+        const session = start({ globals: true })
+        const text = 'aé€😀\ud800z\udc00'
+        expect(session.evaluateSync(`new TextEncoder().encode(${JSON.stringify(text)})`)).toEqual(new TextEncoder().encode(text))
+        const samples = [[0xef, 0xbb, 0xbf, 97], [0xe2, 0x82], [0xc0, 0x80], [0xf0, 0x9f, 0x98, 0x80], [0xed, 0xa0, 0x80], [0xf0, 0x80, 97], [0xff]]
+        for (const bytes of samples) {
+            expect(session.evaluateSync(`new TextDecoder().decode(new Uint8Array([${bytes}]))`)).toBe(new TextDecoder().decode(new Uint8Array(bytes)))
+        }
+        expect(session.evaluateSync(`
+            const d = new TextDecoder()
+            let out = ''
+            for (const b of [0xf0, 0x9f, 0x98, 0x80, 0xe2]) out += d.decode(new Uint8Array([b]), { stream: true })
+            const target = new Uint8Array(4)
+            ;[out + d.decode(), new TextEncoder().encodeInto('a€€', target), [...target], btoa('hi!?'), atob(' aGkhPw== ')]
+        `)).toEqual(['😀\ufffd', { read: 2, written: 4 }, [97, 0xe2, 0x82, 0xac], 'aGkhPw==', 'hi!?'])
+        expect(() => session.evaluateSync('new TextDecoder("utf-8", { fatal: true }).decode(new Uint8Array([255]))')).toThrow(/not valid UTF-8/)
+        expect(() => session.evaluateSync('atob("a")')).toThrow(/not correctly encoded/)
+    })
+
+    test('URL and URLSearchParams', () => {
+        const session = start({ globals: true })
+        expect(session.evaluateSync(`
+            const url = new URL('../x?a=1&b=%20z#h', 'http://me:pw@example.com:81/p/q/r')
+            url.searchParams.append('c', 'é&')
+            url.searchParams.delete('a')
+            const before = [url.href, url.host, url.origin, [...url.searchParams]]
+            url.search = '?q=1+2'
+            url.hash = ''
+            ;[before, String(url), url.searchParams.get('q'), URL.canParse('nope'), URL.parse('nope'), JSON.stringify({ url })]
+        `)).toEqual([
+            ['http://me:pw@example.com:81/p/x?b=+z&c=%C3%A9%26#h', 'example.com:81', 'http://example.com:81', [['b', ' z'], ['c', 'é&']]],
+            'http://me:pw@example.com:81/p/x?q=1+2', '1 2', false, null, '{"url":"http://me:pw@example.com:81/p/x?q=1+2"}',
+        ])
+        expect(() => session.evaluateSync('new URL("nope")')).toThrow('Invalid URL')
+        const init = 'b=2&a=1&a=%zz%E2%82%AC&&=x'
+        expect(session.evaluateSync(`const p = new URLSearchParams('${init}'); p.sort(); p.set('a', 'n'); [String(p), p.size, String(new URLSearchParams({ x: 1 }))]`)).toEqual((() => {
+            const p = new URLSearchParams(init)
+            p.sort()
+            p.set('a', 'n')
+            return [String(p), p.size, 'x=1']
+        })())
+    })
+})
+
+describe('modules', () => {
+    const files: Record<string, string> = {
+        'app:/a.js': 'import { b } from "./b.js"; import data from "./data.json" with { type: "json" }; export { b }; export * from "./c.js"; export const a = b + data.n; export default import.meta.url',
+        'app:/b.js': 'export let b = await Promise.resolve(20); export const count = globalThis.count = (globalThis.count ?? 0) + 1',
+        'app:/c.js': 'export * as inner from "./b.js"; export function c() { return "c" }',
+        'app:/data.json': '{ "n": 22, "__proto__": 1 }',
+        'app:/cycle1.js': 'import { two } from "./cycle2.js"; export const one = 1; export const sum = () => one + two',
+        'app:/cycle2.js': 'import { one } from "./cycle1.js"; export const two = 2; export const early = (() => { try { return one } catch (e) { return e.name } })()',
+        'app:/bad.js': 'export const x = ;',
+        'app:/throws.js': 'throw new RangeError("at load")',
+    }
+    const modules = {
+        async load(url: string) {
+            if (!Object.hasOwn(files, url)) throw new Error(`no ${url}`)
+            return files[url]
+        },
+    }
+
+    test('static and dynamic imports share their modules', async () => {
+        const session = start({ modules })
+        await session.evaluateModule(`
+            import url, * as all from './a.js'
+            const again = await import('./a.js')
+            globalThis.result = [url, all.a, all.b, all.c(), all.inner.b, again === all, Object.keys(all), count]
+        `, { url: 'app:/main.js' })
+        expect(session.evaluateSync('result')).toEqual(['app:/a.js', 42, 20, 'c', 20, true, ['a', 'b', 'c', 'default', 'inner'], 1])
+        await expect(session.evaluate('import("app:/b.js").then(m => m.count)')).resolves.toBe(1)
+        await expect(session.evaluate('import("app:/cycle1.js").then(async m => [m.sum(), (await import("app:/cycle2.js")).early])')).resolves.toEqual([3, 'ReferenceError'])
+    })
+
+    test('errors reach the importer', async () => {
+        const session = start({ modules })
+        const run = (source: string) => failure(() => session.evaluateModule(source, { url: `app:/${Math.random()}.js` }))
+        expect(await run('import "./none.js"')).toMatchObject({ message: 'no app:/none.js' })
+        expect(await run('import { nope } from "./b.js"')).toMatchObject({ name: 'SyntaxError', message: "The module './b.js' does not export 'nope'" })
+        expect(await run('import "./bad.js"')).toMatchObject({ name: 'SyntaxError' })
+        expect(await run('import "./throws.js"')).toMatchObject({ name: 'RangeError', message: 'at load' })
+        expect(await run('const x = ;')).toMatchObject({ name: 'SyntaxError' })
+        await expect(session.evaluate('import("app:/none.js").catch(e => e.message)')).resolves.toBe('no app:/none.js')
+        await expect(start().evaluate('import("x").catch(e => e.message)')).resolves.toMatch(/no module loader/)
+    })
+})
+
+describe('limits', () => {
+    const ends = async (code: string, source: string, limits: NodeOptions['limits']) => {
+        const session = start({ limits })
+        const other = start()
+        const error = await failure(() => session.evaluate(source))
+        expect(error).toBeInstanceOf(SessionError)
+        expect(error.code).toBe(code)
+        expect(session.closed).toBe(true)
+        await expect(session.evaluate('1')).rejects.toBe(error)
+        expect(other.evaluateSync('1 + 1')).toBe(2)
+    }
+
+    test.each([
+        ['time', 'while (true);', { timeMs: 50 }],
+        ['time', '(function again() { Promise.resolve().then(again) })(); new Promise(() => {})', { timeMs: 50 }],
+        ['work', '/^(a+)+$/.test("a".repeat(40) + "b")', { operationUnits: 1e7 }],
+        ['work', 'let n = 3n ** 200000n; (n * n * n).toString()', { operationUnits: 1e7 }],
+        ['work', 'BigInt("9".repeat(1e6))', {}],
+        ['work', '"ab".repeat(2e5).lastIndexOf("ba".repeat(1e5) + "x")', { operationUnits: 1e7 }],
+        ['work', 'const o = {}; for (let i = 0; i < 10000; i++) o["k" + i] = 1; ({ ...o })', { operationUnits: 5e6 }],
+        ['memory', 'const all = []; while (true) all.push({ x: all.length })', { memoryBytes: 32e6 }],
+        ['memory', 'const all = []; while (true) all.push(new Uint8Array(1e6))', { memoryBytes: 32e6 }],
+    ] as const)('%s: %s', (code, source, limits) => ends(code, source, limits))
+
+    test('deep recursion can be caught', () => {
+        const session = start({ limits: { callDepth: 500 } })
+        expect(session.evaluateSync('let depth = 0; (function f() { depth++; try { f() } catch (e) { globalThis.name = e.name } })(); [name, depth < 501]')).toEqual(['RangeError', true])
+        const sources = [
+            'JSON.parse("[".repeat(1e5) + "]".repeat(1e5))', 'new RegExp("(".repeat(1e5) + ")".repeat(1e5))',
+            'let f = () => 1; for (let i = 0; i < 5000; i++) f = f.bind(); f()',
+            'let a = []; for (let i = 0; i < 1e4; i++) a = [a]; String(a)',
+        ]
+        for (const source of sources) expect(() => session.evaluateSync(`{ ${source} }`)).toThrow(GuestError)
+        expect(session.evaluateSync('1')).toBe(1)
+    })
+
+    test('eval, source length, messages and pending work', () => {
+        expect(() => start({ allowEval: false }).evaluateSync('new Function("return 1")')).toThrow(/does not allow/)
+        const session = start({ globals: true, limits: { sourceLength: 100, messageBytes: 1000, pending: 10 }, onConsole() {} })
+        expect(() => session.evaluateSync(' '.repeat(101))).toThrow(/too long/)
+        expect(() => session.evaluateSync('eval(" ".repeat(101))')).toThrow(/too long/)
+        expect(() => session.evaluateSync('console.log("x".repeat(2000))')).toThrow(/too long/)
+        expect(() => session.evaluateSync('while (true) setTimeout(() => {}, 1e6)')).toThrow(/pending/)
+    })
+
+    test('a closed session ends its evaluations', async () => {
+        const session = start()
+        const result = failure(() => session.evaluate('new Promise(() => {})'))
+        await sleep(1)
+        session.close()
+        expect(await result).toMatchObject({ code: 'closed' })
+    })
+})
+
+describe('snapshots', () => {
+    test('keep pending calls, timers, modules and evaluations', async () => {
+        const options: NodeOptions = { globals: true, modules: { load: () => 'export const m = { n: 1 }' } }
+        const session = start(options)
+        session.injectHostFunction('sleep', { deferred: true })
+        session.injectHostFunction('ask')
+        session.onHostCall(() => {})
+        await session.evaluate('import("app:/m.js").then(({ m }) => { m.n++; setTimeout(() => { m.n += 10 }, 20) })')
+        session.evaluate('host__sleep([1, 2]).then(async v => [v, host__ask(), (await import("app:/m.js")).m.n])').catch(() => {})
+        session.evaluate('host__ask("sync") + 1').catch(() => {})
+        await sleep(5)
+        const image = session.snapshot()
+        expect(image.length).toBeLessThan(8 * 1024 * 1024)
+        session.close()
+
+        for (let round = 0; round < 2; round++) {
+            const copy = restoreSession(image, options)
+            open.push(copy)
+            const [sleeping, asking] = copy.pendingHostCalls
+            expect([sleeping, asking]).toMatchObject([
+                { name: 'sleep', args: [[1, 2]], deferred: true }, { name: 'ask', args: ['sync'], deferred: false },
+            ])
+            copy.onHostCall(({ callId }) => copy.resolveHostCall(callId, 'again'))
+            copy.resolveHostCall(asking.callId, 41)
+            await expect(copy.unfinished[1]).resolves.toBe(42)
+            await sleep(40)
+            copy.resolveHostCall(sleeping.callId, round)
+            await expect(copy.unfinished[0]).resolves.toEqual([round, 'again', 12])
+        }
+    })
+
+    test('a paused eval is compiled again', async () => {
+        let release: (() => void) | undefined
+        const slow = { ...compiler, eval: (...args: Parameters<typeof compiler.eval>) => new Promise<void>(done => { release = done }).then(() => compiler.eval(...args)) }
+        const session = start({ compiler: slow })
+        session.evaluate('class A { #x = 6; get() { return eval("this.#x") } } new A().get() * 7').catch(() => {})
+        await sleep(5)
+        expect(release).toBeDefined()
+        const copy = restoreSession(session.snapshot())
+        open.push(copy)
+        await expect(copy.unfinished[0]).resolves.toBe(42)
+    })
+
+    test('damaged ones are refused', () => {
+        const image = start().snapshot()
+        for (let i = 0; i < 40; i++) {
+            const bad = image.slice()
+            bad[Math.floor(i * image.length / 40)] ^= 1 << (i % 8)
+            expect(() => restoreSession(bad)).toThrow(/snapshot/)
+        }
+        expect(() => restoreSession(image.slice(0, 1000))).toThrow(/damaged/)
+        expect(() => restoreSession(new Uint8Array())).toThrow(/damaged/)
+    })
+})
+
+describe('compilers', () => {
+    test('bytecode runs without a compiler', async () => {
+        const script = deserializeBytecode(serializeBytecode(compiler.script('function f() { return -0 } [f(), String(f)]', 'f.js')))
+        const module = deserializeBytecode(serializeBytecode(compiler.module('export {}; globalThis.done = import.meta.url', 'app:/m.js')))
+        const session = new Session({ wasm: loadWasm() })
+        open.push(session)
+        expect(session.evaluateSync(script)).toEqual([-0, 'function f() { return -0 }'])
+        await session.evaluateModule(module)
+        expect(() => session.evaluateSync('1')).toThrow(/no compiler/)
+        expect(() => session.evaluateSync(compiler.script('eval("1")', 'e.js'))).toThrow(/no compiler/)
+    })
+
+    // Uses the built files in lib/
+    test('a worker compiles with a time limit', async () => {
+        const worker = createWorkerCompiler({ timeoutMs: 1500 })
+        try {
+            const session = start({ compiler: worker })
+            await expect(session.evaluate('eval("20 + 1") * 2')).resolves.toBe(42)
+            await expect(session.evaluate('let = =')).rejects.toMatchObject({ name: 'SyntaxError' })
+            await expect(session.evaluate(`x${'?1:x'.repeat(200_000)}:2`)).rejects.toThrow()
+            await expect(session.evaluate('1 + 1')).resolves.toBe(2)
+        } finally {
+            worker.close()
+        }
+        await expect(worker.script('1', 'x')).rejects.toThrow(/closed/)
+    })
+})

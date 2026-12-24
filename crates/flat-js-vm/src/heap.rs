@@ -273,13 +273,6 @@ impl StringEntry {
     }
 }
 
-/// One pool slot as stored in a snapshot.
-pub(crate) enum StringSlot<S> {
-    Free,
-    Text(S),
-    Rope { halves: (StrRef, StrRef), hash: u64, len: u32, depth: u32, wide: bool },
-}
-
 /// Interned string pool. Identical strings map to the same `StrRef(u32)` so `===` is O(1).
 ///
 /// A long concatenation is stored as a rope: its hash and length follow from its halves, so it
@@ -603,68 +596,6 @@ impl StringPool {
         self.live_bytes.get() >= self.gc_threshold
     }
 
-    /// Every slot in index order.
-    pub(crate) fn slots(&self) -> impl ExactSizeIterator<Item = StringSlot<&JsString>> {
-        self.entries.iter().map(|e| match (e.live, e.text.get(), e.halves) {
-            (false, ..) => StringSlot::Free,
-            (true, Some(s), _) => StringSlot::Text(s),
-            (true, None, halves) => StringSlot::Rope {
-                halves: halves.expect("string without text"),
-                hash: e.hash,
-                len: e.len,
-                depth: e.depth,
-                wide: e.wide,
-            },
-        })
-    }
-
-    /// Append a slot at the next index, to rebuild a pool in exact index order. Once all slots
-    /// are in place, `ropes_are_valid` must hold before anything else uses the pool.
-    pub(crate) fn push_slot(&mut self, slot: StringSlot<JsString>) {
-        let entry = match slot {
-            StringSlot::Text(s) => {
-                let hash = match &s {
-                    JsString::Latin1(b) => hash_units(b.iter().map(|&c| c as u16)),
-                    JsString::Utf16(u) => hash_units(u.iter().copied()),
-                };
-                StringEntry::flat(s, hash)
-            }
-            StringSlot::Rope { halves, hash, len, depth, wide } => StringEntry {
-                text: OnceCell::new(),
-                halves: Some(halves),
-                hash,
-                len,
-                next: NIL,
-                depth,
-                wide,
-                live: true,
-            },
-            StringSlot::Free => {
-                self.free_list.push(self.entries.len() as u32);
-                self.entries.push(StringEntry { live: false, ..StringEntry::flat(JsString::Latin1(Vec::new()), 0) });
-                self.marks.push(false);
-                return;
-            }
-        };
-        let free = core::mem::take(&mut self.free_list);
-        self.insert(entry);
-        self.free_list = free;
-    }
-
-    /// Whether every rope agrees with its halves. Both are shorter than the rope, so a pool
-    /// that passes has no cycles.
-    pub(crate) fn ropes_are_valid(&self) -> bool {
-        self.entries.iter().filter(|e| e.live).all(|e| {
-            let Some((a, b)) = e.unread_halves() else { return true };
-            let half = |r: StrRef| self.entries.get(r.0 as usize).filter(|h| h.live && h.len > 0);
-            let (Some(a), Some(b)) = (half(a), half(b)) else { return false };
-            e.len as usize <= MAX_STRING_LEN
-                && a.len as u64 + b.len as u64 == e.len as u64
-                && (a.wide || b.wide) == e.wide
-                && hash_concat(a.hash, b.hash, b.len as usize) == e.hash
-        })
-    }
-
     #[inline(always)]
     pub(crate) fn mark(&mut self, r: StrRef) {
         // Deleted `Env` bindings use the out-of-range `StrRef(u32::MAX)`.
@@ -920,6 +851,7 @@ impl JsEnv {
     #[inline]
     pub fn resolve_index(&self, name: StrRef) -> Option<usize> {
         let names = self.names();
+        crate::limits::scan(names.len());
         for (i, &n) in names.iter().enumerate() {
             if n == name {
                 return Some(i);
@@ -976,6 +908,7 @@ impl PropDesc {
 pub type PropList = Vec<(PropKey, PropDesc)>;
 
 pub fn prop_list_get(props: &PropList, key: PropKey) -> Option<&PropDesc> {
+    crate::limits::scan(props.len());
     for (k, d) in props {
         if *k == key {
             return Some(d);
@@ -985,6 +918,7 @@ pub fn prop_list_get(props: &PropList, key: PropKey) -> Option<&PropDesc> {
 }
 
 pub fn prop_list_get_mut(props: &mut PropList, key: PropKey) -> Option<&mut PropDesc> {
+    crate::limits::scan(props.len());
     for (k, d) in props.iter_mut() {
         if *k == key {
             return Some(d);
@@ -994,6 +928,7 @@ pub fn prop_list_get_mut(props: &mut PropList, key: PropKey) -> Option<&mut Prop
 }
 
 pub fn prop_list_set_data(props: &mut PropList, key: PropKey, value: JsValue) {
+    crate::limits::scan(props.len());
     for (k, d) in props.iter_mut() {
         if *k == key {
             d.kind = PropKind::Data { value, writable: true };
@@ -1004,6 +939,7 @@ pub fn prop_list_set_data(props: &mut PropList, key: PropKey, value: JsValue) {
 }
 
 pub fn prop_list_define(props: &mut PropList, key: PropKey, desc: PropDesc) {
+    crate::limits::scan(props.len());
     for (k, d) in props.iter_mut() {
         if *k == key {
             *d = desc;
@@ -1014,6 +950,7 @@ pub fn prop_list_define(props: &mut PropList, key: PropKey, desc: PropDesc) {
 }
 
 pub fn prop_list_delete(props: &mut PropList, key: PropKey) -> bool {
+    crate::limits::scan(props.len());
     if let Some(pos) = props.iter().position(|(k, _)| *k == key) {
         if !props[pos].1.configurable {
             return false;
@@ -1277,6 +1214,7 @@ impl JsWeakMap {
     }
 
     pub fn set(&mut self, key: GcRef, val: JsValue) {
+        crate::limits::scan(self.entries.len());
         for (k, v) in &mut self.entries {
             if *k == key {
                 *v = val;
@@ -1287,6 +1225,7 @@ impl JsWeakMap {
     }
 
     pub fn get(&self, key: GcRef) -> JsValue {
+        crate::limits::scan(self.entries.len());
         for &(k, v) in &self.entries {
             if k == key {
                 return v;
@@ -1296,10 +1235,12 @@ impl JsWeakMap {
     }
 
     pub fn has(&self, key: GcRef) -> bool {
+        crate::limits::scan(self.entries.len());
         self.entries.iter().any(|&(k, _)| k == key)
     }
 
     pub fn delete(&mut self, key: GcRef) -> bool {
+        crate::limits::scan(self.entries.len());
         if let Some(pos) = self.entries.iter().position(|&(k, _)| k == key) {
             self.entries.remove(pos);
             true
@@ -1309,6 +1250,7 @@ impl JsWeakMap {
     }
 
     pub fn set_sym(&mut self, key: u32, val: JsValue) {
+        crate::limits::scan(self.sym_entries.len());
         for (k, v) in &mut self.sym_entries {
             if *k == key {
                 *v = val;
@@ -1319,6 +1261,7 @@ impl JsWeakMap {
     }
 
     pub fn get_sym(&self, key: u32) -> JsValue {
+        crate::limits::scan(self.sym_entries.len());
         for &(k, v) in &self.sym_entries {
             if k == key {
                 return v;
@@ -1328,10 +1271,12 @@ impl JsWeakMap {
     }
 
     pub fn has_sym(&self, key: u32) -> bool {
+        crate::limits::scan(self.sym_entries.len());
         self.sym_entries.iter().any(|&(k, _)| k == key)
     }
 
     pub fn delete_sym(&mut self, key: u32) -> bool {
+        crate::limits::scan(self.sym_entries.len());
         if let Some(pos) = self.sym_entries.iter().position(|&(k, _)| k == key) {
             self.sym_entries.remove(pos);
             true
@@ -1545,6 +1490,8 @@ pub struct JsPromise {
     pub reactions: Vec<PromiseReaction>,
     pub proto: Option<GcRef>,
     pub props: Option<Box<PropList>>,
+    /// Whether anything waits or waited for the result
+    pub handled: bool,
 }
 
 /// Internal resolve/reject callable passed to `new Promise((resolve, reject) => ...)`.
@@ -2173,15 +2120,6 @@ impl Heap {
         }
     }
 
-    pub(crate) fn alloc_at_raw(&mut self, obj: Option<HeapObj>) {
-        if obj.is_some() {
-            self.live_count += 1;
-        } else {
-            self.free_list.push(self.slots.len() as u32);
-        }
-        self.slots.push(HeapSlot { obj, marked: false, ext: None });
-    }
-
     #[inline(always)]
     pub fn get(&self, r: GcRef) -> &HeapObj {
         self.slots[r.0 as usize]
@@ -2387,33 +2325,6 @@ impl Heap {
             _ => Vec::new(),
         };
         self.slots[r.0 as usize].ext.get_or_insert_with(|| Box::new(SlotExt { non_extensible: false, props: shared }))
-    }
-
-    /// State that the per-object snapshot records leave out: (object, extensible, properties)
-    pub(crate) fn extra_state(&self) -> Vec<(GcRef, bool, PropList)> {
-        let mut out = Vec::new();
-        for (i, s) in self.slots.iter().enumerate() {
-            let r = GcRef(i as u32);
-            match &s.obj {
-                Some(HeapObj::Array(a)) if !a.extensible => out.push((r, false, Vec::new())),
-                Some(_) => {
-                    if let Some(e) = &s.ext {
-                        out.push((r, !e.non_extensible, e.props.clone()));
-                    }
-                }
-                None => {}
-            }
-        }
-        out
-    }
-
-    pub(crate) fn restore_extra_state(&mut self, r: GcRef, extensible: bool, props: PropList) {
-        if !props.is_empty() {
-            self.slot_ext(r).props = props;
-        }
-        if !extensible {
-            self.prevent_extensions(r);
-        }
     }
 
     pub fn array_len_writable(&self, a: &JsArray, length: StrRef) -> bool {
