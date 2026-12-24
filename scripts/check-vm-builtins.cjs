@@ -33,9 +33,17 @@ function checkBuiltins(fileName, source) {
         }
     }
     const isTable = (id) => id.text === '__vm__' || !!declOf(id)?.safe
-    // An array whose elements don't exist yet: writing one runs a setter of Array.prototype or Object.prototype
-    const isUnfilledArray = (n) => n && (ts.isArrayLiteralExpression(n) && n.elements.length === 0 ||
-        (ts.isNewExpression(n) || ts.isCallExpression(n)) && /^(ArrayCtor|arrayCreate)$/.test(n.expression.getText()))
+    // Writing an element that doesn't exist yet runs a setter of Array.prototype or Object.prototype. So a list needs a
+    // null prototype, or `createData`. Other calls are fine: the specification has the write, or it is a typed array.
+    const RAW_CALLS = /^(rawList|newList|mergeSort|sortedValues|toObj|toObject|ObjectCtor|taCreate|taSpeciesCreate|checkU8|toCalendar)$/
+    const isNull = (n) => n && n.kind === ts.SyntaxKind.NullKeyword
+    const isUnsafeTarget = (n) => {
+        if (!n || isNullProtoLiteral(n)) return false
+        if (ts.isArrayLiteralExpression(n)) return n.elements.length === 0
+        if (ts.isObjectLiteralExpression(n)) return true
+        if (ts.isNewExpression(n)) return n.expression.getText() === 'ArrayCtor'
+        return ts.isCallExpression(n) && !RAW_CALLS.test(n.expression.getText()) && !isNull(n.arguments[n.arguments.length - 1])
+    }
     const collect = (n) => {
         if ((ts.isVariableDeclaration(n) || ts.isParameter(n)) && n.name) {
             declare(n.name)
@@ -84,7 +92,7 @@ function checkBuiltins(fileName, source) {
             }
             if (ts.isObjectLiteralExpression(n) && !isNullProtoLiteral(n) && isDescriptor(n)) report(n, 'descriptor')
             if (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isElementAccessExpression(n.left)
-                && ts.isIdentifier(n.left.expression) && isUnfilledArray(declOf(n.left.expression)?.init)) report(n, 'array write')
+                && ts.isIdentifier(n.left.expression) && isUnsafeTarget(declOf(n.left.expression)?.init)) report(n, 'array write')
             if (ts.isForOfStatement(n) || ts.isSpreadElement(n) || ts.isArrayBindingPattern(n)) report(n, 'iterator')
         }
         ts.forEachChild(n, (c) => visit(c, late))

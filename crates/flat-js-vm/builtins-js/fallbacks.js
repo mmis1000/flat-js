@@ -195,7 +195,7 @@
         const setter = function () {
             const t = rApply(timeOf, this, []);
             const given = numbers(arguments, count);
-            if (given.length === 0) given[0] = NaN;
+            if (given.length === 0) createData(given, 0, NaN);
             if (t !== t && start !== 0) return NaN;
             const old = new NativeDate(t !== t ? 0 : t);
             const f = [];
@@ -426,10 +426,8 @@
     const Math_trunc = Math.trunc;
     const nativeBindAll = __vm__.bind;
     setFallback(rConstruct, function (target, argumentsList, newTarget) {
-        // An empty list makes the native function check both constructors first, without calling anything
         const nt = arguments.length > 2 ? newTarget : target;
-        rConstruct(toObject, [], target);
-        rConstruct(toObject, [], nt);
+        if (!__vm__.isConstructor(target) || !__vm__.isConstructor(nt)) throw new TypeErrorCtor("Reflect.construct called with a non-constructor");
         return rConstruct(target, listFrom(argumentsList), nt);
     }, LIST_1);
 

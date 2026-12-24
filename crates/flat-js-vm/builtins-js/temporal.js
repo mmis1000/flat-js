@@ -510,10 +510,10 @@
         // The fields of a date in its calendar that arithmetic needs
         function toCalendar(cal, date) {
             if (cal.native === 0) {
-                return { year: date.y + cal.offset, month: date.m, monthCode: "M" + pad(date.m, 2), day: date.d };
+                return { __proto__: null, year: date.y + cal.offset, month: date.m, monthCode: "M" + pad(date.m, 2), day: date.d };
             }
             const f = calendarDate(cal.native, epochDays(date));
-            return { year: f[0] + cal.offset, month: f[1], monthCode: monthCodeOf(f[1], f[6]), day: f[2] };
+            return { __proto__: null, year: f[0] + cal.offset, month: f[1], monthCode: monthCodeOf(f[1], f[6]), day: f[2] };
         }
         function calendarField(cal, date, name) {
             const f = calendarDate(cal.native, epochDays(date));
@@ -929,6 +929,7 @@
         }
         function makeDurationFields(years, months, weeks, days, hours, minutes, seconds, milliseconds, microseconds, nanoseconds) {
             const d = {
+                __proto__: null,
                 kind: DURATION, years: years + 0, months: months + 0, weeks: weeks + 0, days: days + 0, hours: hours + 0,
                 minutes: minutes + 0, seconds: seconds + 0, milliseconds: milliseconds + 0, microseconds: microseconds + 0,
                 nanoseconds: nanoseconds + 0,
@@ -1215,13 +1216,13 @@
             const r = recordOf(value);
             return r === undefined || r.kind === undefined ? 0 : r.kind;
         }
-        const makeDate = (date, cal) => make(DATE, { kind: DATE, date: checkDate(date), cal });
-        const makeTime = (time) => make(TIME, { kind: TIME, time });
-        const makeDateTime = (date, time, cal) => make(DATE_TIME, { kind: DATE_TIME, dt: checkDateTime({ date, time }), cal });
-        const makeYearMonth = (date, cal) => make(YEAR_MONTH, { kind: YEAR_MONTH, date: checkYearMonth(date), cal });
-        const makeMonthDay = (date, cal) => make(MONTH_DAY, { kind: MONTH_DAY, date, cal });
-        const makeInstant = (ns) => make(INSTANT, { kind: INSTANT, ns: checkInstant(ns) });
-        const makeZoned = (ns, zone, cal) => make(ZONED, { kind: ZONED, ns: checkInstant(ns), zone, cal });
+        const makeDate = (date, cal) => make(DATE, { __proto__: null, kind: DATE, date: checkDate(date), cal });
+        const makeTime = (time) => make(TIME, { __proto__: null, kind: TIME, time });
+        const makeDateTime = (date, time, cal) => make(DATE_TIME, { __proto__: null, kind: DATE_TIME, dt: checkDateTime({ date, time }), cal });
+        const makeYearMonth = (date, cal) => make(YEAR_MONTH, { __proto__: null, kind: YEAR_MONTH, date: checkYearMonth(date), cal });
+        const makeMonthDay = (date, cal) => make(MONTH_DAY, { __proto__: null, kind: MONTH_DAY, date, cal });
+        const makeInstant = (ns) => make(INSTANT, { __proto__: null, kind: INSTANT, ns: checkInstant(ns) });
+        const makeZoned = (ns, zone, cal) => make(ZONED, { __proto__: null, kind: ZONED, ns: checkInstant(ns), zone, cal });
 
         // Objects with a calendar, or a string with one
         function toCalendarId(value) {
@@ -1276,18 +1277,18 @@
                     const from = r.kind === DATE ? r.date : r.kind === DATE_TIME ? r.dt.date : r.kind === ZONED ? dateTimeAt(r.zone, r.ns).date : undefined;
                     if (from !== undefined) {
                         getOverflow(getOptionsObject(options));
-                        return { kind: DATE, date: checkDate(from), cal: r.cal };
+                        return { __proto__: null, kind: DATE, date: checkDate(from), cal: r.cal };
                     }
                 }
                 const cal = calendarOfBag(item);
                 const fields = prepareFields(cal, item, DATE_FIELDS, NO_FIELDS, NO_FIELDS);
                 const overflow = getOverflow(getOptionsObject(options));
-                return { kind: DATE, date: dateFromFields(cal, fields, overflow), cal };
+                return { __proto__: null, kind: DATE, date: dateFromFields(cal, fields, overflow), cal };
             }
             const p = parse(item, F_DATE_TIME, "date");
             const cal = parsedCalendar(p);
             getOverflow(getOptionsObject(options));
-            return { kind: DATE, date: checkDate(parsedDate(p)), cal };
+            return { __proto__: null, kind: DATE, date: checkDate(parsedDate(p)), cal };
         }
         function toTime(item, options) {
             if (isObj(item)) {
@@ -1296,16 +1297,16 @@
                     const from = r.kind === TIME ? r.time : r.kind === DATE_TIME ? r.dt.time : r.kind === ZONED ? dateTimeAt(r.zone, r.ns).time : undefined;
                     if (from !== undefined) {
                         getOverflow(getOptionsObject(options));
-                        return { kind: TIME, time: from };
+                        return { __proto__: null, kind: TIME, time: from };
                     }
                 }
                 const fields = timeFields(item, TIME_DEFAULTS);
                 const overflow = getOverflow(getOptionsObject(options));
-                return { kind: TIME, time: regulateTime(fields, overflow) };
+                return { __proto__: null, kind: TIME, time: regulateTime(fields, overflow) };
             }
             const p = parse(item, F_TIME, "time");
             getOverflow(getOptionsObject(options));
-            return { kind: TIME, time: parsedTime(p) };
+            return { __proto__: null, kind: TIME, time: parsedTime(p) };
         }
         // Reads the fields of a time, and takes those that are missing from `defaults`
         function timeFields(bag, defaults) {
@@ -1332,19 +1333,19 @@
                     const from = r.kind === DATE_TIME ? r.dt : r.kind === DATE ? { date: r.date, time: MIDNIGHT } : r.kind === ZONED ? dateTimeAt(r.zone, r.ns) : undefined;
                     if (from !== undefined) {
                         getOverflow(getOptionsObject(options));
-                        return { kind: DATE_TIME, dt: checkDateTime(from), cal: r.cal };
+                        return { __proto__: null, kind: DATE_TIME, dt: checkDateTime(from), cal: r.cal };
                     }
                 }
                 const cal = calendarOfBag(item);
                 const fields = prepareFields(cal, item, DATE_FIELDS, TIME_FIELDS, NO_FIELDS);
                 const overflow = getOverflow(getOptionsObject(options));
                 const date = dateFromFields(cal, fields, overflow);
-                return { kind: DATE_TIME, dt: checkDateTime({ date, time: regulateTime(fields, overflow) }), cal };
+                return { __proto__: null, kind: DATE_TIME, dt: checkDateTime({ date, time: regulateTime(fields, overflow) }), cal };
             }
             const p = parse(item, F_DATE_TIME, "date and time");
             const cal = parsedCalendar(p);
             getOverflow(getOptionsObject(options));
-            return { kind: DATE_TIME, dt: checkDateTime({ date: parsedDate(p), time: parsedTime(p) }), cal };
+            return { __proto__: null, kind: DATE_TIME, dt: checkDateTime({ date: parsedDate(p), time: parsedTime(p) }), cal };
         }
         function toYearMonth(item, options) {
             if (isObj(item)) {
@@ -1356,13 +1357,13 @@
                 const cal = calendarOfBag(item);
                 const fields = prepareFields(cal, item, YEAR_MONTH_FIELDS, NO_FIELDS, NO_FIELDS);
                 const overflow = getOverflow(getOptionsObject(options));
-                return { kind: YEAR_MONTH, date: yearMonthFromFields(cal, fields, overflow), cal };
+                return { __proto__: null, kind: YEAR_MONTH, date: yearMonthFromFields(cal, fields, overflow), cal };
             }
             const p = parse(item, F_YEAR_MONTH, "year and month");
             const cal = parsedCalendar(p);
             getOverflow(getOptionsObject(options));
             const date = checkYearMonth(parsedDate(p));
-            return { kind: YEAR_MONTH, date: yearMonthFromFields(cal, toCalendar(cal, date), "constrain"), cal };
+            return { __proto__: null, kind: YEAR_MONTH, date: yearMonthFromFields(cal, toCalendar(cal, date), "constrain"), cal };
         }
         function toMonthDay(item, options) {
             if (isObj(item)) {
@@ -1374,14 +1375,14 @@
                 const cal = calendarOfBag(item);
                 const fields = prepareFields(cal, item, DATE_FIELDS, NO_FIELDS, NO_FIELDS);
                 const overflow = getOverflow(getOptionsObject(options));
-                return { kind: MONTH_DAY, date: monthDayFromFields(cal, fields, overflow), cal };
+                return { __proto__: null, kind: MONTH_DAY, date: monthDayFromFields(cal, fields, overflow), cal };
             }
             const p = parse(item, F_MONTH_DAY, "month and day");
             const cal = parsedCalendar(p);
             getOverflow(getOptionsObject(options));
-            if (cal === ISO) return { kind: MONTH_DAY, date: { y: 1972, m: p[1], d: p[2] }, cal };
+            if (cal === ISO) return { __proto__: null, kind: MONTH_DAY, date: { y: 1972, m: p[1], d: p[2] }, cal };
             const f = toCalendar(cal, checkDate(parsedDate(p)));
-            return { kind: MONTH_DAY, date: monthDayFromFields(cal, { monthCode: f.monthCode, day: f.day }, "constrain"), cal };
+            return { __proto__: null, kind: MONTH_DAY, date: monthDayFromFields(cal, { __proto__: null, monthCode: f.monthCode, day: f.day }, "constrain"), cal };
         }
         function toInstant(item) {
             if (isObj(item)) {
@@ -1449,7 +1450,7 @@
                     minutesMatch = !parsed[1];
                 }
             }
-            return { kind: ZONED, ns: instantOfLocal(date, time, offset, exact, zone, disambiguation, offsetOption, minutesMatch), zone, cal };
+            return { __proto__: null, kind: ZONED, ns: instantOfLocal(date, time, offset, exact, zone, disambiguation, offsetOption, minutesMatch), zone, cal };
         }
         const DURATION_FIELDS = ["days", "hours", "microseconds", "milliseconds", "minutes", "months", "nanoseconds", "seconds", "weeks", "years"];
         // Reads the fields of a duration. Those that are missing come from `defaults`.
@@ -1485,7 +1486,7 @@
                 const r = recordOf(value);
                 if (r !== undefined) {
                     if (r.kind === ZONED || r.kind === DATE) return r;
-                    if (r.kind === DATE_TIME) return { kind: DATE, date: checkDate(r.dt.date), cal: r.cal };
+                    if (r.kind === DATE_TIME) return { __proto__: null, kind: DATE, date: checkDate(r.dt.date), cal: r.cal };
                 }
                 cal = calendarOfBag(value);
                 const fields = prepareFields(cal, value, DATE_FIELDS, ZONED_FIELDS, NO_FIELDS);
@@ -1509,8 +1510,8 @@
                 date = parsedDate(p);
                 time = p[3] === undefined ? undefined : parsedTime(p);
             }
-            if (zone === undefined) return { kind: DATE, date: checkDate(date), cal };
-            return { kind: ZONED, ns: instantOfLocal(date, time, offset, exact, zone, "compatible", "reject", minutesMatch), zone, cal };
+            if (zone === undefined) return { __proto__: null, kind: DATE, date: checkDate(date), cal };
+            return { __proto__: null, kind: ZONED, ns: instantOfLocal(date, time, offset, exact, zone, "compatible", "reject", minutesMatch), zone, cal };
         }
 
         // --- Strings ---
@@ -1680,7 +1681,7 @@
         }
         defineType(INSTANT, 1, function Instant(epochNanoseconds) {
             requireNew(new.target, INSTANT);
-            return construct(new.target, INSTANT, { kind: INSTANT, ns: checkInstant(toBigIntArgument(epochNanoseconds)) });
+            return construct(new.target, INSTANT, { __proto__: null, kind: INSTANT, ns: checkInstant(toBigIntArgument(epochNanoseconds)) });
         }, {
             from(item) {
                 return makeInstant(toInstant(item));
@@ -1954,14 +1955,14 @@
             }
             return mergeFields(r.cal, fields, prepareFields(r.cal, bag, names, timeNames, PARTIAL));
         }
-        const timeAsFields = (t) => ({ hour: t.h, minute: t.mi, second: t.s, millisecond: t.ms, microsecond: t.us, nanosecond: t.ns });
+        const timeAsFields = (t) => ({ __proto__: null, hour: t.h, minute: t.mi, second: t.s, millisecond: t.ms, microsecond: t.us, nanosecond: t.ns });
         const monthDayOf = (r, date) => {
             const f = toCalendar(r.cal, date);
-            return makeMonthDay(monthDayFromFields(r.cal, { monthCode: f.monthCode, day: f.day }, "constrain"), r.cal);
+            return makeMonthDay(monthDayFromFields(r.cal, { __proto__: null, monthCode: f.monthCode, day: f.day }, "constrain"), r.cal);
         };
         const yearMonthOf = (r, date) => {
             const f = toCalendar(r.cal, date);
-            return makeYearMonth(yearMonthFromFields(r.cal, { year: f.year, monthCode: f.monthCode }, "constrain"), r.cal);
+            return makeYearMonth(yearMonthFromFields(r.cal, { __proto__: null, year: f.year, monthCode: f.monthCode }, "constrain"), r.cal);
         };
         const showCalendarOf = (options) => getOption(options, "calendarName", SHOW_CALENDAR, "auto");
         const dateGetters = calendarGetters(DATE_GETTERS, (r) => r.date);
@@ -1971,7 +1972,7 @@
             const y = toIntegerWithTruncation(isoYear), m = toIntegerWithTruncation(isoMonth), d = toIntegerWithTruncation(isoDay);
             const cal = constructorCalendar(calendar);
             if (!isValidDate(y, m, d)) throw rangeError("Invalid date");
-            return construct(new.target, DATE, { kind: DATE, date: checkDate({ y, m, d }), cal });
+            return construct(new.target, DATE, { __proto__: null, kind: DATE, date: checkDate({ y, m, d }), cal });
         }, {
             from(item, options = undefined) {
                 return make(DATE, toDate(item, options));
@@ -2069,7 +2070,7 @@
             const h = toTimeArgument(hour), mi = toTimeArgument(minute), s = toTimeArgument(second);
             const ms = toTimeArgument(millisecond), us = toTimeArgument(microsecond), ns = toTimeArgument(nanosecond);
             if (!isValidTime(h, mi, s, ms, us, ns)) throw rangeError("Invalid time");
-            return construct(new.target, TIME, { kind: TIME, time: { h, mi, s, ms, us, ns } });
+            return construct(new.target, TIME, { __proto__: null, kind: TIME, time: { h, mi, s, ms, us, ns } });
         }, {
             from(item, options = undefined) {
                 return make(TIME, toTime(item, options));
@@ -2162,7 +2163,7 @@
             if (!isValidDate(y, m, d)) throw rangeError("Invalid date");
             if (!isValidTime(h, mi, s, ms, us, ns)) throw rangeError("Invalid time");
             const dt = checkDateTime({ date: { y, m, d }, time: { h, mi, s, ms, us, ns } });
-            return construct(new.target, DATE_TIME, { kind: DATE_TIME, dt, cal });
+            return construct(new.target, DATE_TIME, { __proto__: null, kind: DATE_TIME, dt, cal });
         }, {
             from(item, options = undefined) {
                 return make(DATE_TIME, toDateTime(item, options));
@@ -2249,7 +2250,7 @@
             if (date.weeks !== 0 || date.days !== 0 || time !== 0n) throw rangeError("Only years and months can be added to a month");
             const start = checkDate(firstOfMonth(r));
             const f = toCalendar(r.cal, calendarDateAdd(r.cal, start, date, overflow));
-            return makeYearMonth(yearMonthFromFields(r.cal, { year: f.year, monthCode: f.monthCode }, overflow), r.cal);
+            return makeYearMonth(yearMonthFromFields(r.cal, { __proto__: null, year: f.year, monthCode: f.monthCode }, overflow), r.cal);
         }
         function firstOfMonth(r) {
             const f = toCalendar(r.cal, r.date);
@@ -2278,7 +2279,7 @@
             const cal = constructorCalendar(calendar);
             const d = referenceISODay === undefined ? 1 : toIntegerWithTruncation(referenceISODay);
             if (!isValidDate(y, m, d)) throw rangeError("Invalid date");
-            return construct(new.target, YEAR_MONTH, { kind: YEAR_MONTH, date: checkYearMonth({ y, m, d }), cal });
+            return construct(new.target, YEAR_MONTH, { __proto__: null, kind: YEAR_MONTH, date: checkYearMonth({ y, m, d }), cal });
         }, {
             from(item, options = undefined) {
                 return make(YEAR_MONTH, toYearMonth(item, options));
@@ -2325,7 +2326,7 @@
                 if (!isObj(item)) throw typeError("Expected an object with a day");
                 const f = toCalendar(r.cal, r.date);
                 const { day } = prepareFields(r.cal, item, ["day"], NO_FIELDS, ["day"]);
-                return makeDate(dateFromFields(r.cal, { year: f.year, monthCode: f.monthCode, day }, "constrain"), r.cal);
+                return makeDate(dateFromFields(r.cal, { __proto__: null, year: f.year, monthCode: f.monthCode, day }, "constrain"), r.cal);
             },
         }, yearMonthGetters);
 
@@ -2339,7 +2340,7 @@
             const cal = constructorCalendar(calendar);
             const y = referenceISOYear === undefined ? 1972 : toIntegerWithTruncation(referenceISOYear);
             if (!isValidDate(y, m, d)) throw rangeError("Invalid date");
-            return construct(new.target, MONTH_DAY, { kind: MONTH_DAY, date: checkDate({ y, m, d }), cal });
+            return construct(new.target, MONTH_DAY, { __proto__: null, kind: MONTH_DAY, date: checkDate({ y, m, d }), cal });
         }, {
             from(item, options = undefined) {
                 return make(MONTH_DAY, toMonthDay(item, options));
@@ -2415,7 +2416,7 @@
             const ns = checkInstant(toBigIntArgument(epochNanoseconds));
             requireString(timeZone, "The time zone");
             const zone = knownZone(timeZone);
-            return construct(new.target, ZONED, { kind: ZONED, ns, zone, cal: constructorCalendar(calendar) });
+            return construct(new.target, ZONED, { __proto__: null, kind: ZONED, ns, zone, cal: constructorCalendar(calendar) });
         }, {
             from(item, options = undefined) {
                 return make(ZONED, toZoned(item, options));

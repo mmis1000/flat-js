@@ -1265,9 +1265,10 @@
             }
             return object;
         }
+        const legacyConstructors = { __proto__: null, NumberFormat: undefined, DateTimeFormat: undefined };
         function legacySlots(value, kind) {
             const r = recordOf(value);
-            if (r === undefined && isObj(value) && rApply(hasInstance, Intl[kind], [value])) return slots(value[legacySymbol], kind); // observable
+            if (r === undefined && isObj(value) && rApply(hasInstance, legacyConstructors[kind], [value])) return slots(value[legacySymbol], kind); // observable
             return slots(value, kind);
         }
         const NumberFormat = function NumberFormat(locales, options) {
@@ -1276,6 +1277,7 @@
             const r = setNumberFormat({ __proto__: null, service: "NumberFormat", bound: undefined }, locales, options);
             return legacyObject(this, new.target, NumberFormat, makeRecord(proto, r));
         };
+        legacyConstructors.NumberFormat = NumberFormat;
         defineType("NumberFormat", 0, NumberFormat, SERVICE_STATICS, {
             formatToParts(value) {
                 const r = slots(this, "NumberFormat");
@@ -2014,6 +2016,7 @@
             return legacyObject(this, new.target, DateTimeFormat, makeRecord(proto, r));
         };
         const valueOrNow = (value) => value === undefined ? dateNow() : toFormattable(value);
+        legacyConstructors.DateTimeFormat = DateTimeFormat;
         defineType("DateTimeFormat", 0, DateTimeFormat, SERVICE_STATICS, {
             formatToParts(date) {
                 const r = slots(this, "DateTimeFormat");
@@ -2187,7 +2190,7 @@
         }
         const plainNumberFormat = (r, options) => setNumberFormat({ __proto__: null }, r.base, options);
         function relativeParts(r, value, unitName) {
-            const unit = RELATIVE_UNITS[unitName] === undefined && unitName[unitName.length - 1] === "s" ? slice(unitName, 0, -1) : unitName;
+            const unit = RELATIVE_UNITS[unitName] === undefined && slice(unitName, -1) === "s" ? slice(unitName, 0, -1) : unitName;
             const index = RELATIVE_UNITS[unit];
             if (index === undefined) throw rangeError("Invalid unit: " + unitName);
             if (value !== value || value === Infinity || value === -Infinity) throw rangeError("The value must be finite");
@@ -2591,7 +2594,7 @@
             const index = i === 0 ? 0 : mathTrunc(r.ends[i - 1] / 2);
             const end = r.ends[i];
             const result = { segment: slice(r.string, index, mathTrunc(end / 2)), index, input: r.string };
-            if (r.kind === 1) result.isWordLike = end % 2 === 1;
+            if (r.level === 1) createData(result, "isWordLike", end % 2 === 1);
             return result;
         }
         const segmentsProto = objectCreate(objectProto);
@@ -2614,8 +2617,8 @@
         });
         vmDefineBuiltin(segmentsProto, symIterator, {
             [symIterator]() {
-                const { ends, string, kind } = slots(this, "Segments");
-                return makeRecord(segmentIteratorProto, { __proto__: null, service: "SegmentIterator", ends, string, kind, next: 0 });
+                const { ends, string, level } = slots(this, "Segments");
+                return makeRecord(segmentIteratorProto, { __proto__: null, service: "SegmentIterator", ends, string, level, next: 0 });
             },
         }[symIterator], undefined, false);
         const segmentIteratorProto = objectCreate(iteratorProto);
@@ -2643,8 +2646,8 @@
             segment(text) {
                 const r = slots(this, "Segmenter");
                 const string = toStr(text);
-                const kind = GRANULARITY[r.granularity];
-                return makeRecord(segmentsProto, { __proto__: null, service: "Segments", string, kind, ends: segments(kind, string) });
+                const level = GRANULARITY[r.granularity];
+                return makeRecord(segmentsProto, { __proto__: null, service: "Segments", string, level, ends: segments(level, string) });
             },
             resolvedOptions() {
                 const r = slots(this, "Segmenter");

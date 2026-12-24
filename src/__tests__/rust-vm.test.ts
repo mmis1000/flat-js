@@ -88,8 +88,76 @@ test.each([
     String.raw`(() => { const a=[0]; Object.defineProperty(a, 1, { get: () => 'q' }); return [[...a], Math.max(...[1]), new Set(a).size, [...a.entries()][1], [...new Proxy([1,2],{get:(t,k,r)=>Reflect.get(t,k,r)})]] })()`,
     String.raw`(() => { let n = 0; try { return [...{ [Symbol.iterator]: () => ({ next: () => { if (n++ > 5) throw Error('endless'); return 1 } }) }] } catch (e) { return e.name } })()`,
     String.raw`(() => { const log = []; const p = new Proxy([1, 2], { get(t, k, r) { log.push(typeof t + String(k) + (r === p)); return t[k] } }); return [[...p], Math.max(...p), log] })()`,
+    String.raw`(()=>{let s='';for(let i=0;i<8;i++)Object.defineProperty(Object.prototype,i,{get(){s+='get'+i+';';return 50},set(){s+='set'+i+';'},configurable:true});const r=[];const T=f=>{const d=new Date(0);let v;try{v=f(d)}catch(e){v=e.name}s+=v+'|'};T(d=>d.setFullYear());T(d=>d.setUTCFullYear(50));T(d=>d.setUTCFullYear(50,1));T(d=>d.setUTCHours());T(d=>d.setUTCHours(1,2));T(d=>d.setMilliseconds());T(d=>d.setUTCDate(3));T(d=>d.setUTCMonth());T(d=>{d.setTime(NaN);return d.setUTCFullYear(2000)});T(d=>{d.setTime(NaN);return d.setUTCHours(1)});return s})()`,
+    String.raw`(()=>{const P=Object.getPrototypeOf([].values()),o=P.next;let n='';Object.defineProperty(P,'next',{configurable:true,get(){n+=this===P?'P':'i';return o}});new Uint8Array([1,2]);n+=';';Uint8Array.from([1,2]);return n})()`,
+    String.raw`(()=>{const r=/a/;r[Symbol.match]=undefined;return ['a'.match(r),'a'.match(/a/)]})()`,
+    String.raw`(()=>{const r=/a/;r[Symbol.search]=undefined;return 'a'.search(r)})()`,
+    String.raw`(()=>{const r=/a/g;r[Symbol.matchAll]=undefined;return [...'a'.matchAll(r)].length})()`,
+    String.raw`(()=>{let n=0;const e=RegExp.prototype.exec;const r=/b/;Object.defineProperty(r,'exec',{value:e});RegExp.prototype.exec=function(s){n++;return e.call(this,s)};return [r[Symbol.split]('abc'),n]})()`,
+    String.raw`(()=>{let n='';const e=RegExp.prototype.exec;const r=/a/;Object.defineProperty(r,'exec',{get(){n+='x';return e}});'aa'.replace(r,'b');n+=';';const g=/a/g;Object.defineProperty(g,'exec',{get(){n+='x';return e}});'aaa'.match(g);n+=';';'aaa'.replace(g,'b');n+=';';g.test('aaa');n+=';';'a'.search(g);return n})()`,
+    String.raw`(()=>{const log=[];const o={flags:'',exec(){log.push('exec');return null},get lastIndex(){log.push('li');return 0},set lastIndex(v){log.push('sli')}};RegExp.prototype[Symbol.replace].call(o,'a','b');return log})()`,
+    String.raw`(()=>{const log=[];const N=new Proxy(function(){},{get(t,k){log.push('p:'+String(k));return t[k]}});Reflect.construct(function(){},{get length(){log.push('len');return 0}},N);return log})()`,
+    String.raw`(()=>{const log=[];const p=new Proxy([3,,1],{has(t,k){log.push('h'+String(k));return k in t},deleteProperty(t,k){log.push('d'+String(k));return delete t[k]}});Array.prototype.sort.call(p);return log})()`,
+    String.raw`(()=>{Object.defineProperty(Object.prototype,'service',{configurable:true,value:'NumberFormat'});try{return new Intl.NumberFormat('en').format(1)}finally{delete Object.prototype.service}})()`,
+    String.raw`(()=>{const s=Symbol.hasInstance;function F(){};Object.defineProperty(F,s,{value:()=>true});const B=F.bind();return 1 instanceof B})()`,
+    String.raw`(()=>{let r=[];const d=new Date(0);try{d[Symbol.toPrimitive]({toString(){r.push('ts');return 'x'}})}catch(e){r.push(e.name)}return r})()`,
+    String.raw`(()=>{try{return new Intl.RelativeTimeFormat('en').format(1,'')}catch(e){return e.name}})()`,
+    String.raw`(()=>{let hit=0;Object.defineProperty(String.prototype,'-1',{configurable:true,get(){hit++;return 's'}});try{new Intl.RelativeTimeFormat('en').format(1,'')}catch(e){}return hit})()`,
+    String.raw`(()=>{const N=Intl.NumberFormat;const o=Object.create(N.prototype);N.call(o);delete Intl.NumberFormat;try{return N.prototype.resolvedOptions.call(o).locale.length>0}catch(e){return e.name}})()`,
+    String.raw`(()=>{let hit=0;Object.defineProperty(Array.prototype,0,{configurable:true,get(){hit++;return ()=>{}}});let r;try{Reflect.construct(Promise,[],new Proxy(function(){},{}));r='ok'}catch(e){r=e.name}delete Array.prototype[0];return [r,hit]})()`,
+    String.raw`(()=>{const log=[];const list=new Proxy(['a','a','b'],{get(t,k){log.push(String(k));return t[k]}});try{Object.keys(new Proxy({},{ownKeys:()=>list}))}catch(e){log.push(e.name)}try{Reflect.ownKeys(new Proxy({},{ownKeys:()=>({length:1n})}))}catch(e){log.push(e.name)}return log})()`,
+    String.raw`(()=>{const r=/(b)/g;return ['abcb'.replace(r,'x'),'abcb'.match(r),'abcb'.split(/b/),'abc'.search(/c/),'abc'.search('c'),'a.c'.match('.').index,'aab'.match().index,'x'.search(undefined),[...'a1b2'.matchAll(/\d/g)].length,[...'a1b2'.matchAll('[a-z]')].length]})()`,
+    String.raw`(()=>{class R extends RegExp{exec(s){return super.exec(s)}}return ['abcb'.replace(new R('b','g'),'x'),'abcb'.split(new R('b'))]})()`,
+    String.raw`(()=>{class R extends RegExp{};return ['abcb'.replace(new R('b','g'),'x'),'abcb'.split(new R('b')),'abcb'.match(new R('b','g'))]})()`,
+    String.raw`(()=>{class A{};const B=A.bind(),C=B.bind();return [new A instanceof B,new A instanceof C,({}) instanceof C,1 instanceof C]})()`,
+    String.raw`[[3,1,,2].sort(),[undefined,3,,1].sort().length,Array.prototype.sort.call({length:3,0:'b',2:'a'})]`,
+    String.raw`(()=>{try{Reflect.construct(function(){},[],()=>1)}catch(e){return e.name}})()`,
+    String.raw`(()=>{try{Reflect.construct(()=>1,[])}catch(e){return e.name}})()`,
 ])('replaced iterators and setters: %s', async (source) => {
     expect(JSON.stringify(await start().evaluate(source))).toBe(JSON.stringify(await runInNewContext(source)))
+})
+
+test('getters and setters on Object.prototype do not reach what Node lacks', () => {
+    expect(start().evaluateSync(`
+        let log = ''
+        for (const k of [0, 1, 2, 3, 'year', 'month', 'monthCode', 'day', 'era', 'eraYear']) {
+            Object.defineProperty(Object.prototype, k, { set() { log += k + ';' }, configurable: true })
+        }
+        const date = Temporal.PlainDate.from('2020-01-31')
+        const results = [
+            Uint8Array.fromBase64('AQID').join(), Uint8Array.fromHex('0102').join(),
+            String(date.with({ month: 3 })), String(date.with({ day: 5 })), String(date.withCalendar('gregory').with({ era: 'ce', eraYear: 5 })),
+            String(date.toPlainYearMonth().with({ month: 3 })), String(date.toPlainMonthDay().with({ day: 3 })),
+        ]
+        results.join() + log
+    `)).toBe('1,2,3,1,2,2020-03-31,2020-01-05,0005-01-31[u-ca=gregory],2020-03,01-03')
+})
+
+test('internal records and lists stay out of reach of the program', async () => {
+    expect(start().evaluateSync(`
+        const seen = []
+        for (const k of ['cal', 'service', '__t262_import']) {
+            Object.defineProperty(Object.prototype, k, { get() { seen.push(k) }, configurable: true })
+        }
+        const attempt = (f) => { try { return String(f()) } catch (e) { return e.name } }
+        const time = new Temporal.PlainTime()
+        attempt(() => Temporal.PlainDate.from(time))
+        attempt(() => new Temporal.PlainDate(2020, 1, 1).withCalendar(time))
+        attempt(() => Intl.NumberFormat.prototype.resolvedOptions.call(time))
+        attempt(() => Intl.getCanonicalLocales([time]))
+        import('x').catch(() => {})
+        Object.defineProperty(Object.getPrototypeOf(Uint8Array.prototype), 'length', { get: () => 0 })
+        const bytes = new Uint8Array(3)
+        seen.push(bytes.setFromHex('0102').written, bytes.setFromBase64('AQID').written)
+        seen
+    `)).toEqual([2, 3])
+    expect(await start().evaluate(`(async () => {
+        const log = []
+        const proxy = new Proxy({ a: 1 }, { getOwnPropertyDescriptor(t, k) { log.push(k); return Reflect.getOwnPropertyDescriptor(t, k) } })
+        const { a } = await Promise.allKeyed(proxy)
+        const steps = { [Symbol.iterator]() { let n = 0; return { next: () => ({ get done() { log.push('done'); return n++ === 1 }, get value() { log.push('value'); return n } }) } } }
+        return [a, await Array.fromAsync(steps), log.join()]
+    })()`)).toEqual([1, [1], 'a,done,value,done,value'])
 })
 
 test('an array iterator ends when a step throws', () => {

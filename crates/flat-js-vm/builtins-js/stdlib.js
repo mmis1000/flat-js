@@ -282,7 +282,7 @@
         const list = sortedValues(obj, len, comparefn, true);
         const n = list.length;
         for (let i = 0; i < n; i++) obj[i] = list[i];
-        for (let i = n; i < len; i++) if (i in obj) delete obj[i];
+        for (let i = n; i < len; i++) delete obj[i];
         return obj;
     });
 
@@ -400,6 +400,8 @@
                 if (isAsync) step = await step;
                 if (!isObj(step)) throw new TypeErrorCtor("Iterator result is not an object");
                 if (step.done) {
+                    // The sync iterator is wrapped in an async one, which waits for this value too
+                    if (!isAsync) await step.value;
                     A.length = k;
                     return A;
                 }
@@ -411,7 +413,14 @@
                 } catch (e) {
                     try {
                         const ret = rec.iter.return;
-                        if (ret !== undefined && ret !== null) await rApply(ret, rec.iter, []);
+                        if (ret !== undefined && ret !== null) {
+                            const last = rApply(ret, rec.iter, []);
+                            if (isAsync) await last;
+                            else if (isObj(last)) {
+                                last.done;
+                                await last.value;
+                            }
+                        }
                     } catch (_) {}
                     throw e;
                 }
@@ -1152,7 +1161,7 @@
         const arrayValues = arrProto.values;
         const arrayIterProto = Object.getPrototypeOf([].values());
         const arrayIterNext = arrayIterProto.next;
-        const { moveArrayIterator } = __vm__;
+        const { moveArrayIterator, peek } = __vm__;
         // A step of an array iterator that reads a getter or a proxy. The VM ended the iterator, in case this throws.
         __vm__.defineRootHook("[arrayStep]", (iter, O, index, kind) => {
             if (index >= toLength(O.length)) return { value: undefined, done: true };
@@ -1163,8 +1172,9 @@
         function valuesOf(obj, method) {
             const list = rawList();
             let n = 0;
-            if (method === arrayValues && isArrayFn(obj) && arrayIterProto.next === arrayIterNext) {
-                for (; n < obj.length; n++) list[n] = obj[n];
+            if (method === arrayValues && isArrayFn(obj) && peek(arrayIterProto, "next") === arrayIterNext) {
+                // The same as `n < toLength(obj.length)`: a proxy may have a length like 2.5
+                for (; n + 1 <= obj.length; n++) list[n] = obj[n];
                 return list;
             }
             const rec = openIterator(obj, method);
@@ -1745,16 +1755,22 @@
         }
     }
 
+    // The module loader of the Test262 runner. Only a VM without a host loader looks at it.
+    function testLoaderOf() {
+        if (__vm__.hostImport !== undefined) return undefined;
+        const desc = full.getOwnDesc(realmGlobal, "__t262_import");
+        return desc === undefined ? undefined : desc.value;
+    }
     function makeDynamicImport(kind) {
         return function dynamicImport(specifier, options) {
-            return importModule(kind, __vm__.callerName(), specifier, options, realmGlobal.__t262_import);
+            return importModule(kind, __vm__.callerName(), specifier, options, testLoaderOf());
         };
     }
     function importModule(kind, referrer, specifier, options, testLoader) {
         return new PromiseCtor(function (resolve, reject) {
             let spec;
             try {
-                spec = StringCtor(specifier);
+                spec = toStr(specifier);
             } catch (e) {
                 reject(e);
                 return;
@@ -1771,15 +1787,20 @@
                         reject(new TypeErrorCtor("Import attributes must be an object"));
                         return;
                     }
-                    const keys = objectKeys(attrs);
+                    const keys = reflectOwnKeys(attrs);
+                    let valid = true;
                     for (let i = 0; i < keys.length; i++) {
                         const k = keys[i];
+                        if (typeof k !== "string") continue;
+                        const desc = reflectGetOwnPropertyDescriptor(attrs, k);
+                        if (desc === undefined || !desc.enumerable) continue;
                         const v = attrs[k];
-                        if (typeof v !== "string") {
-                            reject(new TypeErrorCtor("Import attribute value must be a string"));
-                            return;
-                        }
-                        if (k === "type") attrType = v;
+                        if (typeof v !== "string") valid = false;
+                        else if (k === "type") attrType = v;
+                    }
+                    if (!valid) {
+                        reject(new TypeErrorCtor("Import attribute value must be a string"));
+                        return;
                     }
                 }
             }
@@ -1830,6 +1851,7 @@
             return typeof k === "symbol" || k === "then";
         }
         const deferred = new ProxyCtor(target, {
+            __proto__: null,
             ownKeys() {
                 trigger();
                 return reflectOwnKeys(target);
@@ -1853,6 +1875,7 @@
                 return reflectGetOwnPropertyDescriptor(ns, k);
             },
             defineProperty(t, k, desc) {
+                rawSetProto(desc, null);
                 if (isSymLike(k)) return reflectDefineProperty(t, k, desc);
                 trigger();
                 const cur = reflectGetOwnPropertyDescriptor(ns, k);
@@ -2785,7 +2808,7 @@
         } else if (isConstructor(C) && full.proxyInfo(C) === undefined) {
             // The Array constructor of another realm counts as this realm's
             const otherProto = realmProto(C, arrProto);
-            if (otherProto !== arrProto && C.prototype === otherProto) return arrayCreate(len);
+            if (otherProto !== arrProto && __vm__.peek(C, "prototype") === otherProto) return arrayCreate(len);
         }
         if (isObj(C)) {
             C = C[symSpecies];
@@ -3105,13 +3128,10 @@
     if (typeof Symbol.hasInstance !== "undefined") {
         const vmBoundTarget = __vm__.boundTarget;
         const hasInstFn = __vm__.setMeta(function (V) {
-            let F = this;
+            const F = this;
             if (typeof F !== "function") return false;
-            while (true) {
-                const bt = vmBoundTarget(F);
-                if (bt === undefined) break;
-                F = bt;
-            }
+            const bound = vmBoundTarget(F);
+            if (bound !== undefined) return V instanceof bound;
             if (!isObjVal(V)) return false;
             const P = F.prototype;
             if (!isObjVal(P)) {
@@ -3199,7 +3219,7 @@
         let tryFirst;
         if (hint === "string" || hint === "default") tryFirst = "string";
         else if (hint === "number") tryFirst = "number";
-        else throw new TypeErrorCtor("Invalid hint: " + hint);
+        else throw new TypeErrorCtor("Invalid hint" + (typeof hint === "string" ? ": " + hint : ""));
         const order = tryFirst === "string" ? ["toString", "valueOf"] : ["valueOf", "toString"];
         for (let i = 0; i < 2; i++) {
             const m = this[order[i]];
@@ -3306,7 +3326,7 @@
             const innerEval = evalOf(this);
             const spec = `${specifier}`;
             if (typeof exportName !== "string") throw new TypeErrorCtor("ShadowRealm.prototype.importValue requires the name of an export");
-            const value = realmHook(innerEval, "[importValue]")(spec, exportName, __vm__.callerName(), realmGlobal.__t262_import);
+            const value = realmHook(innerEval, "[importValue]")(spec, exportName, __vm__.callerName(), testLoaderOf());
             return new PromiseCtor((resolve, reject) => {
                 promiseThen(promiseThen(value, wrapValue), resolve, (e) => {
                     reject(new TypeErrorCtor("Cannot import '" + exportName + "' from " + spec + describeForeign(e)));
@@ -3639,7 +3659,7 @@
             const entries = [];
             for (let i = 0; i < ownKeys.length; i++) {
                 const k = ownKeys[i];
-                const d = objGetOwnPropDesc(promises, k);
+                const d = full.getOwnDesc(promises, k);
                 if (d !== undefined && d.enumerable) {
                     vmCall(arrPush, entries, [k, promises[k]]);
                 }
@@ -3688,7 +3708,7 @@
             const entries = [];
             for (let i = 0; i < ownKeys.length; i++) {
                 const k = ownKeys[i];
-                const d = objGetOwnPropDesc(promises, k);
+                const d = full.getOwnDesc(promises, k);
                 if (d !== undefined && d.enumerable) {
                     vmCall(arrPush, entries, [k, promises[k]]);
                 }
@@ -4308,7 +4328,7 @@
         }
         function parseFromB64Opts(options) {
             if (options === undefined) return { alphabet: "base64", lastChunkHandling: "loose" };
-            if (options === null || typeof options !== "object") {
+            if (!isObj(options)) {
                 throw new TypeErrorCtor("options must be an object");
             }
             const rawAlpha = options.alphabet;
@@ -4326,7 +4346,7 @@
         function fromBase64(string) {
             if (typeof string !== "string") throw new TypeErrorCtor("Uint8Array.fromBase64 requires a string");
             const opts = parseFromB64Opts(arguments.length >= 2 ? arguments[1] : undefined);
-            const tmp = [];
+            const tmp = rawList();
             decodeB64Into(string, opts.alphabet, opts.lastChunkHandling, tmp, -1);
             const res = new Uint8ArrayCtor(tmp.length);
             for (let i = 0; i < tmp.length; i++) res[i] = tmp[i];
@@ -4350,16 +4370,16 @@
             if (vmTaInfo(ta, 4)) throw new TypeErrorCtor("Cannot write to an immutable ArrayBuffer");
             if (typeof string !== "string") throw new TypeErrorCtor("setFromBase64 requires a string");
             const opts = parseFromB64Opts(arguments.length >= 2 ? arguments[1] : undefined);
-            validateTA(ta);
-            return decodeB64Into(string, opts.alphabet, opts.lastChunkHandling, ta, ta.length);
+            // `length` is a getter that the program can replace
+            return decodeB64Into(string, opts.alphabet, opts.lastChunkHandling, ta, validateTA(ta));
         }
         function setFromHex(string) {
             const ta = checkU8(this);
             if (vmTaInfo(ta, 4)) throw new TypeErrorCtor("Cannot write to an immutable ArrayBuffer");
             if (typeof string !== "string") throw new TypeErrorCtor("setFromHex requires a string");
-            validateTA(ta);
+            const len = validateTA(ta);
             if ((string.length & 1) !== 0) throw new SyntaxErrorCtor("Hex string must have even length");
-            const maxPairs = mathMin(ta.length, string.length >> 1);
+            const maxPairs = mathMin(len, string.length >> 1);
             let written = 0;
             for (let i = 0; i < maxPairs; i++) {
                 const hi = hexVal(vmCall(strCharCodeAt, string, i * 2));
@@ -4375,7 +4395,7 @@
             let alphabet = "base64";
             let omitPadding = false;
             if (options !== undefined) {
-                if (options === null || typeof options !== "object") {
+                if (!isObj(options)) {
                     throw new TypeErrorCtor("options must be an object");
                 }
                 const rawAlpha = options.alphabet;
@@ -4745,7 +4765,7 @@
                 }
                 const desc = reflGetOwnPropDesc(thisVal, p);
                 if (desc === undefined) {
-                    defineProperty(thisVal, p, { __proto__: null, value: v, writable: true, enumerable: true, configurable: true });
+                    full.defineProperty(thisVal, p, { __proto__: null, value: v, writable: true, enumerable: true, configurable: true });
                 } else {
                     thisVal[p] = v;
                 }
@@ -4779,19 +4799,19 @@
                 if (trap === undefined) return reflOwnKeys(target);
                 const list = rApply(trap, handler, [target]);
                 if (!isObjLike(list)) throw new TypeErrorCtor("'ownKeys' on proxy: trap returned non-object");
-                const len = NumberCtor(list.length) || 0;
+                const len = toLength(list.length);
                 const keys = [];
-                const seen = new SetCtor();
                 for (let i = 0; i < len; i++) {
                     const k = list[i];
                     if (typeof k !== "string" && typeof k !== "symbol") {
                         throw new TypeErrorCtor("'ownKeys' on proxy: trap result must contain only strings and symbols");
                     }
-                    if (vmCall(setHas, seen, k)) {
-                        throw new TypeErrorCtor("'ownKeys' on proxy: trap returned duplicate key");
-                    }
-                    vmCall(setAdd, seen, k);
                     vmCall(arrPush, keys, k);
+                }
+                const seen = new SetCtor();
+                for (let i = 0; i < len; i++) {
+                    if (vmCall(setHas, seen, keys[i])) throw new TypeErrorCtor("'ownKeys' on proxy: trap returned duplicate key");
+                    vmCall(setAdd, seen, keys[i]);
                 }
                 const ext = reflIsExtensible(target);
                 const targetKeys = reflOwnKeys(target);
@@ -5168,7 +5188,7 @@
         __vm__.defineRootHook("[constructScript]", (F, args, newTarget) =>
             constructWith(F, args, newTarget, protoFor(newTarget, ObjectCtor.prototype)));
         __vm__.defineRootHook("[constructExotic]", (Ctor, args, newTarget) => {
-            if (Ctor === PromiseCtor && typeof args[0] !== "function") throw new TypeErrorCtor("Promise resolver is not a function");
+            if (Ctor === PromiseCtor && (args.length === 0 || typeof args[0] !== "function")) throw new TypeErrorCtor("Promise resolver is not a function");
             const defaultProto = Ctor.prototype;
             const proto = protoFor(newTarget, defaultProto);
             const obj = Reflect_construct(Ctor, args);

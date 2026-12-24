@@ -666,6 +666,9 @@ pub const B_NUMBER_VALUE_OF: u16 = 460;
 pub const B_BOOL_VALUE_OF: u16 = 461;
 /// `moveArrayIterator(iterator, index)`: goes on with `index`
 pub const B_VM_MOVE_ARRAY_ITERATOR: u16 = 376;
+/// `peek(object, name)`: the value that `object[name]` gives, found without running code of the program.
+/// Undefined for a getter and for a proxy.
+pub const B_VM_PEEK: u16 = 377;
 pub const B_MAP_ITER_NEXT: u16 = 462;
 pub const B_SET_ITER_NEXT: u16 = 463;
 pub const B_STRING_ITER_NEXT: u16 = 464;
@@ -7141,6 +7144,23 @@ pub fn call_leaf_builtin(
             let proto = Some(if is_map { realm.map_iterator_proto } else { realm.set_iterator_proto });
             Ok(JsValue::from_obj(heap.alloc(HeapObj::Iterator(JsIterator { kind, index: 0, done: false, proto }))))
         }
+        B_VM_PEEK => {
+            let Some(name) = arg(1).as_str() else { return Ok(JsValue::UNDEFINED) };
+            let mut at = arg(0).as_obj();
+            while let Some(r) = at {
+                if matches!(heap.get(r), HeapObj::Proxy(_)) {
+                    break;
+                }
+                if let Some(desc) = heap.own_props(r).and_then(|props| prop_list_get(props, PropKey::Str(name))) {
+                    return Ok(match desc.kind {
+                        PropKind::Data { value, .. } => value,
+                        _ => JsValue::UNDEFINED,
+                    });
+                }
+                at = heap.proto_of(r);
+            }
+            Ok(JsValue::UNDEFINED)
+        }
         B_VM_MOVE_ARRAY_ITERATOR => {
             if let Some(HeapObj::Iterator(it)) = arg(0).as_obj().map(|r| heap.get_mut(r)) {
                 it.index = value_to_f64(arg(1), strings) as usize;
@@ -8424,6 +8444,7 @@ pub fn make_stdlib_internals(
     def_method(heap, strings, function_proto, obj, "slotOf", B_VM_SLOT_OF, 1);
     def_method(heap, strings, function_proto, obj, "createData", B_VM_CREATE_DATA, 3);
     def_method(heap, strings, function_proto, obj, "append", B_ARRAY_PUSH, 1);
+    def_method(heap, strings, function_proto, obj, "peek", B_VM_PEEK, 2);
     def_method(heap, strings, function_proto, obj, "moveArrayIterator", B_VM_MOVE_ARRAY_ITERATOR, 2);
     def_method(heap, strings, function_proto, obj, "keysIterator", B_VM_KEYS_ITERATOR, 1);
     def_method(heap, strings, function_proto, obj, "bind", B_VM_BIND, 2);

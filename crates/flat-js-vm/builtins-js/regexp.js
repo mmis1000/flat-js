@@ -34,6 +34,8 @@
     const rxScan = __vm__.regexpScan;
     // The flags R was compiled with, or undefined when R is not a RegExp
     const rxFlags = __vm__.regexpFlags;
+    // Reads a property without running getters
+    const peek = __vm__.peek;
     const nativeSplit = strProto.split;
 
     const SCAN_STRINGS = 0; // every matched string, or null
@@ -94,7 +96,7 @@
     }
     // Whether matching R runs no user code, so the native scan gives the same result
     function isPlain(R, flags) {
-        return rxFlags(R) === flags && R.exec === defaultExec;
+        return rxFlags(R) === flags && peek(R, "exec") === defaultExec;
     }
     def(reProto, "test", function test(S) {
         if (!isObj(this)) throw new TypeErrorCtor("RegExp.prototype.test requires an object");
@@ -146,6 +148,10 @@
         if (proto !== undefined && proto !== reProto) setProto(re, proto);
         return re;
     };
+    // RegExpCreate: also turns a RegExp into a pattern string
+    function regExpCreate(P, F) {
+        return new NativeRegExp(P === undefined ? "" : toStr(P), F, false);
+    }
     const sourceGetter = Object.getOwnPropertyDescriptor(reProto, "source").get;
     function ownSource(R) {
         return rApply(sourceGetter, R, []);
@@ -271,8 +277,8 @@
         const global = has(flags, "g");
         const unicode = has(flags, "u") || has(flags, "v");
         if (global) this.lastIndex = 0;
-        if (!functional && (global || !has(flags, "y") && typeof this.lastIndex === "number") &&
-            vmCall(strIndexOf, repl, "$") < 0 && isPlain(this, flags)) {
+        if (!functional && (global || !has(flags, "y")) && vmCall(strIndexOf, repl, "$") < 0 && isPlain(this, flags) &&
+            (global || typeof this.lastIndex === "number")) {
             return rxScan(this, S, SCAN_REPLACE, repl);
         }
         const results = [];
@@ -323,7 +329,7 @@
         const S = toStr(string);
         const C = speciesConstructor(this, RegExpCtor);
         const flags = toStr(this.flags);
-        if (C === RegExpCtor && (limit === undefined || typeof limit === "number") && isPlain(this, flags)) {
+        if (C === RegExpCtor && (limit === undefined || typeof limit === "number") && rxFlags(this) === flags && peek(reProto, "exec") === defaultExec) {
             this[symMatch]; // observable: creating the splitter reads it
             return rxScan(this, S, SCAN_SPLIT, limit === undefined ? 4294967295 : limit >>> 0);
         }
@@ -422,20 +428,20 @@
         const matcher = dispatch(this, regexp, symMatch, "match");
         if (matcher !== undefined) return rApply(matcher, regexp, [this]);
         const S = toStr(this);
-        return new RegExpCtor(regexp, undefined)[symMatch](S); // observable
+        return regExpCreate(regexp, "")[symMatch](S); // observable
     }, 1);
     def(strProto, "search", function search(regexp) {
         const searcher = dispatch(this, regexp, symSearch, "search");
         if (searcher !== undefined) return rApply(searcher, regexp, [this]);
         const S = toStr(this);
-        return new RegExpCtor(regexp, undefined)[symSearch](S); // observable
+        return regExpCreate(regexp, "")[symSearch](S); // observable
     }, 1);
     def(strProto, "matchAll", function matchAll(regexp) {
         if (this !== null && this !== undefined && isObj(regexp)) requireGlobal(regexp, "matchAll");
         const matcher = dispatch(this, regexp, symMatchAll, "matchAll");
         if (matcher !== undefined) return rApply(matcher, regexp, [this]);
         const S = toStr(this);
-        return new RegExpCtor(regexp, "g")[symMatchAll](S); // observable
+        return regExpCreate(regexp, "g")[symMatchAll](S); // observable
     }, 1);
     def(strProto, "split", function split(separator, limit) {
         const splitter = dispatch(this, separator, symSplit, "split");
