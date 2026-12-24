@@ -1,5 +1,5 @@
 // The guest side of the embedding API. It runs before any user code and returns two functions:
-//   [dispatch(message, lastResult, lastError), loadModule(specifier, type, referrer)]
+//   [dispatch(message, lastResult, lastError), loadModule(specifier, type, referrer, realm)]
 //
 // User code may replace every built-in, so this file keeps the ones it uses. It avoids spread, destructuring
 // and `for-of`, which would call replaceable iterators.
@@ -240,15 +240,15 @@
     // --- Modules ---
 
     const readyModules = create(null)
-    function loadModule(specifier, type, referrer) {
-        const ready = readyModules[specifier]
+    function loadModule(specifier, type, referrer, realm) {
+        const ready = realm === 0 ? readyModules[specifier] : undefined
         if (ready !== undefined) {
             delete readyModules[specifier]
             return new PromiseCtor((resolve) => { resolve(ready) })
         }
         const id = nextId++
         const promise = waitForHost(id)
-        send('["import",' + id + ',' + stringify(specifier) + ',' + stringify(type === undefined ? '' : type) + ',' + stringify(referrer) + ']')
+        send('["import",' + id + ',' + stringify(specifier) + ',' + stringify(type === undefined ? '' : type) + ',' + stringify(referrer) + ',' + realm + ']')
         return promise
     }
 

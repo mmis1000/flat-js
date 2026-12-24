@@ -1,7 +1,7 @@
 import * as ts from 'typescript'
 
 import { isScopeRoot, type Scopes } from '../analysis'
-import { OpCode, SpecialVariable } from '../shared'
+import { OpCode, SpecialVariable, VariableType } from '../shared'
 import type { Op } from './types'
 
 export type VariableRuntimeNameResolver = (scopeNode: ts.Node, name: string) => string
@@ -136,7 +136,7 @@ export function generateVariableList(node: ts.Node, scopes: Scopes, getRuntimeNa
 
     return markInternals([...variables].map(([name, type]) => [
         op(OpCode.Literal, 2, [getRuntimeName(node, name)]),
-        op(OpCode.Literal, 2, [type.type])
+        op(OpCode.Literal, 2, [type.type === VariableType.Function && type.lexical ? VariableType.Let : type.type])
     ]).flat().concat([
         op(OpCode.Literal, 2, [variables.size])
     ]))

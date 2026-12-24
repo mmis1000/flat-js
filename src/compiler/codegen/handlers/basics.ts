@@ -5,7 +5,7 @@ import { findAncient } from '../../analysis'
 import { OpCode, SpecialVariable, StatementFlag } from '../../shared'
 import { generateBindingInitialization } from '../binding-patterns'
 import { generateClassValue } from './classes'
-import { generateFunctionDefinition } from './functions'
+import { generateBlockFunctions, generateFunctionDefinition } from './functions'
 import { generateEnterScope, generateLeaveScope, markInternals, op } from '../helpers'
 import type { CodegenContext } from '../context'
 import type { Segment } from '../types'
@@ -245,6 +245,7 @@ export function generateBasics(node: ts.Node, flag: number, ctx: CodegenContext)
         if (variableCount > 0) {
             return [
                 ...generateEnterScope(node, ctx.scopes, ctx.getVariableRuntimeName),
+                ...generateBlockFunctions(node),
                 ...node.statements.map((statement) => ctx.generate(statement, flag)).flat(),
                 ...generateLeaveScope()
             ]

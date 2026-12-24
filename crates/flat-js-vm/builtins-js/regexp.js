@@ -142,7 +142,7 @@
         }
         const proto = newTarget === RegExpCtor ? undefined : protoFor(newTarget, reProto);
         const pStr = P === undefined ? "" : toStr(P);
-        const re = new NativeRegExp(pStr, F === undefined ? "" : toStr(F));
+        const re = new NativeRegExp(pStr, F === undefined ? "" : toStr(F), newTarget !== RegExpCtor);
         if (proto !== undefined && proto !== reProto) setProto(re, proto);
         return re;
     };
@@ -324,6 +324,7 @@
         const C = speciesConstructor(this, RegExpCtor);
         const flags = toStr(this.flags);
         if (C === RegExpCtor && (limit === undefined || typeof limit === "number") && isPlain(this, flags)) {
+            this[symMatch]; // observable: creating the splitter reads it
             return rxScan(this, S, SCAN_SPLIT, limit === undefined ? 4294967295 : limit >>> 0);
         }
         const unicode = has(flags, "u") || has(flags, "v");

@@ -4,6 +4,7 @@
 (function () {
     "use strict";
     const rApply = Reflect.apply;
+    const rConstruct = Reflect.construct;
     const ErrorCtor = Error;
     const TypeErrorCtor = TypeError;
     const defineProperty = Object.defineProperty;
@@ -32,6 +33,7 @@
     const BIGINT_OK = 512;
     const NOW = 1024;
     const NOT_ITERABLE = 8192;
+    const ARG0_OBJ = 16384;
 
     function def(obj, name, fn, len) {
         vmDefineBuiltin(obj, name, fn, len, false);
@@ -46,6 +48,19 @@
         if (!(n > 0)) return 0;
         return n >= 9007199254740991 ? 9007199254740991 : n - (n % 1);
     }
+    // --- The constructors of primitives as callbacks, as in `array.map(String)`. Plain calls convert before the call. ---
+    function convertFirst(native, hint) {
+        setFallback(native, function (value) {
+            value = toPrim(value, hint);
+            return new.target === undefined ? native(value) : rConstruct(native, [value], new.target);
+        }, ARG0_OBJ);
+    }
+    convertFirst(String, "string");
+    convertFirst(Symbol, "string");
+    convertFirst(Symbol.for, "string");
+    convertFirst(Number, "number");
+    convertFirst(BigInt, "number");
+
     // --- String.prototype: ToString(this), then each argument in order ---
     // s: string, r: string but not a RegExp, n: number, N: number unless undefined, S: string unless undefined
     function convert(kind, v) {
@@ -410,7 +425,6 @@
     const Math_max = Math.max;
     const Math_trunc = Math.trunc;
     const nativeBindAll = __vm__.bind;
-    const rConstruct = Reflect.construct;
     setFallback(rConstruct, function (target, argumentsList, newTarget) {
         // An empty list makes the native function check both constructors first, without calling anything
         const nt = arguments.length > 2 ? newTarget : target;
@@ -580,4 +594,61 @@
             return own !== undefined && rApply(wmDelete, own, [unregisterToken]);
         }, 1);
     }
+
+    // --- Globals that are made on first use, because their many objects make every start and collection slower ---
+    // Until then the global is an accessor. The functions that would show this load all of them first.
+    const markLazy = __vm__.markLazy;
+    const defineAccessor = __vm__.defineAccessor;
+    const getOwnDescriptor = Object.getOwnPropertyDescriptor;
+    const globalObject = globalThis;
+    const { revealing } = __vm__;
+    const pending = [];
+    let pendingCount = 0;
+    function markAll(on) {
+        for (let i = 0; i < revealing.length; i++) markLazy(revealing[i], on);
+    }
+    // `load` runs after user code, so it must only use what its file captured before
+    __vm__.lib.lazyGlobal = (name, load) => {
+        let loaded = false;
+        let value;
+        const get = () => {
+            if (!loaded) {
+                value = load();
+                loaded = true;
+            }
+            return value;
+        };
+        const settle = (v) => {
+            markAll(false);
+            defineProperty(globalObject, name, { __proto__: null, value: v, writable: true, enumerable: false, configurable: true });
+            pendingCount--;
+            if (pendingCount > 0) markAll(true);
+        };
+        const getter = () => {
+            settle(get());
+            return value;
+        };
+        defineAccessor(globalObject, name, getter, function (v) {
+            if (this === globalObject) return settle(v);
+            settle(get());
+            this[name] = v; // observable
+        });
+        pending[pendingCount++] = () => {
+            const d = getOwnDescriptor(globalObject, name);
+            if (d !== undefined && d.get === getter) settle(get());
+        };
+        markAll(true);
+        return get;
+    };
+    // `this` is the native function that was called
+    __vm__.defineRootHook("[loadGlobals]", function () {
+        markAll(false);
+        for (let i = 0; i < pending.length; i++) {
+            markAll(false);
+            const reveal = pending[i];
+            reveal();
+        }
+        markAll(false);
+        return rApply(this, undefined, arguments);
+    });
 })();

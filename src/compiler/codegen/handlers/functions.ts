@@ -1,8 +1,8 @@
 import * as ts from 'typescript'
 
-import { getStrictLexicalFunctionDeclarationScope, isLexicalSwitchFunctionDeclaration } from '../../analysis'
+import { getBlockFunctions, getBlockFunctionScope } from '../../analysis'
 import { OpCode } from '../../shared'
-import { op } from '../helpers'
+import { markInternals, op } from '../helpers'
 import type { CodegenContext } from '../context'
 import type { Segment } from '../types'
 
@@ -36,30 +36,36 @@ export function generateFunctionDefinition(node: ts.ArrowFunction | ts.FunctionE
     ]
 }
 
-function generateFunctionDeclarationInitialization(node: ts.FunctionDeclaration): Segment {
-    const name = node.name!.text
-    return [
+/** Creates the functions declared directly in a block when the block is entered. */
+export function generateBlockFunctions(node: ts.Block | ts.CaseBlock): Segment {
+    return getBlockFunctions(node).flatMap((declaration) => [
         op(OpCode.GetRecord),
-        op(OpCode.Literal, 2, [name]),
-        op(OpCode.Literal, 2, [name]),
-        ...generateFunctionDefinitionWithStackName(node),
-        op(OpCode.Set),
+        op(OpCode.Literal, 2, [declaration.name!.text]),
+        op(OpCode.Literal, 2, [declaration.name!.text]),
+        ...generateFunctionDefinitionWithStackName(declaration),
+        op(OpCode.SetInitialized),
         op(OpCode.Pop),
-    ]
+    ])
 }
 
-function isHoistedFunctionDeclaration(node: ts.FunctionDeclaration, ctx: CodegenContext): boolean {
-    const parent = ctx.parentMap.get(node)?.node
-    if (parent == null || ts.isSourceFile(parent)) {
-        return true
-    }
-
-    if (!ts.isBlock(parent)) {
-        return false
-    }
-
-    const blockOwner = ctx.parentMap.get(parent)
-    return blockOwner?.key === 'body' && (ts.isFunctionLike(blockOwner.node) || ts.isClassStaticBlockDeclaration(blockOwner.node))
+/** Annex B.3.3: evaluating the declaration copies the block's binding to the function's or script's variable. */
+function generateFunctionVarUpdate(node: ts.FunctionDeclaration): Segment {
+    const name = node.name!
+    const exit = op(OpCode.Nop, 0)
+    const resolve = () => [op(OpCode.Literal, 2, [name.text]), op(OpCode.ResolveFunctionVar)]
+    return markInternals([
+        op(OpCode.NodeOffset, 2, [exit]),
+        ...resolve(),
+        op(OpCode.JumpIfNot),
+        ...resolve(),
+        op(OpCode.Literal, 2, [name.text]),
+        op(OpCode.GetRecord),
+        op(OpCode.Literal, 2, [name.text]),
+        op(OpCode.Get),
+        op(OpCode.Set),
+        op(OpCode.Pop),
+        exit,
+    ])
 }
 
 export function generateFunctions(node: ts.Node, _flag: number, ctx: CodegenContext): Segment | undefined {
@@ -72,16 +78,8 @@ export function generateFunctions(node: ts.Node, _flag: number, ctx: CodegenCont
     }
 
     if (ts.isFunctionDeclaration(node)) {
-        if (getStrictLexicalFunctionDeclarationScope(node, ctx.parentMap, ctx.withStrict) != null) {
-            return generateFunctionDeclarationInitialization(node)
-        }
-
-        if (isLexicalSwitchFunctionDeclaration(node, ctx.parentMap)) {
-            return []
-        }
-
-        if (!isHoistedFunctionDeclaration(node, ctx)) {
-            return generateFunctionDeclarationInitialization(node)
+        if (getBlockFunctionScope(node, ctx.parentMap)) {
+            return ctx.hoistedBlockFunctions.has(node) ? generateFunctionVarUpdate(node) : []
         }
 
         ctx.functionDeclarations.push(node)

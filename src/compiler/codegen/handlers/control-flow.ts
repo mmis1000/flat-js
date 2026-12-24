@@ -1,11 +1,11 @@
 import { closeIterator, hasResources } from '../resources'
 import * as ts from 'typescript'
 
-import { extractVariable, findAncient, isLexicalSwitchFunctionDeclaration } from '../../analysis'
+import { extractVariable, findAncient } from '../../analysis'
 import { OpCode, SpecialVariable, StatementFlag, VariableType } from '../../shared'
 import { generateBindingInitialization } from '../binding-patterns'
 import { headOf, op, generateEnterScope, generateLeaveScope } from '../helpers'
-import { generateFunctionDefinitionWithStackName } from './functions'
+import { generateBlockFunctions } from './functions'
 import type { CodegenContext } from '../context'
 import type { Op, Segment } from '../types'
 
@@ -202,7 +202,7 @@ function isInvalidWithStatementItem(statement: ts.Statement): boolean {
     return ts.isClassDeclaration(item) || ts.isFunctionDeclaration(item)
 }
 
-function generateNamedScope(names: string[]): Segment {
+function generateCatchScope(names: string[]): Segment {
     if (names.length === 0) {
         return []
     }
@@ -210,7 +210,7 @@ function generateNamedScope(names: string[]): Segment {
     return [
         ...names.flatMap((name) => [
             op(OpCode.Literal, 2, [name]),
-            op(OpCode.Literal, 2, [VariableType.Var]),
+            op(OpCode.Literal, 2, [VariableType.Let]),
         ]),
         op(OpCode.Literal, 2, [names.length]),
         op(OpCode.EnterScope),
@@ -275,7 +275,7 @@ export function generateControlFlow(node: ts.Node, flag: number, ctx: CodegenCon
                     ...ctx.generate(node.catchClause.block, (flag ^ (flag & StatementFlag.TryCatchFlags)) | StatementFlag.Catch),
                 ]
                 : [
-                    ...generateNamedScope(catchBindingNames),
+                    ...generateCatchScope(catchBindingNames),
                     ...generateBindingInitialization(
                         catchBinding!,
                         [
@@ -402,19 +402,7 @@ export function generateControlFlow(node: ts.Node, flag: number, ctx: CodegenCon
         const connectedBodyExit = op(OpCode.Nop, 0)
         const connectedBodyEnd = hasVariables ? generateLeaveScope() : [op(OpCode.Nop, 0)]
         const resetEvalResult = generateEvalResultReset(flag)
-        const lexicalFunctionInitializers = node.caseBlock.clauses
-            .flatMap((clause) => clause.statements)
-            .filter((statement): statement is ts.FunctionDeclaration =>
-                ts.isFunctionDeclaration(statement) && isLexicalSwitchFunctionDeclaration(statement, ctx.parentMap)
-            )
-            .flatMap((declaration) => [
-                op(OpCode.GetRecord),
-                op(OpCode.Literal, 2, [declaration.name?.text ?? '']),
-                op(OpCode.Literal, 2, [declaration.name?.text ?? '']),
-                ...generateFunctionDefinitionWithStackName(declaration),
-                op(OpCode.Set),
-                op(OpCode.Pop),
-            ])
+        const functionInitializers = generateBlockFunctions(node.caseBlock)
 
         let defaultSegment: Op | undefined
         for (const item of bodies) {
@@ -442,7 +430,7 @@ export function generateControlFlow(node: ts.Node, flag: number, ctx: CodegenCon
             ...switchHead,
             ...resetEvalResult,
             ...connectedBodyHead,
-            ...lexicalFunctionInitializers,
+            ...functionInitializers,
             ...connectedBodyRules,
             ...connectedBody,
             connectedBodyExit,

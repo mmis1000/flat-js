@@ -2,7 +2,7 @@
 
 use crate::bigint::JsBigInt;
 use crate::heap::{
-    CLS_ARGUMENTS, CLS_DATE, CLS_FIN_REG, CLS_NONE, CLS_WEAKREF,
+    CLS_ARGUMENTS, CLS_DATE, CLS_FIN_REG, CLS_NONE, CLS_RECORD, CLS_WEAKREF,
     prop_list_define, prop_list_delete, prop_list_get, prop_list_set_data, Heap, HeapObj, JsArray,
     JsArrayBuffer, JsBoundFn, JsDataView, JsIterKind, JsIterator, JsMap, JsNativeFn, JsObject,
     JsRegExp, JsSet, JsTypedArray, JsWeakMap, PropDesc, PropKey, PropKind, StringPool, SymbolTable,
@@ -148,20 +148,14 @@ pub struct Realm {
     pub intl_dn_proto: GcRef,
     pub intl_seg_proto: GcRef,
     pub intl_dur_proto: GcRef,
-    pub temp_instant_proto: GcRef,
-    pub temp_duration_proto: GcRef,
-    pub temp_plain_date_proto: GcRef,
-    pub temp_plain_time_proto: GcRef,
-    pub temp_plain_dt_proto: GcRef,
-    pub temp_plain_ym_proto: GcRef,
-    pub temp_plain_md_proto: GcRef,
-    pub temp_zdt_proto: GcRef,
     pub iterator_proto: GcRef,
     pub array_iterator_proto: GcRef,
     pub map_iterator_proto: GcRef,
     pub set_iterator_proto: GcRef,
     pub string_iterator_proto: GcRef,
     pub fin_reg_proto: GcRef,
+    pub disp_stack_proto: GcRef,
+    pub async_disp_stack_proto: GcRef,
     pub async_iterator_proto: GcRef,
     pub generator_proto: GcRef,
     pub async_generator_proto: GcRef,
@@ -215,20 +209,14 @@ impl Realm {
             self.intl_dn_proto,
             self.intl_seg_proto,
             self.intl_dur_proto,
-            self.temp_instant_proto,
-            self.temp_duration_proto,
-            self.temp_plain_date_proto,
-            self.temp_plain_time_proto,
-            self.temp_plain_dt_proto,
-            self.temp_plain_ym_proto,
-            self.temp_plain_md_proto,
-            self.temp_zdt_proto,
             self.iterator_proto,
             self.array_iterator_proto,
             self.map_iterator_proto,
             self.set_iterator_proto,
             self.string_iterator_proto,
             self.fin_reg_proto,
+            self.disp_stack_proto,
+            self.async_disp_stack_proto,
             self.async_iterator_proto,
             self.generator_proto,
             self.async_generator_proto,
@@ -624,26 +612,17 @@ pub const B_INTL_SEG_SEGMENT: u16 = 384;
 pub const B_INTL_DUR_CTOR: u16 = 385;
 pub const B_INTL_DUR_FORMAT: u16 = 386;
 pub const B_INTL_RESOLVED_OPTIONS: u16 = 387;
-pub const B_TEMP_NOW_TZ: u16 = 389;
-pub const B_TEMP_INSTANT_CTOR: u16 = 392;
-pub const B_TEMP_INSTANT_FROM_MS: u16 = 393;
-pub const B_TEMP_DURATION_CTOR: u16 = 394;
-pub const B_TEMP_PLAIN_DATE_CTOR: u16 = 395;
-pub const B_TEMP_PLAIN_DATE_FROM: u16 = 396;
-pub const B_TEMP_PLAIN_DATE_TO_STR: u16 = 397;
-pub const B_TEMP_PLAIN_TIME_CTOR: u16 = 398;
-pub const B_TEMP_PLAIN_TIME_TO_STR: u16 = 399;
-pub const B_TEMP_PLAIN_DT_CTOR: u16 = 400;
-pub const B_TEMP_PLAIN_YM_CTOR: u16 = 401;
-pub const B_TEMP_PLAIN_MD_CTOR: u16 = 402;
-pub const B_TEMP_ZDT_CTOR: u16 = 403;
-pub const B_TEMP_VALUE_OF: u16 = 404;
-pub const B_TEMP_PLAIN_DATE_COMPARE: u16 = 405;
-pub const B_TEMP_PLAIN_DATE_EQUALS: u16 = 406;
-pub const B_TEMP_PLAIN_DT_TO_STR: u16 = 407;
-pub const B_TEMP_DURATION_TO_STR: u16 = 408;
-pub const B_TEMP_PLAIN_YM_TO_STR: u16 = 409;
-pub const B_TEMP_PLAIN_MD_TO_STR: u16 = 410;
+pub const B_VM_MAKE_RECORD: u16 = 392;
+pub const B_VM_RECORD_OF: u16 = 393;
+pub const B_VM_FIND_ZONE: u16 = 394;
+pub const B_VM_ZONE_OFFSET: u16 = 395;
+pub const B_VM_ZONE_TRANSITION: u16 = 396;
+pub const B_VM_CALENDAR_DATE: u16 = 397;
+pub const B_VM_CALENDAR_YEAR: u16 = 398;
+pub const B_VM_PARSE_DATE: u16 = 399;
+pub const B_VM_PARSE_DURATION: u16 = 400;
+pub const B_VM_PARSE_OFFSET: u16 = 401;
+pub const B_VM_MARK_LAZY: u16 = 402;
 pub const B_THROW_TYPE_ERROR: u16 = 411;
 // Internal stdlib-only VM bridge builtins (never exposed to user land / globalThis)
 pub const B_VM_SET_BUILTIN_META: u16 = 412;
@@ -674,7 +653,7 @@ pub const B_DV_GET_F16: u16 = 436;
 pub const B_DV_SET_F16: u16 = 437;
 pub const B_RE_HAS_INDICES_GET: u16 = 438;
 pub const B_RE_UNICODE_SETS_GET: u16 = 439;
-pub const B_VM_EVAL_DEFERRED_MOD: u16 = 440;
+pub const B_VM_MOD_SET_DEFERRED_NS: u16 = 440;
 pub const B_VM_PROXY_INFO: u16 = 441;
 pub const B_VM_IS_ERROR: u16 = 442;
 pub const B_VM_MARK_ERROR: u16 = 443;
@@ -697,6 +676,15 @@ pub const B_VM_EXEC_MOD_BODY: u16 = 457;
 pub const B_VM_SET_FALLBACK: u16 = 458;
 pub const B_VM_REALM_PROTO: u16 = 459;
 pub const B_VM_CONSTRUCT_WITH: u16 = 479;
+pub const B_VM_REGEXP_LAST: u16 = 480;
+pub const B_VM_REGEXP_SET_INPUT: u16 = 481;
+pub const B_VM_REGEXP_INIT: u16 = 482;
+pub const B_VM_REGEXP_IS_LEGACY: u16 = 483;
+pub const B_AB_TRANSFER_IMMUTABLE: u16 = 484;
+pub const B_AB_IMMUTABLE_GET: u16 = 485;
+pub const B_VM_NEW_REALM: u16 = 486;
+pub const B_VM_REALM_HOOK: u16 = 487;
+pub const B_VM_COMPILE_INFO: u16 = 488;
 pub const B_NUMBER_VALUE_OF: u16 = 460;
 pub const B_BOOL_VALUE_OF: u16 = 461;
 pub const B_MAP_ITER_NEXT: u16 = 462;
@@ -756,14 +744,6 @@ pub fn is_native_constructor(id: u16) -> bool {
             | B_INTL_DN_CTOR
             | B_INTL_SEG_CTOR
             | B_INTL_DUR_CTOR
-            | B_TEMP_INSTANT_CTOR
-            | B_TEMP_DURATION_CTOR
-            | B_TEMP_PLAIN_DATE_CTOR
-            | B_TEMP_PLAIN_TIME_CTOR
-            | B_TEMP_PLAIN_DT_CTOR
-            | B_TEMP_PLAIN_YM_CTOR
-            | B_TEMP_PLAIN_MD_CTOR
-            | B_TEMP_ZDT_CTOR
             | B_TYPED_ARRAY_BASE_CTOR
             | B_INT8_ARRAY_CTOR
             | B_UINT8_ARRAY_CTOR
@@ -1446,6 +1426,8 @@ pub fn init_realm(
     def_method(heap, strings, function_proto, array_buffer_proto, "slice", B_AB_SLICE, 2);
     def_method(heap, strings, function_proto, array_buffer_proto, "transfer", B_AB_TRANSFER, 0);
     def_method(heap, strings, function_proto, array_buffer_proto, "transferToFixedLength", B_AB_TRANSFER_FIXED, 0);
+    def_method(heap, strings, function_proto, array_buffer_proto, "transferToImmutable", B_AB_TRANSFER_IMMUTABLE, 0);
+    def_getter(heap, strings, function_proto, array_buffer_proto, "immutable", B_AB_IMMUTABLE_GET);
     let s_ab_tag = strings.intern_str("ArrayBuffer");
     heap.define_own_prop(array_buffer_proto, PropKey::Sym(SYM_TO_STRING_TAG), PropDesc::readonly(JsValue::from_str(s_ab_tag), false, true));
 
@@ -1494,8 +1476,8 @@ pub fn init_realm(
     heap.define_own_prop(disp_stack_proto, PropKey::Sym(SYM_DISPOSE), PropDesc::method(JsValue::from_obj(disp_fn), false));
 
     let adisp_stack_ctor = make_native_fn(heap, strings, function_proto, B_DISP_STACK_CTOR, "AsyncDisposableStack", 0);
-    wire_ctor(heap, wk, adisp_stack_ctor, disp_stack_proto);
-    heap.define_own_prop(disp_stack_proto, PropKey::Sym(SYM_ASYNC_DISPOSE), PropDesc::method(JsValue::from_obj(disp_fn), false));
+    let async_disp_stack_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
+    wire_ctor(heap, wk, adisp_stack_ctor, async_disp_stack_proto);
 
     let fin_reg_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
     let fin_reg_ctor = make_native_fn(heap, strings, function_proto, B_FIN_REG_CTOR, "FinalizationRegistry", 1);
@@ -1636,87 +1618,6 @@ pub fn init_realm(
         heap.define_own_str_prop(intl_obj, kn, PropDesc::method(JsValue::from_obj(ctor), false));
     }
 
-    // Temporal (ES2026)
-    let temporal_obj = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
-    let temp_tag = strings.intern_str("Temporal");
-    heap.define_own_prop(temporal_obj, PropKey::Sym(SYM_TO_STRING_TAG), PropDesc::readonly(JsValue::from_str(temp_tag), false, true));
-
-    let temp_now_obj = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
-    def_method(heap, strings, function_proto, temp_now_obj, "timeZoneId", B_TEMP_NOW_TZ, 0);
-    let k_now = strings.intern_str("Now");
-    heap.define_own_str_prop(temporal_obj, k_now, PropDesc::method(JsValue::from_obj(temp_now_obj), false));
-
-    let temp_instant_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
-    let temp_duration_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
-    let temp_plain_date_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
-    let temp_plain_time_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
-    let temp_plain_dt_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
-    let temp_plain_ym_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
-    let temp_plain_md_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
-    let temp_zdt_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
-
-    let temp_instant_ctor = make_native_fn(heap, strings, function_proto, B_TEMP_INSTANT_CTOR, "Instant", 1);
-    wire_ctor(heap, wk, temp_instant_ctor, temp_instant_proto);
-    def_method(heap, strings, function_proto, temp_instant_ctor, "fromEpochMilliseconds", B_TEMP_INSTANT_FROM_MS, 1);
-    def_method(heap, strings, function_proto, temp_instant_proto, "valueOf", B_TEMP_VALUE_OF, 0);
-
-    let temp_duration_ctor = make_native_fn(heap, strings, function_proto, B_TEMP_DURATION_CTOR, "Duration", 0);
-    wire_ctor(heap, wk, temp_duration_ctor, temp_duration_proto);
-    def_method(heap, strings, function_proto, temp_duration_proto, "toString", B_TEMP_DURATION_TO_STR, 0);
-    def_method(heap, strings, function_proto, temp_duration_proto, "toJSON", B_TEMP_DURATION_TO_STR, 0);
-    def_method(heap, strings, function_proto, temp_duration_proto, "valueOf", B_TEMP_VALUE_OF, 0);
-
-    let temp_plain_date_ctor = make_native_fn(heap, strings, function_proto, B_TEMP_PLAIN_DATE_CTOR, "PlainDate", 3);
-    wire_ctor(heap, wk, temp_plain_date_ctor, temp_plain_date_proto);
-    def_method(heap, strings, function_proto, temp_plain_date_ctor, "from", B_TEMP_PLAIN_DATE_FROM, 1);
-    def_method(heap, strings, function_proto, temp_plain_date_ctor, "compare", B_TEMP_PLAIN_DATE_COMPARE, 2);
-    def_method(heap, strings, function_proto, temp_plain_date_proto, "equals", B_TEMP_PLAIN_DATE_EQUALS, 1);
-    def_method(heap, strings, function_proto, temp_plain_date_proto, "toString", B_TEMP_PLAIN_DATE_TO_STR, 0);
-    def_method(heap, strings, function_proto, temp_plain_date_proto, "toJSON", B_TEMP_PLAIN_DATE_TO_STR, 0);
-    def_method(heap, strings, function_proto, temp_plain_date_proto, "valueOf", B_TEMP_VALUE_OF, 0);
-
-    let temp_plain_time_ctor = make_native_fn(heap, strings, function_proto, B_TEMP_PLAIN_TIME_CTOR, "PlainTime", 0);
-    wire_ctor(heap, wk, temp_plain_time_ctor, temp_plain_time_proto);
-    def_method(heap, strings, function_proto, temp_plain_time_proto, "toString", B_TEMP_PLAIN_TIME_TO_STR, 0);
-    def_method(heap, strings, function_proto, temp_plain_time_proto, "toJSON", B_TEMP_PLAIN_TIME_TO_STR, 0);
-    def_method(heap, strings, function_proto, temp_plain_time_proto, "valueOf", B_TEMP_VALUE_OF, 0);
-
-    let temp_plain_dt_ctor = make_native_fn(heap, strings, function_proto, B_TEMP_PLAIN_DT_CTOR, "PlainDateTime", 3);
-    wire_ctor(heap, wk, temp_plain_dt_ctor, temp_plain_dt_proto);
-    def_method(heap, strings, function_proto, temp_plain_dt_proto, "toString", B_TEMP_PLAIN_DT_TO_STR, 0);
-    def_method(heap, strings, function_proto, temp_plain_dt_proto, "toJSON", B_TEMP_PLAIN_DT_TO_STR, 0);
-    def_method(heap, strings, function_proto, temp_plain_dt_proto, "valueOf", B_TEMP_VALUE_OF, 0);
-
-    let temp_plain_ym_ctor = make_native_fn(heap, strings, function_proto, B_TEMP_PLAIN_YM_CTOR, "PlainYearMonth", 2);
-    wire_ctor(heap, wk, temp_plain_ym_ctor, temp_plain_ym_proto);
-    def_method(heap, strings, function_proto, temp_plain_ym_proto, "toString", B_TEMP_PLAIN_YM_TO_STR, 0);
-    def_method(heap, strings, function_proto, temp_plain_ym_proto, "toJSON", B_TEMP_PLAIN_YM_TO_STR, 0);
-    def_method(heap, strings, function_proto, temp_plain_ym_proto, "valueOf", B_TEMP_VALUE_OF, 0);
-
-    let temp_plain_md_ctor = make_native_fn(heap, strings, function_proto, B_TEMP_PLAIN_MD_CTOR, "PlainMonthDay", 2);
-    wire_ctor(heap, wk, temp_plain_md_ctor, temp_plain_md_proto);
-    def_method(heap, strings, function_proto, temp_plain_md_proto, "toString", B_TEMP_PLAIN_MD_TO_STR, 0);
-    def_method(heap, strings, function_proto, temp_plain_md_proto, "toJSON", B_TEMP_PLAIN_MD_TO_STR, 0);
-    def_method(heap, strings, function_proto, temp_plain_md_proto, "valueOf", B_TEMP_VALUE_OF, 0);
-
-    let temp_zdt_ctor = make_native_fn(heap, strings, function_proto, B_TEMP_ZDT_CTOR, "ZonedDateTime", 2);
-    wire_ctor(heap, wk, temp_zdt_ctor, temp_zdt_proto);
-    def_method(heap, strings, function_proto, temp_zdt_proto, "valueOf", B_TEMP_VALUE_OF, 0);
-
-    for (name, c) in [
-        ("Instant", temp_instant_ctor),
-        ("Duration", temp_duration_ctor),
-        ("PlainDate", temp_plain_date_ctor),
-        ("PlainTime", temp_plain_time_ctor),
-        ("PlainDateTime", temp_plain_dt_ctor),
-        ("PlainYearMonth", temp_plain_ym_ctor),
-        ("PlainMonthDay", temp_plain_md_ctor),
-        ("ZonedDateTime", temp_zdt_ctor),
-    ] {
-        let kn = strings.intern_str(name);
-        heap.define_own_str_prop(temporal_obj, kn, PropDesc::method(JsValue::from_obj(c), false));
-    }
-
     // %ThrowTypeError% + Function.prototype.{caller, arguments}
     let throw_type_error = make_native_fn(heap, strings, function_proto, B_THROW_TYPE_ERROR, "", 0);
     heap.define_own_str_prop(throw_type_error, wk.length, PropDesc::readonly(JsValue::from_i32(0), false, false));
@@ -1814,7 +1715,6 @@ pub fn init_realm(
         ("Atomics", JsValue::from_obj(atomics_obj)),
         ("FinalizationRegistry", JsValue::from_obj(fin_reg_ctor)),
         ("Intl", JsValue::from_obj(intl_obj)),
-        ("Temporal", JsValue::from_obj(temporal_obj)),
         ("encodeURI", JsValue::from_obj(encode_uri_fn)),
         ("decodeURI", JsValue::from_obj(decode_uri_fn)),
         ("encodeURIComponent", JsValue::from_obj(encode_uric_fn)),
@@ -1863,20 +1763,14 @@ pub fn init_realm(
         intl_dn_proto,
         intl_seg_proto,
         intl_dur_proto,
-        temp_instant_proto,
-        temp_duration_proto,
-        temp_plain_date_proto,
-        temp_plain_time_proto,
-        temp_plain_dt_proto,
-        temp_plain_ym_proto,
-        temp_plain_md_proto,
-        temp_zdt_proto,
         iterator_proto,
         array_iterator_proto,
         map_iterator_proto,
         set_iterator_proto,
         string_iterator_proto,
         fin_reg_proto,
+        disp_stack_proto,
+        async_disp_stack_proto,
         async_iterator_proto,
         generator_proto,
         async_generator_proto,
@@ -1889,6 +1783,16 @@ pub fn init_realm(
         date_proto,
         throw_type_error,
     }
+}
+
+/// Source text of a function without source, in the `NativeFunction` syntax. That has no place for
+/// names that are not property names, such as that of the getter of `RegExp["$&"]`.
+fn native_function_text(name: &str) -> String {
+    let base = name.strip_prefix("get ").or_else(|| name.strip_prefix("set ")).unwrap_or(name);
+    let base = base.strip_prefix("[Symbol.").and_then(|n| n.strip_suffix(']')).unwrap_or(base);
+    let valid = !base.starts_with(|c: char| c.is_ascii_digit())
+        && base.chars().all(|c| c.is_alphanumeric() || c == '$' || c == '_');
+    format!("function {}() {{ [native code] }}", if valid { name } else { "" })
 }
 
 /// Whether a prototype chain certainly has no property with an integer name
@@ -2284,10 +2188,10 @@ pub fn call_leaf_builtin(
             let s = if let Some(r) = this_val.as_obj() {
                 match heap.get(r) {
                     HeapObj::Fn(f) => {
-                        format!("function {}() {{ [native code] }}", strings.get(f.name).to_rust_string())
+                        native_function_text(&strings.get(f.name).to_rust_string())
                     }
                     HeapObj::NativeFn(nf) => {
-                        format!("function {}() {{ [native code] }}", strings.get(nf.name).to_rust_string())
+                        native_function_text(&strings.get(nf.name).to_rust_string())
                     }
                     HeapObj::BoundFn(_) | HeapObj::PromiseResolver(_) | HeapObj::AutoAccessorFn(_) => {
                         "function () { [native code] }".to_string()
@@ -2540,9 +2444,8 @@ pub fn call_leaf_builtin(
                             }
                             v
                         }
-                        HeapObj::Fn(f) => f
-                            .props
-                            .as_ref()
+                        _ => heap
+                            .own_props(r)
                             .map(|props| {
                                 props
                                     .iter()
@@ -2555,7 +2458,6 @@ pub fn call_leaf_builtin(
                                     .collect()
                             })
                             .unwrap_or_default(),
-                        _ => Vec::new(),
                     }
                 };
                 if is_module_ns {
@@ -4403,13 +4305,31 @@ pub fn call_leaf_builtin(
             Ok(JsValue::from_str(strings.intern_str(&s)))
         }
         B_REGEXP_CTOR => {
-            // (pattern string, flags string), already converted by the JS side
-            let text = |v: JsValue, strings: &StringPool| v.as_str().map(|s| strings.get(s).clone());
-            let pattern = text(arg(0), strings).map_or(Vec::new(), |s| s.to_utf16());
-            let flags = text(arg(1), strings).map_or(String::new(), |s| s.to_rust_string());
-            let re = JsRegExp::compile(&pattern, &flags, strings, Some(realm.regexp_proto))
-                .map_err(|e| make_error_obj(heap, strings, wk, realm.syntax_error_proto, "SyntaxError", &e))?;
+            // (pattern string, flags string, whether it is for a subclass), already converted by the JS side
+            let mut re = compile_regexp(arg(0), arg(1), heap, strings, wk, realm)?;
+            if arg(2) == JsValue::TRUE {
+                re.legacy_home = None;
+            }
             Ok(JsValue::from_obj(heap.alloc(HeapObj::RegExp(re))))
+        }
+        // (R, pattern string, flags string): make R match something else, except for `lastIndex`
+        B_VM_REGEXP_INIT => {
+            let re = compile_regexp(arg(1), arg(2), heap, strings, wk, realm)?;
+            if let Some(HeapObj::RegExp(old)) = arg(0).as_obj().map(|r| heap.get_mut(r)) {
+                old.replace_pattern(re);
+            }
+            Ok(JsValue::UNDEFINED)
+        }
+        B_VM_REGEXP_IS_LEGACY => Ok(JsValue::from_bool(matches!(
+            arg(0).as_obj().map(|r| heap.get(r)),
+            Some(HeapObj::RegExp(re)) if re.legacy_home == Some(realm.regexp_proto)
+        ))),
+        B_VM_REGEXP_LAST => Ok(crate::regexp::last_match(arg(0), heap, strings, wk, realm)),
+        B_VM_REGEXP_SET_INPUT => {
+            if let Some(s) = arg(0).as_str() {
+                crate::regexp::set_last_input(s, heap, wk, realm);
+            }
+            Ok(JsValue::UNDEFINED)
         }
         B_VM_REGEXP_FLAGS => Ok(match arg(0).as_obj().map(|r| heap.get(r)) {
             Some(HeapObj::RegExp(re)) => JsValue::from_str(re.flags),
@@ -5871,6 +5791,7 @@ pub fn call_leaf_builtin(
                 max_byte_length,
                 shared,
                 detached: false,
+                immutable: false,
                 proto: Some(proto),
             }))))
         }
@@ -5918,17 +5839,17 @@ pub fn call_leaf_builtin(
             }
             Ok(JsValue::UNDEFINED)
         }
-        B_AB_DETACHED_GET => {
+        B_AB_DETACHED_GET | B_AB_IMMUTABLE_GET => {
             if let Some(r) = this_val.as_obj() {
                 if let HeapObj::ArrayBuffer(ab) = heap.get(r) {
                     if !ab.shared {
-                        return Ok(JsValue::from_bool(ab.detached));
+                        return Ok(JsValue::from_bool(if id == B_AB_DETACHED_GET { ab.detached } else { ab.immutable }));
                     }
                 }
             }
-            Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "get ArrayBuffer.prototype.detached called on incompatible receiver"))
+            Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "ArrayBuffer accessor called on incompatible receiver"))
         }
-        B_AB_TRANSFER | B_AB_TRANSFER_FIXED => {
+        B_AB_TRANSFER | B_AB_TRANSFER_FIXED | B_AB_TRANSFER_IMMUTABLE => {
             let r = match this_val.as_obj() {
                 Some(r) if matches!(heap.get(r), HeapObj::ArrayBuffer(ab) if !ab.shared) => r,
                 _ => return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "ArrayBuffer.prototype.transfer called on incompatible receiver")),
@@ -5947,6 +5868,9 @@ pub fn call_leaf_builtin(
             if ab.detached {
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot transfer a detached ArrayBuffer"));
             }
+            if ab.immutable {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot transfer an immutable ArrayBuffer"));
+            }
             let max_byte_length = if id == B_AB_TRANSFER { ab.max_byte_length } else { None };
             let new_len = new_len.unwrap_or(ab.data.len());
             if max_byte_length.map_or(false, |m| new_len > m) {
@@ -5961,6 +5885,7 @@ pub fn call_leaf_builtin(
                 max_byte_length,
                 shared: false,
                 detached: false,
+                immutable: id == B_AB_TRANSFER_IMMUTABLE,
                 proto: Some(realm.array_buffer_proto),
             }))))
         }
@@ -6008,7 +5933,7 @@ pub fn call_leaf_builtin(
                     lookup_data_prop_chain(heap, sp, PropKey::Str(wk.prototype)).and_then(|p| p.as_obj())
                 })
                 .unwrap_or(default_proto);
-            Ok(JsValue::from_obj(heap.alloc(HeapObj::ArrayBuffer(JsArrayBuffer { data, max_byte_length: None, shared: is_sab, detached: false, proto: Some(out_proto) }))))
+            Ok(JsValue::from_obj(heap.alloc(HeapObj::ArrayBuffer(JsArrayBuffer { data, max_byte_length: None, shared: is_sab, detached: false, immutable: false, proto: Some(out_proto) }))))
         }
         B_MAP_SIZE_GET => {
             if let Some(r) = this_val.as_obj() {
@@ -6068,19 +5993,27 @@ pub fn call_leaf_builtin(
             }
             Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "TypedArray.prototype getter called on incompatible receiver"))
         }
-        // (typedArray, what): 0 length or -1 when out of bounds, 1 byte offset, 2 is length-tracking, 3 holds BigInts
+        // (typedArray, what): 0 length or -1 when out of bounds, 1 byte offset, 2 is length-tracking, 3 holds BigInts,
+        // 4 has an immutable buffer (also for a DataView)
         B_VM_TA_INFO => {
+            if let Some(HeapObj::DataView(dv)) = arg(0).as_obj().map(|r| heap.get(r)) {
+                return Ok(JsValue::from_bool(matches!(heap.get(dv.buffer), HeapObj::ArrayBuffer(ab) if ab.immutable)));
+            }
             let Some(HeapObj::TypedArray(t)) = arg(0).as_obj().map(|r| heap.get(r)) else { return Ok(JsValue::UNDEFINED) };
             Ok(match value_to_f64(arg(1), strings) as i32 {
                 0 => t.effective_length(heap).map_or(JsValue::from_i32(-1), |n| JsValue::from_i32(n as i32)),
                 1 => JsValue::from_i32(t.byte_offset as i32),
                 2 => JsValue::from_bool(t.length_tracking),
+                4 => JsValue::from_bool(t.is_immutable(heap)),
                 _ => JsValue::from_bool(matches!(t.kind, TypedArrayKind::BigInt64 | TypedArrayKind::BigUint64)),
             })
         }
         B_VM_VALIDATE_TA => {
             if let Some(r) = arg(0).as_obj() {
                 if let HeapObj::TypedArray(t) = heap.get(r) {
+                    if arg(1) == JsValue::TRUE && t.is_immutable(heap) {
+                        return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot write to an immutable ArrayBuffer"));
+                    }
                     if let Some(len) = t.effective_length(heap) {
                         return Ok(JsValue::from_i32(len as i32));
                     }
@@ -6199,7 +6132,7 @@ pub fn call_leaf_builtin(
                     }
                     _ => vec![0u8; new_len * esize],
                 };
-                let new_buf = heap.alloc(HeapObj::ArrayBuffer(JsArrayBuffer { data: bytes, max_byte_length: None, shared: false, detached: false, proto: Some(realm.array_buffer_proto) }));
+                let new_buf = heap.alloc(HeapObj::ArrayBuffer(JsArrayBuffer { data: bytes, max_byte_length: None, shared: false, detached: false, immutable: false, proto: Some(realm.array_buffer_proto) }));
                 Ok(JsValue::from_obj(heap.alloc(HeapObj::TypedArray(JsTypedArray {
                     buffer: new_buf,
                     kind,
@@ -6414,6 +6347,9 @@ pub fn call_leaf_builtin(
             };
             let (buf, bo) = (dv.buffer, dv.byte_offset);
             let eff_blen = dv.effective_byte_length(heap);
+            if matches!(heap.get(buf), HeapObj::ArrayBuffer(ab) if ab.immutable) {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot write to an immutable ArrayBuffer"));
+            }
             let off_f = if args.is_empty() || arg(0).is_undefined() {
                 0.0
             } else {
@@ -6576,6 +6512,7 @@ pub fn call_leaf_builtin(
                             max_byte_length: None,
                             shared: false,
                             detached: false,
+                            immutable: false,
                             proto: Some(realm.array_buffer_proto),
                         }));
                         return Ok(JsValue::from_obj(heap.alloc(HeapObj::TypedArray(JsTypedArray {
@@ -6639,6 +6576,7 @@ pub fn call_leaf_builtin(
                             max_byte_length: None,
                             shared: false,
                             detached: false,
+                            immutable: false,
                             proto: Some(realm.array_buffer_proto),
                         }));
                         return Ok(JsValue::from_obj(heap.alloc(HeapObj::TypedArray(JsTypedArray {
@@ -6666,6 +6604,7 @@ pub fn call_leaf_builtin(
                 max_byte_length: None,
                 shared: false,
                 detached: false,
+                immutable: false,
                 proto: Some(realm.array_buffer_proto),
             }));
             Ok(JsValue::from_obj(heap.alloc(HeapObj::TypedArray(JsTypedArray {
@@ -7027,158 +6966,104 @@ pub fn call_leaf_builtin(
         }
         B_INTL_DUR_FORMAT => Ok(JsValue::from_str(wk.empty)),
 
-        // --- Temporal (ES2026) ---
-        B_TEMP_VALUE_OF => crate::temporal::temporal_value_of_err(heap, strings, wk, realm),
-        B_TEMP_NOW_TZ => Ok(JsValue::from_str(strings.intern_str("UTC"))),
-        B_TEMP_INSTANT_CTOR => {
-            let Some(br) = arg(0).as_bigint() else {
-                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Temporal.Instant requires a BigInt epochNanoseconds"));
-            };
-            let (in_range, ms) = match heap.get(br) {
-                HeapObj::BigInt(bi) => {
-                    let limit = JsBigInt::parse_str("8640000000000000000000").unwrap();
-                    let neg_limit = limit.neg();
-                    if bi < &neg_limit || bi > &limit {
-                        (false, 0.0)
-                    } else {
-                        let million = JsBigInt::from_i64(1_000_000);
-                        let (mut q, r) = bi.div_rem(&million).unwrap_or((JsBigInt::zero(), JsBigInt::zero()));
-                        if bi < &JsBigInt::zero() && !r.is_zero() {
-                            q = q.sub(&JsBigInt::from_i64(1));
-                        }
-                        (true, q.to_f64())
-                    }
-                }
-                _ => return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Temporal.Instant requires a BigInt")),
-            };
-            if !in_range {
-                return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Instant epochNanoseconds out of range"));
-            }
-            Ok(crate::temporal::temporal_instant_from_ms(ms, realm.temp_instant_proto, heap, strings))
+        // --- For temporal.js and intl.js ---
+        B_VM_MAKE_RECORD => {
+            // __vm__.makeRecord(proto, record): an object whose internal slots are the properties of `record`
+            let mut object = JsObject::new(arg(0).as_obj());
+            object.cls = CLS_RECORD;
+            object.primitive = Some(arg(1));
+            Ok(JsValue::from_obj(heap.alloc(HeapObj::Object(object))))
         }
-        B_TEMP_INSTANT_FROM_MS => {
-            let ms = to_number_checked(arg(0), heap, strings, wk, realm)?;
-            if !ms.is_finite() || ms.fract() != 0.0 || ms.abs() > 8_640_000_000_000_000.0 {
-                return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Instant epochMilliseconds out of range"));
+        B_VM_RECORD_OF => Ok(match arg(0).as_obj().map(|r| heap.get(r)) {
+            Some(HeapObj::Object(o)) if o.cls == CLS_RECORD => o.primitive.unwrap_or(JsValue::UNDEFINED),
+            _ => JsValue::UNDEFINED,
+        }),
+        B_VM_MARK_LAZY => {
+            // __vm__.markLazy(native, on): see FB_LAZY_GLOBALS
+            if let Some(HeapObj::NativeFn(nf)) = arg(0).as_obj().map(|r| heap.get_mut(r)) {
+                nf.fb_mode = nf.fb_mode & !crate::heap::FB_LAZY_GLOBALS
+                    | if arg(1) == JsValue::TRUE { crate::heap::FB_LAZY_GLOBALS } else { 0 };
             }
-            Ok(crate::temporal::temporal_instant_from_ms(ms, realm.temp_instant_proto, heap, strings))
+            Ok(JsValue::UNDEFINED)
         }
-        B_TEMP_DURATION_CTOR => {
-            let mut vals = [0.0_f64; 10];
-            let mut sign: i8 = 0;
-            for i in 0..10 {
-                if i < args.len() && !arg(i).is_undefined() {
-                    let v = to_number_checked(arg(i), heap, strings, wk, realm)?;
-                    if !v.is_finite() || v.fract() != 0.0 {
-                        return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Duration fields must be finite integers"));
-                    }
-                    let clean = if v == 0.0 { 0.0 } else { v };
-                    if clean > 0.0 {
-                        if sign < 0 {
-                            return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Duration fields must have the same sign"));
-                        }
-                        sign = 1;
-                    } else if clean < 0.0 {
-                        if sign > 0 {
-                            return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Duration fields must have the same sign"));
-                        }
-                        sign = -1;
-                    }
-                    vals[i] = clean;
-                }
-            }
-            // ES262 IsValidDuration: |years|, |months|, |weeks| < 2**32;
-            // |total_time_ns| < 2**53 * 10**9 (computed in exact i128!)
-            const MAX_YMW: f64 = 4294967296.0; // 2**32
-            if vals[0].abs() >= MAX_YMW || vals[1].abs() >= MAX_YMW || vals[2].abs() >= MAX_YMW {
-                return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Duration calendar field out of range"));
-            }
-            const MAX_TIME_NS: i128 = 9_007_199_254_740_992_i128 * 1_000_000_000_i128;
-            let mut total_ns: i128 = 0;
-            let weights: [i128; 7] = [
-                86_400_000_000_000,
-                3_600_000_000_000,
-                60_000_000_000,
-                1_000_000_000,
-                1_000_000,
-                1_000,
-                1,
+        B_VM_FIND_ZONE => {
+            // __vm__.findZone(name) => [index, name, primary name]
+            let name = arg(0).as_str().map(|s| strings.get(s).to_rust_string()).unwrap_or_default();
+            let Some(index) = crate::temporal::find_zone(&name) else { return Ok(JsValue::UNDEFINED) };
+            let zone = crate::time_data::ZONE_NAMES[index];
+            let primary = crate::time_data::ZONE_NAMES[zone.1 as usize].0;
+            let elements = vec![
+                JsValue::from_i32(index as i32),
+                JsValue::from_str(strings.intern_str(zone.0)),
+                JsValue::from_str(strings.intern_str(primary)),
             ];
-            for (idx, &w) in weights.iter().enumerate() {
-                let a = vals[3 + idx].abs();
-                if a >= (MAX_TIME_NS as f64) / (w as f64) {
-                    return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Duration time field out of range"));
-                }
-                let term = (a as i128).saturating_mul(w);
-                total_ns = total_ns.saturating_add(term);
-                if total_ns >= MAX_TIME_NS {
-                    return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Duration time field out of range"));
-                }
+            Ok(JsValue::from_obj(heap.alloc(HeapObj::Array(JsArray::from_vec(elements, None)))))
+        }
+        B_VM_ZONE_OFFSET => {
+            // (index, epoch seconds) => seconds east of UTC
+            let offset = heap.zones.offset(value_to_f64(arg(0), strings) as usize, value_to_f64(arg(1), strings) as i64);
+            Ok(offset.map_or(JsValue::UNDEFINED, |n| JsValue::from_f64(n as f64)))
+        }
+        B_VM_ZONE_TRANSITION => {
+            // (index, epoch seconds, forward) => epoch seconds of the next or previous transition
+            let at = heap.zones.transition(value_to_f64(arg(0), strings) as usize, value_to_f64(arg(1), strings) as i64, arg(2) == JsValue::TRUE);
+            Ok(at.map_or(JsValue::UNDEFINED, |n| JsValue::from_f64(n as f64)))
+        }
+        B_VM_CALENDAR_DATE | B_VM_CALENDAR_YEAR => {
+            // calendarDate(calendar, epoch day) => [year, month, day, days in month, day of year, ...year]
+            // calendarYear(calendar, year) => [epoch day of the new year, leap month, days, months, ...month lengths]
+            use crate::temporal::{calendar_date, calendar_year, Calendar};
+            let Some(calendar) = Calendar::from_index(value_to_f64(arg(0), strings) as i32) else { return Ok(JsValue::UNDEFINED) };
+            let n = value_to_f64(arg(1), strings) as i64;
+            let mut out = Vec::new();
+            let year = if id == B_VM_CALENDAR_DATE {
+                let (number, year, month, day) = calendar_date(calendar, n);
+                out.extend([number, month, day, year.lengths[month as usize - 1], n - year.start + 1]);
+                year
+            } else {
+                calendar_year(calendar, n)
+            };
+            out.extend([year.start, year.leap, year.days(), year.lengths.len() as i64]);
+            if id == B_VM_CALENDAR_YEAR {
+                out.extend(&year.lengths);
             }
-            Ok(crate::temporal::make_duration(vals, realm.temp_duration_proto, heap, strings))
+            let elements = out.into_iter().map(|n| JsValue::from_number(n as f64)).collect();
+            Ok(JsValue::from_obj(heap.alloc(HeapObj::Array(JsArray::from_vec(elements, None)))))
         }
-        B_TEMP_PLAIN_DATE_CTOR => {
-            let y = value_to_f64(arg(0), strings) as i64;
-            let m = value_to_f64(arg(1), strings) as i64;
-            let d = value_to_f64(arg(2), strings) as i64;
-            let cal = if args.len() >= 4 && !arg(3).is_undefined() {
-                crate::temporal::temporal_str_or_empty(arg(3), heap, strings, wk)
-            } else { "iso8601".to_string() };
-            crate::temporal::make_plain_date(y, m, d, &cal, realm.temp_plain_date_proto, heap, strings, wk, realm)
+        B_VM_PARSE_DATE => {
+            // (string, accepted formats) => [year, month, day, time, has Z, offset, zone, calendar]
+            let text = arg(0).as_str().map(|s| strings.get(s).to_rust_string()).unwrap_or_default();
+            let Some(p) = crate::temporal::parse_date_time(&text, value_to_f64(arg(1), strings) as u32) else { return Ok(JsValue::UNDEFINED) };
+            let time = p.time.map_or(JsValue::UNDEFINED, |time| {
+                let elements = time.iter().map(|&n| JsValue::from_i32(n as i32)).collect();
+                JsValue::from_obj(heap.alloc(HeapObj::Array(JsArray::from_vec(elements, None))))
+            });
+            let mut text = |s: Option<String>| s.map_or(JsValue::UNDEFINED, |s| JsValue::from_str(strings.intern_str(&s)));
+            let elements = vec![
+                p.year.map_or(JsValue::UNDEFINED, |y| JsValue::from_i32(y as i32)),
+                JsValue::from_i32(p.month as i32),
+                JsValue::from_i32(p.day as i32),
+                time,
+                JsValue::from_bool(p.z),
+                text(p.offset),
+                text(p.zone),
+                text(p.calendar),
+            ];
+            Ok(JsValue::from_obj(heap.alloc(HeapObj::Array(JsArray::from_vec(elements, None)))))
         }
-        B_TEMP_PLAIN_DATE_FROM => {
-            crate::temporal::temporal_plain_date_from(arg(0), realm.temp_plain_date_proto, heap, strings, wk, realm)
+        B_VM_PARSE_DURATION => {
+            let text = arg(0).as_str().map(|s| strings.get(s).to_rust_string()).unwrap_or_default();
+            let Some(parts) = crate::temporal::parse_duration(&text) else { return Ok(JsValue::UNDEFINED) };
+            let elements = parts.iter().map(|&n| JsValue::from_number(n)).collect();
+            Ok(JsValue::from_obj(heap.alloc(HeapObj::Array(JsArray::from_vec(elements, None)))))
         }
-        B_TEMP_PLAIN_DATE_TO_STR => Ok(crate::temporal::temporal_plain_date_to_string(this_val, heap, strings)),
-        B_TEMP_PLAIN_TIME_CTOR => {
-            let g = |i: usize| if i < args.len() && !arg(i).is_undefined() { value_to_f64(arg(i), strings) as i64 } else { 0 };
-            crate::temporal::make_plain_time(g(0), g(1), g(2), g(3), g(4), g(5), realm.temp_plain_time_proto, heap, strings, wk, realm)
+        B_VM_PARSE_OFFSET => {
+            // "+01:30" => [nanoseconds, has seconds]
+            let text = arg(0).as_str().map(|s| strings.get(s).to_rust_string()).unwrap_or_default();
+            let Some((nanos, seconds)) = crate::temporal::parse_offset(&text) else { return Ok(JsValue::UNDEFINED) };
+            let elements = vec![JsValue::from_f64(nanos as f64), JsValue::from_bool(seconds)];
+            Ok(JsValue::from_obj(heap.alloc(HeapObj::Array(JsArray::from_vec(elements, None)))))
         }
-        B_TEMP_PLAIN_TIME_TO_STR => Ok(crate::temporal::temporal_plain_time_to_string(this_val, heap, strings)),
-        B_TEMP_PLAIN_DT_CTOR => {
-            let mut vals = [0i64; 9];
-            for i in 0..9 {
-                if i < args.len() && !arg(i).is_undefined() {
-                    vals[i] = value_to_f64(arg(i), strings) as i64;
-                }
-            }
-            let cal = if args.len() >= 10 && !arg(9).is_undefined() {
-                crate::temporal::temporal_str_or_empty(arg(9), heap, strings, wk)
-            } else { "iso8601".to_string() };
-            crate::temporal::make_plain_datetime(vals[0], vals[1], vals[2], vals[3], vals[4], vals[5], vals[6], vals[7], vals[8], &cal, realm.temp_plain_dt_proto, heap, strings, wk, realm)
-        }
-        B_TEMP_PLAIN_YM_CTOR => {
-            let y = value_to_f64(arg(0), strings) as i64;
-            let m = value_to_f64(arg(1), strings) as i64;
-            crate::temporal::make_plain_date(y, m, 1, "iso8601", realm.temp_plain_ym_proto, heap, strings, wk, realm)
-        }
-        B_TEMP_PLAIN_MD_CTOR => {
-            let m = value_to_f64(arg(0), strings) as i64;
-            let d = value_to_f64(arg(1), strings) as i64;
-            crate::temporal::make_plain_date(1972, m, d, "iso8601", realm.temp_plain_md_proto, heap, strings, wk, realm)
-        }
-        B_TEMP_ZDT_CTOR => {
-            let ms = if let Some(br) = arg(0).as_bigint() {
-                match heap.get(br) { HeapObj::BigInt(bi) => (bi.to_f64() / 1_000_000.0).trunc(), _ => 0.0 }
-            } else { 0.0 };
-            let tz = if args.len() >= 2 && !arg(1).is_undefined() {
-                crate::temporal::temporal_str_or_empty(arg(1), heap, strings, wk)
-            } else { "UTC".to_string() };
-            let cal = if args.len() >= 3 && !arg(2).is_undefined() {
-                crate::temporal::temporal_str_or_empty(arg(2), heap, strings, wk)
-            } else { "iso8601".to_string() };
-            Ok(crate::temporal::make_zoned_datetime(ms, &tz, &cal, realm.temp_zdt_proto, heap, strings))
-        }
-        B_TEMP_PLAIN_DATE_COMPARE => {
-            crate::temporal::temporal_plain_date_compare(arg(0), arg(1), realm.temp_plain_date_proto, heap, strings, wk, realm)
-        }
-        B_TEMP_PLAIN_DATE_EQUALS => {
-            crate::temporal::temporal_plain_date_equals(this_val, arg(0), realm.temp_plain_date_proto, heap, strings, wk, realm)
-        }
-        B_TEMP_PLAIN_DT_TO_STR => Ok(crate::temporal::temporal_plain_dt_to_string(this_val, heap, strings)),
-        B_TEMP_DURATION_TO_STR => Ok(crate::temporal::temporal_duration_to_string(this_val, heap, strings)),
-        B_TEMP_PLAIN_YM_TO_STR => Ok(crate::temporal::temporal_plain_ym_to_string(this_val, heap, strings)),
-        B_TEMP_PLAIN_MD_TO_STR => Ok(crate::temporal::temporal_plain_md_to_string(this_val, heap, strings)),
         B_THROW_TYPE_ERROR => Err(make_error_obj(
             heap,
             strings,
@@ -8566,7 +8451,21 @@ pub fn make_stdlib_internals(
     def_method(heap, strings, function_proto, obj, "defineBuiltin", B_VM_DEFINE_BUILTIN, 5);
     def_method(heap, strings, function_proto, obj, "defineAccessor", B_VM_DEFINE_ACCESSOR, 4);
     def_method(heap, strings, function_proto, obj, "defineRootHook", B_VM_DEFINE_ROOT_HOOK, 2);
-    def_method(heap, strings, function_proto, obj, "validateTA", B_VM_VALIDATE_TA, 1);
+    def_method(heap, strings, function_proto, obj, "validateTA", B_VM_VALIDATE_TA, 2);
+    def_method(heap, strings, function_proto, obj, "newRealm", B_VM_NEW_REALM, 0);
+    def_method(heap, strings, function_proto, obj, "realmHook", B_VM_REALM_HOOK, 2);
+    def_method(heap, strings, function_proto, obj, "compileInfo", B_VM_COMPILE_INFO, 1);
+    def_method(heap, strings, function_proto, obj, "markLazy", B_VM_MARK_LAZY, 2);
+    def_method(heap, strings, function_proto, obj, "makeRecord", B_VM_MAKE_RECORD, 2);
+    def_method(heap, strings, function_proto, obj, "recordOf", B_VM_RECORD_OF, 2);
+    def_method(heap, strings, function_proto, obj, "findZone", B_VM_FIND_ZONE, 2);
+    def_method(heap, strings, function_proto, obj, "zoneOffset", B_VM_ZONE_OFFSET, 2);
+    def_method(heap, strings, function_proto, obj, "zoneTransition", B_VM_ZONE_TRANSITION, 2);
+    def_method(heap, strings, function_proto, obj, "calendarDate", B_VM_CALENDAR_DATE, 2);
+    def_method(heap, strings, function_proto, obj, "calendarYear", B_VM_CALENDAR_YEAR, 2);
+    def_method(heap, strings, function_proto, obj, "parseDate", B_VM_PARSE_DATE, 2);
+    def_method(heap, strings, function_proto, obj, "parseDuration", B_VM_PARSE_DURATION, 2);
+    def_method(heap, strings, function_proto, obj, "parseOffset", B_VM_PARSE_OFFSET, 2);
     def_method(heap, strings, function_proto, obj, "taInfo", B_VM_TA_INFO, 2);
     def_method(heap, strings, function_proto, obj, "call", B_VM_CALL, 2);
     def_method(heap, strings, function_proto, obj, "proxyInfo", B_VM_PROXY_INFO, 1);
@@ -8578,8 +8477,10 @@ pub fn make_stdlib_internals(
     let host_import = PropKey::Str(strings.intern_str("hostImport"));
     if let Some(props) = heap.own_props_mut(obj) {
         prop_list_define(props, host_import, PropDesc::data(JsValue::UNDEFINED));
+        prop_list_define(props, PropKey::Str(strings.intern_str("realmId")), PropDesc::data(JsValue::ZERO));
     }
     def_method(heap, strings, function_proto, obj, "modSetStatus", B_VM_MOD_SET_STATUS, 3);
+    def_method(heap, strings, function_proto, obj, "modSetDeferredNs", B_VM_MOD_SET_DEFERRED_NS, 2);
     def_method(heap, strings, function_proto, obj, "execModBody", B_VM_EXEC_MOD_BODY, 1);
     def_method(heap, strings, function_proto, obj, "markError", B_VM_MARK_ERROR, 1);
     def_method(heap, strings, function_proto, obj, "nextPresentIndex", B_VM_NEXT_PRESENT_INDEX, 3);
@@ -8597,6 +8498,25 @@ pub fn make_stdlib_internals(
     def_method(heap, strings, function_proto, obj, "regexpFlags", B_VM_REGEXP_FLAGS, 1);
     def_method(heap, strings, function_proto, obj, "regexpMatch", B_VM_REGEXP_MATCH, 3);
     def_method(heap, strings, function_proto, obj, "regexpScan", B_VM_REGEXP_SCAN, 4);
+    def_method(heap, strings, function_proto, obj, "regexpLast", B_VM_REGEXP_LAST, 1);
+    def_method(heap, strings, function_proto, obj, "regexpSetInput", B_VM_REGEXP_SET_INPUT, 1);
+    def_method(heap, strings, function_proto, obj, "regexpInit", B_VM_REGEXP_INIT, 3);
+    def_method(heap, strings, function_proto, obj, "regexpIsLegacy", B_VM_REGEXP_IS_LEGACY, 1);
     def_method(heap, strings, function_proto, obj, "isConstructor", B_VM_IS_CONSTRUCTOR, 1);
     obj
+}
+
+fn compile_regexp(
+    pattern: JsValue,
+    flags: JsValue,
+    heap: &mut Heap,
+    strings: &mut StringPool,
+    wk: &WellKnownStrings,
+    realm: &Realm,
+) -> Result<JsRegExp, JsValue> {
+    let text = |v: JsValue, strings: &StringPool| v.as_str().map(|s| strings.get(s).clone());
+    let pattern = text(pattern, strings).map_or(Vec::new(), |s| s.to_utf16());
+    let flags = text(flags, strings).map_or(String::new(), |s| s.to_rust_string());
+    JsRegExp::compile(&pattern, &flags, strings, Some(realm.regexp_proto))
+        .map_err(|e| make_error_obj(heap, strings, wk, realm.syntax_error_proto, "SyntaxError", &e))
 }

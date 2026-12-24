@@ -12,6 +12,27 @@ export function parseScriptGrammar(source: string, strict: boolean) {
     return { prefix, tree }
 }
 
+/** Turns the HTML-like comments of Annex B.1.1 into line comments without moving any code. */
+export function replaceHtmlComments(source: string): string {
+    if (!/<!--|-->/.test(source)) return source
+    const starts = new Set<number>()
+    try {
+        acorn.parse(source, {
+            ecmaVersion: 'latest',
+            allowReturnOutsideFunction: true,
+            allowSuperOutsideMethod: true,
+            checkPrivateFields: false,
+            onComment: (block, _text, start) => {
+                if (!block && source[start] !== '/' && source[start] !== '#') starts.add(start)
+            },
+        })
+    } catch {
+        // The compiler reports the error. Comments before it still count.
+    }
+    if (!starts.size) return source
+    return source.replace(/<!--|-->/g, (text, start) => starts.has(start) ? '//'.padEnd(text.length) : text)
+}
+
 // Only retry a rejected script after the JS parser has validated the entire
 // input. Keep TypeScript's tree shape for codegen and restore source positions.
 export function recoverScriptGrammar(source: string, strict: boolean): ts.SourceFile | undefined {

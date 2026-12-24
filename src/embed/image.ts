@@ -50,7 +50,8 @@ export interface VmExports {
     vm_module_bind_import(vm: number, module: number, target: number, localLength: number, exportLength: number): void
     vm_module_bind_deferred_import(vm: number, module: number, target: number, localLength: number): void
     vm_module_finish_namespace(vm: number, module: number, count: number): void
-    vm_module_set_deps(vm: number, module: number, hasAwait: number, count: number): void
+    vm_module_set_deps(vm: number, module: number, hasAwait: number, count: number, asyncCount: number): void
+    vm_switch_realm(vm: number, realm: number): number
 }
 
 /** The answer of `vm_step` and `vm_drain_microtasks` */
@@ -69,7 +70,7 @@ export const VmStatus = {
 export const VM = 0
 
 const encoder = new TextEncoder()
-const decoder = new TextDecoder()
+const decoder = new TextDecoder('utf-8', { ignoreBOM: true })
 
 export function instantiate(module: WebAssembly.Module): VmExports {
     const vm = new WebAssembly.Instance(module).exports as unknown as VmExports
@@ -95,6 +96,27 @@ export function writeText(vm: VmExports, text: string): number {
 
 export function readText(vm: VmExports, length: number): string {
     return decoder.decode(new Uint8Array(vm.memory.buffer, vm.vm_io_buf_ptr(VM), length))
+}
+
+/** Like `readText`, for the result of `vm_compile_source` */
+export function readSource(vm: VmExports, length: number): string {
+    return decodeSource(new Uint8Array(vm.memory.buffer, vm.vm_io_buf_ptr(VM), length))
+}
+
+/** Decodes UTF-8 in which lone surrogates are encoded as well. */
+export function decodeSource(bytes: Uint8Array): string {
+    const text = decoder.decode(bytes)
+    if (!text.includes('\ufffd')) return text
+    let out = ''
+    let start = 0
+    for (let i = 0; i + 2 < bytes.length; i++) {
+        if (bytes[i] !== 0xed || bytes[i + 1] < 0xa0) continue
+        out += decoder.decode(bytes.subarray(start, i))
+        out += String.fromCharCode(0xd000 | (bytes[i + 1] & 0x3f) << 6 | bytes[i + 2] & 0x3f)
+        start = i + 3
+        i += 2
+    }
+    return out + decoder.decode(bytes.subarray(start))
 }
 
 const PAGE = 4096

@@ -182,7 +182,7 @@ const session = createSession({ modules: { load: url => readModule(url) } }) // 
 await session.evaluateModule('import { a } from "./a.js"', { url: 'app:/main.js' })
 ```
 
-`modules.resolve(specifier, referrer)` replaces the default URL resolution. JSON modules need `with { type: 'json' }`.
+`modules.resolve(specifier, referrer)` replaces the default URL resolution. Imports `with { type: 'json' }` and `'text'` need the text of the file from `load`, and `'bytes'` needs a `Uint8Array`.
 
 ### Snapshots
 

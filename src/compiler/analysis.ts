@@ -7,6 +7,8 @@ export type VariableDeclaration = {
 } | {
     type: VariableType.Function
     node: ts.Node
+    /** Declared in a block: visible only there, and a conflict for a `var` of the same name. */
+    lexical?: boolean
 }
 
 export type VariableRoot = ts.SourceFile |
@@ -119,13 +121,63 @@ export function isNonAnnexBFunctionDeclaration(node: ts.FunctionDeclaration): bo
     return node.asteriskToken != null || isAsyncFunctionDeclaration(node)
 }
 
-export function isLexicalSwitchFunctionDeclaration(node: ts.FunctionDeclaration, parentMap: ParentMap): boolean {
-    if (!isNonAnnexBFunctionDeclaration(node)) {
-        return false
+/** The block or switch body that a function declaration belongs to, if it is not at the top level of a function or script. */
+export function getBlockFunctionScope(node: ts.FunctionDeclaration, parentMap: ParentMap): ts.Block | ts.CaseBlock | undefined {
+    let pair = parentMap.get(node)
+    while (pair && ts.isLabeledStatement(pair.node)) pair = parentMap.get(pair.node)
+    const parent = pair?.node
+    if (parent == null) {
+        return undefined
     }
 
-    const parent = parentMap.get(node)?.node
-    return parent != null && (ts.isCaseClause(parent) || ts.isDefaultClause(parent))
+    if (ts.isBlock(parent)) {
+        const owner = parentMap.get(parent)
+        const isFunctionBody = owner?.key === 'body' && (ts.isFunctionLike(owner.node) || ts.isClassStaticBlockDeclaration(owner.node))
+        return isFunctionBody ? undefined : parent
+    }
+
+    if (ts.isCaseClause(parent) || ts.isDefaultClause(parent)) {
+        return parent.parent
+    }
+
+    return undefined
+}
+
+/** The function declarations directly in a block or switch body, without those hidden by a later one of the same name. */
+export function getBlockFunctions(node: ts.Block | ts.CaseBlock): ts.FunctionDeclaration[] {
+    const found = new Map<string, ts.FunctionDeclaration>()
+    const statements = ts.isBlock(node) ? node.statements : node.clauses.flatMap((clause) => [...clause.statements])
+    for (let statement of statements) {
+        while (ts.isLabeledStatement(statement)) statement = statement.statement
+        if (ts.isFunctionDeclaration(statement) && statement.name) {
+            found.set(statement.name.text, statement)
+        }
+    }
+    return [...found.values()]
+}
+
+/** Sloppy code allows a function declaration as the body of an `if`. It has a block of its own. */
+export function wrapIfFunctions(node: ts.Node) {
+    const wrap = (owner: ts.IfStatement, key: 'thenStatement' | 'elseStatement') => {
+        const statement = owner[key]
+        if (!statement || !ts.isFunctionDeclaration(statement)) {
+            return
+        }
+        const block = ts.setTextRange(ts.factory.createBlock([statement]), statement)
+        Object.assign(statement, { parent: block })
+        Object.assign(block, { parent: owner })
+        Object.assign(owner, { [key]: block })
+    }
+
+    function visit(current: ts.Node) {
+        if (ts.isIfStatement(current)) {
+            wrap(current, 'thenStatement')
+            wrap(current, 'elseStatement')
+        }
+        current.forEachChild(visit)
+    }
+
+    visit(node)
 }
 
 function hasUseStrictDirective(statements: readonly ts.Statement[]): boolean {
@@ -154,15 +206,6 @@ function isStrictDeclarationContext(node: ts.Node, parentMap: ParentMap, withStr
             return true
         }
 
-        if (
-            ts.isMethodDeclaration(current)
-            || ts.isGetAccessorDeclaration(current)
-            || ts.isSetAccessorDeclaration(current)
-            || ts.isConstructorDeclaration(current)
-        ) {
-            return true
-        }
-
         if (ts.isBlock(current)) {
             const owner = parentMap.get(current)?.node
             if (owner != null && ts.isFunctionLike(owner) && hasUseStrictDirective(current.statements)) {
@@ -178,33 +221,6 @@ function isStrictDeclarationContext(node: ts.Node, parentMap: ParentMap, withStr
     }
 
     return false
-}
-
-export function getStrictLexicalFunctionDeclarationScope(
-    node: ts.FunctionDeclaration,
-    parentMap: ParentMap,
-    withStrict: boolean
-): ts.Block | ts.CaseBlock | undefined {
-    if (!isStrictDeclarationContext(node, parentMap, withStrict)) {
-        return undefined
-    }
-
-    const parent = parentMap.get(node)?.node
-    if (parent == null) {
-        return undefined
-    }
-
-    if (ts.isBlock(parent)) {
-        const blockParent = parentMap.get(parent)
-        const isFunctionBody = blockParent?.key === 'body' && (ts.isFunctionLike(blockParent.node) || ts.isClassStaticBlockDeclaration(blockParent.node))
-        return isFunctionBody ? undefined : parent
-    }
-
-    if (ts.isCaseClause(parent) || ts.isDefaultClause(parent)) {
-        return findAncient<ts.CaseBlock>(node, parentMap, (ancestor): ancestor is ts.CaseBlock => ts.isCaseBlock(ancestor))
-    }
-
-    return undefined
 }
 
 function bindingNameHasParameterExpressions(name: ts.BindingName): boolean {
@@ -346,6 +362,8 @@ export function resolveScopes(node: ts.Node, parentMap: ParentMap, functions: Fu
         return null
     }
 
+    const blockFunctions: ts.FunctionDeclaration[] = []
+
     function visit(current: ts.Node) {
         if (ts.isImportDeclaration(current) || ts.isExportDeclaration(current)) {
             return
@@ -426,12 +444,8 @@ export function resolveScopes(node: ts.Node, parentMap: ParentMap, functions: Fu
         if (ts.isFunctionDeclaration(current)) {
             const fnName = current.name?.text ?? anonymousDefault
             if (fnName) {
-                const strictLexicalScope = getStrictLexicalFunctionDeclarationScope(current, parentMap, withStrict)
-                const lexicalSwitchCaseBlock = strictLexicalScope == null && isLexicalSwitchFunctionDeclaration(current, parentMap)
-                    ? findAncient(current, parentMap, (ancestor): ancestor is ts.CaseBlock => ts.isCaseBlock(ancestor))
-                    : undefined
-                const targetScope = strictLexicalScope
-                    ?? lexicalSwitchCaseBlock
+                const block = getBlockFunctionScope(current, parentMap)
+                const targetScope = block
                     ?? getOwningFunctionBodyScope(current)
                     ?? findAncient(current, parentMap, (ancestor) => (functions as Set<ts.Node>).has(ancestor))
                 if (targetScope === undefined) {
@@ -439,8 +453,12 @@ export function resolveScopes(node: ts.Node, parentMap: ParentMap, functions: Fu
                 }
                 scopes.get(targetScope)!.set(fnName, {
                     type: VariableType.Function,
-                    node: current
+                    node: current,
+                    lexical: block !== undefined
                 })
+                if (block !== undefined && !isNonAnnexBFunctionDeclaration(current)) {
+                    blockFunctions.push(current)
+                }
             }
         }
 
@@ -476,6 +494,61 @@ export function resolveScopes(node: ts.Node, parentMap: ParentMap, functions: Fu
     }
 
     visit(node)
+
+    // Annex B.3.3: in sloppy code, a function in a block also sets a `var` when its declaration
+    // is evaluated, unless such a `var` would be an early error or has the name of a parameter.
+    const hoisted = new Set<ts.FunctionDeclaration>()
+    for (const declaration of blockFunctions) {
+        if (isStrictDeclarationContext(declaration, parentMap, withStrict)) {
+            continue
+        }
+        const name = declaration.name!.text
+        const target = findHoistTarget(declaration, name)
+        if (target === undefined) {
+            continue
+        }
+        hoisted.add(declaration)
+        const scope = scopes.get(target)!
+        const existing = scope.get(name)
+        if (existing === undefined || (existing.type === VariableType.Function && existing.node === target)) {
+            scope.set(name, { type: ts.isSourceFile(target) ? VariableType.BlockFunction : VariableType.Var })
+        }
+    }
+    return hoisted
+
+    function findHoistTarget(declaration: ts.FunctionDeclaration, name: string): ts.Node | undefined {
+        const isLexical = (item: VariableDeclaration | undefined) => item !== undefined && (
+            item.type === VariableType.Let || item.type === VariableType.Const
+            || (item.type === VariableType.Function && !!item.lexical)
+        )
+        let current = parentMap.get(getBlockFunctionScope(declaration, parentMap)!)?.node
+        while (current !== undefined) {
+            if (functions.has(current as VariableRoot)) {
+                const root = current as VariableRoot
+                if (ts.isFunctionLike(root) && root.parameters.some((parameter) =>
+                    extractVariable(parameter.name).some((variable) => variable.text === name))) {
+                    return undefined
+                }
+                const target = getFunctionBodyScopeNode(root) ?? root
+                const existing = scopes.get(target)!.get(name)
+                // The arguments object counts as a parameter.
+                if (name === 'arguments' && ts.isFunctionLike(root) && !ts.isArrowFunction(root) && existing?.type !== VariableType.Function) {
+                    return undefined
+                }
+                return isLexical(existing) ? undefined : target
+            }
+            if (ts.isCatchClause(current)) {
+                const binding = current.variableDeclaration?.name
+                if (binding && !ts.isIdentifier(binding) && extractVariable(binding).some((variable) => variable.text === name)) {
+                    return undefined
+                }
+            } else if (isLexical(scopes.get(current)?.get(name))) {
+                return undefined
+            }
+            current = parentMap.get(current)?.node
+        }
+        return undefined
+    }
 }
 
 export function linkScopes(node: ts.Node, parentMap: ParentMap, scopes: Scopes, scopeChild: ScopeChild) {

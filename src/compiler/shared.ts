@@ -84,6 +84,8 @@ export const enum VariableType {
     Const = 3,
     Parameter = 4,
     Function = 5,
+    /** Annex B.3.3: a `var` for a function in a block of a sloppy script or eval, dropped if it would conflict. */
+    BlockFunction = 6,
 }
 
 export const enum SetFlag {
@@ -1064,6 +1066,12 @@ export const enum OpCode {
      * Result: `{ value }` with the value to await, or undefined if there is no such method
      */
     AsyncIteratorReturn,
+    /**
+     * Finds the variable environment that a function declared in a block is also copied to.
+     * Stack (bottom to top): name
+     * Result: a reference for `Set`, or undefined if the function was not hoisted
+     */
+    ResolveFunctionVar,
 }
 
 export const enum ResolveType {

@@ -350,3 +350,5 @@ for (using resource of [null]) {}
 
 function decorate() {}
 @decorate class Decorated { @decorate method() {} }
+
+{ function hoistedFromBlock() {} }

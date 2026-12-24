@@ -100,7 +100,8 @@ pub enum Insn {
     ResetCaptureGroup(CaptureGroupID),
 
     /// Perform a backreference match.
-    BackRef(u32),
+    /// The flag is whether case is ignored.
+    BackRef(u32, bool),
 
     /// Match the next character against the bracket contents, stored at the given index in the CompiledRegex.
     Bracket(usize),
@@ -128,6 +129,8 @@ pub enum Insn {
     /// \w or \W word boundaries.
     WordBoundary {
         invert: bool,
+        /// Whether both the `i` flag and a Unicode flag apply.
+        folded: bool,
     },
 
     /// Match any of the contained chars

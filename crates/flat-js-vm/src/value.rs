@@ -366,13 +366,20 @@ pub fn js_number_to_string(n: f64) -> String {
     }
     let neg = n.is_sign_negative();
     let abs_n = n.abs();
-    // Fast path for exact small integers
+    // Fast path for integers that have all their digits. Larger ones need the shortest digits that identify them.
     let i = abs_n as i64;
-    if (i as f64) == abs_n && i < 1_000_000_000_000_000_000 {
+    if (i as f64) == abs_n && i < 9_007_199_254_740_992 {
         return if neg { format!("-{i}") } else { i.to_string() };
     }
     // Exact ES262 Number::toString (6.1.6.1.20) using Rust's shortest-decimal {:e}
-    let sci = format!("{abs_n:e}");
+    let mut sci = format!("{abs_n:e}");
+    if abs_n > 1e9 && sci.len() > 17 {
+        // Two numbers of this length can be equally close. Rust takes the upper one, but JS the even one.
+        let even = format!("{:.*e}", sci.find('e').unwrap_or(2) - 2, abs_n);
+        if even.parse() == Ok(abs_n) {
+            sci = even;
+        }
+    }
     let (mantissa, exp_str) = sci.split_once('e').unwrap_or((&sci, "0"));
     let exp: i32 = exp_str.parse().unwrap_or(0);
     let mut digits = String::with_capacity(mantissa.len());

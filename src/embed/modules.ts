@@ -22,7 +22,7 @@ export interface ModuleHooks {
     load(url: string, type: string): Promise<Bytecode>
 }
 
-type Target = { key: string; name: string | null }
+type Target = { key: string; name: string | null; deferred?: boolean }
 
 const moduleKey = (url: string, type: string) => (type ? `${type}:${url}` : url)
 
@@ -87,7 +87,7 @@ export class ModuleRegistry {
             const { link, deps } = node(key)
             const own = link.exports.find(([exported]) => exported === name)?.[1]
             if (typeof own === 'string') return { key, name: own }
-            if (own) return own[1] === null ? { key: deps[own[0]], name: null } : resolveExport(deps[own[0]], own[1], seen)
+            if (own) return own[1] === null ? { key: deps[own[0]], name: null, deferred: link.requests[own[0]].deferred } : resolveExport(deps[own[0]], own[1], seen)
             if (name === 'default') return undefined
             let found: Target | undefined
             for (const star of link.stars) {
@@ -107,6 +107,13 @@ export class ModuleRegistry {
             for (const [name] of link.exports) names.add(name)
             for (const star of link.stars) for (const name of exportedNames(deps[star], seen)) if (name !== 'default') names.add(name)
             return names
+        }
+        /** The modules with top-level `await` among a module and what it needs, which `import defer` can not defer */
+        const asyncDependencies = (key: string, seen = new Set<string>()): string[] => {
+            if (seen.has(key)) return []
+            seen.add(key)
+            const { link, deps } = node(key)
+            return link.hasAwait ? [key] : deps.flatMap(dep => asyncDependencies(dep, seen))
         }
         const checkedExport = (module: LoadedModule, request: number, name: string): Target => {
             const target = resolveExport(module.deps[request], name)
@@ -141,32 +148,40 @@ export class ModuleRegistry {
         }
 
         const handle = (key: string) => this.records.get(key)!.id
-        for (const module of fresh) {
+        const finishNamespace = (module: LoadedModule, withDeferred: boolean) => {
             const id = handle(module.key)
             const parts: Uint8Array[] = []
             let count = 0
+            let hasDeferred = false
             for (const name of [...exportedNames(module.key)].sort()) {
                 const target = resolveExport(module.key, name)
                 if (!target || target === 'ambiguous') continue
+                hasDeferred ||= !!target.deferred
                 const [exported, local] = [encoder.encode(name), encoder.encode(target.name ?? '')]
                 const word = (n: number) => new Uint8Array(new Uint32Array([n]).buffer)
-                parts.push(word(exported.length), word(handle(target.key)), word(local.length), exported, local)
+                parts.push(word(exported.length), word(handle(target.key) | (target.deferred && withDeferred ? 1 << 31 : 0)), word(local.length), exported, local)
                 count++
             }
             writeIo(vm, ...parts)
             vm.vm_module_finish_namespace(VM, id, count)
+            return hasDeferred
         }
+        // Deferred namespaces need the names that their module exports
+        for (const module of fresh.filter(module => finishNamespace(module, false))) finishNamespace(module, true)
         for (const module of fresh) {
             const id = handle(module.key)
-            const eager = module.link.requests.flatMap((r, i) => (r.deferred ? [] : [handle(module.deps[i])]))
-            writeIo(vm, new Uint8Array(new Uint32Array(eager).buffer))
-            vm.vm_module_set_deps(VM, id, module.link.hasAwait ? 1 : 0, eager.length)
+            const eager = new Set(module.link.requests.flatMap((r, i) => (r.deferred ? asyncDependencies(module.deps[i]) : [module.deps[i]])))
+            const asyncDeps = asyncDependencies(module.key)
+            writeIo(vm, new Uint8Array(new Uint32Array([...eager, ...asyncDeps].map(handle)).buffer))
+            vm.vm_module_set_deps(VM, id, module.link.hasAwait ? 1 : 0, eager.size, asyncDeps.length)
             for (const [local, request, name] of module.link.imports) {
                 const localName = encoder.encode(local)
-                const target = name === null ? { key: module.deps[request], name: null } : checkedExport(module, request, name)
+                const target: Target = name === null
+                    ? { key: module.deps[request], name: null, deferred: module.link.requests[request].deferred }
+                    : checkedExport(module, request, name)
                 const targetName = encoder.encode(target.name ?? '')
                 writeIo(vm, localName, targetName)
-                if (name === null && module.link.requests[request].deferred) {
+                if (target.deferred) {
                     vm.vm_module_bind_deferred_import(VM, id, handle(target.key), localName.length)
                 } else {
                     vm.vm_module_bind_import(VM, id, handle(target.key), localName.length, targetName.length)

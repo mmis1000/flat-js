@@ -9,11 +9,12 @@ const srcPaths = [
     path.resolve(__dirname, '../crates/flat-js-vm/builtins-js/stdlib.js'),
     path.resolve(__dirname, '../crates/flat-js-vm/builtins-js/fallbacks.js'),
     path.resolve(__dirname, '../crates/flat-js-vm/builtins-js/regexp.js'),
+    path.resolve(__dirname, '../crates/flat-js-vm/builtins-js/annexb.js'),
     path.resolve(__dirname, '../crates/flat-js-vm/builtins-js/temporal.js'),
     path.resolve(__dirname, '../crates/flat-js-vm/builtins-js/intl.js'),
 ]
-// Temporal and Intl are partial implementations that don't follow this rule yet
-const unchecked = ['temporal.js', 'intl.js']
+// Intl is a partial implementation that doesn't follow this rule yet
+const unchecked = ['intl.js']
 let problemCount = 0
 for (const p of srcPaths) {
     if (unchecked.includes(path.basename(p))) continue

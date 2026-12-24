@@ -785,14 +785,14 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
                         )
                     }
 
-                    &Insn::WordBoundary { invert } => {
+                    &Insn::WordBoundary { invert, folded } => {
                         // Copy the positions since these destructively move them.
                         let prev_wordchar = input
                             .peek_left(pos)
-                            .is_some_and(Input::CharProps::is_word_char);
+                            .is_some_and(|c| Input::CharProps::is_word_char(c, folded));
                         let curr_wordchar = input
                             .peek_right(pos)
-                            .is_some_and(Input::CharProps::is_word_char);
+                            .is_some_and(|c| Input::CharProps::is_word_char(c, folded));
                         let is_boundary = prev_wordchar != curr_wordchar;
                         next_or_bt!(is_boundary != invert)
                     }
@@ -871,7 +871,7 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
                         next_or_bt!(true)
                     }
 
-                    &Insn::BackRef(cg_idx) => {
+                    &Insn::BackRef(cg_idx, icase) => {
                         let cg = self.s.groups.mat(cg_idx as usize);
                         // Backreferences to a capture group that did not match always succeed (ES5
                         // 15.10.2.9).
@@ -880,7 +880,7 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
                         if let Some(orig_range) = cg.as_range() {
                             let len = input.pos_to_offset(orig_range.end).saturating_sub(input.pos_to_offset(orig_range.start));
                             budget::spend(len as u64 / 4);
-                            if re.flags.icase {
+                            if icase {
                                 matched = matchers::backref_icase(input, dir, orig_range, &mut pos);
                             } else {
                                 matched = matchers::backref(input, dir, orig_range, &mut pos);

@@ -1,7 +1,7 @@
-import { parseScriptGrammar, recoverScriptGrammar } from './script-grammar'
+import { parseScriptGrammar, recoverScriptGrammar, replaceHtmlComments } from './script-grammar'
 import * as ts from 'typescript'
 
-import { collectEvalTaintedFunctions, extractVariable, isNonAnnexBFunctionDeclaration, linkScopes, markParent, resolveScopes, searchFunctionAndScope, type Functions, type ParentMap, type ScopeChild, type Scopes } from './analysis'
+import { collectEvalTaintedFunctions, extractVariable, isNonAnnexBFunctionDeclaration, linkScopes, markParent, resolveScopes, searchFunctionAndScope, wrapIfFunctions, type Functions, type ParentMap, type ScopeChild, type Scopes } from './analysis'
 import { generateSegment, type Op, type Segment } from './codegen'
 import { finalizeLiteralPool, genOffset, generateData } from './encoding'
 import { getNodeSourceSpan } from './codegen/helpers'
@@ -249,11 +249,8 @@ const javascriptEarlyErrorSemanticDiagnosticCodes = new Set([
     1509, // Invalid regular expression subpattern flag toggle.
     1510, // Invalid regular expression named backreference.
     1512, // Invalid regular expression control escape.
-    1514, // Invalid regular expression group name.
     1515, // Invalid duplicate regular expression named capture groups.
     1516, // Invalid regular expression character class range.
-    1532, // Regular expression references a missing named capture group.
-    1534, // Regular expression backreference group does not exist.
     1535, // Invalid regular expression escape.
     2335, // 'super' can only be referenced in a derived class.
     2337, // Super calls are only permitted in derived constructors.
@@ -344,6 +341,19 @@ function isNonStrictLegacyLiteralDiagnostic(sourceNode: ts.SourceFile, diagnosti
     return node != null
         && !isNodeInStrictContext(node, withStrict)
         && (ts.isStringLiteral(node) || ts.isNumericLiteral(node))
+}
+
+function isSloppyForInInitializerDiagnostic(sourceNode: ts.SourceFile, diagnostic: ts.Diagnostic, withStrict: boolean): boolean {
+    if (diagnostic.code !== 1189 || diagnostic.start == null) {
+        return false
+    }
+
+    const node = findSmallestNodeContainingSpan(sourceNode, diagnostic.start, diagnostic.start + (diagnostic.length ?? 0))
+    const list = node && ts.findAncestor(node, ts.isVariableDeclarationList)
+    return list != null
+        && !(list.flags & ts.NodeFlags.BlockScoped)
+        && ts.isIdentifier(list.declarations[0].name)
+        && !isNodeInStrictContext(list, withStrict)
 }
 
 function isAllowedNewTargetDiagnostic(sourceNode: ts.SourceFile, diagnostic: ts.Diagnostic, allowDirectEvalNewTarget: boolean): boolean {
@@ -536,6 +546,8 @@ function validateSyntax(
             return []
         }
     }
+    let scriptParsed: boolean | undefined
+    const parsesAsScript = () => scriptParsed ??= parseScriptGrammar(sourceNode.text, withStrict) !== undefined
     const diagnostics = syntacticDiagnostics.length > 0
         ? syntacticDiagnostics
         : semanticDiagnostics().filter((diagnostic) => (
@@ -545,6 +557,9 @@ function validateSyntax(
             && !isAllowedSuperDiagnostic(sourceNode, diagnostic, allowDirectEvalSuperProperty)
             && !isAllowedStaticConstructorDiagnostic(sourceNode, diagnostic)
             && !isWebCompatFunctionCallAssignmentDiagnostic(validationSourceNode, diagnostic)
+            && !isSloppyForInInitializerDiagnostic(sourceNode, diagnostic, withStrict)
+            // TypeScript ignores the scopes that Annex B gives to functions in blocks.
+            && !(diagnostic.code === 2451 && parsesAsScript())
         ))
 
     if (diagnostics.length > 0) {
@@ -621,7 +636,7 @@ function isWebCompatFunctionCallAssignmentOperator(kind: ts.SyntaxKind) {
 }
 
 function isWebCompatFunctionCallAssignmentDiagnostic(sourceNode: ts.SourceFile, diagnostic: ts.Diagnostic) {
-    if (diagnostic.code !== 2364 || diagnostic.start == null || diagnostic.length == null) {
+    if ((diagnostic.code !== 2364 && diagnostic.code !== 2357) || diagnostic.start == null || diagnostic.length == null) {
         return false
     }
 
@@ -642,6 +657,10 @@ function isWebCompatFunctionCallAssignmentDiagnostic(sourceNode: ts.SourceFile, 
     let target: ts.Node = node
     while (target.parent != null && ts.isParenthesizedExpression(target.parent)) {
         target = target.parent
+    }
+
+    if (diagnostic.code === 2357) {
+        return true
     }
 
     // V8/browser-compatible hosts evaluate call-expression assignment targets and
@@ -1419,6 +1438,16 @@ function validateReferenceSyntax(sourceNode: ts.SourceFile, withStrict: boolean)
             return
         }
 
+        if (
+            ts.isCallExpression(rawTarget)
+            && !strictContext
+            && !ts.isOptionalChain(rawTarget)
+            && rawTarget.expression.kind !== ts.SyntaxKind.ImportKeyword
+            && rawTarget.expression.kind !== ts.SyntaxKind.SuperKeyword
+        ) {
+            return
+        }
+
         throwPatternSyntaxError('invalid update target')
     }
 
@@ -1682,6 +1711,10 @@ function validateSwitchDeclarationSyntax(sourceNode: ts.SourceFile, withStrict: 
             return [[statement.name.text, 'lexical']]
         }
 
+        if (ts.isLabeledStatement(statement)) {
+            return collectDirectLexicalDeclarations(statement.statement, strictContext)
+        }
+
         if (ts.isFunctionDeclaration(statement) && statement.name != null) {
             return [[
                 statement.name.text,
@@ -1814,6 +1847,10 @@ function validateBlockDeclarationSyntax(sourceNode: ts.SourceFile, withStrict: b
             return [[statement.name.text, 'lexical']]
         }
 
+        if (ts.isLabeledStatement(statement)) {
+            return collectDirectLexicalDeclarations(statement.statement, strictContext)
+        }
+
         if (ts.isFunctionDeclaration(statement) && statement.name != null) {
             return [[
                 statement.name.text,
@@ -1930,7 +1967,7 @@ export function compile(src: string, {
 
     const normalizedSrc = normalizeAmbiguousStatementLetAsi(
         normalizeAmbiguousWithLetAsi(
-            normalizeAmbiguousLabeledLetAsi(src)
+            normalizeAmbiguousLabeledLetAsi(moduleBody ? src : replaceHtmlComments(src))
         )
     )
     // The module parser separates imports/exports before code generation. Keep
@@ -1981,9 +2018,10 @@ export function compile(src: string, {
     validateBlockDeclarationSyntax(sourceNode, withStrict)
     validateSwitchDeclarationSyntax(sourceNode, withStrict)
 
+    wrapIfFunctions(sourceNode)
     markParent(sourceNode, parentMap)
     searchFunctionAndScope(sourceNode, parentMap, functions, scopes)
-    resolveScopes(sourceNode, parentMap, functions, scopes, withStrict, anonymousDefault)
+    const hoistedBlockFunctions = resolveScopes(sourceNode, parentMap, functions, scopes, withStrict, anonymousDefault)
     linkScopes(sourceNode, parentMap, scopes, scopeChild)
     const evalTaintedFunctions = collectEvalTaintedFunctions(sourceNode, parentMap, functions)
 
@@ -1998,7 +2036,8 @@ export function compile(src: string, {
             withEval: (item.kind === ts.SyntaxKind.SourceFile) && evalMode,
             withRuntimeEval: (item.kind === ts.SyntaxKind.SourceFile) && runtimeEval,
             withStrict,
-            preserveRuntimeBindingNames: moduleBody || debug || range
+            preserveRuntimeBindingNames: moduleBody || debug || range,
+            hoistedBlockFunctions
         })
         program.push(generated)
         functionToSegment.set(item, generated)

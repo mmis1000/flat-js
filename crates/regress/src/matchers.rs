@@ -1,7 +1,7 @@
 use crate::cursor::Direction;
 use crate::indexing::{ElementType, InputIndexer};
 use crate::types::BracketContents;
-use crate::{cursor, unicode};
+use crate::{charclasses, cursor, unicode};
 
 pub trait CharProperties {
     type Element: ElementType;
@@ -10,13 +10,14 @@ pub trait CharProperties {
     fn fold(c: Self::Element, unicode: bool) -> Self::Element;
 
     /// \return whether this is a word char.
-    /// ES9 21.2.2.6.2.
-    fn is_word_char(c: Self::Element) -> bool {
+    /// ES9 21.2.2.6.2. \p folded is whether both the `i` flag and a Unicode flag apply.
+    fn is_word_char(c: Self::Element, folded: bool) -> bool {
         let c = c.as_u32();
         'a' as u32 <= c && c <= 'z' as u32
             || 'A' as u32 <= c && c <= 'Z' as u32
             || '0' as u32 <= c && c <= '9' as u32
             || c == '_' as u32
+            || (folded && charclasses::FOLDED_WORD_CHARS.contains(&c))
     }
 
     /// ES9 11.3

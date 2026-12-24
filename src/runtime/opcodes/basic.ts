@@ -1,6 +1,7 @@
 import { OpCode, SetFlag, SpecialVariable } from "../../compiler"
 import { STATIC_SLOT_NAMELESS } from "../../compiler/shared"
 import {
+    blockFunctionMarker,
     Context,
     Fields,
     Frame,
@@ -308,6 +309,29 @@ export const handleBasicOpcode = (command: OpCode, ctx: RuntimeOpcodeContext): v
             ctx[OpcodeContextField.pushCurrentFrameStack](target)
             ctx[OpcodeContextField.pushCurrentFrameStack](propertyKey)
             ctx[OpcodeContextField.pushCurrentFrameStack](value)
+        }
+            break
+        case OpCode.ResolveFunctionVar: {
+            const name = ctx[OpcodeContextField.popCurrentFrameStack]<string>()
+            const frame = ctx[OpcodeContextField.currentFrame]
+            const scopes = frame[Fields.scopes]
+            const target = frame[Fields.variableEnvironment] ?? frame[Fields.globalThis]
+            const marker = blockFunctionMarker(name)
+            let hoisted = true
+            for (let index = scopes.length - 1; index >= 0 && scopes[index] !== target; index--) {
+                // An eval records whether its declaration conflicted with something around it.
+                if (ctx[OpcodeContextField.hasBinding](scopes[index]!, marker)) {
+                    hoisted = ctx[OpcodeContextField.getValue](
+                        ctx[OpcodeContextField.createIdentifierReference](frame, scopes[index]!), marker) as boolean
+                    break
+                }
+            }
+            if (hoisted && target === frame[Fields.globalThis]) {
+                hoisted = !((ctx[OpcodeContextField.getVariableFlag](target, name) ?? VariableFlags.None) & VariableFlags.Lexical)
+            }
+            ctx[OpcodeContextField.pushCurrentFrameStack](hoisted
+                ? ctx[OpcodeContextField.createIdentifierReference](frame, target)
+                : undefined)
         }
             break
         case OpCode.ResolveScope: {

@@ -23,6 +23,7 @@ export type CodegenContext = {
     withEval: boolean
     withStrict: boolean
     functionDeclarations: ts.FunctionDeclaration[]
+    hoistedBlockFunctions: Set<ts.FunctionDeclaration>
     nextOps: Map<ts.Node, Op>
     continueOps: Map<ts.Node, Op>
     generate(node: ts.Node, flag: number): Segment
@@ -44,7 +45,7 @@ export function createCodegenContext(
     parentMap: ParentMap,
     functions: Functions,
     evalTaintedFunctions: Set<VariableRoot>,
-    { anonymousDefault, withPos = false, withEval = false, withStrict = false, preserveRuntimeBindingNames = false }: SegmentOptions = {}
+    { anonymousDefault, withPos = false, withEval = false, withStrict = false, preserveRuntimeBindingNames = false, hoistedBlockFunctions = new Set() }: SegmentOptions = {}
 ): CodegenContext {
     const functionDeclarations: ts.FunctionDeclaration[] = []
     const nextOps = new Map<ts.Node, Op>()
@@ -498,6 +499,15 @@ export function createCodegenContext(
             ]
         }
 
+        if (ts.isCallExpression(rawNode)) {
+            // Sloppy code may assign to a call. That fails once the call has returned.
+            return [
+                ...generate(rawNode, flag),
+                op(OpCode.Literal, 2, ['Invalid left-hand side in assignment']),
+                op(OpCode.ThrowReferenceError),
+            ]
+        }
+
         throw new Error('not supported left node: ' + getNameOfKind(rawNode.kind))
     }
 
@@ -526,6 +536,7 @@ export function createCodegenContext(
         withEval,
         withStrict,
         functionDeclarations,
+        hoistedBlockFunctions,
         nextOps,
         continueOps,
         generate,

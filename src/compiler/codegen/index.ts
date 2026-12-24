@@ -85,14 +85,15 @@ export function generateSegment(
     parentMap: ParentMap,
     functions: Functions,
     evalTaintedFunctions: Set<VariableRoot>,
-    { anonymousDefault, withPos = false, withEval = false, withRuntimeEval = false, withStrict = false, preserveRuntimeBindingNames = false }: SegmentOptions = {}
+    { anonymousDefault, withPos = false, withEval = false, withRuntimeEval = false, withStrict = false, preserveRuntimeBindingNames = false, hoistedBlockFunctions }: SegmentOptions = {}
 ): Segment {
     const ctx = createCodegenContext(node, scopes, parentMap, functions, evalTaintedFunctions, {
         anonymousDefault,
         withPos,
         withEval,
         withStrict,
-        preserveRuntimeBindingNames
+        preserveRuntimeBindingNames,
+        hoistedBlockFunctions
     })
 
     let bodyNodes: Op<OpCode>[]

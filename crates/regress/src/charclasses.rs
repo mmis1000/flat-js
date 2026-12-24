@@ -23,6 +23,9 @@ const fn r1(c: char) -> Interval {
 /// ES9 21.2.2.6.1.
 pub const WORD_CHARS: [Interval; 4] = [r('0', '9'), r('A', 'Z'), r1('_'), r('a', 'z')];
 
+/// With the `i` flag and a Unicode flag, these fold to `s` and `k`, so they are word characters too.
+pub const FOLDED_WORD_CHARS: [u32; 2] = [0x17F, 0x212A];
+
 /// ES9 21.2.2.12
 pub const DIGITS: [Interval; 1] = [r('0', '9')];
 

@@ -10,6 +10,7 @@ pub mod intl;
 pub mod precompiled_builtins;
 pub mod regexp;
 pub mod temporal;
+pub mod time_data;
 pub mod value;
 pub mod vm;
 
@@ -303,13 +304,14 @@ pub extern "C" fn vm_format_vm_error(handle: u32) -> u32 {
     }
 }
 
-/// Copy pending `eval`/`Function` source string into `io_buf` and return its byte length.
+/// Copy pending `eval`/`Function` source string into `io_buf` and return its byte length. It is UTF-8,
+/// except that lone surrogates are encoded as well.
 #[no_mangle]
 pub extern "C" fn vm_compile_source(handle: u32) -> u32 {
     unsafe {
         let Some(slot) = get_slot_mut(handle) else { return 0; };
         let bytes = match slot.vm.pending_compile_source() {
-            Some(s) => s.as_bytes().to_vec(),
+            Some(s) => s.to_vec(),
             None => return 0,
         };
         slot.io_buf.clear();
@@ -634,6 +636,12 @@ pub extern "C" fn vm_drain_microtasks(handle: u32, fuel: u32) -> i32 {
     }
 }
 
+/// Make a realm current, so that modules can be put into it. Returns the realm to switch back to.
+#[no_mangle]
+pub extern "C" fn vm_switch_realm(handle: u32, realm: u32) -> u32 {
+    unsafe { get_slot_mut(handle).map_or(0, |slot| slot.vm.switch_realm(realm as u16) as u32) }
+}
+
 /// Allocate a new ES Module record with its own `module_env` and `import.meta` (url in `io_buf[..url_len]`).
 #[no_mangle]
 pub extern "C" fn vm_module_alloc(handle: u32, url_len: u32) -> u32 {
@@ -748,12 +756,12 @@ pub extern "C" fn vm_module_mark_finished(handle: u32, mod_id: u32, failed: u32)
     }
 }
 
-/// Set `has_tla` and eager (non-deferred) dependency mod IDs (u32s in `io_buf`) for `mod_id`.
+/// Set `has_tla`, the modules to evaluate before `mod_id`, and then its `async_deps` (u32s in `io_buf`).
 #[no_mangle]
-pub extern "C" fn vm_module_set_deps(handle: u32, mod_id: u32, has_tla: u32, dep_count: u32) {
+pub extern "C" fn vm_module_set_deps(handle: u32, mod_id: u32, has_tla: u32, dep_count: u32, async_count: u32) {
     unsafe {
         if let Some(slot) = get_slot_mut(handle) {
-            let n = dep_count as usize;
+            let n = dep_count as usize + async_count as usize;
             let mut deps = Vec::with_capacity(n);
             for i in 0..n {
                 let off = i * 4;
@@ -765,7 +773,8 @@ pub extern "C" fn vm_module_set_deps(handle: u32, mod_id: u32, has_tla: u32, dep
                     slot.io_buf[off + 3],
                 ]));
             }
-            slot.vm.module_set_deps(mod_id, has_tla != 0, deps);
+            let async_deps = deps.split_off((dep_count as usize).min(deps.len()));
+            slot.vm.module_set_deps(mod_id, has_tla != 0, deps, async_deps);
         }
     }
 }

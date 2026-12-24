@@ -2048,6 +2048,7 @@ export const getExecution = (
                 case OpCode.DuplicateSecond:
                 case OpCode.Swap:
                 case OpCode.MakeSuperReference:
+                case OpCode.ResolveFunctionVar:
                 case OpCode.GetRecord:
                 case OpCode.GetStatic:
                 case OpCode.GetStaticKeepCtx:

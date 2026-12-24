@@ -163,6 +163,22 @@ impl JsString {
         }
     }
 
+    /// UTF-8, with lone surrogates encoded like other characters of three bytes (WTF-8)
+    pub fn to_wtf8(&self) -> Vec<u8> {
+        let JsString::Utf16(units) = self else { return self.to_rust_string().into_bytes() };
+        let mut out = Vec::with_capacity(units.len() * 3);
+        for c in char::decode_utf16(units.iter().copied()) {
+            match c {
+                Ok(c) => out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes()),
+                Err(e) => {
+                    let u = e.unpaired_surrogate();
+                    out.extend([0xED, 0x80 | (u >> 6 & 0x3F) as u8, 0x80 | (u & 0x3F) as u8]);
+                }
+            }
+        }
+        out
+    }
+
     pub fn to_rust_string(&self) -> String {
         match self {
             JsString::Latin1(b) => {
@@ -659,11 +675,15 @@ pub const SLOT_LEXICAL: u8 = 1 << 3;
 pub const SLOT_VAR: u8 = 1 << 4;
 pub const SLOT_FUNC_DECL: u8 = 1 << 5;
 pub const SLOT_DELETABLE: u8 = 1 << 6;
+/// A function in a block of a sloppy script or eval: becomes a `var` unless that would conflict.
+pub const SLOT_BLOCK_FUNC: u8 = 1 << 7;
 
 pub const ENV_BLOCK: u8 = 0;
 pub const ENV_VAR: u8 = 1;
 pub const ENV_PARAM: u8 = 2;
 pub const ENV_GLOBAL: u8 = 3;
+/// Holds a catch parameter that is a plain name, which a `var` in an eval may repeat.
+pub const ENV_CATCH: u8 = 4;
 
 const INLINE_ENV_CAP: usize = 6;
 
@@ -979,6 +999,8 @@ pub const CLS_DATE: u8 = 1;
 pub const CLS_WEAKREF: u8 = 2;
 pub const CLS_FIN_REG: u8 = 3;
 pub const CLS_ARGUMENTS: u8 = 4;
+/// The `primitive` is an object with the internal slots that a built-in written in JS gave this object
+pub const CLS_RECORD: u8 = 5;
 
 impl JsObject {
     pub fn new(proto: Option<GcRef>) -> Self {
@@ -1245,6 +1267,10 @@ pub const FB_SPECIES: u16 = 2048;
 pub const FB_BIND: u16 = 4096;
 /// The first argument is not an object.
 pub const FB_ARG0_PRIM: u16 = 8192;
+/// The first argument is an object
+pub const FB_ARG0_OBJ: u16 = 16384;
+/// The first argument is the global object, and some of its properties are not made yet (see `lazyGlobal` in fallbacks.js)
+pub const FB_LAZY_GLOBALS: u16 = 32768;
 
 #[derive(Clone)]
 pub struct JsNativeFn {
@@ -1429,6 +1455,7 @@ pub struct JsArrayBuffer {
     /// `SharedArrayBuffer`
     pub shared: bool,
     pub detached: bool,
+    pub immutable: bool,
     pub proto: Option<GcRef>,
 }
 
@@ -1470,6 +1497,10 @@ pub struct JsTypedArray {
 }
 
 impl JsTypedArray {
+    pub fn is_immutable(&self, heap: &Heap) -> bool {
+        matches!(heap.get(self.buffer), HeapObj::ArrayBuffer(ab) if ab.immutable)
+    }
+
     /// Returns `Some(effective_len)` if in-bounds and buffer not detached, or `None` if detached/out-of-bounds.
     pub fn effective_length(&self, heap: &Heap) -> Option<usize> {
         let HeapObj::ArrayBuffer(ab) = heap.get(self.buffer) else { return None; };
@@ -2057,6 +2088,8 @@ impl HeapSlot {
 
 /// Arena-based precise mark-and-sweep GC heap.
 pub struct Heap {
+    /// Time zones that were used last
+    pub(crate) zones: crate::temporal::ZoneCache,
     pub(crate) slots: Vec<HeapSlot>,
     pub(crate) free_list: Vec<u32>,
     live_count: usize,
@@ -2071,6 +2104,8 @@ pub struct Heap {
     pub(crate) random_state: u64,
     /// `length` and `name` of the functions passed to a promise executor
     pub resolver_props: PropList,
+    /// One entry per realm that has matched a RegExp
+    pub last_matches: Vec<crate::regexp::LastMatch>,
 }
 
 impl Heap {
@@ -2085,8 +2120,10 @@ impl Heap {
             weak_maps: Vec::new(),
             alloc_realm_id: 0,
             gc_suspended: false,
+            zones: Default::default(),
             random_state: 0,
             resolver_props: Vec::new(),
+            last_matches: Vec::new(),
         }
     }
 

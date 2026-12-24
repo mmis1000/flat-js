@@ -177,6 +177,9 @@ const toPrimitive = (value: unknown, hint: 'number' | 'string') => {
     throw new TypeError('Cannot convert object to primitive value')
 }
 
+/** The hidden binding in which an eval records whether its function in a block was hoisted. */
+const blockFunctionMarker = (name: string) => `[annexB:${name}]`
+
 const toPropertyKey = (value: unknown): PropertyKey => {
     const key = toPrimitive(value, 'string')
     return typeof key === 'symbol' ? key : String(key)
@@ -905,6 +908,7 @@ export {
     IDENTIFIER_REFERENCE_SCOPE,
     SUPER_REFERENCE_BASE,
     SUPER_REFERENCE_THIS,
+    blockFunctionMarker,
     toNumeric,
     toPropertyKey,
     vmOwnedObjects,

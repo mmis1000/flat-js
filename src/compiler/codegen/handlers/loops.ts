@@ -316,6 +316,10 @@ export function generateLoops(node: ts.Node, flag: number, ctx: CodegenContext):
             ]
             : [
                 ...enter,
+                // Sloppy code allows `for (var name = value in object)`.
+                ...(declarationName && ts.isVariableDeclarationList(node.initializer) && node.initializer.declarations[0].initializer
+                    ? ctx.generate(node.initializer, flag)
+                    : []),
                 op(OpCode.GetRecord),
                 op(OpCode.Literal, 2, [SpecialVariable.LoopIterator]),
                 ...ctx.generate(node.expression, flag),

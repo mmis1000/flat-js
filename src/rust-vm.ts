@@ -6,7 +6,7 @@ import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { describeProgram, type Bytecode } from './embed/bytecode'
 import { compiler } from './embed/compiler'
-import { instantiate, loadImage, readText, saveImage, VM, VmStatus, writeIo, writeText, type VmExports } from './embed/image'
+import { instantiate, loadImage, readSource, readText, saveImage, VM, VmStatus, writeIo, writeText, type VmExports } from './embed/image'
 
 export const RUST_VM_STATUS_DONE = VmStatus.Done
 export const RUST_VM_STATUS_YIELD_FUEL = VmStatus.Yielded
@@ -207,7 +207,7 @@ export class RustVmSession {
 
     private compileEval() {
         const vm = this.exp
-        const source = readText(vm, vm.vm_compile_source(VM))
+        const source = readSource(vm, vm.vm_compile_source(VM))
         const flags = vm.vm_compile_flags(VM)
         const privateNames = (source.match(/#[\p{ID_Continue}$]+/gu) ?? [])
             .filter(name => vm.vm_has_private_name(VM, writeText(vm, name)) !== 0)

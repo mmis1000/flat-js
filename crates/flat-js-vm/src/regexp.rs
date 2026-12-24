@@ -29,6 +29,8 @@ pub struct JsRegExp {
     pub unicode_sets: bool,
     pub sticky: bool,
     pub proto: Option<GcRef>,
+    /// `RegExp.prototype` of the realm whose `RegExp.$1` and so on this updates; none for subclass instances
+    pub legacy_home: Option<GcRef>,
     /// `lastIndex` is always the first property
     pub props: Option<Box<PropList>>,
 }
@@ -53,7 +55,7 @@ impl JsRegExp {
         flags.icase = ignore_case;
         flags.multiline = multiline;
         flags.dot_all = dot_all;
-        flags.unicode = unicode;
+        flags.unicode = unicode || unicode_sets;
         flags.unicode_sets = unicode_sets;
         let (names, pattern) = scan_groups(source, unicode || unicode_sets, unicode_sets)?;
         let regex = regress::Regex::from_unicode(pattern.iter().copied(), flags)
@@ -80,8 +82,17 @@ impl JsRegExp {
             unicode_sets,
             sticky,
             proto,
+            legacy_home: proto,
             props: Some(Box::new(props)),
         })
+    }
+
+    /// Take over what `other` matches, but no properties.
+    pub fn replace_pattern(&mut self, mut other: JsRegExp) {
+        other.proto = self.proto;
+        other.legacy_home = self.legacy_home;
+        other.props = self.props.take();
+        *self = other;
     }
 
     pub fn last_index(&self) -> (JsValue, bool) {
@@ -322,6 +333,77 @@ fn scan_groups(units: &[u16], unicode: bool, nested_classes: bool) -> Result<(Ve
     Ok((names, out))
 }
 
+/// Capture groups that `RegExp.$1` to `RegExp.$9` give access to
+const LEGACY_GROUPS: usize = 9;
+
+/// The last successful match in a realm, for `RegExp.$1`, `RegExp.lastMatch` and so on
+#[derive(Clone)]
+pub struct LastMatch {
+    /// `RegExp.prototype` of the realm
+    home: GcRef,
+    /// `RegExp.input`, which user code can change
+    pub input: StrRef,
+    pub subject: StrRef,
+    spans: LastSpans,
+}
+
+#[derive(Clone, Default)]
+struct LastSpans {
+    whole: (u32, u32),
+    groups: [Option<(u32, u32)>; LEGACY_GROUPS],
+    last_paren: Option<(u32, u32)>,
+}
+
+impl LastSpans {
+    fn new(whole: &Range<usize>, captures: &[Option<Range<usize>>]) -> Self {
+        let span = |r: &Range<usize>| (r.start as u32, r.end as u32);
+        let mut groups = [None; LEGACY_GROUPS];
+        for (to, from) in groups.iter_mut().zip(captures) {
+            *to = from.as_ref().map(span);
+        }
+        Self { whole: span(whole), groups, last_paren: captures.last().and_then(|c| c.as_ref()).map(span) }
+    }
+}
+
+fn note_match(home: Option<GcRef>, s: StrRef, spans: LastSpans, heap: &mut Heap, realm: &Realm) {
+    if home != Some(realm.regexp_proto) {
+        return;
+    }
+    let last = LastMatch { home: realm.regexp_proto, input: s, subject: s, spans };
+    match heap.last_matches.iter_mut().find(|m| m.home == last.home) {
+        Some(m) => *m = last,
+        None => heap.last_matches.push(last),
+    }
+}
+
+/// `__vm__.regexpLast(which)`: see `legacy` in `annexb.js`.
+pub fn last_match(which: JsValue, heap: &Heap, strings: &mut StringPool, wk: &WellKnownStrings, realm: &Realm) -> JsValue {
+    let empty = JsValue::from_str(wk.empty);
+    let Some(m) = heap.last_matches.iter().find(|m| m.home == realm.regexp_proto) else { return empty };
+    let (start, end) = m.spans.whole;
+    let span = match crate::builtins::value_to_f64(which, strings) as usize {
+        0 => return JsValue::from_str(m.input),
+        1 => Some((start, end)),
+        2 => m.spans.last_paren,
+        3 => Some((0, start)),
+        4 => Some((end, strings.len_of(m.subject) as u32)),
+        n => m.spans.groups.get(n.wrapping_sub(11)).copied().flatten(),
+    };
+    span.map_or(empty, |(a, b)| slice(strings, m.subject, a as usize..b as usize))
+}
+
+pub fn set_last_input(s: StrRef, heap: &mut Heap, wk: &WellKnownStrings, realm: &Realm) {
+    match heap.last_matches.iter_mut().find(|m| m.home == realm.regexp_proto) {
+        Some(m) => m.input = s,
+        None => heap.last_matches.push(LastMatch {
+            home: realm.regexp_proto,
+            input: s,
+            subject: wk.empty,
+            spans: LastSpans::default(),
+        }),
+    }
+}
+
 fn slice(strings: &mut StringPool, s: StrRef, r: Range<usize>) -> JsValue {
     if r.start == 0 && r.end == strings.len_of(s) {
         return JsValue::from_str(s);
@@ -374,7 +456,7 @@ pub fn regexp_match(
             false
         });
     }
-    let (writable, sticky, has_indices) = (re.last_index().1, re.sticky, re.has_indices);
+    let (writable, sticky, has_indices, home) = (re.last_index().1, re.sticky, re.has_indices, re.legacy_home);
     let names = re.names.clone();
     let new_index = match &found {
         Some((m, _)) if tracks => Some(m.end),
@@ -390,6 +472,7 @@ pub fn regexp_match(
         }
     }
     let Some((whole, captures)) = found else { return Ok(JsValue::NULL) };
+    note_match(home, s, LastSpans::new(&whole, &captures), heap, realm);
 
     let index = JsValue::from_i32(whole.start as i32);
     let ranges: Vec<Option<Range<usize>>> = core::iter::once(Some(whole)).chain(captures).collect();
@@ -444,6 +527,8 @@ pub fn regexp_scan(args: &[JsValue], heap: &mut Heap, strings: &mut StringPool, 
     else {
         return JsValue::UNDEFINED;
     };
+    let home = re.legacy_home;
+    let mut last: Option<LastSpans> = None;
     let mode = args.get(2).map_or(0, |v| crate::builtins::value_to_f64(*v, strings) as u32);
     let text = strings.get(s);
     let len = text.len();
@@ -457,6 +542,7 @@ pub fn regexp_scan(args: &[JsValue], heap: &mut Heap, strings: &mut StringPool, 
         let mut whole = false;
         re.each_match(text, 0, |m| {
             if len == 0 {
+                last = Some(LastSpans::new(&m.range(), &m.captures));
                 whole = true;
                 return false;
             }
@@ -464,6 +550,7 @@ pub fn regexp_scan(args: &[JsValue], heap: &mut Heap, strings: &mut StringPool, 
             if m.start() >= len || m.end() == p {
                 return m.start() < len;
             }
+            last = Some(LastSpans::new(&m.range(), &m.captures));
             parts.push(Some(p..m.start()));
             parts.extend(m.captures.iter().cloned());
             p = m.end();
@@ -473,6 +560,9 @@ pub fn regexp_scan(args: &[JsValue], heap: &mut Heap, strings: &mut StringPool, 
             parts.push(Some(p..len));
         }
         parts.truncate(limit);
+        if let Some(spans) = last {
+            note_match(home, s, spans, heap, realm);
+        }
         let parts = parts.into_iter().map(|g| g.map_or(JsValue::UNDEFINED, |g| slice(strings, s, g))).collect();
         return array(heap, parts);
     }
@@ -484,9 +574,14 @@ pub fn regexp_scan(args: &[JsValue], heap: &mut Heap, strings: &mut StringPool, 
             return false;
         }
         end = m.end();
+        last = Some(LastSpans::new(&m.range(), &m.captures));
         ranges.push(m.range());
         re.global
     });
+    if let Some(spans) = last {
+        note_match(home, s, spans, heap, realm);
+    }
+    let text = strings.get(s);
     if mode == 0 {
         if ranges.is_empty() {
             return JsValue::NULL;

@@ -25,6 +25,8 @@ export type SegmentOptions = {
     withRuntimeEval?: boolean
     withStrict?: boolean
     preserveRuntimeBindingNames?: boolean
+    /** Functions in blocks that also set a variable of the function or script around them. */
+    hoistedBlockFunctions?: Set<ts.FunctionDeclaration>
 }
 
 export type StaticAccess = {

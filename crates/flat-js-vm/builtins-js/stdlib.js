@@ -39,6 +39,11 @@
     let reflectDeleteProperty = Reflect.deleteProperty;
     let reflectGet = Reflect.get;
     let reflectGetOwnPropertyDescriptor = Reflect.getOwnPropertyDescriptor;
+    // For lazyGlobal in fallbacks.js: all other functions that read or change attributes use these
+    __vm__.revealing = [
+        objectFreeze, Object.seal, Object.defineProperty, reflectDefineProperty,
+        objectGetOwnPropertyDescriptor, reflectGetOwnPropertyDescriptor,
+    ];
     let reflectHas = Reflect.has;
     let reflectOwnKeys = Reflect.ownKeys;
     let rejectPromise = Promise.reject;
@@ -1133,9 +1138,9 @@
         };
         __vm__.defineRootHook("[setElement]", (O, P, V) => { O[P] = toElement(O, V); });
         // TypedArrayCreateFromCtor
-        function taCreate(Ctor, args) {
+        function taCreate(Ctor, args, readOnly) {
             const out = rConstruct(Ctor, args);
-            const outLen = validateTypedArray(out);
+            const outLen = validateTypedArray(out, !readOnly);
             if (args.length === 1 && typeof args[0] === "number" && outLen < args[0]) {
                 throw new TypeErrorCtor("Derived TypedArray constructor created too small array");
             }
@@ -1157,7 +1162,7 @@
             return list;
         }
         const taCtorByTag = Object.create(null);
-        function taSpeciesCreateArgs(exemplar, argsList) {
+        function taSpeciesCreateArgs(exemplar, argsList, readOnly) {
             const defaultCtor = taCtorByTag[taKind(exemplar)];
             const C = exemplar.constructor;
             let ctor;
@@ -1175,7 +1180,7 @@
                     ctor = S;
                 }
             }
-            const out = taCreate(ctor, argsList);
+            const out = taCreate(ctor, argsList, readOnly);
             if (holdsBigInt(out) !== holdsBigInt(exemplar)) throw new TypeErrorCtor("Content types of the typed arrays differ");
             return out;
         }
@@ -1290,7 +1295,7 @@
             if (comparefn !== undefined && typeof comparefn !== "function") {
                 throw new TypeErrorCtor("The comparison function must be either a function or undefined");
             }
-            const len = validateTypedArray(this);
+            const len = validateTypedArray(this, true);
             let items = rawList();
             for (let i = 0; i < len; i++) items[i] = this[i];
             const cmp = comparefn !== undefined
@@ -1396,7 +1401,7 @@
             return out;
         }, 1);
         def(taProto, "reverse", function reverse() {
-            const len = validateTypedArray(this);
+            const len = validateTypedArray(this, true);
             const mid = (len / 2) | 0;
             for (let i = 0; i < mid; i++) {
                 const j = len - 1 - i;
@@ -1407,7 +1412,7 @@
             return this;
         }, 0);
         def(taProto, "fill", function fill(value, start, end) {
-            const len = validateTypedArray(this);
+            const len = validateTypedArray(this, true);
             const val = toElement(this, value);
             let k = start === undefined ? 0 : toIntOrInf(start);
             k = k < 0 ? mathMax(len + k, 0) : mathMin(k, len);
@@ -1419,7 +1424,7 @@
             return this;
         }, 1);
         def(taProto, "copyWithin", function copyWithin(target, start, end) {
-            const len = validateTypedArray(this);
+            const len = validateTypedArray(this, true);
             let to = toIntOrInf(target);
             to = to < 0 ? mathMax(len + to, 0) : mathMin(to, len);
             let from = toIntOrInf(start);
@@ -1449,7 +1454,7 @@
             const fin = end === undefined ? srcLen : clampIndex(end, srcLen);
             const args = [buffer, taInfo(this, 1) + k * bpe];
             if (!taInfo(this, 2) || end !== undefined) createData(args, 2, fin > k ? fin - k : 0);
-            return taSpeciesCreateArgs(this, args);
+            return taSpeciesCreateArgs(this, args, true);
         }, 2);
         def(taProto, "slice", function slice(start, end) {
             const len = validateTypedArray(this);
@@ -1469,6 +1474,7 @@
         }, 2);
         def(taProto, "set", function set(source, offset) {
             if (slotOf(this) !== "TypedArray") throw new TypeErrorCtor("TypedArray.prototype.set called on incompatible receiver");
+            if (taInfo(this, 4)) throw new TypeErrorCtor("Cannot write to an immutable ArrayBuffer");
             const targetOffset = toIntOrInf(offset);
             if (targetOffset < 0) throw new RangeErrorCtor("offset is out of bounds");
             const targetLen = validateTypedArray(this);
@@ -1608,6 +1614,7 @@
     // --- Dynamic import hooks: [import], [import.source], [import.defer] ---
     const vmModInfo = __vm__.modInfo;
     const vmModSetStatus = __vm__.modSetStatus;
+    const vmModSetDeferredNs = __vm__.modSetDeferredNs;
     const vmExecModBody = __vm__.execModBody;
     const modEvalPromises = Object.create(null);
     const modCycleRoots = Object.create(null);
@@ -1618,6 +1625,60 @@
             let remaining = promises.length;
             for (let i = 0; i < promises.length; i++) promiseThen(promises[i], () => { if (--remaining === 0) resolve(undefined); }, reject);
         });
+    }
+    // Does not return promises from handlers: resolving with a promise calls its public `then`
+    function execAfter(promises, mid) {
+        return new PromiseCtor((resolve, reject) => {
+            promiseThen(waitForAll(promises), () => {
+                try {
+                    const job = vmExecModBody(mid);
+                    if (slotOf(job) === "Promise") promiseThen(job, resolve, reject);
+                    else resolve(undefined);
+                } catch (e) {
+                    reject(e);
+                }
+            }, reject);
+        });
+    }
+    function readyForSyncExecution(mid, seen) {
+        if (mid in seen) return true;
+        seen[mid] = true;
+        const info = vmModInfo(mid);
+        if (info[0] >= 2) return true; // MOD_EVALUATED, MOD_FAILED
+        if (info[0] === 1 || info[1]) return false;
+        const deps = info[2];
+        for (let i = 0; i < deps.length; i++) if (!readyForSyncExecution(deps[i], seen)) return false;
+        return true;
+    }
+    // Evaluates a module that was imported with `import defer`, when its namespace is used
+    function evaluateDeferred(mid) {
+        const status = vmModInfo(mid)[0];
+        if (status === 2) return;
+        if (!readyForSyncExecution(mid, objectCreate(null))) {
+            throw new TypeErrorCtor("Cannot evaluate a deferred module that is still evaluating or has top-level await");
+        }
+        evaluateVmModuleGraph(mid);
+    }
+    // Evaluates a module, or what can not be deferred of it, and settles with its namespace
+    function importNamespace(kind, mid, resolve, reject) {
+        try {
+            const info = vmModInfo(mid);
+            const waiting = [];
+            if (kind === "defer") {
+                for (let i = 0; i < info[6].length; i++) {
+                    const job = evaluateVmModuleGraph(info[6][i]);
+                    if (job !== undefined) vmCall(arrPush, waiting, job);
+                }
+            } else {
+                const job = evaluateVmModuleGraph(mid);
+                if (job !== undefined) vmCall(arrPush, waiting, job);
+            }
+            const ns = kind === "defer" ? deferredNs(mid) : info[3];
+            if (waiting.length === 0) resolve(ns);
+            else promiseThen(waitForAll(waiting), () => resolve(ns), reject);
+        } catch (e) {
+            reject(e);
+        }
     }
     function evaluateVmModuleGraph(rootId) {
         const stack = [];
@@ -1643,9 +1704,7 @@
                 if (depId in low && low[depId] < low[mid]) low[mid] = low[depId];
                 if (job !== undefined && vmCall(arrIndexOf, waiting, job) === -1) vmCall(arrPush, waiting, job);
             }
-            const job = waiting.length > 0
-                ? promiseThen(waitForAll(waiting), function () { return vmExecModBody(mid); })
-                : vmExecModBody(mid);
+            const job = waiting.length > 0 ? execAfter(waiting, mid) : vmExecModBody(mid);
             if (slotOf(job) === "Promise") {
                 modEvalPromises[mid] = promiseThen(job, function () {
                     vmModSetStatus(mid, 2, undefined);
@@ -1678,80 +1737,78 @@
 
     function makeDynamicImport(kind) {
         return function dynamicImport(specifier, options) {
-            const referrer = __vm__.callerName();
-            return new PromiseCtor(function (resolve, reject) {
-                let spec;
-                try {
-                    spec = StringCtor(specifier);
-                } catch (e) {
-                    reject(e);
+            return importModule(kind, __vm__.callerName(), specifier, options, realmGlobal.__t262_import);
+        };
+    }
+    function importModule(kind, referrer, specifier, options, testLoader) {
+        return new PromiseCtor(function (resolve, reject) {
+            let spec;
+            try {
+                spec = StringCtor(specifier);
+            } catch (e) {
+                reject(e);
+                return;
+            }
+            let attrType = undefined;
+            if (options !== undefined) {
+                if (options == null || (typeof options !== "object" && typeof options !== "function")) {
+                    reject(new TypeErrorCtor("Import options must be an object"));
                     return;
                 }
-                let attrType = undefined;
-                if (options !== undefined) {
-                    if (options == null || (typeof options !== "object" && typeof options !== "function")) {
-                        reject(new TypeErrorCtor("Import options must be an object"));
+                const attrs = options.with;
+                if (attrs !== undefined) {
+                    if (attrs == null || (typeof attrs !== "object" && typeof attrs !== "function")) {
+                        reject(new TypeErrorCtor("Import attributes must be an object"));
                         return;
                     }
-                    const attrs = options.with;
-                    if (attrs !== undefined) {
-                        if (attrs == null || (typeof attrs !== "object" && typeof attrs !== "function")) {
-                            reject(new TypeErrorCtor("Import attributes must be an object"));
+                    const keys = objectKeys(attrs);
+                    for (let i = 0; i < keys.length; i++) {
+                        const k = keys[i];
+                        const v = attrs[k];
+                        if (typeof v !== "string") {
+                            reject(new TypeErrorCtor("Import attribute value must be a string"));
                             return;
                         }
-                        const keys = objectKeys(attrs);
-                        for (let i = 0; i < keys.length; i++) {
-                            const k = keys[i];
-                            const v = attrs[k];
-                            if (typeof v !== "string") {
-                                reject(new TypeErrorCtor("Import attribute value must be a string"));
-                                return;
-                            }
-                            if (k === "type") attrType = v;
-                        }
+                        if (k === "type") attrType = v;
                     }
                 }
-                if (kind === "source") {
-                    reject(new SyntaxErrorCtor("import.source is not supported for specifier: " + spec));
-                    return;
-                }
-                const load = __vm__.hostImport;
-                if (load !== undefined) {
-                    promiseThen(promiseThen(load(spec, attrType, referrer), function (mid) {
-                        const job = evaluateVmModuleGraph(mid);
-                        const info = vmModInfo(mid);
-                        const ns = kind === "defer" && info[4] !== undefined ? info[4] : info[3];
-                        return slotOf(job) === "Promise" ? promiseThen(job, function () { return ns; }) : ns;
-                    }), resolve, reject);
-                    return;
-                }
-                if (typeof realmGlobal.__t262_import === "function") {
-                    promiseThen(promiseThen(vmCall(resolvePromise, PromiseCtor, undefined), function () {
-                        const res = (0, realmGlobal.__t262_import)(spec, kind, attrType);
-                        if (res !== null && typeof res === "object" && typeof res.__vmModId === "number") {
-                            const mid = res.__vmModId;
-                            const evalJob = evaluateVmModuleGraph(mid);
-                            const info = vmModInfo(mid);
-                            const ns = kind === "defer" && info && info[4] !== undefined ? info[4] : (info ? info[3] : undefined);
-                            if (slotOf(evalJob) === "Promise") {
-                                return promiseThen(evalJob, function () { return ns; });
-                            }
-                            return ns;
-                        }
-                        return res;
-                    }), resolve, reject);
-                    return;
-                }
-                const ns = objectCreate(null);
-                defineProperty(ns, symToStringTag, { __proto__: null, value: "Module", writable: false, enumerable: false, configurable: false });
-                resolve(ns);
-            });
-        };
+            }
+            if (kind === "source") {
+                reject(new SyntaxErrorCtor("import.source is not supported for specifier: " + spec));
+                return;
+            }
+            const load = __vm__.hostImport;
+            if (load !== undefined) {
+                promiseThen(load(spec, attrType, referrer, __vm__.realmId), (mid) => importNamespace(kind, mid, resolve, reject), reject);
+                return;
+            }
+            if (typeof testLoader === "function") {
+                promiseThen(vmCall(resolvePromise, PromiseCtor, undefined), () => {
+                    let mid;
+                    try {
+                        mid = testLoader(spec, kind, attrType).__vmModId;
+                    } catch (e) {
+                        reject(e);
+                        return;
+                    }
+                    importNamespace(kind, mid, resolve, reject);
+                });
+                return;
+            }
+            const ns = objectCreate(null);
+            defineProperty(ns, symToStringTag, { __proto__: null, value: "Module", writable: false, enumerable: false, configurable: false });
+            resolve(ns);
+        });
     }
     __vm__.defineRootHook("[import]", makeDynamicImport("eval"));
     __vm__.defineRootHook("[import.source]", makeDynamicImport("source"));
     __vm__.defineRootHook("[import.defer]", makeDynamicImport("defer"));
-    __vm__.defineRootHook("[makeDeferredNs]", function makeDeferredNs(ns, trigger) {
+    __vm__.defineRootHook("[deferredNs]", deferredNs);
+    function deferredNs(mid) {
+        const info = vmModInfo(mid);
+        if (info[4] !== undefined) return info[4];
+        const ns = info[3];
+        const trigger = () => evaluateDeferred(mid);
         const target = objectCreate(null);
         const keys = objectGetOwnPropertyNames(ns);
         for (let i = 0; i < keys.length; i++) {
@@ -1762,7 +1819,7 @@
         function isSymLike(k) {
             return typeof k === "symbol" || k === "then";
         }
-        return new ProxyCtor(target, {
+        const deferred = new ProxyCtor(target, {
             ownKeys() {
                 trigger();
                 return reflectOwnKeys(target);
@@ -1801,7 +1858,9 @@
                 return false;
             },
         });
-    });
+        vmModSetDeferredNs(mid, deferred);
+        return deferred;
+    }
     __vm__.defineRootHook("[copyDataProps]", function copyDataProperties(target, source) {
         if (source === null || source === undefined) return target;
         const from = ObjectCtor(source);
@@ -1867,6 +1926,17 @@
     });
 
     const promiseResolveFn = PromiseCtor.resolve;
+    // AsyncGenerator.prototype.return at a `yield`, with a promise whose `constructor` may be anything
+    const { return: asyncGenReturn, throw: asyncGenThrow } = Object.getPrototypeOf((async function* () {}).prototype);
+    __vm__.defineRootHook("[returnToYield]", function returnToYield(value) {
+        let p;
+        try {
+            p = rApply(promiseResolveFn, PromiseCtor, [value]);
+        } catch (e) {
+            return rApply(asyncGenThrow, this, [e]);
+        }
+        return rApply(asyncGenReturn, this, [p, returnToYield]);
+    });
 
     def(PromiseCtor, "withResolvers", function withResolvers() {
         const cap = newPromiseCapability(this);
@@ -3133,51 +3203,100 @@
         });
     }
 
-    // --- ShadowRealm (basic TC39 ShadowRealm constructor & prototype) ---
-    if (typeof ShadowRealm === "undefined") {
-        const ShadowRealmCtor = function ShadowRealm() {
-            if (new.target === undefined) {
-                throw new TypeErrorCtor("Constructor ShadowRealm requires 'new'");
+    // --- ShadowRealm ---
+    // Each realm has its own copy of this code, and its hooks make objects and errors of that realm.
+    const realmHook = __vm__.realmHook;
+    // What the message of a TypeError tells about an error of the other realm. Runs no user code.
+    function describeForeign(e) {
+        if (!isObj(e)) return ": " + StringCtor(e);
+        if (!__vm__.isError(e)) return "";
+        const desc = objectGetOwnPropertyDescriptor(e, "message");
+        return desc !== undefined && typeof desc.value === "string" ? ": " + desc.value : "";
+    }
+    // GetWrappedValue. The wrapped function belongs to this realm.
+    function wrapValue(v) {
+        if (!isObj(v)) return v;
+        if (typeof v !== "function") throw new TypeErrorCtor("Only primitive values and functions can leave their ShadowRealm");
+        const wrapped = {
+            call(...args) {
+                let result;
+                try {
+                    const toTarget = realmHook(v, "[wrapValue]");
+                    for (let i = 0; i < args.length; i++) args[i] = toTarget(args[i]);
+                    result = rApply(v, toTarget(this), args);
+                } catch (e) {
+                    throw new TypeErrorCtor("Error in a function of another ShadowRealm" + describeForeign(e));
+                }
+                return wrapValue(result);
+            },
+        }.call;
+        let length = 0;
+        let name;
+        try {
+            if (full.getOwnDesc(v, "length") !== undefined) {
+                const n = v.length;
+                if (typeof n === "number") length = mathMax(toIntOrInf(n), 0);
             }
-        };
-        __vm__.setMeta(ShadowRealmCtor, "ShadowRealm", 0, true);
-        if (typeof Symbol.toStringTag !== "undefined") {
-            defineProperty(ShadowRealmCtor.prototype, Symbol.toStringTag, {
-                value: "ShadowRealm",
-                writable: false,
-                enumerable: false,
-                configurable: true,
-            });
+            name = v.name;
+        } catch (e) {
+            throw new TypeErrorCtor("Cannot wrap a function of another ShadowRealm" + describeForeign(e));
         }
-        def(ShadowRealmCtor.prototype, "evaluate", function evaluate(sourceText) {
-            if (!(this instanceof ShadowRealmCtor)) {
-                throw new TypeErrorCtor("ShadowRealm.prototype.evaluate requires a ShadowRealm");
+        if (typeof name !== "string") name = "";
+        defineProperty(wrapped, "length", { __proto__: null, value: length, writable: false, enumerable: false, configurable: true });
+        defineProperty(wrapped, "name", { __proto__: null, value: name, writable: false, enumerable: false, configurable: true });
+        return wrapped;
+    }
+    __vm__.defineRootHook("[wrapValue]", wrapValue);
+    __vm__.defineRootHook("[importValue]", (specifier, name, referrer, load) =>
+        promiseThen(importModule("eval", referrer, specifier, undefined, load), (ns) => {
+            if (full.getOwnDesc(ns, name) === undefined) throw new TypeErrorCtor("The module does not export '" + name + "'");
+            return ns[name];
+        }));
+    {
+        const newRealm = __vm__.newRealm;
+        const compileInfo = __vm__.compileInfo;
+        // The `eval` of the realm of each ShadowRealm. All realms share it.
+        const evals = __vm__.shadowRealms || (__vm__.shadowRealms = new WeakMap());
+        const evalOf = (shadow) => {
+            const found = vmCall(weakGet, evals, shadow);
+            if (found === undefined) throw new TypeErrorCtor("Receiver is not a ShadowRealm");
+            return found;
+        };
+        const ShadowRealmCtor = function ShadowRealm() {
+            if (new.target === undefined) throw new TypeErrorCtor("Constructor ShadowRealm requires 'new'");
+            const obj = objectCreate(protoFor(new.target, shadowProto));
+            vmCall(weakSet, evals, obj, newRealm().eval);
+            return obj;
+        };
+        const shadowProto = ShadowRealmCtor.prototype;
+        __vm__.setMeta(ShadowRealmCtor, "ShadowRealm", 0, true);
+        defineProperty(shadowProto, symToStringTag, { __proto__: null, value: "ShadowRealm", writable: false, enumerable: false, configurable: true });
+        def(shadowProto, "evaluate", function evaluate(sourceText) {
+            const innerEval = evalOf(this);
+            if (typeof sourceText !== "string") throw new TypeErrorCtor("ShadowRealm.prototype.evaluate requires a string");
+            const compiled = compileInfo(0);
+            let result;
+            try {
+                result = vmCall(innerEval, undefined, sourceText);
+            } catch (e) {
+                // Only an error in this source is a SyntaxError here
+                if (compileInfo(1) === compiled + 1) throw new SyntaxErrorCtor(e.message);
+                throw new TypeErrorCtor("Error in ShadowRealm.prototype.evaluate" + describeForeign(e));
             }
-            if (typeof sourceText !== "string") {
-                throw new TypeErrorCtor("sourceText must be a string");
-            }
-            const res = indirectEval(sourceText);
-            if (res !== null && typeof res === "object") {
-                throw new TypeErrorCtor("ShadowRealm.prototype.evaluate cannot return an object");
-            }
-            return res;
+            return wrapValue(result);
         }, 1);
-        def(ShadowRealmCtor.prototype, "importValue", function importValue(specifier, exportName) {
-            if (!(this instanceof ShadowRealmCtor)) {
-                return vmCall(rejectPromise, PromiseCtor, new TypeErrorCtor("ShadowRealm.prototype.importValue requires a ShadowRealm"));
-            }
-            const spec = "" + specifier;
-            if (typeof exportName !== "string") {
-                return vmCall(rejectPromise, PromiseCtor, new TypeErrorCtor("exportName must be a string"));
-            }
-            return vmCall(rejectPromise, PromiseCtor, new TypeErrorCtor("Cannot import " + exportName + " from " + spec));
+        def(shadowProto, "importValue", function importValue(specifier, exportName) {
+            const innerEval = evalOf(this);
+            const spec = `${specifier}`;
+            if (typeof exportName !== "string") throw new TypeErrorCtor("ShadowRealm.prototype.importValue requires the name of an export");
+            const value = realmHook(innerEval, "[importValue]")(spec, exportName, __vm__.callerName(), realmGlobal.__t262_import);
+            return new PromiseCtor((resolve, reject) => {
+                promiseThen(promiseThen(value, wrapValue), resolve, (e) => {
+                    reject(new TypeErrorCtor("Cannot import '" + exportName + "' from " + spec + describeForeign(e)));
+                });
+            });
         }, 2);
-        defineProperty(globalThis, "ShadowRealm", {
-            value: ShadowRealmCtor,
-            writable: true,
-            enumerable: false,
-            configurable: true,
-        });
+        defineProperty(globalThis, "ShadowRealm", { __proto__: null, value: ShadowRealmCtor, writable: true, enumerable: false, configurable: true });
     }
 
     // --- ArrayBuffer / SharedArrayBuffer ES262 ToIndex + options.maxByteLength ---
@@ -3195,6 +3314,7 @@
         const isShared = kind === "SharedArrayBuffer";
         const getLength = objectGetOwnPropertyDescriptor(proto, "byteLength").get;
         const getDetached = isShared ? undefined : objectGetOwnPropertyDescriptor(proto, "detached").get;
+        const isImmutable = isShared ? undefined : objectGetOwnPropertyDescriptor(proto, "immutable").get;
         const live = (buf) => {
             if (slotOf(buf) !== kind) throw new TypeErrorCtor("Receiver is not " + (isShared ? "a SharedArrayBuffer" : "an ArrayBuffer"));
             if (!isShared && rApply(getDetached, buf, [])) throw new TypeErrorCtor("ArrayBuffer is detached");
@@ -3210,6 +3330,7 @@
             const C = speciesConstructor(this, Ctor);
             const out = new C(size);
             live(out);
+            if (!isShared && rApply(isImmutable, out, [])) throw new TypeErrorCtor("Species constructor returned an immutable buffer");
             if (out === this) throw new TypeErrorCtor("Species constructor returned the same buffer");
             if (rApply(getLength, out, []) < size) throw new TypeErrorCtor("Species constructor returned a buffer that is too small");
             live(this);
@@ -3262,8 +3383,27 @@
 
         def(abProto, "slice", bufferSlice(abProto, "ArrayBuffer", WrappedAB), 2);
 
+        const toImmutable = abProto.transferToImmutable;
+        const abLength = objectGetOwnPropertyDescriptor(abProto, "byteLength").get;
+        const abDetached = objectGetOwnPropertyDescriptor(abProto, "detached").get;
+        const setBytes = Uint8ArrayCtor.prototype.set;
+        def(abProto, "sliceToImmutable", function sliceToImmutable(start, end) {
+            if (rApply(abDetached, this, [])) throw new TypeErrorCtor("ArrayBuffer is detached");
+            const len = rApply(abLength, this, []);
+            const from = clampIndex(start, len);
+            const to = end === undefined ? len : clampIndex(end, len);
+            const size = to > from ? to - from : 0;
+            if (rApply(abDetached, this, [])) throw new TypeErrorCtor("ArrayBuffer is detached");
+            if (rApply(abLength, this, []) < to) throw new RangeErrorCtor("ArrayBuffer has shrunk");
+            const out = new nativeAB(size);
+            rApply(setBytes, new Uint8ArrayCtor(out), [new Uint8ArrayCtor(this, from, size)]);
+            return rApply(toImmutable, out, []);
+        }, 2);
+
         if (typeof nativeABResize === "function") {
+            const isResizable = objectGetOwnPropertyDescriptor(abProto, "resizable").get;
             def(abProto, "resize", function resize(newLength) {
+                if (!rApply(isResizable, this, [])) throw new TypeErrorCtor("ArrayBuffer is not resizable");
                 const n = toIndex(newLength);
                 return vmCall(nativeABResize, this, n);
             }, 1);
@@ -3327,10 +3467,11 @@
             const name = taKind(ta);
             return name === "BigInt64Array" || name === "BigUint64Array";
         };
-        const validateAtomic = function (ta, index, waitableOnly) {
+        const validateAtomic = function (ta, index, waitableOnly, writes) {
             if (!isValidAtomicTA(ta, waitableOnly)) {
                 throw new TypeErrorCtor("Atomics operation requires an integer TypedArray");
             }
+            if (writes && vmTaInfo(ta, 4)) throw new TypeErrorCtor("Cannot write to an immutable ArrayBuffer");
             const len = vmTaInfo(ta, 0);
             if (len < 0) throw new TypeErrorCtor("TypedArray buffer is detached");
             const i = toIndex(index);
@@ -3355,7 +3496,7 @@
             return typedArray[i];
         }, 2);
         def(Atomics, "store", function store(typedArray, index, value) {
-            const i = validateAtomic(typedArray, index, false);
+            const i = validateAtomic(typedArray, index, false, true);
             const v = toElement(typedArray, value);
             revalidate(typedArray, i);
             typedArray[i] = v;
@@ -3363,7 +3504,7 @@
         }, 3);
         const defineOp = function (name, op) {
             def(AtomicsObj, name, function (typedArray, index, value) {
-                const i = validateAtomic(typedArray, index, false);
+                const i = validateAtomic(typedArray, index, false, true);
                 const v = toElement(typedArray, value);
                 revalidate(typedArray, i);
                 const old = typedArray[i];
@@ -3379,7 +3520,7 @@
         defineOp("xor", (a, b) => a ^ b);
         defineOp("exchange", (a, b) => b);
         def(Atomics, "compareExchange", function compareExchange(typedArray, index, expectedValue, replacementValue) {
-            const i = validateAtomic(typedArray, index, false);
+            const i = validateAtomic(typedArray, index, false, true);
             const expected = toElement(typedArray, expectedValue);
             const replacement = toElement(typedArray, replacementValue);
             revalidate(typedArray, i);
@@ -3398,9 +3539,12 @@
         let waiters = null;
         // Returns "not-equal", "timed-out", or undefined when the caller has to wait
         const startWait = function (ta, index, value, timeout) {
-            const i = validateAtomic(ta, index, true);
+            if (!isValidAtomicTA(ta, true)) {
+                throw new TypeErrorCtor("Atomics.wait requires an Int32Array or BigInt64Array");
+            }
             const buffer = vmCall(taBufferOf, ta);
             if (slotOf(buffer) !== "SharedArrayBuffer") throw new TypeErrorCtor("Atomics.wait requires a shared typed array");
+            const i = validateAtomic(ta, index, true);
             const v = isBigIntTA(ta) ? toBigInt(value) : value | 0;
             const t = +timeout;
             if (ta[i] !== (typeof v === "bigint" ? bigIntAsIntN(64, v) : v)) return "not-equal";
@@ -3743,6 +3887,7 @@
                 if (slotOf(this) !== "DataView") {
                     throw new TypeErrorCtor("DataView.prototype." + name + " called on incompatible receiver");
                 }
+                if (vmTaInfo(this, 4)) throw new TypeErrorCtor("Cannot write to an immutable ArrayBuffer");
                 const off = dvToIndex(byteOffset);
                 const v = isBigInt ? toBigInt(value) : +value;
                 return rApply(nativeFn, this, [off, v, !!littleEndian]);
@@ -3757,11 +3902,7 @@
         const dsProto = DisposableStack.prototype;
         const DisposableStackCtor = function DisposableStack() {
             if (!new.target) throw new TypeErrorCtor("Constructor DisposableStack requires 'new'");
-            const proto =
-                new.target !== DisposableStackCtor && new.target.prototype && typeof new.target.prototype === "object"
-                    ? new.target.prototype
-                    : dsProto;
-            const obj = objectCreate(proto);
+            const obj = objectCreate(protoFor(new.target, dsProto));
             vmCall(weakSet, dsState, obj, { disposed: false, stack: [] });
             return obj;
         };
@@ -3859,14 +4000,10 @@
     // --- AsyncDisposableStack (ES2025 Explicit Resource Management, private WeakMap state) ---
     if (typeof AsyncDisposableStack === "function") {
         const adsState = new WeakMap();
-        const adsProto = Object.create(Object.prototype);
+        const adsProto = AsyncDisposableStack.prototype;
         const AsyncDisposableStackCtor = function AsyncDisposableStack() {
             if (!new.target) throw new TypeErrorCtor("Constructor AsyncDisposableStack requires 'new'");
-            const obj = objectCreate(
-                new.target !== AsyncDisposableStackCtor && new.target.prototype && typeof new.target.prototype === "object"
-                    ? new.target.prototype
-                    : adsProto
-            );
+            const obj = objectCreate(protoFor(new.target, adsProto));
             vmCall(weakSet, adsState, obj, { disposed: false, stack: [] });
             return obj;
         };
@@ -3889,7 +4026,10 @@
         def(adsProto, "use", function use(value) {
             const st = getAdsState(this, "use");
             if (st.disposed) throw new ReferenceErrorCtor("AsyncDisposableStack has already been disposed");
-            if (value === null || value === undefined) return value;
+            if (value === null || value === undefined) {
+                vmCall(arrPush, st.stack, { value: undefined, method: undefined, isSync: false });
+                return value;
+            }
             if (typeof value !== "object" && typeof value !== "function") {
                 throw new TypeErrorCtor("AsyncDisposableStack.prototype.use requires an object or null/undefined");
             }
@@ -3963,7 +4103,19 @@
                     if (hasErr) errVal = new SuppressedErrorCtor(e, errVal, "An error was suppressed during disposal");
                     else { hasErr = true; errVal = e; }
                 };
+                let needsAwait = false;
+                let hasAwaited = false;
                 const step = function (i) {
+                    // Resources of `use(null)` only make sure that there is one await
+                    while (i >= 0 && items[i].method === undefined) {
+                        needsAwait = true;
+                        i--;
+                    }
+                    if (i < 0 && needsAwait && !hasAwaited) {
+                        hasAwaited = true;
+                        promiseThen(vmCall(resolvePromise, PromiseCtor, undefined), function () { step(-1); });
+                        return;
+                    }
                     if (i < 0) {
                         if (hasErr) reject(errVal);
                         else resolve(undefined);
@@ -3973,12 +4125,15 @@
                     let res;
                     try {
                         res = vmCall(item.method, item.value);
+                        if (item.isSync) res = undefined;
+                        res = vmCall(resolvePromise, PromiseCtor, res);
+                        hasAwaited = true;
                     } catch (e) {
                         recordErr(e);
                         step(i - 1);
                         return;
                     }
-                    promiseThen(vmCall(resolvePromise, PromiseCtor, res), function () { step(i - 1); }, function (e) { recordErr(e); step(i - 1); });
+                    promiseThen(res, function () { step(i - 1); }, function (e) { recordErr(e); step(i - 1); });
                 };
                 step(items.length - 1);
             });
@@ -4188,6 +4343,7 @@
         }
         function setFromBase64(string) {
             const ta = checkU8(this);
+            if (vmTaInfo(ta, 4)) throw new TypeErrorCtor("Cannot write to an immutable ArrayBuffer");
             if (typeof string !== "string") throw new TypeErrorCtor("setFromBase64 requires a string");
             const opts = parseFromB64Opts(arguments.length >= 2 ? arguments[1] : undefined);
             validateTA(ta);
@@ -4195,6 +4351,7 @@
         }
         function setFromHex(string) {
             const ta = checkU8(this);
+            if (vmTaInfo(ta, 4)) throw new TypeErrorCtor("Cannot write to an immutable ArrayBuffer");
             if (typeof string !== "string") throw new TypeErrorCtor("setFromHex requires a string");
             validateTA(ta);
             if ((string.length & 1) !== 0) throw new SyntaxErrorCtor("Hex string must have even length");
@@ -4409,12 +4566,15 @@
         }
         function getOwnDesc(O, key) {
             if (!isElementKey(O, key)) return origGetOwnDesc(O, key);
-            return key in O ? { __proto__: null, value: O[key], writable: true, enumerable: true, configurable: true } : undefined;
+            if (!(key in O)) return undefined;
+            const mutable = !vmTaInfo(O, 4);
+            return { __proto__: null, value: O[key], writable: mutable, enumerable: true, configurable: mutable };
         }
         // [[DefineOwnProperty]] of a typed array element, or undefined when `key` is an ordinary key
         function defineElement(O, key, desc) {
             if (!isElementKey(O, key)) return undefined;
             if (!(key in O)) return false;
+            if (vmTaInfo(O, 4)) return isCompatiblePropDesc(true, desc, getOwnDesc(O, key));
             if (desc.configurable === false || desc.enumerable === false || desc.writable === false || isAccessorDesc(desc)) return false;
             if ("value" in desc) O[key] = desc.value;
             return true;
@@ -4947,6 +5107,7 @@
             if (vmIsModuleNs(O)) return false;
             if (isElementKey(O, key)) {
                 if (O === recv) {
+                    if (vmTaInfo(O, 4)) return false;
                     O[key] = V;
                     return true;
                 }
@@ -4970,6 +5131,10 @@
 
         __vm__.defineRootHook("[proxyHas]", reflHas);
         __vm__.defineRootHook("[proxySet]", proxySetStrict);
+        __vm__.defineRootHook("[superSetSloppy]", reflSet);
+        __vm__.defineRootHook("[superSetStrict]", (O, P, V, receiver) => {
+            if (!reflSet(O, P, V, receiver)) throw new TypeErrorCtor("Cannot assign to a read only property");
+        });
         __vm__.defineRootHook("[proxyDelete]", proxyDeleteStrict);
         const keysIterator = __vm__.keysIterator;
         __vm__.defineRootHook("[forInKeys]", (O) => {
@@ -5058,8 +5223,8 @@
 
         function objFreeze(O) {
             if (!isObjLike(O)) return O;
-            // Elements of a typed array can not be frozen
-            if (slotOf(O) === "TypedArray" && (!vmPreventExtensions(O) || 0 in O)) throw new TypeErrorCtor("Cannot freeze array buffer views with elements");
+            // Elements of a typed array can not be frozen, unless they already are
+            if (slotOf(O) === "TypedArray" && (!vmPreventExtensions(O) || 0 in O && !vmTaInfo(O, 4))) throw new TypeErrorCtor("Cannot freeze array buffer views with elements");
             if (proxyInfo(O) !== undefined || origFreeze(O) === undefined) {
                 if (!setIntegrityLevel(O, "frozen")) throw new TypeErrorCtor("Cannot freeze object");
             }

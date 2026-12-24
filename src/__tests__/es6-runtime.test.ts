@@ -2560,6 +2560,7 @@ test('semantic diagnostics for JavaScript early errors are compile errors', () =
             }
         `,
         `
+            'use strict'
             for (var x = 1 in {}) {}
         `,
         `

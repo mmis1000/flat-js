@@ -10,15 +10,15 @@ use crate::builtins::{
     advance_builtin_iterator, call_leaf_builtin, init_realm, is_native_constructor, make_error_obj,
     value_to_f64, value_to_string, Realm, WellKnownStrings, B_ARRAY_EVERY, B_ARRAY_FILTER, B_ARRAY_FIND,
     B_ARRAY_FIND_INDEX, B_ARRAY_FOR_EACH, B_ARRAY_MAP, B_ARRAY_REDUCE, B_ARRAY_SOME,
-    B_BIGINT_CTOR, B_BOOLEAN_CTOR, B_DEFAULT_CLASS_CTOR, B_FN_APPLY, B_FN_CALL, B_FN_PROTO_TO_STRING, B_FUNCTION_CTOR,
+    B_BIGINT_CTOR, B_BOOLEAN_CTOR, B_DEFAULT_CLASS_CTOR, B_VM_COMPILE_INFO, B_VM_NEW_REALM, B_VM_REALM_HOOK, B_FN_APPLY, B_FN_CALL, B_FN_PROTO_TO_STRING, B_FUNCTION_CTOR,
     B_ASYNC_FUNCTION_CTOR, B_ASYNC_GENERATOR_FUNCTION_CTOR, B_GENERATOR_FUNCTION_CTOR,
     B_ASYNC_GEN_NEXT, B_ASYNC_GEN_RETURN, B_ASYNC_GEN_THROW, B_GEN_NEXT, B_GEN_RETURN, B_GEN_THROW, B_GLOBAL_EVAL, B_ITER_NEXT, B_NUMBER_CTOR, B_OBJECT_PROTO_VALUE_OF,
     B_PROMISE_CTOR, B_PROMISE_THEN, B_PROXY_CTOR, B_PROXY_REVOCABLE, B_REFLECT_APPLY,
     B_REFLECT_CONSTRUCT, B_REFLECT_GET, B_REFLECT_SET, B_REGEXP_CTOR, B_STRING_CTOR, B_SYMBOL_CTOR, B_SYMBOL_FOR,
-    B_AGGREGATE_ERROR_CTOR, B_ERROR_CTOR, B_VM_CALL, B_VM_EVAL_DEFERRED_MOD, B_VM_EXEC_MOD_BODY, B_VM_CALLER_NAME, B_VM_MOD_INFO, B_VM_MOD_SET_STATUS,
+    B_AGGREGATE_ERROR_CTOR, B_ERROR_CTOR, B_VM_CALL, B_VM_MOD_SET_DEFERRED_NS, B_VM_EXEC_MOD_BODY, B_VM_CALLER_NAME, B_VM_MOD_INFO, B_VM_MOD_SET_STATUS,
 };
 use crate::heap::{
-    prop_list_define, prop_list_delete, prop_list_get, prop_list_get_mut, prop_list_set_data, ENV_GLOBAL,
+    prop_list_define, prop_list_delete, prop_list_get, prop_list_get_mut, prop_list_set_data, ENV_CATCH, ENV_GLOBAL,
     ENV_PARAM, ENV_VAR, Heap, HeapObj, JsArray,
     JsAutoAccessorFn, JsEnv, JsFn, JsGenerator, JsIterKind, JsIterator, JsObject, JsPrivateBrand,
     JsPromise, JsPromiseResolver, JsProxy, JsRegExp, JsSuperRef,
@@ -26,7 +26,7 @@ use crate::heap::{
     GEN_COMPLETED, GEN_EXECUTING,
     GEN_RESUME_NEXT, GEN_RESUME_RETURN, GEN_RESUME_THROW, GEN_SUSPENDED_START,
     GEN_SUSPENDED_YIELD, PROMISE_FULFILLED, PROMISE_PENDING, PROMISE_REJECTED, SLOT_FN_NAME,
-    SLOT_DELETABLE, SLOT_FROZEN, SLOT_FUNC_DECL, SLOT_LEXICAL, SLOT_TDZ, SLOT_VAR, SYM_ASYNC_DISPOSE, SYM_DISPOSE, SYM_HAS_INSTANCE,
+    SLOT_BLOCK_FUNC, SLOT_DELETABLE, SLOT_FROZEN, SLOT_FUNC_DECL, SLOT_LEXICAL, SLOT_TDZ, SLOT_VAR, SYM_ASYNC_DISPOSE, SYM_DISPOSE, SYM_HAS_INSTANCE,
     SYM_ITERATOR, SYM_METADATA,
     SYM_TO_PRIMITIVE, SYM_UNSCOPABLES,
 };
@@ -41,6 +41,8 @@ const INITIAL_CODE_CAP: usize = 16384;
 pub(crate) const INVOKE_APPLY: u8 = 0;
 const INVOKE_CONSTRUCT: u8 = 1;
 
+const FN_TYPE_DECL: u8 = 3;
+const FN_TYPE_EXPR: u8 = 4;
 const FN_TYPE_ARROW: u8 = 5;
 const FN_TYPE_GETTER: u8 = 7;
 const FN_TYPE_SETTER: u8 = 8;
@@ -152,6 +154,7 @@ const VAR_TYPE_LET: i32 = 2;
 const VAR_TYPE_CONST: i32 = 3;
 const VAR_TYPE_PARAMETER: i32 = 4;
 const VAR_TYPE_FUNCTION: i32 = 5;
+const VAR_TYPE_BLOCK_FUNCTION: i32 = 6;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum StepResult {
@@ -164,6 +167,8 @@ pub enum StepResult {
     Error(VmError),
 }
 
+/// In the module of a namespace entry: the namespace of a deferred import
+const DEFERRED: u32 = 1 << 31;
 const MOD_LINKED: u8 = 0;
 const MOD_EVALUATING: u8 = 1;
 const MOD_EVALUATED: u8 = 2;
@@ -180,7 +185,10 @@ pub struct VmModuleRecord {
     pub status: u8,
     pub eval_error: JsValue,
     pub has_tla: bool,
+    /// Modules to evaluate first, in order. For a deferred import these are its `async_deps`.
     pub eager_deps: Vec<u32>,
+    /// The modules with top-level `await` among this module and what it needs: a deferred import can not defer them
+    pub async_deps: Vec<u32>,
 }
 
 pub struct CompiledProgram {
@@ -308,7 +316,8 @@ fn analyze_arguments_use(code: &[i32]) -> Vec<bool> {
 
 #[derive(Clone, Debug)]
 pub struct PendingCompile {
-    pub source: String,
+    /// WTF-8
+    pub source: Vec<u8>,
     pub direct: bool,
     pub compile_flags: u32,
     pub ret_dst: usize,
@@ -916,6 +925,9 @@ fn fast_number_binop(op: i32, a: JsValue, b: JsValue) -> Option<JsValue> {
 }
 
 pub struct Vm {
+    /// Number of compile requests so far, and the last of them that failed
+    pub(crate) compile_requests: u32,
+    pub(crate) compile_failed: u32,
     pub(crate) code: Vec<i32>,
     pub(crate) negative_zero: Vec<bool>,
     pub(crate) code_len: usize,
@@ -939,6 +951,8 @@ pub struct Vm {
     pub(crate) is_script_eval: bool,
     pub(crate) global_lex_names: Vec<StrRef>,
     pub(crate) global_var_names: Vec<StrRef>,
+    /// `global_lex_names` and `global_var_names` of the realms that are not current
+    other_global_names: Vec<[Vec<StrRef>; 2]>,
     pub(crate) pending_compile: Option<PendingCompile>,
     pub(crate) last_vm_error: Option<VmError>,
     pub(crate) pending_new_target: Option<JsValue>,
@@ -1290,7 +1304,10 @@ impl Vm {
             is_script_eval: false,
             global_lex_names: Vec::new(),
             global_var_names: Vec::new(),
+            other_global_names: Vec::new(),
             pending_compile: None,
+            compile_requests: 0,
+            compile_failed: 0,
             last_vm_error: None,
             pending_new_target: None,
             pending_instance_proto: None,
@@ -1408,6 +1425,12 @@ impl Vm {
         if target_realm_id == prev || (target_realm_id as usize) >= self.realms.len() {
             return prev;
         }
+        self.other_global_names.resize_with(self.realms.len(), Default::default);
+        for target in [prev, target_realm_id] {
+            let [lex, var] = &mut self.other_global_names[target as usize];
+            core::mem::swap(lex, &mut self.global_lex_names);
+            core::mem::swap(var, &mut self.global_var_names);
+        }
         self.realms[prev as usize] = self.realm;
         let next = self.realms[target_realm_id as usize];
         self.realm = next;
@@ -1464,6 +1487,15 @@ impl Vm {
                 self.realm.function_proto,
                 self.realm.object_proto,
             );
+            // Modules of this realm are loaded by the same host, which keeps them apart by the realm
+            for shared in ["hostImport", "shadowRealms"] {
+                let key = self.strings.intern_str(shared);
+                if let Some(d) = self.heap.own_props(self.internals).and_then(|p| prop_list_get(p, PropKey::Str(key)).copied()) {
+                    self.heap.define_own_str_prop(internals, key, d);
+                }
+            }
+            let realm_id = self.strings.intern_str("realmId");
+            self.heap.define_own_str_prop(internals, realm_id, PropDesc::data(JsValue::from_i32(new_realm_id as i32)));
             let vm_key = self.strings.intern_str("__vm__");
             let mut boot_env_obj = JsEnv::new(Some(self.root_env), &[vm_key]);
             boot_env_obj.set_slot(0, JsValue::from_obj(internals));
@@ -1561,6 +1593,7 @@ impl Vm {
             eval_error: JsValue::UNDEFINED,
             has_tla: false,
             eager_deps: Vec::new(),
+            async_deps: Vec::new(),
         });
         id
     }
@@ -1692,6 +1725,10 @@ impl Vm {
     }
 
     pub fn module_finish_namespace(&mut self, mod_id: u32, entries: &[(String, u32, String)]) {
+        let deferred: Vec<Option<GcRef>> = entries
+            .iter()
+            .map(|(_, tmod, _)| if tmod & DEFERRED != 0 { self.deferred_namespace(tmod & !DEFERRED) } else { None })
+            .collect();
         let idx = mod_id as usize;
         if idx >= self.modules.len() {
             return;
@@ -1701,14 +1738,12 @@ impl Vm {
         };
         let mut props = Vec::with_capacity(entries.len() + 1);
         let mut mns = Vec::with_capacity(entries.len());
-        for (ename, tmod, tlocal) in entries {
+        for ((ename, tmod, tlocal), deferred) in entries.iter().zip(deferred) {
             let esr = self.strings.intern_str(ename);
             if tlocal.is_empty() {
                 // Namespace re-export (`export * as ns from ...`)
-                let val = self
-                    .modules
-                    .get(*tmod as usize)
-                    .and_then(|r| r.namespace)
+                let val = deferred
+                    .or_else(|| self.modules.get((*tmod & !DEFERRED) as usize)?.namespace)
                     .map_or(JsValue::UNDEFINED, JsValue::from_obj);
                 prop_list_define(
                     &mut props,
@@ -1792,107 +1827,49 @@ impl Vm {
         }
     }
 
-    pub fn module_set_deps(&mut self, mod_id: u32, has_tla: bool, eager_deps: Vec<u32>) {
+    pub fn module_set_deps(&mut self, mod_id: u32, has_tla: bool, eager_deps: Vec<u32>, async_deps: Vec<u32>) {
         if let Some(m) = self.modules.get_mut(mod_id as usize) {
             m.has_tla = has_tla;
             m.eager_deps = eager_deps;
+            m.async_deps = async_deps;
         }
     }
 
-    fn ready_for_sync_execution(&self, mod_id: u32, seen: &mut Vec<u32>) -> bool {
-        if seen.contains(&mod_id) {
-            return true;
+    /// The namespace that evaluates `target_mod_id` when it is used
+    fn deferred_namespace(&mut self, target_mod_id: u32) -> Option<GcRef> {
+        if let Some(existing) = self.modules.get(target_mod_id as usize)?.deferred_namespace {
+            return Some(existing);
         }
-        seen.push(mod_id);
-        let Some(m) = self.modules.get(mod_id as usize) else {
-            return true;
-        };
-        if m.status == MOD_EVALUATED || m.status == MOD_FAILED {
-            return true;
+        let hook_fn = JsValue::from_obj(self.root_hook("[deferredNs]")?);
+        // The hosts link modules while no code runs, unless the code waits for them
+        let saved = (
+            self.sp, self.pc, self.scope, self.prog_id,
+            core::mem::take(&mut self.frames), core::mem::take(&mut self.try_frames),
+            core::mem::take(&mut self.continuations), core::mem::take(&mut self.gen_callers),
+        );
+        let base = self.sp;
+        self.ensure_stack(base + 4);
+        self.stack[base] = JsValue::from_i32(target_mod_id as i32);
+        self.sp = base + 1;
+        self.pc = usize::MAX;
+        let suspended = core::mem::replace(&mut self.heap.gc_suspended, true);
+        if let CallOutcome::EnteredFrame = self.invoke_callable(hook_fn, JsValue::UNDEFINED, base, 1, base, INVOKE_APPLY, false) {
+            let _ = self.step(200_000);
         }
-        if m.status == MOD_EVALUATING || m.has_tla {
-            return false;
-        }
-        let deps = m.eager_deps.clone();
-        for d in deps {
-            if !self.ready_for_sync_execution(d, seen) {
-                return false;
-            }
-        }
-        true
-    }
-
-    fn collect_deferred_eval_order(&self, mod_id: u32, visited: &mut Vec<u32>, out: &mut Vec<u32>) {
-        if visited.contains(&mod_id) {
-            return;
-        }
-        visited.push(mod_id);
-        let Some(m) = self.modules.get(mod_id as usize) else {
-            return;
-        };
-        if m.status != MOD_LINKED {
-            return;
-        }
-        let deps = m.eager_deps.clone();
-        for d in deps {
-            self.collect_deferred_eval_order(d, visited, out);
-        }
-        out.push(mod_id);
+        self.heap.gc_suspended = suspended;
+        (
+            self.sp, self.pc, self.scope, self.prog_id,
+            self.frames, self.try_frames, self.continuations, self.gen_callers,
+        ) = saved;
+        self.modules[target_mod_id as usize].deferred_namespace
     }
 
     pub fn module_bind_deferred_import(&mut self, mod_id: u32, target_mod_id: u32, local_name: &str) {
         let idx = mod_id as usize;
-        let tidx = target_mod_id as usize;
-        if idx >= self.modules.len() || tidx >= self.modules.len() {
+        if idx >= self.modules.len() {
             return;
         }
-        let def_ns = if let Some(existing) = self.modules[tidx].deferred_namespace {
-            existing
-        } else {
-            let Some(ns_ref) = self.modules[tidx].namespace else {
-                return;
-            };
-            let trigger_ref = self.heap.alloc(HeapObj::NativeFn(crate::heap::JsNativeFn {
-                id: B_VM_EVAL_DEFERRED_MOD,
-                realm_id: 0,
-                name: self.wk.empty,
-                length: target_mod_id,
-                proto: Some(self.realm.function_proto),
-                props: None,
-                fallback: None,
-                fb_mode: 0,
-            }));
-            let hook_name = self.strings.intern_str("[makeDeferredNs]");
-            let hook_fn = self
-                .heap
-                .env_resolve_opt(self.root_env, hook_name)
-                .map(|(er, slot)| self.heap.get_env(er).get_slot(slot))
-                .unwrap_or(JsValue::UNDEFINED);
-            if !hook_fn.is_obj() {
-                return;
-            }
-            self.sp = 0;
-            self.frames.clear();
-            self.try_frames.clear();
-            self.continuations.clear();
-            self.gen_callers.clear();
-            self.ensure_stack(4);
-            self.stack[0] = JsValue::from_obj(ns_ref);
-            self.stack[1] = JsValue::from_obj(trigger_ref);
-            self.sp = 2;
-            self.pc = usize::MAX;
-            match self.invoke_callable(hook_fn, JsValue::UNDEFINED, 0, 2, 0, INVOKE_APPLY, false) {
-                CallOutcome::EnteredFrame => {
-                    let _ = self.step(200_000);
-                }
-                _ => {}
-            }
-            let Some(created) = self.stack[0].as_obj() else {
-                return;
-            };
-            self.modules[tidx].deferred_namespace = Some(created);
-            created
-        };
+        let Some(def_ns) = self.deferred_namespace(target_mod_id) else { return };
         let local_sr = self.strings.intern_str(local_name);
         let mod_env = self.modules[idx].module_env;
         self.heap.get_env_mut(mod_env).push_binding(local_sr, JsValue::from_obj(def_ns), SLOT_FROZEN);
@@ -1911,23 +1888,7 @@ impl Vm {
         if end <= start || end > src.len() {
             return None;
         }
-        // Normalize CR / CRLF line terminators to LF per ES262 Function.prototype.toString
-        let slice = &src[start..end];
-        let mut norm = Vec::with_capacity(slice.len());
-        let mut i = 0;
-        while i < slice.len() {
-            let cu = slice[i];
-            if cu == 0x0D {
-                norm.push(0x0A);
-                if i + 1 < slice.len() && slice[i + 1] == 0x0A {
-                    i += 1;
-                }
-            } else {
-                norm.push(cu);
-            }
-            i += 1;
-        }
-        Some(self.strings.intern_utf16(&norm))
+        Some(self.strings.intern_utf16(&src[start..end]))
     }
 
     pub fn last_result(&self) -> JsValue {
@@ -2169,8 +2130,8 @@ impl Vm {
         self.new_target = JsValue::UNDEFINED;
     }
 
-    pub fn pending_compile_source(&self) -> Option<&str> {
-        self.pending_compile.as_ref().map(|p| p.source.as_str())
+    pub fn pending_compile_source(&self) -> Option<&[u8]> {
+        self.pending_compile.as_ref().map(|p| &p.source[..])
     }
 
     pub fn pending_compile_flags(&self) -> u32 {
@@ -2241,6 +2202,7 @@ impl Vm {
     }
 
     pub fn compile_fail(&mut self, msg: &str) -> StepResult {
+        self.compile_failed = self.compile_requests;
         let caller_realm = self.pending_compile.take().map_or(self.cur_realm_id, |p| p.caller_realm_id);
         let err = make_error_obj(
             &mut self.heap,
@@ -2369,7 +2331,7 @@ impl Vm {
         for &desc in self.symbols.descriptions.iter().flatten() {
             t.str(desc);
         }
-        for &name in self.global_lex_names.iter().chain(&self.global_var_names) {
+        for &name in self.global_lex_names.iter().chain(&self.global_var_names).chain(self.other_global_names.iter().flatten().flatten()) {
             t.str(name);
         }
         for m in &self.modules {
@@ -2431,6 +2393,10 @@ impl Vm {
             t.val(nt);
         }
         t.opt(self.pending_instance_proto);
+        for m in &self.heap.last_matches {
+            t.str(m.input);
+            t.str(m.subject);
+        }
         for &(_, _, _, tr) in &self.template_cache {
             t.obj(tr);
         }
@@ -3064,7 +3030,7 @@ impl Vm {
         let esize = kind.elem_size();
         let off = byte_offset + idx * esize;
         if let HeapObj::ArrayBuffer(ab) = self.heap.get_mut(buf_ref) {
-            if ab.detached || off + esize > ab.data.len() {
+            if ab.detached || ab.immutable || off + esize > ab.data.len() {
                 return;
             }
             match kind {
@@ -3807,6 +3773,9 @@ impl Vm {
                             return Ok(self.set_through_proxy(pr, key, val, target));
                         }
                     }
+                    // An element hides what the prototypes have, unless it is a property with attributes
+                    ends_chain |= matches!(self.heap.get(r), HeapObj::Array(a) if a.get_present(idx).is_some())
+                        && self.heap.own_props(r).map_or(true, |p| prop_list_get(p, k).is_none());
                     if let Some(desc) = self.lookup_proto_prop(Some(r), k).filter(|_| !ends_chain) {
                         match desc.kind {
                             PropKind::Accessor { set, .. } => {
@@ -3973,7 +3942,21 @@ impl Vm {
             }
             HeapObj::TypedArray(ta) => {
                 let is_big = matches!(ta.kind, TypedArrayKind::BigInt64 | TypedArrayKind::BigUint64);
+                let immutable = ta.is_immutable(&self.heap);
                 if let Some(idx) = self.typed_array_key(key) {
+                    if immutable {
+                        if self.strict {
+                            return Err(make_error_obj(
+                                &mut self.heap,
+                                &mut self.strings,
+                                &self.wk,
+                                self.realm.type_error_proto,
+                                "TypeError",
+                                "Cannot write to an immutable ArrayBuffer",
+                            ));
+                        }
+                        return Ok(PropSet::Done);
+                    }
                     if val.is_obj() || val.is_sym() || val.is_bigint() != is_big {
                         // Converting the value takes user code or throws
                         if let Some(trap) = self.root_hook("[setElement]") {
@@ -4079,6 +4062,13 @@ impl Vm {
                     ));
                 };
                 let k = self.to_property_key(key);
+                if receiver.as_obj().map_or(false, |r| matches!(self.heap.get(r), HeapObj::Proxy(_) | HeapObj::TypedArray(_)))
+                    || self.find_proto_proxy(proto_ref, k).is_some()
+                {
+                    if let Some(trap) = self.root_hook(if self.strict { "[superSetStrict]" } else { "[superSetSloppy]" }) {
+                        return Ok(PropSet::ProxyTrap { trap, handler: proto_ref, target: proto_ref, key, val, receiver });
+                    }
+                }
                 if let Some(d) = self.lookup_proto_prop_checked(Some(proto_ref), k)? {
                     match d.kind {
                         PropKind::Accessor { set: Some(setter), .. } => {
@@ -4294,7 +4284,9 @@ impl Vm {
                                     Some(saved_scope),
                                     &[var_name],
                                 )));
-                                self.heap.get_env_mut(env).set_slot(0, value);
+                                let env_ref = self.heap.get_env_mut(env);
+                                env_ref.set_slot(0, value);
+                                env_ref.env_kind = ENV_CATCH;
                                 self.scope = env;
                             }
                             self.pc = catch_addr as usize;
@@ -4755,11 +4747,12 @@ impl Vm {
             self.eval_result
         } else if is_derived_ctor && !value.is_obj() {
             if !value.is_undefined() {
+                let err_realm = self.caller_realm();
                 let err = make_error_obj(
                     &mut self.heap,
                     &mut self.strings,
                     &self.wk,
-                    self.realm.type_error_proto,
+                    err_realm.type_error_proto,
                     "TypeError",
                     "Derived constructors may only return object or undefined",
                 );
@@ -4775,11 +4768,12 @@ impl Vm {
                 .map(|(er, slot)| self.heap.get_env(er).get_slot(slot))
                 .unwrap_or(JsValue::EMPTY);
             if bound_this.is_empty() {
+                let err_realm = self.caller_realm();
                 let err = make_error_obj(
                     &mut self.heap,
                     &mut self.strings,
                     &self.wk,
-                    self.realm.reference_error_proto,
+                    err_realm.reference_error_proto,
                     "ReferenceError",
                     "Must call super constructor in derived class before accessing 'this' or returning from derived constructor",
                 );
@@ -8460,7 +8454,7 @@ impl Vm {
                         );
                     }
                 }
-                if !self.heap.is_extensible(receiver) {
+                if !self.takes_private_members(receiver) {
                     return Err(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Cannot add private member to a non-extensible object"));
                 }
                 if let HeapObj::PrivateBrand(pb) = self.heap.get_mut(brand_ref) {
@@ -8608,7 +8602,7 @@ impl Vm {
             let item = cif.items[cif.index].clone();
             match item {
                 ClassInitItem::PrivateBrandInstall { brand } => {
-                    if !self.heap.is_extensible(cif.receiver) {
+                    if !self.takes_private_members(cif.receiver) {
                         return CallOutcome::Throw(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Cannot add private member to a non-extensible object"));
                     }
                     let dup = match self.heap.get_mut(brand) {
@@ -9564,6 +9558,12 @@ impl Vm {
             }
             Dispatch::Native { id, realm_id, fb_mode } => {
                 if fb_mode != 0 && (invoke_type != INVOKE_CONSTRUCT || is_native_constructor(id)) {
+                    if fb_mode & crate::heap::FB_LAZY_GLOBALS != 0 && arg_count > 0 && self.stack[arg_start] == JsValue::from_obj(self.realm.global_obj) {
+                        if let Some(hook) = self.root_hook("[loadGlobals]") {
+                            let native = JsValue::from_obj(cr);
+                            return self.invoke_callable(JsValue::from_obj(hook), native, arg_start, arg_count, ret_dst, INVOKE_APPLY, false);
+                        }
+                    }
                     if let Some(fb) = self.native_fallback(cr, id, fb_mode, this_val, arg_start, arg_count, eff_new_target) {
                         if invoke_type == INVOKE_CONSTRUCT {
                             self.pending_new_target = Some(eff_new_target);
@@ -9675,6 +9675,7 @@ impl Vm {
             || (mode & FB_THIS_OBJ != 0 && (needs_js(this_val) || this_val.is_nullish()))
             || (mode & FB_THIS_PRIM != 0 && !this_val.is_obj())
             || (mode & FB_SPECIES != 0 && this_val.as_obj().map_or(false, |r| !self.is_plain_promise(r)))
+            || (mode & FB_ARG0_OBJ != 0 && args.first().map_or(false, |v| v.is_obj()))
             || (mode & FB_ARG0_PRIM != 0 && !args.first().map_or(false, |v| v.is_obj()))
             || (mode & FB_BIND != 0 && !self.is_plain_bind_target(this_val))
             || (mode & FB_NOW != 0 && (args.is_empty() || new_target.is_undefined()))
@@ -9693,6 +9694,9 @@ impl Vm {
                                     a.elements.iter().any(|v| v.is_empty())
                                 })
                             || (mode & FB_ELEM_OBJ != 0 && a.elements.iter().any(|v| v.is_obj() || v.is_sym()))
+                            // New elements can run into setters and read-only properties of Array.prototype
+                            || (matches!(id, crate::builtins::B_ARRAY_PUSH | crate::builtins::B_ARRAY_UNSHIFT)
+                                && matches!(a.proto.map(|p| self.heap.get(p)), Some(HeapObj::Array(p)) if p.len() > 0))
                     }
                     _ => true,
                 }
@@ -9788,6 +9792,53 @@ impl Vm {
                     && matches!(own(c, PropKey::Sym(crate::heap::SYM_SPECIES)), Some(PropKind::Accessor { get: Some(g), .. })
                         if native(g) == crate::builtins::B_ITER_SELF)
             })
+    }
+
+    /// The namespace of a deferred module is a proxy here, but has to act like a non-extensible object
+    fn takes_private_members(&self, r: GcRef) -> bool {
+        self.heap.is_extensible(r) && !self.modules.iter().any(|m| m.deferred_namespace == Some(r))
+    }
+
+    /// `this` of a call through the reference `target`
+    fn call_receiver(&self, target: JsValue) -> JsValue {
+        match target.as_obj().map(|r| self.heap.get(r)) {
+            // A name found in the object of a `with` statement
+            Some(HeapObj::Env(e)) if e.parent.is_none() => e.with_obj.map_or(JsValue::UNDEFINED, JsValue::from_obj),
+            Some(HeapObj::Env(_)) => JsValue::UNDEFINED,
+            Some(HeapObj::SuperRef(sr)) => sr.receiver,
+            _ => target,
+        }
+    }
+
+    /// The realm that a return goes to
+    fn caller_realm(&self) -> Realm {
+        match self.frames.last() {
+            Some(f) if f.realm_id != self.cur_realm_id => self.realms[f.realm_id as usize],
+            _ => self.realm,
+        }
+    }
+
+    /// Whether `r` is a function that may have `caller` and `arguments`: sloppy, and no arrow or method
+    fn is_legacy_function(&self, r: GcRef) -> bool {
+        let HeapObj::Fn(f) = self.heap.get(r) else { return false };
+        if f.is_builtin || f.home_object.is_some() || !matches!(f.fn_type, FN_TYPE_DECL | FN_TYPE_EXPR) {
+            return false;
+        }
+        let code: &[i32] = if f.prog_id == 0 { &self.code } else { &self.extra_programs[f.prog_id - 1].code };
+        // Strictness is the last operand of the `EnterFunction` that the function starts with
+        let mut pc = f.entry;
+        let mut strict = true;
+        loop {
+            match code.get(pc) {
+                Some(1) => {
+                    strict = code.get(pc + 1) != Some(&0);
+                    pc += 2;
+                }
+                Some(2 | 3) => pc += 1,
+                Some(11) => return !strict,
+                _ => return false,
+            }
+        }
     }
 
     /// Whether the realm of a function can't be found because of a revoked proxy
@@ -9912,7 +9963,7 @@ impl Vm {
                         self.sp += 1;
                         return CallOutcome::Returned;
                     }
-                    let src = self.strings.get(first.as_str_unchecked()).to_rust_string();
+                    let src = self.strings.get(first.as_str_unchecked()).to_wtf8();
                     let mut compile_flags: u32 = 0;
                     if !self.next_eval_is_script {
                         compile_flags |= 1; // runtimeEval
@@ -9934,6 +9985,7 @@ impl Vm {
                             }
                         }
                     }
+                    self.compile_requests += 1;
                     self.pending_compile = Some(PendingCompile {
                         source: src,
                         direct: direct_eval,
@@ -9955,14 +10007,14 @@ impl Vm {
                         | B_ASYNC_GENERATOR_FUNCTION_CTOR
                 ) {
                     let mut params = Vec::new();
-                    let mut body = String::new();
+                    let mut body = Vec::new();
                     if arg_count > 0 {
                         for i in 0..arg_count - 1 {
                             let sr = value_to_string(self.stack[arg_start + i], &self.heap, &mut self.strings, &self.wk);
-                            params.push(self.strings.get(sr).to_rust_string());
+                            params.push(self.strings.get(sr).to_wtf8());
                         }
                         let bsr = value_to_string(self.stack[arg_start + arg_count - 1], &self.heap, &mut self.strings, &self.wk);
-                        body = self.strings.get(bsr).to_rust_string();
+                        body = self.strings.get(bsr).to_wtf8();
                     }
                     let prefix = match id {
                         B_GENERATOR_FUNCTION_CTOR => "function*",
@@ -9970,23 +10022,24 @@ impl Vm {
                         B_ASYNC_GENERATOR_FUNCTION_CTOR => "async function*",
                         _ => "function",
                     };
-                    let src = format!("({prefix} anonymous({}\n) {{\n{}\n}})", params.join(","), body);
+                    let start = format!("({prefix} anonymous(");
+                    let src = [start.as_bytes(), &params.join(&b','), b"\n) {\n", &body, b"\n})"].concat();
                     // Support subclassing via super(): set [[Prototype]] to newTarget.prototype
+                    let default_proto = match id {
+                        B_GENERATOR_FUNCTION_CTOR => self.realm.generator_function_proto,
+                        B_ASYNC_FUNCTION_CTOR => self.realm.async_function_proto,
+                        B_ASYNC_GENERATOR_FUNCTION_CTOR => self.realm.async_generator_function_proto,
+                        _ => self.realm.function_proto,
+                    };
                     let override_proto = if invoke_type == INVOKE_CONSTRUCT {
-                        self.heap
-                            .env_resolve_opt(self.scope, self.wk.special_new_target)
-                            .and_then(|(er, slot)| self.heap.get_env(er).get_slot(slot).as_obj())
+                        eff_new_target
+                            .as_obj()
                             .filter(|&nt| nt != cr)
-                            .and_then(|nt| {
-                                self.lookup_proto_prop(Some(nt), PropKey::Str(self.wk.prototype))
-                                    .and_then(|d| match d.kind {
-                                        PropKind::Data { value, .. } => value.as_obj(),
-                                        _ => None,
-                                    })
-                            })
+                            .map(|nt| self.proto_from_new_target(nt, default_proto))
                     } else {
                         None
                     };
+                    self.compile_requests += 1;
                     self.pending_compile = Some(PendingCompile {
                         source: src,
                         direct: false,
@@ -10473,6 +10526,18 @@ impl Vm {
                         self.sp += 1;
                         return CallOutcome::Returned;
                     };
+                    if let (B_ASYNC_GEN_RETURN, Some(p)) = (id, arg_val.as_obj()) {
+                        // Reading `constructor` of a promise can run code or fail. The hook does it and calls back.
+                        let waiting = matches!(self.heap.get(gen), HeapObj::Generator(g)
+                            if g.async_promise.is_none() && g.state == GEN_SUSPENDED_YIELD && g.delegate.is_none());
+                        if waiting && matches!(self.heap.get(p), HeapObj::Promise(_)) && !self.is_plain_promise(p) {
+                            if let Some(hook) = self.root_hook("[returnToYield]") {
+                                if arg_count < 2 || self.stack[arg_start + 1] != JsValue::from_obj(hook) {
+                                    return self.invoke_callable(JsValue::from_obj(hook), this_val, arg_start, 1, ret_dst, INVOKE_APPLY, false);
+                                }
+                            }
+                        }
+                    }
                     if is_async && kind == GEN_RESUME_RETURN && arg_val.is_obj() {
                         if let HeapObj::Generator(g) = self.heap.get_mut(gen) {
                             if g.async_promise.is_none() && matches!(g.state, GEN_SUSPENDED_START | GEN_COMPLETED) {
@@ -10540,15 +10605,14 @@ impl Vm {
                     let out = if let Some(m) = self.modules.get(mid) {
                         let status = m.status;
                         let has_tla = m.has_tla;
-                        let deps = m.eager_deps.clone();
+                        let deps = [m.eager_deps.clone(), m.async_deps.clone()];
                         let ns = m.namespace.map_or(JsValue::UNDEFINED, JsValue::from_obj);
                         let def_ns = m.deferred_namespace.map_or(JsValue::UNDEFINED, JsValue::from_obj);
                         let err = m.eval_error;
-                        let mut dep_arr = JsArray::new(Some(self.realm.array_proto));
-                        for d in deps {
-                            dep_arr.elements.push(JsValue::from_i32(d as i32));
-                        }
-                        let dep_ref = self.heap.alloc(HeapObj::Array(dep_arr));
+                        let [dep_ref, async_ref] = deps.map(|list| {
+                            let elements = list.into_iter().map(|d| JsValue::from_i32(d as i32)).collect();
+                            self.heap.alloc(HeapObj::Array(JsArray::from_vec(elements, Some(self.realm.array_proto))))
+                        });
                         let mut info = JsArray::new(Some(self.realm.array_proto));
                         info.elements.push(JsValue::from_i32(status as i32));
                         info.elements.push(JsValue::from_bool(has_tla));
@@ -10556,6 +10620,7 @@ impl Vm {
                         info.elements.push(ns);
                         info.elements.push(def_ns);
                         info.elements.push(err);
+                        info.elements.push(JsValue::from_obj(async_ref));
                         JsValue::from_obj(self.heap.alloc(HeapObj::Array(info)))
                     } else {
                         JsValue::UNDEFINED
@@ -10564,6 +10629,14 @@ impl Vm {
                     self.ensure_stack(self.sp + 1);
                     self.stack[self.sp] = out;
                     self.sp += 1;
+                    return CallOutcome::Returned;
+                }
+                if id == B_VM_MOD_SET_DEFERRED_NS && arg_count >= 2 {
+                    if let Some(m) = self.modules.get_mut(self.stack[arg_start].to_i32_fast() as usize) {
+                        m.deferred_namespace = self.stack[arg_start + 1].as_obj();
+                    }
+                    self.sp = ret_dst + 1;
+                    self.stack[ret_dst] = JsValue::UNDEFINED;
                     return CallOutcome::Returned;
                 }
                 if id == B_VM_MOD_SET_STATUS {
@@ -10653,130 +10726,13 @@ impl Vm {
                     return CallOutcome::EnteredFrame;
                 }
 
-                // Handle B_VM_EVAL_DEFERRED_MOD (ES2026 import defer synchronous evaluation)
-                if id == B_VM_EVAL_DEFERRED_MOD {
-                    let target_mid = match self.heap.get(cr) {
-                        HeapObj::NativeFn(nf) => nf.length,
-                        _ => u32::MAX,
-                    };
-                    let Some(status) = self.modules.get(target_mid as usize).map(|m| m.status) else {
-                        self.sp = ret_dst;
-                        self.ensure_stack(self.sp + 1);
-                        self.stack[self.sp] = JsValue::UNDEFINED;
-                        self.sp += 1;
-                        return CallOutcome::Returned;
-                    };
-                    if status == MOD_EVALUATED {
-                        self.sp = ret_dst;
-                        self.ensure_stack(self.sp + 1);
-                        self.stack[self.sp] = JsValue::UNDEFINED;
-                        self.sp += 1;
-                        return CallOutcome::Returned;
-                    }
-                    if status == MOD_FAILED {
-                        let err = self.modules[target_mid as usize].eval_error;
-                        return CallOutcome::Throw(err);
-                    }
-                    let mut seen = Vec::new();
-                    if !self.ready_for_sync_execution(target_mid, &mut seen) {
-                        let err = make_error_obj(
-                            &mut self.heap, &mut self.strings, &self.wk,
-                            self.realm.type_error_proto, "TypeError",
-                            "Cannot synchronously evaluate a deferred module that is currently evaluating or has top-level await",
-                        );
-                        return CallOutcome::Throw(err);
-                    }
-                    let mut visited = Vec::new();
-                    let mut order = Vec::new();
-                    self.collect_deferred_eval_order(target_mid, &mut visited, &mut order);
-                    if order.is_empty() {
-                        self.sp = ret_dst;
-                        self.ensure_stack(self.sp + 1);
-                        self.stack[self.sp] = JsValue::UNDEFINED;
-                        self.sp += 1;
-                        return CallOutcome::Returned;
-                    }
-                    // Push frames in reverse order so order[0] runs first, returning into order[1], ..., returning to caller!
-                    let orig_prog_id = self.prog_id;
-                    let orig_pc = self.pc;
-                    let orig_scope = self.scope;
-                    let orig_arg_base = self.arg_base;
-                    let orig_arg_count = self.arg_count;
-                    let orig_is_top = self.is_top_level;
-                    let orig_is_eval = self.is_eval;
-                    let orig_eval_res = self.eval_result;
-                    let orig_this = self.this_val;
-                    let orig_callee = self.callee;
-                    let orig_invoke = self.invoke_type;
-                    let orig_strict = self.strict;
-                    let orig_try_base = self.try_base;
-
-                    // Bottom-most pushed frame restores the original JS caller when order.last() finishes
-                    let last_mid = *order.last().unwrap();
-                    self.frames.push(CallFrame {
-                        kind: FrameType::ModuleEval(last_mid),
-                        prog_id: orig_prog_id,
-                        pc: orig_pc,
-                        scope: orig_scope,
-                        arg_base: orig_arg_base,
-                        arg_count: orig_arg_count,
-                        ret_dst,
-                        restore_sp: ret_dst + 1,
-                        is_top_level: orig_is_top,
-                        is_eval: orig_is_eval,
-                        saved_eval_result: orig_eval_res,
-                        this_val: orig_this,
-                        callee: orig_callee,
-                        invoke_type: orig_invoke,
-                        strict: orig_strict,
-                        try_base: orig_try_base,
-                        realm_id: self.cur_realm_id,
-                    });
-                    for i in (0..order.len() - 1).rev() {
-                        let cur_mid = order[i];
-                        let next_mid = order[i + 1];
-                        let nm = &self.modules[next_mid as usize];
-                        let nscope = nm.module_scope.unwrap_or(nm.module_env);
-                        self.frames.push(CallFrame {
-                            kind: FrameType::ModuleEval(cur_mid),
-                            prog_id: nm.prog_id,
-                            pc: nm.body_offset,
-                            scope: nscope,
-                            arg_base: 0,
-                            arg_count: 0,
-                            ret_dst,
-                            restore_sp: ret_dst,
-                            is_top_level: false,
-                            is_eval: false,
-                            saved_eval_result: JsValue::UNDEFINED,
-                            this_val: JsValue::UNDEFINED,
-                            callee: JsValue::UNDEFINED,
-                            invoke_type: INVOKE_APPLY,
-                            strict: true,
-                            try_base: self.try_frames.len(),
-                            realm_id: self.cur_realm_id,
-                        });
-                    }
-                    for &mid in &order {
-                        self.modules[mid as usize].status = MOD_EVALUATING;
-                    }
-                    let first_mid = order[0];
-                    let fm = &self.modules[first_mid as usize];
-                    let fscope = fm.module_scope.unwrap_or(fm.module_env);
-                    self.prog_id = fm.prog_id;
-                    self.pc = fm.body_offset;
-                    self.scope = fscope;
-                    self.arg_base = 0;
-                    self.arg_count = 0;
-                    self.is_top_level = false;
-                    self.is_eval = false;
-                    self.this_val = JsValue::UNDEFINED;
-                    self.callee = JsValue::UNDEFINED;
-                    self.invoke_type = INVOKE_APPLY;
-                    self.strict = true;
-                    self.try_base = self.try_frames.len();
+                // Sloppy functions do not tell who called them
+                if id == crate::builtins::B_THROW_TYPE_ERROR && this_val.as_obj().map_or(false, |r| self.is_legacy_function(r)) {
                     self.sp = ret_dst;
-                    return CallOutcome::EnteredFrame;
+                    self.ensure_stack(self.sp + 1);
+                    self.stack[self.sp] = JsValue::UNDEFINED;
+                    self.sp += 1;
+                    return CallOutcome::Returned;
                 }
 
                 // Handle B_FN_PROTO_TO_STRING lazily via static per-program source span table
@@ -10847,6 +10803,33 @@ impl Vm {
                     self.pending_new_target = Some(new_target);
                     self.pending_instance_proto = proto.as_obj();
                     return self.invoke_callable(f, JsValue::UNDEFINED, new_start, call_args.len(), ret_dst, INVOKE_CONSTRUCT, false);
+                }
+                if matches!(id, B_VM_NEW_REALM | B_VM_REALM_HOOK | B_VM_COMPILE_INFO) {
+                    let arg = |i: usize| if i < arg_count { self.stack[arg_start + i] } else { JsValue::UNDEFINED };
+                    let out = match (id, arg(0).as_obj()) {
+                        (B_VM_NEW_REALM, _) if self.realms.len() < u16::MAX as usize => Ok(self.create_realm()),
+                        (B_VM_NEW_REALM, _) => Err("Too many realms"),
+                        (B_VM_COMPILE_INFO, _) => {
+                            let n = if arg(0) == JsValue::ZERO { self.compile_requests } else { self.compile_failed };
+                            Ok(JsValue::from_f64(n as f64))
+                        }
+                        (_, Some(f)) if self.is_revoked_function(f) => Err("Cannot use a proxy that has been revoked"),
+                        (_, Some(f)) => {
+                            let realm = self.function_realm_id(f);
+                            let root = if realm == self.cur_realm_id { self.root_env } else { self.realms[realm as usize].root_env };
+                            Ok(self.heap.env_resolve_opt(root, arg(1).as_str_unchecked()).map_or(JsValue::UNDEFINED, |(env, slot)| self.heap.get_env(env).get_slot(slot)))
+                        }
+                        _ => Ok(JsValue::UNDEFINED),
+                    };
+                    let out = match out {
+                        Ok(v) => v,
+                        Err(msg) => return CallOutcome::Throw(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", msg)),
+                    };
+                    self.sp = ret_dst;
+                    self.ensure_stack(self.sp + 1);
+                    self.stack[self.sp] = out;
+                    self.sp += 1;
+                    return CallOutcome::Returned;
                 }
                 if id == crate::builtins::B_VM_REALM_PROTO {
                     let nt = if arg_count >= 1 { self.stack[arg_start].as_obj() } else { None };
@@ -12025,6 +12008,7 @@ impl Vm {
                 VAR_TYPE_PARAMETER => SLOT_TDZ,
                 VAR_TYPE_VAR => SLOT_VAR,
                 VAR_TYPE_FUNCTION => SLOT_VAR | SLOT_FUNC_DECL,
+                VAR_TYPE_BLOCK_FUNCTION => SLOT_BLOCK_FUNC,
                 _ => 0,
             };
             self.flag_scratch.push(flag);
@@ -13007,10 +12991,122 @@ impl Vm {
         Ok(JsValue::from_bigint(self.heap.alloc(HeapObj::BigInt(res))))
     }
 
+    /// The variable environment that `var` declarations in `scope` belong to.
+    fn variable_env(&self, scope: GcRef) -> GcRef {
+        let mut cur = Some(scope);
+        while let Some(er) = cur {
+            let env = self.heap.get_env(er);
+            if matches!(env.env_kind, ENV_VAR | ENV_PARAM | ENV_GLOBAL) {
+                return er;
+            }
+            cur = env.parent;
+        }
+        self.root_env
+    }
+
+    /// Whether `name` is bound between `scope` and `var_env` so that a `var` cannot pass it.
+    fn blocks_var(&self, scope: GcRef, var_env: GcRef, name: StrRef) -> bool {
+        let mut walk = Some(scope);
+        while let Some(er) = walk {
+            if er == var_env {
+                break;
+            }
+            let e = self.heap.get_env(er);
+            if e.with_obj.is_none() && e.env_kind != ENV_CATCH && e.resolve_index(name).is_some() {
+                return true;
+            }
+            walk = e.parent;
+        }
+        if var_env != self.root_env {
+            let e = self.heap.get_env(var_env);
+            if e.resolve_index(name).map_or(false, |slot| (e.get_flag(slot) & SLOT_LEXICAL) != 0) {
+                return true;
+            }
+        }
+        // In a parameter initializer (ENV_PARAM), var cannot shadow any parameter or `arguments` binding
+        self.heap.get_env(var_env).env_kind == ENV_PARAM
+            && (self.heap.get_env(var_env).resolve_index(name).is_some()
+                || (name == self.wk.arguments
+                    && self.heap.get_env(var_env).parent.map_or(false, |p| self.heap.get_env(p).resolve_index(name).is_some())))
+    }
+
+    /// The hidden binding in which an eval records whether its function in a block was hoisted.
+    fn block_func_marker(&mut self, name: StrRef) -> StrRef {
+        let marker = format!("[annexB:{}]", self.strings.get(name).to_rust_string());
+        self.strings.intern_str(&marker)
+    }
+
+    /// Annex B.3.3: turns the scratch entries for functions in blocks into `var` entries,
+    /// or drops them if they would conflict. Returns each name with the outcome.
+    #[inline(never)]
+    fn hoist_block_functions(&mut self, scope: GcRef, var_env: GcRef) -> Vec<(StrRef, bool)> {
+        let mut outcomes = Vec::new();
+        for i in 0..self.name_scratch.len() {
+            if self.flag_scratch[i] != SLOT_BLOCK_FUNC {
+                continue;
+            }
+            let name = self.name_scratch[i];
+            let mut hoisted = !self.blocks_var(scope, var_env, name);
+            if hoisted && var_env == self.root_env {
+                let declarable = match self.heap.get(self.realm.global_obj) {
+                    HeapObj::Object(o) => o.extensible,
+                    _ => true,
+                } || self.heap.own_props(self.realm.global_obj)
+                    .and_then(|p| prop_list_get(p, PropKey::Str(name)))
+                    .is_some();
+                hoisted = declarable && !crate::limits::scanned(&self.global_lex_names).contains(&name);
+            }
+            if hoisted {
+                self.flag_scratch[i] = SLOT_VAR;
+            }
+            outcomes.push((name, hoisted));
+        }
+        if !outcomes.is_empty() {
+            let mut i = 0;
+            while i < self.name_scratch.len() {
+                if self.flag_scratch[i] == SLOT_BLOCK_FUNC {
+                    self.name_scratch.remove(i);
+                    self.flag_scratch.remove(i);
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        outcomes
+    }
+
+    /// Opcode 163: the environment a function in a block is also stored in, if it was hoisted.
+    #[inline(never)]
+    fn resolve_function_var(&mut self, scope: GcRef, name: StrRef) -> JsValue {
+        let var_env = self.variable_env(scope);
+        let marker = self.block_func_marker(name);
+        let mut walk = Some(scope);
+        while let Some(er) = walk {
+            if er == var_env {
+                break;
+            }
+            let e = self.heap.get_env(er);
+            if e.with_obj.is_none() {
+                if let Some(slot) = e.resolve_index(marker) {
+                    if e.get_slot(slot) == JsValue::FALSE {
+                        return JsValue::UNDEFINED;
+                    }
+                    break;
+                }
+            }
+            walk = e.parent;
+        }
+        if var_env == self.root_env && crate::limits::scanned(&self.global_lex_names).contains(&name) {
+            return JsValue::UNDEFINED;
+        }
+        JsValue::from_obj(var_env)
+    }
+
     /// ES262 16.1.7 GlobalDeclarationInstantiation for the names in `name_scratch`/`flag_scratch`.
     #[inline(never)]
     fn instantiate_global_declarations(&mut self) -> Result<GcRef, JsValue> {
         self.is_script_eval = false;
+        self.hoist_block_functions(self.root_env, self.root_env);
         // ES262 16.1.7 GlobalDeclarationInstantiation validation pass
         let global_extensible = match self.heap.get(self.realm.global_obj) {
             HeapObj::Object(o) => o.extensible,
@@ -13106,6 +13202,9 @@ impl Vm {
                 if !crate::limits::scanned(&self.global_var_names).contains(&name) {
                     self.global_var_names.push(name);
                 }
+                if (fl & SLOT_FUNC_DECL) == 0 && self.has_global_accessor(name) {
+                    continue;
+                }
                 let existing_val = self.heap.own_props(self.realm.global_obj)
                     .and_then(|p| prop_list_get(p, PropKey::Str(name)))
                     .and_then(|d| match d.kind {
@@ -13146,21 +13245,19 @@ impl Vm {
         Ok(self.root_env)
     }
 
+    /// Whether `var name` finds an accessor property of the global object. It needs no binding then.
+    fn has_global_accessor(&self, name: StrRef) -> bool {
+        self.heap
+            .own_props(self.realm.global_obj)
+            .and_then(|p| prop_list_get(p, PropKey::Str(name)))
+            .map_or(false, |d| !matches!(d.kind, PropKind::Data { .. }))
+    }
+
     /// ES262 19.2.1.3 EvalDeclarationInstantiation (non-strict) for the scratch names.
     #[inline(never)]
     fn instantiate_eval_declarations(&mut self, scope: GcRef) -> Result<GcRef, JsValue> {
-        // Find enclosing varEnv (ENV_VAR, ENV_PARAM, or ENV_GLOBAL)
-        let mut var_env = self.root_env;
-        let mut cur = Some(scope);
-        while let Some(er) = cur {
-            let ek = self.heap.get_env(er).env_kind;
-            if ek == ENV_VAR || ek == ENV_PARAM || ek == ENV_GLOBAL {
-                var_env = er;
-                break;
-            }
-            cur = self.heap.get_env(er).parent;
-        }
-        let var_env_kind = self.heap.get_env(var_env).env_kind;
+        let var_env = self.variable_env(scope);
+        let block_functions = self.hoist_block_functions(scope, var_env);
         let global_extensible = match self.heap.get(self.realm.global_obj) {
             HeapObj::Object(o) => o.extensible,
             _ => true,
@@ -13172,45 +13269,8 @@ impl Vm {
             if (fl & SLOT_VAR) == 0 {
                 continue;
             }
-            // Step 5.d: check intervening non-object lexical envs
-            let mut walk = Some(scope);
-            while let Some(er) = walk {
-                if er == var_env {
-                    break;
-                }
-                let e = self.heap.get_env(er);
-                if e.with_obj.is_none() && e.resolve_index(name).is_some() {
-                    edi_err = Some(make_error_obj(
-                        &mut self.heap, &mut self.strings, &self.wk,
-                        self.realm.syntax_error_proto, "SyntaxError",
-                        "Identifier has already been declared",
-                    ));
-                    break;
-                }
-                walk = e.parent;
-            }
-            if edi_err.is_some() {
-                break;
-            }
-            // ES262 19.2.1.3 step 5.d: check top-level lexical declarations in var_env itself
-            if var_env != self.root_env {
-                if let Some(slot) = self.heap.get_env(var_env).resolve_index(name) {
-                    if (self.heap.get_env(var_env).get_flag(slot) & SLOT_LEXICAL) != 0 {
-                        edi_err = Some(make_error_obj(
-                            &mut self.heap, &mut self.strings, &self.wk,
-                            self.realm.syntax_error_proto, "SyntaxError",
-                            "Identifier has already been declared",
-                        ));
-                        break;
-                    }
-                }
-            }
-            // In a parameter initializer (ENV_PARAM), var cannot shadow any parameter or `arguments` binding
-            let param_conflict = var_env_kind == ENV_PARAM
-                && (self.heap.get_env(var_env).resolve_index(name).is_some()
-                    || (name == self.wk.arguments
-                        && self.heap.get_env(var_env).parent.map_or(false, |p| self.heap.get_env(p).resolve_index(name).is_some())));
-            if param_conflict {
+            // Step 5.d: check what is bound between the eval and var_env, and var_env's lexical declarations
+            if self.blocks_var(scope, var_env, name) {
                 edi_err = Some(make_error_obj(
                     &mut self.heap, &mut self.strings, &self.wk,
                     self.realm.syntax_error_proto, "SyntaxError",
@@ -13280,6 +13340,9 @@ impl Vm {
                 continue;
             }
             if var_env == self.root_env {
+                if (fl & SLOT_FUNC_DECL) == 0 && self.has_global_accessor(name) {
+                    continue;
+                }
                 let existing_val = self.heap.own_props(self.realm.global_obj)
                     .and_then(|p| prop_list_get(p, PropKey::Str(name)))
                     .and_then(|d| match d.kind {
@@ -13333,11 +13396,12 @@ impl Vm {
                 lex_flags.push(self.flag_scratch[i]);
             }
         }
-        Ok(self.heap.alloc(HeapObj::Env(JsEnv::new_with_flags(
-            Some(scope),
-            &lex_names,
-            &lex_flags,
-        ))))
+        let mut env = JsEnv::new_with_flags(Some(scope), &lex_names, &lex_flags);
+        for (name, hoisted) in block_functions {
+            let marker = self.block_func_marker(name);
+            env.push_binding(marker, JsValue::from_bool(hoisted), 0);
+        }
+        Ok(self.heap.alloc(HeapObj::Env(env)))
     }
 
     /// CreateMappedArgumentsObject / CreateUnmappedArgumentsObject for the current activation.
@@ -14213,8 +14277,7 @@ impl Vm {
                     let arg_start = sp - 1 - count;
                     let target = self.stack[arg_start - 3];
                     let this_val = match target.as_obj().map(|r| self.heap.get(r)) {
-                        Some(HeapObj::Env(_)) => JsValue::UNDEFINED,
-                        Some(HeapObj::SuperRef(sr)) => sr.receiver,
+                        Some(HeapObj::Env(_) | HeapObj::SuperRef(_)) => self.call_receiver(target),
                         _ => target,
                     };
                     self.pc = pc;
@@ -15459,17 +15522,7 @@ impl Vm {
                         Ok(PropGet::Getter(_, _)) | Ok(PropGet::ProxyTrap { .. }) | Ok(PropGet::WithUnscopables { .. }) => JsValue::UNDEFINED,
                         Err(err) => handle_throw!(err),
                     };
-                    let this_for_call = if target.as_obj().map_or(false, |r| matches!(self.heap.get(r), HeapObj::Env(_))) {
-                        JsValue::UNDEFINED
-                    } else if let Some(r) = target.as_obj() {
-                        if let HeapObj::SuperRef(sr) = self.heap.get(r) {
-                            sr.receiver
-                        } else {
-                            target
-                        }
-                    } else {
-                        target
-                    };
+                    let this_for_call = self.call_receiver(target);
                     sync_to_self!();
                     match self.invoke_callable(callee, this_for_call, arg_start, count, ret_dst, INVOKE_APPLY, op == 53) {
                         CallOutcome::EnteredFrame | CallOutcome::Returned => sync_from_self!(),
@@ -15507,17 +15560,7 @@ impl Vm {
                     sp -= 1;
                     let target = self.stack[arg_start - 3];
                     let ret_dst = arg_start - 3;
-                    let this_for_call = if target.as_obj().map_or(false, |r| matches!(self.heap.get(r), HeapObj::Env(_))) {
-                        JsValue::UNDEFINED
-                    } else if let Some(r) = target.as_obj() {
-                        if let HeapObj::SuperRef(sr) = self.heap.get(r) {
-                            sr.receiver
-                        } else {
-                            target
-                        }
-                    } else {
-                        target
-                    };
+                    let this_for_call = self.call_receiver(target);
                     sync_to_self!();
                     match self.invoke_callable(callee, this_for_call, arg_start, count, ret_dst, INVOKE_APPLY, op == 54) {
                         CallOutcome::EnteredFrame | CallOutcome::Returned => sync_from_self!(),
@@ -19970,6 +20013,11 @@ impl Vm {
                         let err = make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", msg);
                         handle_throw!(err);
                     }
+                }
+                // 163: ResolveFunctionVar
+                163 => {
+                    let name = self.stack[sp - 1].as_str_unchecked();
+                    self.stack[sp - 1] = self.resolve_function_var(scope, name);
                 }
                 other => {
                     sync_to_self!();

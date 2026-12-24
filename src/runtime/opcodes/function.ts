@@ -22,6 +22,7 @@ import {
     VariableRecord,
     VariableFlags,
     bindInfo,
+    blockFunctionMarker,
     environments,
     functionDescriptors,
     generatorStates,
@@ -402,6 +403,11 @@ export const handleFunctionOpcode = (command: OpCode, ctx: RuntimeOpcodeContext)
                         }
                 }
 
+                const blockFunctions = variables.filter((variable) => variable[Fields.type] === VariableType.BlockFunction)
+                if (blockFunctions.length > 0) {
+                    variables.splice(0, variables.length, ...variables.filter((variable) => variable[Fields.type] !== VariableType.BlockFunction))
+                }
+
                 const evalSourceFile = validateEvalDeclarations && isEvalSourceFileInPlace(functionType)
                 const evalVariableDeclarations = evalSourceFile
                     ? variables.filter((variable) =>
@@ -440,6 +446,22 @@ export const handleFunctionOpcode = (command: OpCode, ctx: RuntimeOpcodeContext)
                         && argumentsObject !== undefined
                     ) {
                         ctx[OpcodeContextField.initializeBindingValue](bindingScope, variable[Fields.name], argumentsObject)
+                    }
+                }
+
+                for (const { [Fields.name]: blockFunction } of blockFunctions) {
+                    const hoisted = canHoistBlockFunction(activationScope, bindingScope, blockFunction)
+                    if (hoisted) {
+                        if (evalSourceFile) {
+                            defineEvalVarBinding(activationScope, blockFunction, VariableType.Var)
+                        } else {
+                            ctx[OpcodeContextField.defineVariable](bindingScope, blockFunction, VariableType.Var)
+                        }
+                    }
+                    if (evalSourceFile) {
+                        const marker = blockFunctionMarker(blockFunction)
+                        ctx[OpcodeContextField.defineVariable](bindingScope, marker, VariableType.Let)
+                        ctx[OpcodeContextField.initializeBindingValue](bindingScope, marker, hoisted)
                     }
                 }
 
@@ -590,6 +612,22 @@ export const handleFunctionOpcode = (command: OpCode, ctx: RuntimeOpcodeContext)
                     checkScope(scope)
                 }
                 checkScope(varEnv)
+            }
+
+            /** Annex B.3.3: a function in a block gets no `var` where that would conflict with another declaration. */
+            const canHoistBlockFunction = (varEnv: Scope, ownScope: Scope, name: string) => {
+                const isLexical = (scope: Scope) =>
+                    ((ctx[OpcodeContextField.getVariableFlag](scope, name) ?? VariableFlags.None) & VariableFlags.Lexical) !== 0
+                if (isLexical(varEnv)) return false
+                if (isGlobalVariableEnvironment(varEnv) && !canDeclareGlobalVar(name)) return false
+                if (name === 'arguments' && (varEnv as Scope & { [SCOPE_REJECT_EVAL_ARGUMENTS_VAR]?: boolean })[SCOPE_REJECT_EVAL_ARGUMENTS_VAR]) return false
+
+                const scopes = ctx[OpcodeContextField.currentFrame][Fields.scopes]
+                for (let index = scopes.length - 1; index >= 0 && scopes[index] !== varEnv; index--) {
+                    const scope = scopes[index]!
+                    if (scope !== ownScope && !isObjectEnvironmentScope(scope) && isLexical(scope)) return false
+                }
+                return true
             }
 
             const defineEvalVarBinding = (scope: Scope, name: string, type: VariableType) => {

@@ -1,8 +1,8 @@
 import { describeProgram, type Bytecode } from './bytecode'
 import { decode, decodeThrown, encode, GuestError, type Encoded } from './codec'
 import type { Compiler } from './compiler'
-import { instantiate, loadImage, readText, saveImage, VM, VmStatus, writeText, type VmExports } from './image'
-import { jsonModuleSource, ModuleRegistry, type Graph, type ModuleRecord } from './modules'
+import { instantiate, loadImage, readSource, readText, saveImage, VM, VmStatus, writeText, type VmExports } from './image'
+import { jsonModuleSource, ModuleRegistry, type Graph, type ModuleHooks, type ModuleRecord } from './modules'
 import { prelude } from './prelude'
 
 export type GlobalName = 'console' | 'timers' | 'queueMicrotask' | 'structuredClone' | 'encoding' | 'url'
@@ -30,8 +30,11 @@ export interface Limits {
 export interface ModuleLoader {
     /** The URL of a module. The default resolves relative specifiers against the referrer. */
     resolve?(specifier: string, referrer: string): string
-    /** The source or bytecode of a module. `type` is the import attribute, such as `json`. */
-    load(url: string, type: string): string | Bytecode | Promise<string | Bytecode>
+    /**
+     * The source or bytecode of a module. `type` is the import attribute: for `json` and `text` return the text, and
+     * for `bytes` a `Uint8Array`.
+     */
+    load(url: string, type: string): string | Uint8Array | Bytecode | Promise<string | Uint8Array | Bytecode>
 }
 
 export interface SessionOptions {
@@ -98,7 +101,7 @@ type Job = {
     /** For the dispatcher in `guest/kernel.js` */
     | { kind: 'message'; text: string }
     /** Put a loaded graph into the VM, then answer the `import()` with this id or evaluate it */
-    | { kind: 'link'; root: string; graph: Graph; importId?: number }
+    | { kind: 'link'; root: string; graph: Graph; importId?: number; realm?: number }
 )
 
 /** What the VM does for the current job */
@@ -107,8 +110,8 @@ type Stage = 'bindings' | 'main' | 'result' | 'error' | 'drain' | 'rejection'
 type SavedState = {
     calls: [number, { name: string; args: Encoded; deferred: boolean }][]
     timers: [number, { left: number; every?: number }][]
-    imports: [number, [string, string, string]][]
-    records: ModuleRecord[]
+    imports: [number, [string, string, string, number]][]
+    records: ModuleRecord[][]
     results: number[]
     nextId: number
     messages: { id?: number; text: string }[]
@@ -133,7 +136,9 @@ export class Session {
     #dead: SessionError | undefined
     readonly #options: SessionOptions
     readonly #limits: Required<Limits>
-    readonly #modules: ModuleRegistry
+    /** The modules of each realm: the main one, and one for every `ShadowRealm` that imported something */
+    readonly #modules: ModuleRegistry[] = []
+    readonly #hooks: ModuleHooks
     #onHostCall: ((call: HostCall) => void) | undefined
 
     #queue: Job[] = []
@@ -149,7 +154,7 @@ export class Session {
     #nextId = 1
     #results = new Map<number, Outcome>()
     #calls = new Map<number, { name: string; args: Encoded; deferred: boolean }>()
-    #imports = new Map<number, [specifier: string, type: string, referrer: string]>()
+    #imports = new Map<number, [specifier: string, type: string, referrer: string, realm: number]>()
     #timers = new Map<number, { handle: ReturnType<typeof setTimeout>; due: number; every?: number }>()
     #idleWaiters: Outcome[] = []
 
@@ -169,7 +174,7 @@ export class Session {
             pending: 10_000,
             ...options.limits,
         }
-        const hooks = {
+        this.#hooks = {
             resolve: (specifier: string, referrer: string) => (options.modules?.resolve ?? resolveUrl)(specifier, referrer),
             load: (url: string, type: string) => this.#loadModule(url, type),
         }
@@ -177,12 +182,11 @@ export class Session {
             const { vm, extra } = loadImage(options.wasm, image)
             const state = JSON.parse(extra) as SavedState
             this.#vm = vm
-            this.#modules = new ModuleRegistry(hooks, state.records)
+            state.records.forEach((records, realm) => { if (records) this.#modules[realm] = new ModuleRegistry(this.#hooks, records) })
             this.#applyLimits(vm)
             if (options.randomSeed !== undefined) vm.vm_seed_random(VM, options.randomSeed)
             this.#resume(state)
         } else {
-            this.#modules = new ModuleRegistry(hooks)
             this.#vm = instantiate(options.wasm)
             this.#boot(this.#vm)
         }
@@ -316,7 +320,7 @@ export class Session {
             this.#assertAlive()
             const url = options.url ?? (typeof source === 'string' ? `flat-js:main/${this.#nextId++}` : source.name)
             try {
-                const { root, graph } = await this.#modules.load(url, '', await this.#compileModule(source, url))
+                const { root, graph } = await this.#modulesOf(0).load(url, '', await this.#compileModule(source, url))
                 this.#assertAlive()
                 const id = this.#nextId++
                 const result = this.#outcome(id)
@@ -348,9 +352,15 @@ export class Session {
     async #loadModule(url: string, type: string): Promise<Bytecode> {
         const { modules } = this.#options
         if (!modules) throw new TypeError(`Cannot load ${url}: the session has no module loader`)
-        if (type !== '' && type !== 'json') throw new TypeError(`Modules of type '${type}' are not supported`)
+        if (!['', 'json', 'text', 'bytes'].includes(type)) throw new TypeError(`Modules of type '${type}' are not supported`)
         const source = await modules.load(url, type)
-        return this.#compileModule(type === 'json' && typeof source === 'string' ? jsonModuleSource(source) : source, url)
+        if (source instanceof Uint8Array) {
+            if (type !== 'bytes') throw new TypeError(`${url} is bytes, but was not imported with the type 'bytes'`)
+            return this.#compileModule(`export default new Uint8Array(new Uint8Array([${source}]).buffer.transferToImmutable())`, url)
+        }
+        if (type === 'bytes') throw new TypeError(`The loader has to return a Uint8Array for ${url}`)
+        if (typeof source !== 'string' || type === '') return this.#compileModule(source, url)
+        return this.#compileModule(type === 'json' ? jsonModuleSource(source) : `export default ${JSON.stringify(source)}`, url)
     }
 
     #attempt<T>(run: () => Promise<T>): Promise<T> {
@@ -499,10 +509,10 @@ export class Session {
                 this.#stopTimer(message[1])
                 return
             case 'import': {
-                const [, id, specifier, type, referrer] = message
+                const [, id, specifier, type, referrer, realm] = message
                 if (this.#isFull()) return
                 this.#reply()
-                this.#import(id, specifier, type, referrer)
+                this.#import(id, specifier, type, referrer, realm)
                 return
             }
             case 'url':
@@ -551,15 +561,19 @@ export class Session {
         this.#timers.delete(id)
     }
 
-    #import(id: number, specifier: string, type: string, referrer: string) {
-        this.#imports.set(id, [specifier, type, referrer])
+    #modulesOf(realm: number): ModuleRegistry {
+        return this.#modules[realm] ??= new ModuleRegistry(this.#hooks)
+    }
+
+    #import(id: number, specifier: string, type: string, referrer: string, realm: number) {
+        this.#imports.set(id, [specifier, type, referrer, realm])
         const load = async () => {
-            const url = this.#modules.hooks.resolve(specifier, referrer)
-            return this.#modules.load(url, type)
+            const url = this.#hooks.resolve(specifier, referrer)
+            return this.#modulesOf(realm).load(url, type)
         }
         load().then(({ root, graph }) => {
             if (this.#dead) return
-            this.#queue.push({ kind: 'link', spent: 0, root, graph, importId: id })
+            this.#queue.push({ kind: 'link', spent: 0, root, graph, importId: id, realm })
             this.#schedule()
         }, error => {
             if (this.#dead) return
@@ -693,7 +707,13 @@ export class Session {
             if (job.kind === 'link') {
                 let id: number
                 try {
-                    id = this.#modules.instantiate(vm, job.root, job.graph)
+                    const realm = job.realm ?? 0
+                    const previous = vm.vm_switch_realm(VM, realm)
+                    try {
+                        id = this.#modulesOf(realm).instantiate(vm, job.root, job.graph)
+                    } finally {
+                        vm.vm_switch_realm(VM, previous)
+                    }
                 } catch (error) {
                     if (error instanceof WebAssembly.RuntimeError) throw error
                     if (job.importId === undefined) return this.#settle(job.id, false, asGuestError(error))
@@ -822,7 +842,7 @@ export class Session {
     }
 
     #compileEval(vm: VmExports) {
-        const source = readText(vm, vm.vm_compile_source(VM))
+        const source = readSource(vm, vm.vm_compile_source(VM))
         const flags = vm.vm_compile_flags(VM)
         const fail = (vm: VmExports, error: unknown) => {
             const status = vm.vm_compile_fail(VM, writeText(vm, error instanceof Error ? error.message : String(error)))
@@ -877,7 +897,7 @@ export class Session {
             calls: [...this.#calls],
             timers: [...this.#timers].map(([id, { due, every }]) => [id, { left: Math.max(0, due - Date.now()), every }]),
             imports: [...this.#imports],
-            records: [...this.#modules.records.values()],
+            records: Array.from(this.#modules, modules => [...modules?.records.values() ?? []]),
             results: [...this.#results.keys()],
             nextId: this.#nextId,
             messages,

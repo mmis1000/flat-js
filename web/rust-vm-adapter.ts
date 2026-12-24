@@ -5,6 +5,7 @@
 
 import type { DebugInfo } from '../src/compiler'
 import { getProgramFunctionSpans, getProgramSource } from '../src/compiler/shared'
+import { decodeSource } from '../src/embed/image'
 import { compileModule, type CompiledModule, type ModuleRequest } from '../src/modules'
 import { resolveFile, type SourceFile } from './module-project'
 
@@ -93,7 +94,7 @@ export interface RustVmExports {
     vm_module_finish_namespace(handle: number, modId: number, count: number): void
     vm_module_start_evaluate(handle: number, modId: number): number
     vm_module_mark_finished(handle: number, modId: number, failed: number): void
-    vm_module_set_deps(handle: number, modId: number, hasTla: number, depCount: number): void
+    vm_module_set_deps(handle: number, modId: number, hasTla: number, depCount: number, asyncCount: number): void
     vm_module_bind_deferred_import(handle: number, modId: number, targetModId: number, localLen: number): void
     vm_set_debug_enabled(handle: number, enabled: number): void
     vm_current_prog_id(handle: number): number
@@ -114,7 +115,7 @@ const TAG_NULL = 0xfff8_0002_0000_0000n
 const TAG_UNDEFINED = 0xfff8_0003_0000_0000n
 const TAG_MASK = 0xffff_ffff_0000_0000n
 
-const dec = new TextDecoder()
+const dec = new TextDecoder('utf-8', { ignoreBOM: true })
 const enc = new TextEncoder()
 
 let cachedModule: Promise<WebAssembly.Module> | null = null
@@ -306,11 +307,12 @@ export class RustVmSession {
         this.exp.vm_module_finish_namespace(this.handle, modId, encoded.length)
     }
 
-    moduleSetDeps(modId: number, hasTla: boolean, depModIds: number[]): void {
-        const ptr = this.exp.vm_io_buf_alloc(this.handle, depModIds.length * 4)
-        const dv = new DataView(this.exp.memory.buffer, ptr, depModIds.length * 4)
-        for (let i = 0; i < depModIds.length; i++) dv.setUint32(i * 4, depModIds[i], true)
-        this.exp.vm_module_set_deps(this.handle, modId, hasTla ? 1 : 0, depModIds.length)
+    moduleSetDeps(modId: number, hasTla: boolean, depModIds: number[], asyncModIds: number[]): void {
+        const ids = [...depModIds, ...asyncModIds]
+        const ptr = this.exp.vm_io_buf_alloc(this.handle, ids.length * 4)
+        const dv = new DataView(this.exp.memory.buffer, ptr, ids.length * 4)
+        for (let i = 0; i < ids.length; i++) dv.setUint32(i * 4, ids[i], true)
+        this.exp.vm_module_set_deps(this.handle, modId, hasTla ? 1 : 0, depModIds.length, asyncModIds.length)
     }
 
     moduleStartEvaluate(modId: number): number {
@@ -452,7 +454,7 @@ export class RustVmSession {
             return
         }
         const srcLen = this.exp.vm_compile_source(this.handle)
-        const src = this.readIoString(srcLen)
+        const src = decodeSource(new Uint8Array(this.exp.memory.buffer, this.exp.vm_io_buf_ptr(this.handle), srcLen))
         const flags = this.exp.vm_compile_flags(this.handle)
         try {
             const words = this.compileFn(src, flags, (name: string) => {
@@ -668,6 +670,14 @@ export function linkAndLoadRustModules(
         return found
     }
 
+    /** The modules with top-level `await` among `rec` and what it needs, which `import defer` can not defer */
+    const asyncDependencies = (rec: GraphNode, seen = new Set<GraphNode>()): number[] => {
+        if (seen.has(rec)) return []
+        seen.add(rec)
+        if (rec.compiled.hasAwait) return [rec.vmModId]
+        return rec.compiled.requests.flatMap(req => asyncDependencies(rec.deps.get(req)!, seen))
+    }
+
     const collectExportedNames = (rec: GraphNode, seen = new Set<GraphNode>()): Set<string> => {
         if (seen.has(rec)) return new Set()
         seen.add(rec)
@@ -740,13 +750,11 @@ export function linkAndLoadRustModules(
 
     // 4. Register dependencies and live import bindings on each module_env
     for (const rec of orderNodes) {
-        const eagerDeps: number[] = []
-        for (const req of rec.compiled.requests) {
-            if (req.phase === 'defer') continue
-            const dep = rec.deps.get(req)
-            if (dep) eagerDeps.push(dep.vmModId)
-        }
-        session.moduleSetDeps(rec.vmModId, !!rec.compiled.hasAwait, eagerDeps)
+        const eagerDeps = new Set(rec.compiled.requests.flatMap(req => {
+            const dep = rec.deps.get(req)!
+            return req.phase === 'defer' ? asyncDependencies(dep) : [dep.vmModId]
+        }))
+        session.moduleSetDeps(rec.vmModId, !!rec.compiled.hasAwait, [...eagerDeps], asyncDependencies(rec))
 
         for (const [localName, ref] of rec.compiled.imports.entries()) {
             const dep = rec.deps.get(ref.request)!
