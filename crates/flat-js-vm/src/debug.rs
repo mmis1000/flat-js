@@ -49,6 +49,7 @@ pub(crate) struct DebugSavedState {
 
 impl DebugSavedState {
     pub(crate) fn trace_roots(&self, t: &mut Tracer) {
+        t.program(self.prog_id);
         t.obj(self.scope);
         for v in [
             self.this_val,

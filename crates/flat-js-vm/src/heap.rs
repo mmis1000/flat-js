@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use crate::bigint::JsBigInt;
 use crate::value::{GcRef, JsValue, StrRef};
+use crate::vm::{ClassInitItem, CompiledProgram};
 
 /// Property key: either an interned string (`StrRef`) or a `Symbol` ID (`u32`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -1781,6 +1782,24 @@ pub enum HeapObj {
 pub(crate) struct Tracer<'a> {
     pub refs: &'a mut Vec<GcRef>,
     pub strings: &'a mut StringPool,
+    pub programs: &'a mut ProgramMarks,
+}
+
+/// The programs that something in use can run or show. The others can be freed.
+pub(crate) struct ProgramMarks {
+    marked: Vec<bool>,
+    /// Those whose constants were not traced yet
+    pending: Vec<usize>,
+}
+
+impl ProgramMarks {
+    pub fn new(count: usize) -> Self {
+        ProgramMarks { marked: vec![false; count], pending: Vec::new() }
+    }
+
+    pub fn is_marked(&self, prog_id: usize) -> bool {
+        self.marked[prog_id - 1]
+    }
 }
 
 impl Tracer<'_> {
@@ -1793,6 +1812,27 @@ impl Tracer<'_> {
     pub fn opt(&mut self, r: Option<GcRef>) {
         if let Some(r) = r {
             self.refs.push(r);
+        }
+    }
+
+    #[inline(always)]
+    pub fn program(&mut self, prog_id: usize) {
+        // Program 0 is always there
+        if let Some(is_marked @ false) = self.programs.marked.get_mut(prog_id.wrapping_sub(1)) {
+            *is_marked = true;
+            self.programs.pending.push(prog_id - 1);
+        }
+    }
+
+    pub fn class_init(&mut self, item: &ClassInitItem) {
+        match *item {
+            ClassInitItem::Field { name, storage, initializer } => {
+                self.val(name);
+                self.opt(storage);
+                self.obj(initializer);
+            }
+            ClassInitItem::PrivateBrandInstall { brand } => self.obj(brand),
+            ClassInitItem::StaticBlock { block_fn } => self.obj(block_fn),
         }
     }
 
@@ -1918,6 +1958,7 @@ impl Tracer<'_> {
                 self.opt_props(&a.props);
             }
             HeapObj::Fn(f) => {
+                self.program(f.prog_id);
                 self.obj(f.capture);
                 self.str(f.name);
                 self.opt(f.proto);
@@ -2000,6 +2041,7 @@ impl Tracer<'_> {
                 }
             }
             HeapObj::Generator(g) => {
+                self.program(g.prog_id);
                 self.obj(g.scope);
                 self.opt(g.proto);
                 self.opt(g.async_promise);
@@ -2077,6 +2119,18 @@ pub(crate) struct HeapSlot {
 struct SlotExt {
     non_extensible: bool,
     props: PropList,
+    class: Option<ClassExt>,
+}
+
+/// What a constructor of a class needs
+#[derive(Default)]
+pub(crate) struct ClassExt {
+    /// What runs once the class is complete
+    pub static_inits: Vec<ClassInitItem>,
+    /// What each new object gets
+    pub instance_inits: Vec<ClassInitItem>,
+    /// Program and position of a class without a constructor in its source
+    pub site: Option<(usize, usize)>,
 }
 
 impl HeapSlot {
@@ -2513,7 +2567,15 @@ impl Heap {
             HeapObj::PromiseResolver(_) if self.slots[r.0 as usize].ext.is_none() => self.resolver_props.clone(),
             _ => Vec::new(),
         };
-        self.slots[r.0 as usize].ext.get_or_insert_with(|| Box::new(SlotExt { non_extensible: false, props: shared }))
+        self.slots[r.0 as usize].ext.get_or_insert_with(|| Box::new(SlotExt { non_extensible: false, props: shared, class: None }))
+    }
+
+    pub(crate) fn class_ext(&self, r: GcRef) -> Option<&ClassExt> {
+        self.slots[r.0 as usize].ext.as_ref()?.class.as_ref()
+    }
+
+    pub(crate) fn class_ext_mut(&mut self, r: GcRef) -> &mut ClassExt {
+        self.slot_ext(r).class.get_or_insert_with(ClassExt::default)
     }
 
     pub fn array_len_writable(&self, a: &JsArray, length: StrRef) -> bool {
@@ -2562,14 +2624,30 @@ impl Heap {
         }
     }
 
-    fn drain_mark_stack(&mut self, strings: &mut StringPool) {
+    fn drain_mark_stack(&mut self, strings: &mut StringPool, marks: &mut ProgramMarks, programs: &[CompiledProgram]) {
         let mut child_refs: Vec<GcRef> = Vec::new();
-        while let Some(r) = self.mark_stack.pop() {
+        loop {
+            let Some(r) = self.mark_stack.pop() else {
+                let Some(i) = marks.pending.pop() else { return };
+                programs[i].trace(&mut Tracer { refs: &mut child_refs, strings: &mut *strings, programs: &mut *marks });
+                for cr in child_refs.drain(..) {
+                    self.mark_ref(cr);
+                }
+                continue;
+            };
             if let Some(obj) = self.slots[r.0 as usize].obj.as_ref() {
-                let mut tracer = Tracer { refs: &mut child_refs, strings: &mut *strings };
+                let mut tracer = Tracer { refs: &mut child_refs, strings: &mut *strings, programs: &mut *marks };
                 tracer.children(obj);
                 if let Some(ext) = &self.slots[r.0 as usize].ext {
                     tracer.props(&ext.props);
+                    if let Some(class) = &ext.class {
+                        for item in class.static_inits.iter().chain(&class.instance_inits) {
+                            tracer.class_init(item);
+                        }
+                        if let Some((prog_id, _)) = class.site {
+                            tracer.program(prog_id);
+                        }
+                    }
                 }
                 if let HeapObj::WeakMap(_) = obj {
                     self.weak_maps.push(r);
@@ -2582,15 +2660,15 @@ impl Heap {
     }
 
     /// Run a full precise mark-and-sweep collection of objects and strings from the explicit
-    /// root set. Strings that are roots themselves must already be marked in `strings`.
-    pub fn collect(&mut self, strings: &mut StringPool, root_refs: &[GcRef]) {
+    /// root set. Strings and programs that are roots themselves must already be marked. Adds the programs in use to `marks`.
+    pub(crate) fn collect(&mut self, strings: &mut StringPool, marks: &mut ProgramMarks, programs: &[CompiledProgram], root_refs: &[GcRef]) {
         self.mark_stack.clear();
         self.weak_maps.clear();
 
         for &r in root_refs {
             self.mark_ref(r);
         }
-        self.drain_mark_stack(strings);
+        self.drain_mark_stack(strings, marks, programs);
 
         // Ephemeron fixpoint loop for reachable WeakMaps.
         if !self.weak_maps.is_empty() {
@@ -2621,7 +2699,7 @@ impl Heap {
                     }
                 }
                 if changed {
-                    self.drain_mark_stack(strings);
+                    self.drain_mark_stack(strings, marks, programs);
                 }
             }
 

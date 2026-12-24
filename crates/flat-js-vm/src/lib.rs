@@ -1026,7 +1026,7 @@ mod tests {
         assert_eq!(heap.live_count(), 2);
         assert!(!dropped.get());
 
-        heap.collect(&mut StringPool::new(), &[kept]);
+        heap.collect(&mut StringPool::new(), &mut crate::heap::ProgramMarks::new(0), &[], &[kept]);
         assert_eq!(heap.live_count(), 1);
         assert!(heap.is_live(kept));
         assert!(!heap.is_live(dead));
@@ -1048,7 +1048,7 @@ mod tests {
         wm.set(key_dead, JsValue::from_obj(val_dead));
         let wm_ref = heap.alloc(HeapObj::WeakMap(wm));
 
-        heap.collect(&mut StringPool::new(), &[wm_ref, key_live]);
+        heap.collect(&mut StringPool::new(), &mut crate::heap::ProgramMarks::new(0), &[], &[wm_ref, key_live]);
 
         assert!(heap.is_live(wm_ref));
         assert!(heap.is_live(key_live));
@@ -1107,7 +1107,7 @@ mod tests {
             if let HeapObj::Array(a) = heap.get_mut(holder) {
                 a.elements.push(JsValue::from_str(s));
             }
-            heap.collect(pool, &[holder]);
+            heap.collect(pool, &mut crate::heap::ProgramMarks::new(0), &[], &[holder]);
         };
         // Deep on both sides, and far too deep for a recursive walk.
         let mut s = pool.intern_str(&"-".repeat(1_000_000));
@@ -1148,7 +1148,7 @@ mod tests {
         wm.set(dead_key, JsValue::from_str(weak_dead));
         let wm = heap.alloc(HeapObj::WeakMap(wm));
 
-        heap.collect(&mut pool, &[obj, wm]);
+        heap.collect(&mut pool, &mut crate::heap::ProgramMarks::new(0), &[], &[obj, wm]);
 
         assert_eq!(pool.len(), 4);
         for (r, s) in [(pinned, "pinned"), (key, "key"), (val, "val"), (weak_val, "weak-val")] {

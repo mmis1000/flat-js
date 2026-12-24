@@ -1,5 +1,5 @@
 import { runInNewContext } from 'node:vm'
-import { createSession, type NodeOptions, type Session } from '../embed/node'
+import { createSession, restoreSession, type NodeOptions, type Session } from '../embed/node'
 
 jest.setTimeout(60_000)
 
@@ -53,4 +53,46 @@ test.each([
 ])('property write %#', source => {
     // Values of the other realm have other prototypes
     expect(JSON.stringify(start().evaluateSync(source))).toBe(JSON.stringify(runInNewContext(source)))
+})
+
+describe('programs that nothing uses are freed', () => {
+    const SETUP = `
+        var log = []
+        var early = (a, b = 2) => { const o = [a, b, 'early']; return o.join('-') }
+        class P { #x = 1; y = [2]; static z = 3; get x() { return this.#x } }
+        class Q extends P { w = 9 }
+        class R {}
+        function* count() { let i = 0; while (true) yield 'g' + i++ }
+        var it = count(); it.next()
+        var tag = x => x, template = () => tag\`a\${1}b\`, first = template()
+        setTimeout(() => log.push('timer'), 1)
+        var resolve; new Promise(r => { resolve = r }).then(v => log.push('then' + v))
+        var resume; (async () => { log.push('async' + await new Promise(r => { resume = r })) })()
+        var FromEval = eval('class E { f = 1; toString() { return "E" + this.f } }; E')
+        var fromFunction = new Function('a', 'return a * 2')
+        0`
+    const CHECK = `JSON.stringify([
+        early(1), new Q().x, new Q().y, new Q().w, P.z, String(R), new R() instanceof R, it.next().value,
+        template() === first, String(new FromEval), fromFunction(4), String(fromFunction).includes('a * 2'),
+    ])`
+    const RESULT = '["1-2-early",1,[2],9,3,"class R {}",true,"g1",true,"E1",8,true]'
+
+    test('and the others keep working', async () => {
+        const session = start({ globals: ['timers'], limits: { memoryBytes: 80 * 2 ** 20 } })
+        session.evaluateSync(SETUP)
+        // Together these take more memory than there is
+        const padding = `/*${'x'.repeat(200_000)}*/`
+        for (let i = 0; i < 400; i++) {
+            expect(session.evaluateSync(`${padding}{ class C { a = ${i}; m() { return this.a } } new C().m() }`)).toBe(i)
+        }
+        expect(session.evaluateSync(`let sum = 0; for (let i = 0; i < 300; i++) sum += eval("/*" + "y".repeat(100000) + "*/" + i); sum`)).toBe(44850)
+        const copy = restoreSession(session.snapshot(), { globals: ['timers'] })
+        open.push(copy)
+        for (const s of [session, copy]) {
+            expect(s.evaluateSync(CHECK)).toBe(RESULT)
+            s.evaluateSync('resolve(1); resume(2)')
+            await s.idle()
+            expect(s.evaluateSync('log.sort().join()')).toBe('async2,then1,timer')
+        }
+    })
 })

@@ -164,7 +164,7 @@ The example is careful because the guest can change built-ins: `push`, array ite
 
 Set `timeMs` for untrusted code. `evaluate` gives the host's event loop a turn about every 10 ms, while `evaluateSync` blocks. A session that ended fails with a `SessionError`, whose `code` is `time`, `memory`, `work`, `crash` or `closed`. Other sessions are not affected.
 
-Each evaluated script stays in memory until the session closes, so use a new session now and then instead of one for thousands of scripts.
+A script is removed from memory once nothing it created is in use. Modules stay until the session closes, because later code can import them.
 
 The compiler runs in the host, outside these limits. For untrusted source, let a worker thread do it, with limits of its own. `evaluateSync` cannot be used then:
 

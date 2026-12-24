@@ -22,7 +22,7 @@ use crate::heap::{
     ENV_PARAM, ENV_VAR, Heap, HeapObj, JsArray,
     JsAutoAccessorFn, JsEnv, JsFn, JsGenerator, JsIterKind, JsIterator, JsObject, JsPrivateBrand,
     JsPromise, JsPromiseResolver, JsProxy, JsRegExp, JsSuperRef,
-    PromiseReaction, PropDesc, PropKey, PropKind, StringPool, SymbolTable, Tracer, TypedArrayKind, MAX_STRING_LEN,
+    PromiseReaction, PropDesc, PropKey, PropKind, StringPool, SymbolTable, ProgramMarks, Tracer, TypedArrayKind, MAX_STRING_LEN,
     GEN_COMPLETED, GEN_EXECUTING,
     GEN_RESUME_NEXT, GEN_RESUME_RETURN, GEN_RESUME_THROW, GEN_SUSPENDED_START,
     GEN_SUSPENDED_YIELD, PROMISE_FULFILLED, PROMISE_PENDING, PROMISE_REJECTED, SLOT_FN_NAME,
@@ -91,6 +91,7 @@ pub(crate) struct Caller {
 
 impl Caller {
     fn trace(&self, t: &mut Tracer) {
+        t.program(self.prog_id);
         t.obj(self.scope);
         t.val(self.this_val);
         t.val(self.callee);
@@ -209,20 +210,32 @@ pub struct CompiledProgram {
     pub(crate) pool_refs: Vec<JsValue>,
     /// Lazily computed by `analyze_arguments_use`; empty until then.
     pub(crate) args_unused: Vec<bool>,
+    pub(crate) templates: Vec<Template>,
 }
 
+/// The object that a tagged template passes: realm, position in the program, object
+type Template = (u16, usize, GcRef);
+
 impl CompiledProgram {
-    fn new(code: Vec<i32>, negative_zero: Vec<bool>, pool: Vec<JsValue>) -> Self {
+    fn new(code: Vec<i32>, negative_zero: Vec<bool>) -> Self {
         Self {
+            pool: vec![JsValue::EMPTY; code.len()],
             code,
             negative_zero,
-            pool,
             source_utf16: Vec::new(),
             fn_spans: Vec::new(),
             name: String::new(),
             lines: Vec::new(),
             pool_refs: Vec::new(),
             args_unused: Vec::new(),
+            templates: Vec::new(),
+        }
+    }
+
+    pub(crate) fn trace(&self, t: &mut Tracer) {
+        t.vals(&self.pool_refs);
+        for &(_, _, template) in &self.templates {
+            t.obj(template);
         }
     }
 }
@@ -755,11 +768,14 @@ pub struct Vm {
     args_unused: Vec<bool>,
     pub(crate) main_source_utf16: Vec<u16>,
     pub(crate) main_fn_spans: Vec<(usize, u32, u32)>,
-    pub(crate) default_ctor_sites: Vec<(GcRef, usize, usize)>,
-    pub(crate) template_cache: Vec<(u16, usize, usize, GcRef)>,
+    /// Those of the main program
+    templates: Vec<Template>,
     pub(crate) modules: Vec<VmModuleRecord>,
     pub(crate) stop_at_pc: usize,
+    /// Program `n` is at `n - 1`
     pub(crate) extra_programs: Vec<CompiledProgram>,
+    /// Numbers of freed programs, for the next ones
+    free_programs: Vec<usize>,
     staging_extra_code: Vec<i32>,
     staging_extra_neg_zero: Vec<bool>,
     stdlib_prog_count: usize,
@@ -797,8 +813,6 @@ pub struct Vm {
     /// The reject function for a thenable job that was interrupted
     active_thenable_reject: Option<GcRef>,
     active_microtask_running: bool,
-    class_static_inits: Vec<(GcRef, Vec<ClassInitItem>)>,
-    class_instance_inits: Vec<(GcRef, Vec<ClassInitItem>)>,
     disposables: Vec<(u32, Vec<(JsValue, Option<GcRef>, bool, bool)>)>,
     next_disposables_id: u32,
     decorations: Vec<(GcRef, DecorationState)>,
@@ -857,6 +871,7 @@ pub(crate) fn trace_suspended_state(
     host_call: Option<&PendingHostCall>,
 ) {
     for f in frames {
+        t.program(f.prog_id);
         t.obj(f.scope);
         if let FrameType::CompileSetProto(p) = f.kind {
             t.obj(p);
@@ -889,16 +904,8 @@ pub(crate) fn trace_suspended_state(
             NativeContinuation::ClassInit(cif) => {
                 t.obj(cif.receiver);
                 cif.caller.trace(t);
-                for it in &cif.items {
-                    match it {
-                        ClassInitItem::Field { name, storage, initializer } => {
-                            t.val(*name);
-                            t.opt(*storage);
-                            t.obj(*initializer);
-                        }
-                        ClassInitItem::PrivateBrandInstall { brand } => t.obj(*brand),
-                        ClassInitItem::StaticBlock { block_fn } => t.obj(*block_fn),
-                    }
+                for item in &cif.items {
+                    t.class_init(item);
                 }
             }
             NativeContinuation::YieldStarNext(ys) => {
@@ -1064,11 +1071,11 @@ impl Vm {
             args_unused: Vec::new(),
             main_source_utf16: Vec::new(),
             main_fn_spans: Vec::new(),
-            default_ctor_sites: Vec::new(),
-            template_cache: Vec::new(),
+            templates: Vec::new(),
             modules: Vec::new(),
             stop_at_pc: usize::MAX,
             extra_programs: Vec::new(),
+            free_programs: Vec::new(),
             staging_extra_code: Vec::new(),
             staging_extra_neg_zero: Vec::new(),
             stdlib_prog_count: 0,
@@ -1103,8 +1110,6 @@ impl Vm {
             active_microtask_target: None,
             active_thenable_reject: None,
             active_microtask_running: false,
-            class_static_inits: Vec::new(),
-            class_instance_inits: Vec::new(),
             disposables: Vec::new(),
             next_disposables_id: 1,
             decorations: Vec::new(),
@@ -1153,7 +1158,6 @@ impl Vm {
         if end < 8 { return; }
         let code = words.to_vec();
         let negative_zero = vec![false; end];
-        let pool = vec![JsValue::EMPTY; end];
         let internals = crate::builtins::make_stdlib_internals(
             &mut self.heap,
             &mut self.strings,
@@ -1165,8 +1169,7 @@ impl Vm {
         let mut boot_env_obj = JsEnv::new(Some(self.root_env), &[vm_key]);
         boot_env_obj.set_slot(0, JsValue::from_obj(internals));
         let boot_env = self.heap.alloc(HeapObj::Env(boot_env_obj));
-        self.extra_programs.push(CompiledProgram::new(code, negative_zero, pool));
-        let prog_id = self.extra_programs.len();
+        let prog_id = self.add_program(code, negative_zero);
         self.stdlib_prog_count = prog_id;
         self.prog_id = prog_id;
         self.pc = 0;
@@ -1386,9 +1389,7 @@ impl Vm {
         }
         let code = core::mem::take(&mut self.staging_extra_code);
         let negative_zero = core::mem::take(&mut self.staging_extra_neg_zero);
-        let pool = vec![JsValue::EMPTY; end];
-        self.extra_programs.push(CompiledProgram::new(code, negative_zero, pool));
-        let prog_id = self.extra_programs.len();
+        let prog_id = self.add_program(code, negative_zero);
 
         // Save all live VM execution state so module_load_bytecode is 100% re-entrant
         // safe when invoked from inside a HostCall (e.g. dynamic import()).
@@ -1879,15 +1880,23 @@ impl Vm {
         self.staging_extra_neg_zero[idx] = word.to_bits() == 0x8000_0000_0000_0000;
     }
 
+    fn add_program(&mut self, code: Vec<i32>, negative_zero: Vec<bool>) -> usize {
+        let program = CompiledProgram::new(code, negative_zero);
+        if let Some(prog_id) = self.free_programs.pop() {
+            self.extra_programs[prog_id - 1] = program;
+            return prog_id;
+        }
+        self.extra_programs.push(program);
+        self.extra_programs.len()
+    }
+
     pub(crate) fn compile_staged_extra_program(&mut self, end: usize) -> Result<usize, VmError> {
         if end < 8 || end > self.staging_extra_code.len() {
             return Err(VmError::InvalidProgram);
         }
         let code = core::mem::take(&mut self.staging_extra_code);
         let negative_zero = core::mem::take(&mut self.staging_extra_neg_zero);
-        let pool = vec![JsValue::EMPTY; end];
-        self.extra_programs.push(CompiledProgram::new(code, negative_zero, pool));
-        let new_prog_id = self.extra_programs.len();
+        let new_prog_id = self.add_program(code, negative_zero);
         self.prog_id = new_prog_id;
         self.pc = 0;
         self.sp = 0;
@@ -1963,9 +1972,7 @@ impl Vm {
         }
         let code = pending.staging_code;
         let negative_zero = pending.staging_neg_zero;
-        let pool = vec![JsValue::EMPTY; end];
-        self.extra_programs.push(CompiledProgram::new(code, negative_zero, pool));
-        let new_prog_id = self.extra_programs.len();
+        let new_prog_id = self.add_program(code, negative_zero);
 
         // Push caller frame and enter the newly compiled eval/Function program
         self.frames.push(CallFrame {
@@ -2040,6 +2047,8 @@ impl Vm {
         self.gen_callers.clear();
         self.microtasks.clear();
         self.extra_programs.truncate(self.stdlib_prog_count);
+        self.free_programs.clear();
+        self.templates.clear();
         self.prog_id = 0;
         self.pc = 0;
         self.scope = self.root_env;
@@ -2112,7 +2121,12 @@ impl Vm {
     pub fn collect_garbage(&mut self) {
         let mut refs = core::mem::take(&mut self.root_refs_scratch);
         refs.clear();
-        let mut t = Tracer { refs: &mut refs, strings: &mut self.strings };
+        let mut marks = ProgramMarks::new(self.extra_programs.len());
+        let mut t = Tracer { refs: &mut refs, strings: &mut self.strings, programs: &mut marks };
+        for prog_id in 1..=self.stdlib_prog_count {
+            t.program(prog_id);
+        }
+        t.program(self.prog_id);
         self.realm.push_roots(t.refs);
         for r in &self.realms {
             r.push_roots(t.refs);
@@ -2142,6 +2156,7 @@ impl Vm {
             t.str(name);
         }
         for m in &self.modules {
+            t.program(m.prog_id);
             t.obj(m.module_env);
             t.opt(m.module_scope);
             t.opt(m.namespace);
@@ -2151,20 +2166,6 @@ impl Vm {
         }
         t.opt(self.active_microtask_target);
         t.opt(self.active_thenable_reject);
-        for (ctor, items) in self.class_static_inits.iter().chain(self.class_instance_inits.iter()) {
-            t.obj(*ctor);
-            for it in items {
-                match it {
-                    ClassInitItem::Field { name, storage, initializer } => {
-                        t.val(*name);
-                        t.opt(*storage);
-                        t.obj(*initializer);
-                    }
-                    ClassInitItem::PrivateBrandInstall { brand } => t.obj(*brand),
-                    ClassInitItem::StaticBlock { block_fn } => t.obj(*block_fn),
-                }
-            }
-        }
         for (ctor, ds) in &self.decorations {
             t.obj(*ctor);
             t.obj(ds.metadata);
@@ -2207,19 +2208,22 @@ impl Vm {
             t.str(m.input);
             t.str(m.subject);
         }
-        for &(_, _, _, tr) in &self.template_cache {
-            t.obj(tr);
+        for &(_, _, template) in &self.templates {
+            t.obj(template);
         }
         for &v in &self.temp_roots {
             t.val(v);
         }
         t.vals(&self.pool_refs);
-        for ep in &self.extra_programs {
-            t.vals(&ep.pool_refs);
-        }
         t.vals(&self.stack[..self.sp]);
-        self.heap.collect(&mut self.strings, &refs);
+        self.heap.collect(&mut self.strings, &mut marks, &self.extra_programs, &refs);
         self.root_refs_scratch = refs;
+        for (i, program) in self.extra_programs.iter_mut().enumerate() {
+            if !marks.is_marked(i + 1) && !program.code.is_empty() {
+                *program = CompiledProgram::new(Vec::new(), Vec::new());
+                self.free_programs.push(i + 1);
+            }
+        }
         // A freed `StrRef` may come to mean another name.
         self.global_cache = [GlobalHint::default(); GLOBAL_CACHE_LEN];
         crate::limits::collection_done();
@@ -2300,7 +2304,7 @@ impl Vm {
                     let is_default_ctor = nf.id == B_DEFAULT_CLASS_CTOR;
                     let name_sr = nf.name;
                     if is_default_ctor {
-                        if let Some((_, pid, pc)) = self.default_ctor_sites.iter().find(|(cr, _, _)| *cr == r).copied() {
+                        if let Some((pid, pc)) = self.heap.class_ext(r).and_then(|c| c.site) {
                             if let Some(sr) = self.lookup_fn_source(pid, pc) {
                                 return self.strings.get(sr).to_rust_string();
                             }
@@ -7423,27 +7427,17 @@ impl Vm {
     }
 
     fn register_class_init(&mut self, ctor: GcRef, is_static: bool, item: ClassInitItem, prepend: bool) {
-        let table = if is_static { &mut self.class_static_inits } else { &mut self.class_instance_inits };
-        if let Some((_, list)) = table.iter_mut().find(|(c, _)| *c == ctor) {
-            if prepend { list.insert(0, item); } else { list.push(item); }
-        } else {
-            table.push((ctor, vec![item]));
-        }
+        let class = self.heap.class_ext_mut(ctor);
+        let list = if is_static { &mut class.static_inits } else { &mut class.instance_inits };
+        list.insert(if prepend { 0 } else { list.len() }, item);
     }
 
     fn take_class_static_inits(&mut self, ctor: GcRef) -> Vec<ClassInitItem> {
-        if let Some(pos) = self.class_static_inits.iter().position(|(c, _)| *c == ctor) {
-            self.class_static_inits.swap_remove(pos).1
-        } else {
-            Vec::new()
-        }
+        core::mem::take(&mut self.heap.class_ext_mut(ctor).static_inits)
     }
 
     fn clone_class_instance_inits(&self, ctor: GcRef) -> Vec<ClassInitItem> {
-        self.class_instance_inits
-            .iter()
-            .find(|(c, _)| *c == ctor)
-            .map_or_else(Vec::new, |(_, list)| list.clone())
+        self.heap.class_ext(ctor).map_or_else(Vec::new, |c| c.instance_inits.clone())
     }
 
     fn finalize_class_init_item(&mut self, receiver: GcRef, item: &ClassInitItem, val: JsValue) -> Result<(), JsValue> {
@@ -9690,9 +9684,7 @@ impl Vm {
                     if let Some(r) = this_val.as_obj() {
                         let lookup = match self.heap.get(r) {
                             HeapObj::Fn(f) if !f.is_builtin => Some((f.prog_id, f.entry)),
-                            HeapObj::NativeFn(nf) if nf.id == B_DEFAULT_CLASS_CTOR => {
-                                self.default_ctor_sites.iter().find(|(cr, _, _)| *cr == r).map(|&(_, pid, pc)| (pid, pc))
-                            }
+                            HeapObj::NativeFn(nf) if nf.id == B_DEFAULT_CLASS_CTOR => self.heap.class_ext(r).and_then(|c| c.site),
                             _ => None,
                         };
                         if let Some((pid, offset)) = lookup {
@@ -11380,7 +11372,7 @@ impl Vm {
                 fallback: None,
                 fb_mode: 0,
             }));
-            self.default_ctor_sites.push((cr, self.prog_id, op_pc));
+            self.heap.class_ext_mut(cr).site = Some((self.prog_id, op_pc));
             cr
         };
         self.heap.set_proto(class_ref, ctor_parent);
@@ -17863,10 +17855,13 @@ impl Vm {
                     let count = self.stack[sp].to_i32_fast() as usize;
                     let cooked_start = sp - count;
                     let raw_start = cooked_start - count;
-                    if let Some(&(_, _, _, cached_ref)) = self
-                        .template_cache
+                    let templates = match self.prog_id {
+                        0 => &self.templates,
+                        n => &self.extra_programs[n - 1].templates,
+                    };
+                    if let Some(&(_, _, cached_ref)) = templates
                         .iter()
-                        .find(|&&(rid, pid, opc, _)| rid == self.cur_realm_id && pid == self.prog_id && opc == op_pc)
+                        .find(|&&(rid, opc, _)| rid == self.cur_realm_id && opc == op_pc)
                     {
                         sp = raw_start;
                         self.stack[sp] = JsValue::from_obj(cached_ref);
@@ -17897,7 +17892,11 @@ impl Vm {
                     prop_list_define(&mut cooked_props, PropKey::Str(raw_key), PropDesc::readonly(JsValue::from_obj(raw_ref), false, false));
                     cooked.props = Some(Box::new(cooked_props));
                     let cooked_ref = self.heap.alloc(HeapObj::Array(cooked));
-                    self.template_cache.push((self.cur_realm_id, self.prog_id, op_pc, cooked_ref));
+                    let templates = match self.prog_id {
+                        0 => &mut self.templates,
+                        n => &mut self.extra_programs[n - 1].templates,
+                    };
+                    templates.push((self.cur_realm_id, op_pc, cooked_ref));
                     sp = raw_start;
                     self.stack[sp] = JsValue::from_obj(cooked_ref);
                     sp += 1;
