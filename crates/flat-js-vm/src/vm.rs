@@ -73,6 +73,30 @@ pub(crate) enum ClassInitItem {
     },
 }
 
+/// What runs, without the position in its code. Code that enters a function and has work left after it keeps one of these.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct Caller {
+    pub prog_id: usize,
+    pub scope: GcRef,
+    arg_base: usize,
+    arg_count: usize,
+    is_top_level: bool,
+    is_eval: bool,
+    this_val: JsValue,
+    callee: JsValue,
+    invoke_type: u8,
+    strict: bool,
+    try_base: usize,
+}
+
+impl Caller {
+    fn trace(&self, t: &mut Tracer) {
+        t.obj(self.scope);
+        t.val(self.this_val);
+        t.val(self.callee);
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct ClassInitFrame {
     receiver: GcRef,
@@ -82,18 +106,8 @@ pub(crate) struct ClassInitFrame {
     ret_dst: usize,
     restore_sp: usize,
     push_receiver: bool,
-    caller_prog_id: usize,
     caller_pc: usize,
-    caller_scope: GcRef,
-    caller_arg_base: usize,
-    caller_arg_count: usize,
-    caller_is_top_level: bool,
-    caller_is_eval: bool,
-    caller_this_val: JsValue,
-    caller_callee: JsValue,
-    caller_invoke_type: u8,
-    caller_strict: bool,
-    caller_try_base: usize,
+    caller: Caller,
 }
 
 impl ClassInitFrame {
@@ -133,18 +147,8 @@ pub(crate) struct GenCallerFrame {
     gen_frame_base: usize,
     gen_try_base: usize,
     ret_dst: usize,
-    caller_prog_id: usize,
     caller_pc: usize,
-    pub(crate) caller_scope: GcRef,
-    caller_arg_base: usize,
-    caller_arg_count: usize,
-    caller_is_top_level: bool,
-    caller_is_eval: bool,
-    caller_this_val: JsValue,
-    caller_callee: JsValue,
-    caller_invoke_type: u8,
-    caller_strict: bool,
-    caller_try_base: usize,
+    pub(crate) caller: Caller,
     stop_at_pc: usize,
     cont_idx: Option<usize>,
 }
@@ -378,17 +382,7 @@ pub(crate) struct YieldStarCont {
     pub op_pc: usize,
     pub next_pc: usize,
     pub slot: usize,
-    pub caller_prog_id: usize,
-    pub caller_scope: GcRef,
-    pub caller_arg_base: usize,
-    pub caller_arg_count: usize,
-    pub caller_is_top_level: bool,
-    pub caller_is_eval: bool,
-    pub caller_this_val: JsValue,
-    pub caller_callee: JsValue,
-    pub caller_invoke_type: u8,
-    pub caller_strict: bool,
-    pub caller_try_base: usize,
+    pub caller: Caller,
 }
 
 #[derive(Clone, Debug)]
@@ -402,17 +396,7 @@ pub(crate) struct ArraySpreadCont {
     pub slot: usize,
     pub next_pc: usize,
     pub saved_sp: usize,
-    pub caller_prog_id: usize,
-    pub caller_scope: GcRef,
-    pub caller_arg_base: usize,
-    pub caller_arg_count: usize,
-    pub caller_is_top_level: bool,
-    pub caller_is_eval: bool,
-    pub caller_this_val: JsValue,
-    pub caller_callee: JsValue,
-    pub caller_invoke_type: u8,
-    pub caller_strict: bool,
-    pub caller_try_base: usize,
+    pub caller: Caller,
 }
 
 #[derive(Clone, Debug)]
@@ -425,17 +409,7 @@ pub(crate) struct DisposableMethodCont {
     pub slot: usize,
     pub next_pc: usize,
     pub saved_sp: usize,
-    pub caller_prog_id: usize,
-    pub caller_scope: GcRef,
-    pub caller_arg_base: usize,
-    pub caller_arg_count: usize,
-    pub caller_is_top_level: bool,
-    pub caller_is_eval: bool,
-    pub caller_this_val: JsValue,
-    pub caller_callee: JsValue,
-    pub caller_invoke_type: u8,
-    pub caller_strict: bool,
-    pub caller_try_base: usize,
+    pub caller: Caller,
 }
 
 #[derive(Clone, Debug)]
@@ -444,17 +418,7 @@ pub(crate) struct DisposeResourceCont {
     pub is_fallback: bool,
     pub op_pc: usize,
     pub saved_sp: usize,
-    pub caller_prog_id: usize,
-    pub caller_scope: GcRef,
-    pub caller_arg_base: usize,
-    pub caller_arg_count: usize,
-    pub caller_is_top_level: bool,
-    pub caller_is_eval: bool,
-    pub caller_this_val: JsValue,
-    pub caller_callee: JsValue,
-    pub caller_invoke_type: u8,
-    pub caller_strict: bool,
-    pub caller_try_base: usize,
+    pub caller: Caller,
 }
 
 #[derive(Clone, Debug)]
@@ -465,17 +429,7 @@ pub(crate) struct InstanceOfCont {
     pub calling_method: bool,
     pub ret_slot: usize,
     pub next_pc: usize,
-    pub caller_prog_id: usize,
-    pub caller_scope: GcRef,
-    pub caller_arg_base: usize,
-    pub caller_arg_count: usize,
-    pub caller_is_top_level: bool,
-    pub caller_is_eval: bool,
-    pub caller_this_val: JsValue,
-    pub caller_callee: JsValue,
-    pub caller_invoke_type: u8,
-    pub caller_strict: bool,
-    pub caller_try_base: usize,
+    pub caller: Caller,
 }
 
 #[derive(Clone, Debug)]
@@ -493,17 +447,7 @@ pub(crate) struct ApplyDecoratorsCont {
     pub slot: usize,
     pub next_pc: usize,
     pub saved_sp: usize,
-    pub caller_prog_id: usize,
-    pub caller_scope: GcRef,
-    pub caller_arg_base: usize,
-    pub caller_arg_count: usize,
-    pub caller_is_top_level: bool,
-    pub caller_is_eval: bool,
-    pub caller_this_val: JsValue,
-    pub caller_callee: JsValue,
-    pub caller_invoke_type: u8,
-    pub caller_strict: bool,
-    pub caller_try_base: usize,
+    pub caller: Caller,
 }
 
 #[derive(Clone, Debug)]
@@ -514,17 +458,7 @@ pub(crate) struct ObjectRestCont {
     pub index: usize,
     pub slot: usize,
     pub next_pc: usize,
-    pub caller_prog_id: usize,
-    pub caller_scope: GcRef,
-    pub caller_arg_base: usize,
-    pub caller_arg_count: usize,
-    pub caller_is_top_level: bool,
-    pub caller_is_eval: bool,
-    pub caller_this_val: JsValue,
-    pub caller_callee: JsValue,
-    pub caller_invoke_type: u8,
-    pub caller_strict: bool,
-    pub caller_try_base: usize,
+    pub caller: Caller,
     /// 0 = normal getters, 1 = proxy ownKeys, 2 = proxy gopd, 3 = proxy get
     pub proxy_stage: u8,
     pub proxy_target: Option<GcRef>,
@@ -552,17 +486,7 @@ pub(crate) struct WithUnscopablesCont {
     pub set_result_val: JsValue,
     pub ret_dst: usize,
     pub next_pc: usize,
-    pub caller_prog_id: usize,
-    pub caller_scope: GcRef,
-    pub caller_arg_base: usize,
-    pub caller_arg_count: usize,
-    pub caller_is_top_level: bool,
-    pub caller_is_eval: bool,
-    pub caller_this_val: JsValue,
-    pub caller_callee: JsValue,
-    pub caller_invoke_type: u8,
-    pub caller_strict: bool,
-    pub caller_try_base: usize,
+    pub caller: Caller,
 }
 
 #[derive(Clone, Debug)]
@@ -573,18 +497,8 @@ pub(crate) struct ReflectSetCont {
     pub key: JsValue,
     pub val: JsValue,
     pub ret_dst: usize,
-    pub caller_prog_id: usize,
     pub caller_pc: usize,
-    pub caller_scope: GcRef,
-    pub caller_arg_base: usize,
-    pub caller_arg_count: usize,
-    pub caller_is_top_level: bool,
-    pub caller_is_eval: bool,
-    pub caller_this_val: JsValue,
-    pub caller_callee: JsValue,
-    pub caller_invoke_type: u8,
-    pub caller_strict: bool,
-    pub caller_try_base: usize,
+    pub caller: Caller,
 }
 
 #[derive(Clone, Debug)]
@@ -592,18 +506,8 @@ pub(crate) struct IterWrapCont {
     pub is_entry: bool,
     pub idx: usize,
     pub ret_dst: usize,
-    pub caller_prog_id: usize,
     pub caller_pc: usize,
-    pub caller_scope: GcRef,
-    pub caller_arg_base: usize,
-    pub caller_arg_count: usize,
-    pub caller_is_top_level: bool,
-    pub caller_is_eval: bool,
-    pub caller_this_val: JsValue,
-    pub caller_callee: JsValue,
-    pub caller_invoke_type: u8,
-    pub caller_strict: bool,
-    pub caller_try_base: usize,
+    pub caller: Caller,
 }
 
 #[derive(Clone, Debug)]
@@ -613,17 +517,7 @@ pub(crate) struct IterCloseCont {
     pub suppress: bool,
     pub saved_sp: usize,
     pub next_pc: usize,
-    pub caller_prog_id: usize,
-    pub caller_scope: GcRef,
-    pub caller_arg_base: usize,
-    pub caller_arg_count: usize,
-    pub caller_is_top_level: bool,
-    pub caller_is_eval: bool,
-    pub caller_this_val: JsValue,
-    pub caller_callee: JsValue,
-    pub caller_invoke_type: u8,
-    pub caller_strict: bool,
-    pub caller_try_base: usize,
+    pub caller: Caller,
 }
 
 const TP_STAGE_GET_EXOTIC: u8 = 0;
@@ -641,17 +535,7 @@ pub(crate) struct ToPrimitiveCont {
     pub slot: usize,
     pub op_pc: usize,
     pub saved_sp: usize,
-    pub caller_prog_id: usize,
-    pub caller_scope: GcRef,
-    pub caller_arg_base: usize,
-    pub caller_arg_count: usize,
-    pub caller_is_top_level: bool,
-    pub caller_is_eval: bool,
-    pub caller_this_val: JsValue,
-    pub caller_callee: JsValue,
-    pub caller_invoke_type: u8,
-    pub caller_strict: bool,
-    pub caller_try_base: usize,
+    pub caller: Caller,
     pub then_update: Option<Box<UpdateOpCont>>,
 }
 
@@ -667,17 +551,7 @@ pub(crate) struct UpdateOpCont {
     pub result_val: JsValue,
     pub ret_dst: usize,
     pub next_pc: usize,
-    pub caller_prog_id: usize,
-    pub caller_scope: GcRef,
-    pub caller_arg_base: usize,
-    pub caller_arg_count: usize,
-    pub caller_is_top_level: bool,
-    pub caller_is_eval: bool,
-    pub caller_this_val: JsValue,
-    pub caller_callee: JsValue,
-    pub caller_invoke_type: u8,
-    pub caller_strict: bool,
-    pub caller_try_base: usize,
+    pub caller: Caller,
 }
 
 #[derive(Clone, Debug)]
@@ -689,18 +563,8 @@ pub(crate) struct ProxyCallTrapCont {
     pub args: Vec<JsValue>,
     pub new_target: JsValue,
     pub ret_dst: usize,
-    pub caller_prog_id: usize,
     pub caller_pc: usize,
-    pub caller_scope: GcRef,
-    pub caller_arg_base: usize,
-    pub caller_arg_count: usize,
-    pub caller_is_top_level: bool,
-    pub caller_is_eval: bool,
-    pub caller_this_val: JsValue,
-    pub caller_callee: JsValue,
-    pub caller_invoke_type: u8,
-    pub caller_strict: bool,
-    pub caller_try_base: usize,
+    pub caller: Caller,
 }
 
 #[derive(Clone, Debug)]
@@ -711,17 +575,7 @@ pub(crate) struct CreateClassProtoCont {
     pub op_pc: usize,
     pub next_pc: usize,
     pub ret_dst: usize,
-    pub caller_prog_id: usize,
-    pub caller_scope: GcRef,
-    pub caller_arg_base: usize,
-    pub caller_arg_count: usize,
-    pub caller_is_top_level: bool,
-    pub caller_is_eval: bool,
-    pub caller_this_val: JsValue,
-    pub caller_callee: JsValue,
-    pub caller_invoke_type: u8,
-    pub caller_strict: bool,
-    pub caller_try_base: usize,
+    pub caller: Caller,
 }
 
 #[derive(Clone, Debug)]
@@ -731,17 +585,7 @@ pub(crate) struct CallAfterGetCont {
     pub err_kind: u8, // 0 = sync iter, 2 = next
     pub cache_wrapper: Option<GcRef>,
     pub next_pc: usize,
-    pub caller_prog_id: usize,
-    pub caller_scope: GcRef,
-    pub caller_arg_base: usize,
-    pub caller_arg_count: usize,
-    pub caller_is_top_level: bool,
-    pub caller_is_eval: bool,
-    pub caller_this_val: JsValue,
-    pub caller_callee: JsValue,
-    pub caller_invoke_type: u8,
-    pub caller_strict: bool,
-    pub caller_try_base: usize,
+    pub caller: Caller,
 }
 
 #[derive(Clone, Debug)]
@@ -749,18 +593,8 @@ pub(crate) struct SettleThenGetterCont {
     pub promise_ref: GcRef,
     pub thenable: GcRef,
     pub saved_sp: usize,
-    pub caller_prog_id: usize,
     pub caller_pc: usize,
-    pub caller_scope: GcRef,
-    pub caller_arg_base: usize,
-    pub caller_arg_count: usize,
-    pub caller_is_top_level: bool,
-    pub caller_is_eval: bool,
-    pub caller_this_val: JsValue,
-    pub caller_callee: JsValue,
-    pub caller_invoke_type: u8,
-    pub caller_strict: bool,
-    pub caller_try_base: usize,
+    pub caller: Caller,
 }
 
 #[derive(Clone, Debug)]
@@ -768,17 +602,7 @@ pub(crate) struct PromiseResolveCtorCont {
     pub awaited: JsValue,
     pub saved_sp: usize,
     pub next_pc: usize,
-    pub caller_prog_id: usize,
-    pub caller_scope: GcRef,
-    pub caller_arg_base: usize,
-    pub caller_arg_count: usize,
-    pub caller_is_top_level: bool,
-    pub caller_is_eval: bool,
-    pub caller_this_val: JsValue,
-    pub caller_callee: JsValue,
-    pub caller_invoke_type: u8,
-    pub caller_strict: bool,
-    pub caller_try_base: usize,
+    pub caller: Caller,
 }
 
 #[derive(Clone, Debug)]
@@ -840,15 +664,7 @@ pub(crate) struct ArrayCallbackFrame {
     pub acc: JsValue,
     pub ret_dst: usize,
     pub caller_pc: usize,
-    pub caller_scope: GcRef,
-    pub caller_arg_base: usize,
-    pub caller_arg_count: usize,
-    pub caller_is_top_level: bool,
-    pub caller_this_val: JsValue,
-    pub caller_callee: JsValue,
-    pub caller_invoke_type: u8,
-    pub caller_strict: bool,
-    pub caller_try_base: usize,
+    pub caller: Caller,
 }
 
 /// `PendingHostCall::host_id` when the VM needs the current time. The host replies with epoch milliseconds.
@@ -1065,18 +881,14 @@ pub(crate) fn trace_suspended_state(
             NativeContinuation::ArrayCallback(cf) => {
                 t.obj(cf.array_ref);
                 t.obj(cf.callback);
-                t.obj(cf.caller_scope);
+                cf.caller.trace(t);
                 t.opt(cf.result_arr);
                 t.val(cf.this_arg);
                 t.val(cf.acc);
-                t.val(cf.caller_this_val);
-                t.val(cf.caller_callee);
             }
             NativeContinuation::ClassInit(cif) => {
                 t.obj(cif.receiver);
-                t.obj(cif.caller_scope);
-                t.val(cif.caller_this_val);
-                t.val(cif.caller_callee);
+                cif.caller.trace(t);
                 for it in &cif.items {
                     match it {
                         ClassInitItem::Field { name, storage, initializer } => {
@@ -1091,35 +903,27 @@ pub(crate) fn trace_suspended_state(
             }
             NativeContinuation::YieldStarNext(ys) => {
                 t.obj(ys.gen_ref);
-                t.obj(ys.caller_scope);
+                ys.caller.trace(t);
                 t.val(ys.target);
                 t.val(ys.resume_val);
-                t.val(ys.caller_this_val);
-                t.val(ys.caller_callee);
             }
             NativeContinuation::ArraySpread(sc) => {
                 t.obj(sc.dst_arr);
-                t.obj(sc.caller_scope);
+                sc.caller.trace(t);
                 t.val(sc.iterable);
                 t.val(sc.iter_obj);
                 t.val(sc.step_res);
-                t.val(sc.caller_this_val);
-                t.val(sc.caller_callee);
             }
             NativeContinuation::DisposableMethod(dm) => {
-                t.obj(dm.caller_scope);
+                dm.caller.trace(t);
                 t.val(dm.val);
-                t.val(dm.caller_this_val);
-                t.val(dm.caller_callee);
             }
             NativeContinuation::DisposeResource(dc) => {
-                t.obj(dc.caller_scope);
-                t.val(dc.caller_this_val);
-                t.val(dc.caller_callee);
+                dc.caller.trace(t);
             }
             NativeContinuation::ObjectRest(orc) => {
                 t.obj(orc.out);
-                t.obj(orc.caller_scope);
+                orc.caller.trace(t);
                 t.val(orc.src);
                 for &(k, g) in &orc.pending {
                     t.key(k);
@@ -1130,15 +934,11 @@ pub(crate) fn trace_suspended_state(
                 }
                 t.opt(orc.proxy_target);
                 t.opt(orc.proxy_handler);
-                t.val(orc.caller_this_val);
-                t.val(orc.caller_callee);
             }
             NativeContinuation::InstanceOfCheck(ic) => {
-                t.obj(ic.caller_scope);
+                ic.caller.trace(t);
                 t.val(ic.left);
                 t.val(ic.right);
-                t.val(ic.caller_this_val);
-                t.val(ic.caller_callee);
             }
             NativeContinuation::WithUnscopables(wu) => {
                 t.obj(wu.wo);
@@ -1146,98 +946,72 @@ pub(crate) fn trace_suspended_state(
                 t.opt(wu.env_parent);
                 t.val(wu.set_val);
                 t.val(wu.set_result_val);
-                t.obj(wu.caller_scope);
-                t.val(wu.caller_this_val);
-                t.val(wu.caller_callee);
+                wu.caller.trace(t);
             }
             NativeContinuation::ReflectSet(rs) => {
                 t.obj(rs.receiver_proxy);
                 t.val(rs.key);
                 t.val(rs.val);
-                t.obj(rs.caller_scope);
-                t.val(rs.caller_this_val);
-                t.val(rs.caller_callee);
+                rs.caller.trace(t);
             }
             NativeContinuation::IterWrapResult(iw) => {
-                t.obj(iw.caller_scope);
-                t.val(iw.caller_this_val);
-                t.val(iw.caller_callee);
+                iw.caller.trace(t);
             }
             NativeContinuation::IterClose(ic) => {
                 t.val(ic.iter_val);
-                t.obj(ic.caller_scope);
-                t.val(ic.caller_this_val);
-                t.val(ic.caller_callee);
+                ic.caller.trace(t);
             }
             NativeContinuation::ToPrimitive(tp) => {
                 t.val(tp.orig);
-                t.obj(tp.caller_scope);
-                t.val(tp.caller_this_val);
-                t.val(tp.caller_callee);
+                tp.caller.trace(t);
                 if let Some(uc) = &tp.then_update {
                     t.val(uc.target);
                     t.val(uc.key);
                     t.val(uc.result_val);
-                    t.obj(uc.caller_scope);
-                    t.val(uc.caller_this_val);
-                    t.val(uc.caller_callee);
+                    uc.caller.trace(t);
                 }
             }
             NativeContinuation::UpdateOp(uc) => {
                 t.val(uc.target);
                 t.val(uc.key);
                 t.val(uc.result_val);
-                t.obj(uc.caller_scope);
-                t.val(uc.caller_this_val);
-                t.val(uc.caller_callee);
+                uc.caller.trace(t);
             }
             NativeContinuation::ProxyCallTrap(pc) => {
                 t.obj(pc.p_target);
                 t.obj(pc.handler);
-                t.obj(pc.caller_scope);
+                pc.caller.trace(t);
                 t.val(pc.this_val);
                 t.val(pc.new_target);
                 t.vals(&pc.args);
-                t.val(pc.caller_this_val);
-                t.val(pc.caller_callee);
             }
             NativeContinuation::CreateClassProto(cc) => {
                 t.val(cc.ctor_val);
                 t.obj(cc.super_ref);
                 t.val(cc.name_val);
-                t.obj(cc.caller_scope);
-                t.val(cc.caller_this_val);
-                t.val(cc.caller_callee);
+                cc.caller.trace(t);
             }
             NativeContinuation::CallAfterGet(cag) => {
                 t.val(cag.receiver);
                 t.opt(cag.cache_wrapper);
-                t.obj(cag.caller_scope);
-                t.val(cag.caller_this_val);
-                t.val(cag.caller_callee);
+                cag.caller.trace(t);
             }
             NativeContinuation::SettleThenGetter(stg) => {
                 t.obj(stg.promise_ref);
                 t.obj(stg.thenable);
-                t.obj(stg.caller_scope);
-                t.val(stg.caller_this_val);
-                t.val(stg.caller_callee);
+                stg.caller.trace(t);
             }
             NativeContinuation::PromiseResolveCtor(prc) => {
                 t.val(prc.awaited);
-                t.obj(prc.caller_scope);
-                t.val(prc.caller_this_val);
-                t.val(prc.caller_callee);
+                prc.caller.trace(t);
             }
             NativeContinuation::ApplyDecorators(dc) => {
                 t.obj(dc.ctor_ref);
                 t.obj(dc.result_ctor);
                 t.obj(dc.metadata);
                 t.obj(dc.cur_el_fn);
-                t.obj(dc.caller_scope);
+                dc.caller.trace(t);
                 t.val(dc.cname);
-                t.val(dc.caller_this_val);
-                t.val(dc.caller_callee);
                 for &(recv, f) in &dc.class_decorators {
                     t.val(recv);
                     t.obj(f);
@@ -1255,9 +1029,7 @@ pub(crate) fn trace_suspended_state(
     }
     for gc in gen_callers {
         t.obj(gc.gen_ref);
-        t.obj(gc.caller_scope);
-        t.val(gc.caller_this_val);
-        t.val(gc.caller_callee);
+        gc.caller.trace(t);
     }
     for mt in microtasks {
         t.val(mt.value);
@@ -2817,6 +2589,36 @@ impl Vm {
     }
 
     /// Whether a proxy or a typed array is on the prototype chain
+    fn save_caller(&self) -> Caller {
+        Caller {
+            prog_id: self.prog_id,
+            scope: self.scope,
+            arg_base: self.arg_base,
+            arg_count: self.arg_count,
+            is_top_level: self.is_top_level,
+            is_eval: self.is_eval,
+            this_val: self.this_val,
+            callee: self.callee,
+            invoke_type: self.invoke_type,
+            strict: self.strict,
+            try_base: self.try_base,
+        }
+    }
+
+    fn restore_caller(&mut self, caller: Caller) {
+        self.prog_id = caller.prog_id;
+        self.scope = caller.scope;
+        self.arg_base = caller.arg_base;
+        self.arg_count = caller.arg_count;
+        self.is_top_level = caller.is_top_level;
+        self.is_eval = caller.is_eval;
+        self.this_val = caller.this_val;
+        self.callee = caller.callee;
+        self.invoke_type = caller.invoke_type;
+        self.strict = caller.strict;
+        self.try_base = caller.try_base;
+    }
+
     fn has_exotic_proto(&self, start: GcRef) -> bool {
         let mut cur = self.heap.proto_of(start);
         for _ in 0..64 {
@@ -4064,18 +3866,8 @@ impl Vm {
                         }
                         _ => None,
                     };
-                    self.prog_id = gc.caller_prog_id;
+                    self.restore_caller(gc.caller);
                     self.pc = gc.caller_pc;
-                    self.scope = gc.caller_scope;
-                    self.arg_base = gc.caller_arg_base;
-                    self.arg_count = gc.caller_arg_count;
-                    self.is_top_level = gc.caller_is_top_level;
-                    self.is_eval = gc.caller_is_eval;
-                    self.this_val = gc.caller_this_val;
-                    self.callee = gc.caller_callee;
-                    self.invoke_type = gc.caller_invoke_type;
-                    self.strict = gc.caller_strict;
-                    self.try_base = gc.caller_try_base;
                     self.sp = gc.ret_dst;
                     if let Some(ap) = async_p {
                         // Async function rejects its returned promise instead of throwing synchronously!
@@ -4112,76 +3904,28 @@ impl Vm {
                         let cont = self.continuations.remove(cont_idx);
                         match cont {
                             NativeContinuation::ArrayCallback(cf) => {
+                                self.restore_caller(cf.caller);
                                 self.pc = cf.caller_pc;
-                                self.scope = cf.caller_scope;
-                                self.arg_base = cf.caller_arg_base;
-                                self.arg_count = cf.caller_arg_count;
-                                self.is_top_level = cf.caller_is_top_level;
-                                self.this_val = cf.caller_this_val;
-                                self.callee = cf.caller_callee;
-                                self.invoke_type = cf.caller_invoke_type;
-                                self.strict = cf.caller_strict;
-                                self.try_base = cf.caller_try_base;
                                 self.sp = cf.ret_dst;
                             }
                             NativeContinuation::ClassInit(cif) => {
-                                self.prog_id = cif.caller_prog_id;
+                                self.restore_caller(cif.caller);
                                 self.pc = cif.caller_pc;
-                                self.scope = cif.caller_scope;
-                                self.arg_base = cif.caller_arg_base;
-                                self.arg_count = cif.caller_arg_count;
-                                self.is_top_level = cif.caller_is_top_level;
-                                self.is_eval = cif.caller_is_eval;
-                                self.this_val = cif.caller_this_val;
-                                self.callee = cif.caller_callee;
-                                self.invoke_type = cif.caller_invoke_type;
-                                self.strict = cif.caller_strict;
-                                self.try_base = cif.caller_try_base;
                                 self.sp = cif.ret_dst;
                             }
                             NativeContinuation::YieldStarNext(ys) => {
-                                self.prog_id = ys.caller_prog_id;
+                                self.restore_caller(ys.caller);
                                 self.pc = ys.next_pc;
-                                self.scope = ys.caller_scope;
-                                self.arg_base = ys.caller_arg_base;
-                                self.arg_count = ys.caller_arg_count;
-                                self.is_top_level = ys.caller_is_top_level;
-                                self.is_eval = ys.caller_is_eval;
-                                self.this_val = ys.caller_this_val;
-                                self.callee = ys.caller_callee;
-                                self.invoke_type = ys.caller_invoke_type;
-                                self.strict = ys.caller_strict;
-                                self.try_base = ys.caller_try_base;
                                 self.sp = ys.slot;
                             }
                             NativeContinuation::ArraySpread(sc) => {
-                                self.prog_id = sc.caller_prog_id;
+                                self.restore_caller(sc.caller);
                                 self.pc = sc.next_pc;
-                                self.scope = sc.caller_scope;
-                                self.arg_base = sc.caller_arg_base;
-                                self.arg_count = sc.caller_arg_count;
-                                self.is_top_level = sc.caller_is_top_level;
-                                self.is_eval = sc.caller_is_eval;
-                                self.this_val = sc.caller_this_val;
-                                self.callee = sc.caller_callee;
-                                self.invoke_type = sc.caller_invoke_type;
-                                self.strict = sc.caller_strict;
-                                self.try_base = sc.caller_try_base;
                                 self.sp = sc.saved_sp;
                             }
                             NativeContinuation::DisposableMethod(dm) => {
-                                self.prog_id = dm.caller_prog_id;
+                                self.restore_caller(dm.caller);
                                 self.pc = dm.next_pc;
-                                self.scope = dm.caller_scope;
-                                self.arg_base = dm.caller_arg_base;
-                                self.arg_count = dm.caller_arg_count;
-                                self.is_top_level = dm.caller_is_top_level;
-                                self.is_eval = dm.caller_is_eval;
-                                self.this_val = dm.caller_this_val;
-                                self.callee = dm.caller_callee;
-                                self.invoke_type = dm.caller_invoke_type;
-                                self.strict = dm.caller_strict;
-                                self.try_base = dm.caller_try_base;
                                 self.sp = dm.saved_sp;
                             }
                             NativeContinuation::DisposeResource(dc) => {
@@ -4198,108 +3942,38 @@ impl Vm {
                                 self.restore_update_op_caller(&uc);
                             }
                             NativeContinuation::ObjectRest(orc) => {
-                                self.prog_id = orc.caller_prog_id;
+                                self.restore_caller(orc.caller);
                                 self.pc = orc.next_pc;
-                                self.scope = orc.caller_scope;
-                                self.arg_base = orc.caller_arg_base;
-                                self.arg_count = orc.caller_arg_count;
-                                self.is_top_level = orc.caller_is_top_level;
-                                self.is_eval = orc.caller_is_eval;
-                                self.this_val = orc.caller_this_val;
-                                self.callee = orc.caller_callee;
-                                self.invoke_type = orc.caller_invoke_type;
-                                self.strict = orc.caller_strict;
-                                self.try_base = orc.caller_try_base;
                                 self.sp = orc.slot;
                             }
                             NativeContinuation::ApplyDecorators(dc) => {
-                                self.prog_id = dc.caller_prog_id;
+                                self.restore_caller(dc.caller);
                                 self.pc = dc.next_pc;
-                                self.scope = dc.caller_scope;
-                                self.arg_base = dc.caller_arg_base;
-                                self.arg_count = dc.caller_arg_count;
-                                self.is_top_level = dc.caller_is_top_level;
-                                self.is_eval = dc.caller_is_eval;
-                                self.this_val = dc.caller_this_val;
-                                self.callee = dc.caller_callee;
-                                self.invoke_type = dc.caller_invoke_type;
-                                self.strict = dc.caller_strict;
-                                self.try_base = dc.caller_try_base;
                                 self.sp = dc.saved_sp;
                             }
                             NativeContinuation::InstanceOfCheck(ic) => {
-                                self.prog_id = ic.caller_prog_id;
+                                self.restore_caller(ic.caller);
                                 self.pc = ic.next_pc;
-                                self.scope = ic.caller_scope;
-                                self.arg_base = ic.caller_arg_base;
-                                self.arg_count = ic.caller_arg_count;
-                                self.is_top_level = ic.caller_is_top_level;
-                                self.is_eval = ic.caller_is_eval;
-                                self.this_val = ic.caller_this_val;
-                                self.callee = ic.caller_callee;
-                                self.invoke_type = ic.caller_invoke_type;
-                                self.strict = ic.caller_strict;
-                                self.try_base = ic.caller_try_base;
                                 self.sp = ic.ret_slot;
                             }
                             NativeContinuation::WithUnscopables(wu) => {
-                                self.prog_id = wu.caller_prog_id;
+                                self.restore_caller(wu.caller);
                                 self.pc = wu.next_pc;
-                                self.scope = wu.caller_scope;
-                                self.arg_base = wu.caller_arg_base;
-                                self.arg_count = wu.caller_arg_count;
-                                self.is_top_level = wu.caller_is_top_level;
-                                self.is_eval = wu.caller_is_eval;
-                                self.this_val = wu.caller_this_val;
-                                self.callee = wu.caller_callee;
-                                self.invoke_type = wu.caller_invoke_type;
-                                self.strict = wu.caller_strict;
-                                self.try_base = wu.caller_try_base;
                                 self.sp = wu.ret_dst;
                             }
                             NativeContinuation::ReflectSet(rs) => {
-                                self.prog_id = rs.caller_prog_id;
+                                self.restore_caller(rs.caller);
                                 self.pc = rs.caller_pc;
-                                self.scope = rs.caller_scope;
-                                self.arg_base = rs.caller_arg_base;
-                                self.arg_count = rs.caller_arg_count;
-                                self.is_top_level = rs.caller_is_top_level;
-                                self.is_eval = rs.caller_is_eval;
-                                self.this_val = rs.caller_this_val;
-                                self.callee = rs.caller_callee;
-                                self.invoke_type = rs.caller_invoke_type;
-                                self.strict = rs.caller_strict;
-                                self.try_base = rs.caller_try_base;
                                 self.sp = rs.ret_dst;
                             }
                             NativeContinuation::IterWrapResult(iw) => {
-                                self.prog_id = iw.caller_prog_id;
+                                self.restore_caller(iw.caller);
                                 self.pc = iw.caller_pc;
-                                self.scope = iw.caller_scope;
-                                self.arg_base = iw.caller_arg_base;
-                                self.arg_count = iw.caller_arg_count;
-                                self.is_top_level = iw.caller_is_top_level;
-                                self.is_eval = iw.caller_is_eval;
-                                self.this_val = iw.caller_this_val;
-                                self.callee = iw.caller_callee;
-                                self.invoke_type = iw.caller_invoke_type;
-                                self.strict = iw.caller_strict;
-                                self.try_base = iw.caller_try_base;
                                 self.sp = iw.ret_dst;
                             }
                             NativeContinuation::IterClose(ic) => {
-                                self.prog_id = ic.caller_prog_id;
+                                self.restore_caller(ic.caller);
                                 self.pc = ic.next_pc;
-                                self.scope = ic.caller_scope;
-                                self.arg_base = ic.caller_arg_base;
-                                self.arg_count = ic.caller_arg_count;
-                                self.is_top_level = ic.caller_is_top_level;
-                                self.is_eval = ic.caller_is_eval;
-                                self.this_val = ic.caller_this_val;
-                                self.callee = ic.caller_callee;
-                                self.invoke_type = ic.caller_invoke_type;
-                                self.strict = ic.caller_strict;
-                                self.try_base = ic.caller_try_base;
                                 self.sp = ic.saved_sp;
                                 if ic.suppress {
                                     // Abrupt completion suppresses errors thrown during IteratorClose
@@ -4307,93 +3981,33 @@ impl Vm {
                                 }
                             }
                             NativeContinuation::ToPrimitive(tp) => {
-                                self.prog_id = tp.caller_prog_id;
+                                self.restore_caller(tp.caller);
                                 self.pc = tp.op_pc;
-                                self.scope = tp.caller_scope;
-                                self.arg_base = tp.caller_arg_base;
-                                self.arg_count = tp.caller_arg_count;
-                                self.is_top_level = tp.caller_is_top_level;
-                                self.is_eval = tp.caller_is_eval;
-                                self.this_val = tp.caller_this_val;
-                                self.callee = tp.caller_callee;
-                                self.invoke_type = tp.caller_invoke_type;
-                                self.strict = tp.caller_strict;
-                                self.try_base = tp.caller_try_base;
                                 self.sp = tp.saved_sp;
                             }
                             NativeContinuation::ProxyCallTrap(pc) => {
-                                self.prog_id = pc.caller_prog_id;
+                                self.restore_caller(pc.caller);
                                 self.pc = pc.caller_pc;
-                                self.scope = pc.caller_scope;
-                                self.arg_base = pc.caller_arg_base;
-                                self.arg_count = pc.caller_arg_count;
-                                self.is_top_level = pc.caller_is_top_level;
-                                self.is_eval = pc.caller_is_eval;
-                                self.this_val = pc.caller_this_val;
-                                self.callee = pc.caller_callee;
-                                self.invoke_type = pc.caller_invoke_type;
-                                self.strict = pc.caller_strict;
-                                self.try_base = pc.caller_try_base;
                                 self.sp = pc.ret_dst;
                             }
                             NativeContinuation::CreateClassProto(cc) => {
-                                self.prog_id = cc.caller_prog_id;
+                                self.restore_caller(cc.caller);
                                 self.pc = cc.next_pc;
-                                self.scope = cc.caller_scope;
-                                self.arg_base = cc.caller_arg_base;
-                                self.arg_count = cc.caller_arg_count;
-                                self.is_top_level = cc.caller_is_top_level;
-                                self.is_eval = cc.caller_is_eval;
-                                self.this_val = cc.caller_this_val;
-                                self.callee = cc.caller_callee;
-                                self.invoke_type = cc.caller_invoke_type;
-                                self.strict = cc.caller_strict;
-                                self.try_base = cc.caller_try_base;
                                 self.sp = cc.ret_dst;
                             }
                             NativeContinuation::CallAfterGet(cag) => {
-                                self.prog_id = cag.caller_prog_id;
+                                self.restore_caller(cag.caller);
                                 self.pc = cag.next_pc;
-                                self.scope = cag.caller_scope;
-                                self.arg_base = cag.caller_arg_base;
-                                self.arg_count = cag.caller_arg_count;
-                                self.is_top_level = cag.caller_is_top_level;
-                                self.is_eval = cag.caller_is_eval;
-                                self.this_val = cag.caller_this_val;
-                                self.callee = cag.caller_callee;
-                                self.invoke_type = cag.caller_invoke_type;
-                                self.strict = cag.caller_strict;
-                                self.try_base = cag.caller_try_base;
                                 self.sp = cag.ret_dst;
                             }
                             NativeContinuation::PromiseResolveCtor(prc) => {
-                                self.prog_id = prc.caller_prog_id;
+                                self.restore_caller(prc.caller);
                                 self.pc = prc.next_pc;
-                                self.scope = prc.caller_scope;
-                                self.arg_base = prc.caller_arg_base;
-                                self.arg_count = prc.caller_arg_count;
-                                self.is_top_level = prc.caller_is_top_level;
-                                self.is_eval = prc.caller_is_eval;
-                                self.this_val = prc.caller_this_val;
-                                self.callee = prc.caller_callee;
-                                self.invoke_type = prc.caller_invoke_type;
-                                self.strict = prc.caller_strict;
-                                self.try_base = prc.caller_try_base;
                                 self.sp = prc.saved_sp;
                             }
                             NativeContinuation::SettleThenGetter(stg) => {
-                                self.prog_id = stg.caller_prog_id;
+                                self.restore_caller(stg.caller);
                                 self.pc = stg.caller_pc;
-                                self.scope = stg.caller_scope;
-                                self.arg_base = stg.caller_arg_base;
-                                self.arg_count = stg.caller_arg_count;
-                                self.is_top_level = stg.caller_is_top_level;
-                                self.is_eval = stg.caller_is_eval;
-                                self.this_val = stg.caller_this_val;
-                                self.callee = stg.caller_callee;
-                                self.invoke_type = stg.caller_invoke_type;
-                                self.strict = stg.caller_strict;
-                                self.try_base = stg.caller_try_base;
                                 self.sp = stg.saved_sp;
                                 self.settle_promise_direct(stg.promise_ref, true, value);
                                 return true;
@@ -4527,18 +4141,8 @@ impl Vm {
                     }
                     _ => (None, false),
                 };
-                self.prog_id = gc.caller_prog_id;
+                self.restore_caller(gc.caller);
                 self.pc = gc.caller_pc;
-                self.scope = gc.caller_scope;
-                self.arg_base = gc.caller_arg_base;
-                self.arg_count = gc.caller_arg_count;
-                self.is_top_level = gc.caller_is_top_level;
-                self.is_eval = gc.caller_is_eval;
-                self.this_val = gc.caller_this_val;
-                self.callee = gc.caller_callee;
-                self.invoke_type = gc.caller_invoke_type;
-                self.strict = gc.caller_strict;
-                self.try_base = gc.caller_try_base;
                 if let Some(ap) = async_p {
                     let settle_val = if is_async_gen {
                         self.make_iter_result(effective, true)
@@ -4734,18 +4338,8 @@ impl Vm {
                         ret_dst: caller.ret_dst,
                         restore_sp: if caller.restore_sp > 0 { caller.restore_sp } else { caller.ret_dst + 1 },
                         push_receiver: true,
-                        caller_prog_id: self.prog_id,
                         caller_pc: self.pc,
-                        caller_scope: self.scope,
-                        caller_arg_base: self.arg_base,
-                        caller_arg_count: self.arg_count,
-                        caller_is_top_level: self.is_top_level,
-                        caller_is_eval: self.is_eval,
-                        caller_this_val: self.this_val,
-                        caller_callee: self.callee,
-                        caller_invoke_type: self.invoke_type,
-                        caller_strict: self.strict,
-                        caller_try_base: self.try_base,
+                        caller: self.save_caller(),
                     };
                     if let CallOutcome::Throw(err) = self.drive_class_init_frame(cif) {
                         self.throw_value(err);
@@ -4838,36 +4432,16 @@ impl Vm {
                     ret_val
                 };
                 let iter_res = self.make_iter_result(final_val, false);
-                self.prog_id = iw.caller_prog_id;
+                self.restore_caller(iw.caller);
                 self.pc = iw.caller_pc;
-                self.scope = iw.caller_scope;
-                self.arg_base = iw.caller_arg_base;
-                self.arg_count = iw.caller_arg_count;
-                self.is_top_level = iw.caller_is_top_level;
-                self.is_eval = iw.caller_is_eval;
-                self.this_val = iw.caller_this_val;
-                self.callee = iw.caller_callee;
-                self.invoke_type = iw.caller_invoke_type;
-                self.strict = iw.caller_strict;
-                self.try_base = iw.caller_try_base;
                 self.sp = iw.ret_dst;
                 self.ensure_stack(self.sp + 1);
                 self.stack[self.sp] = iter_res;
                 self.sp += 1;
             }
             NativeContinuation::IterClose(ic) => {
-                self.prog_id = ic.caller_prog_id;
+                self.restore_caller(ic.caller);
                 self.pc = ic.next_pc;
-                self.scope = ic.caller_scope;
-                self.arg_base = ic.caller_arg_base;
-                self.arg_count = ic.caller_arg_count;
-                self.is_top_level = ic.caller_is_top_level;
-                self.is_eval = ic.caller_is_eval;
-                self.this_val = ic.caller_this_val;
-                self.callee = ic.caller_callee;
-                self.invoke_type = ic.caller_invoke_type;
-                self.strict = ic.caller_strict;
-                self.try_base = ic.caller_try_base;
                 self.sp = ic.saved_sp;
                 if ic.stage == 0 {
                     // `get return()` finished -> invoke `ret_val` if non-nullish
@@ -4922,18 +4496,8 @@ impl Vm {
                 self.resume_proxy_call_trap(pc, ret_val);
             }
             NativeContinuation::CreateClassProto(cc) => {
-                self.prog_id = cc.caller_prog_id;
+                self.restore_caller(cc.caller);
                 self.pc = cc.next_pc;
-                self.scope = cc.caller_scope;
-                self.arg_base = cc.caller_arg_base;
-                self.arg_count = cc.caller_arg_count;
-                self.is_top_level = cc.caller_is_top_level;
-                self.is_eval = cc.caller_is_eval;
-                self.this_val = cc.caller_this_val;
-                self.callee = cc.caller_callee;
-                self.invoke_type = cc.caller_invoke_type;
-                self.strict = cc.caller_strict;
-                self.try_base = cc.caller_try_base;
                 let proto_parent = if ret_val.is_null() {
                     None
                 } else if let Some(pr) = ret_val.as_obj() {
@@ -4964,18 +4528,8 @@ impl Vm {
                 self.resume_promise_resolve_ctor(prc, ret_val);
             }
             NativeContinuation::SettleThenGetter(stg) => {
-                self.prog_id = stg.caller_prog_id;
+                self.restore_caller(stg.caller);
                 self.pc = stg.caller_pc;
-                self.scope = stg.caller_scope;
-                self.arg_base = stg.caller_arg_base;
-                self.arg_count = stg.caller_arg_count;
-                self.is_top_level = stg.caller_is_top_level;
-                self.is_eval = stg.caller_is_eval;
-                self.this_val = stg.caller_this_val;
-                self.callee = stg.caller_callee;
-                self.invoke_type = stg.caller_invoke_type;
-                self.strict = stg.caller_strict;
-                self.try_base = stg.caller_try_base;
                 self.sp = stg.saved_sp;
                 if let Some(then_fn) = ret_val.as_obj() {
                     if self.is_callable_ref(then_fn) {
@@ -4997,18 +4551,8 @@ impl Vm {
     }
 
     fn resume_with_unscopables_cont(&mut self, mut wu: WithUnscopablesCont, ret_val: JsValue) {
-        self.prog_id = wu.caller_prog_id;
+        self.restore_caller(wu.caller);
         self.pc = wu.next_pc;
-        self.scope = wu.caller_scope;
-        self.arg_base = wu.caller_arg_base;
-        self.arg_count = wu.caller_arg_count;
-        self.is_top_level = wu.caller_is_top_level;
-        self.is_eval = wu.caller_is_eval;
-        self.this_val = wu.caller_this_val;
-        self.callee = wu.caller_callee;
-        self.invoke_type = wu.caller_invoke_type;
-        self.strict = wu.caller_strict;
-        self.try_base = wu.caller_try_base;
 
         let scratch_slot = if wu.resolve_mode == 1 || wu.resolve_mode == 2 {
             wu.ret_dst + 2
@@ -5127,17 +4671,7 @@ impl Vm {
                         result_val: JsValue::UNDEFINED,
                         ret_dst: wu.ret_dst,
                         next_pc: wu.next_pc,
-                        caller_prog_id: wu.caller_prog_id,
-                        caller_scope: wu.caller_scope,
-                        caller_arg_base: wu.caller_arg_base,
-                        caller_arg_count: wu.caller_arg_count,
-                        caller_is_top_level: wu.caller_is_top_level,
-                        caller_is_eval: wu.caller_is_eval,
-                        caller_this_val: wu.caller_this_val,
-                        caller_callee: wu.caller_callee,
-                        caller_invoke_type: wu.caller_invoke_type,
-                        caller_strict: wu.caller_strict,
-                        caller_try_base: wu.caller_try_base,
+                        caller: wu.caller,
                     };
                     match self.drive_update_op_with_old(uc, JsValue::UNDEFINED) {
                         CoerceOutcome::Throw(err) => {
@@ -5166,17 +4700,7 @@ impl Vm {
                     result_val: JsValue::UNDEFINED,
                     ret_dst: wu.ret_dst,
                     next_pc: wu.next_pc,
-                    caller_prog_id: wu.caller_prog_id,
-                    caller_scope: wu.caller_scope,
-                    caller_arg_base: wu.caller_arg_base,
-                    caller_arg_count: wu.caller_arg_count,
-                    caller_is_top_level: wu.caller_is_top_level,
-                    caller_is_eval: wu.caller_is_eval,
-                    caller_this_val: wu.caller_this_val,
-                    caller_callee: wu.caller_callee,
-                    caller_invoke_type: wu.caller_invoke_type,
-                    caller_strict: wu.caller_strict,
-                    caller_try_base: wu.caller_try_base,
+                    caller: wu.caller,
                 };
                 match self.start_dynamic_update_op(uc) {
                     CoerceOutcome::Throw(err) => {
@@ -5442,17 +4966,7 @@ impl Vm {
                 result_val: JsValue::UNDEFINED,
                 ret_dst: wu.ret_dst,
                 next_pc: wu.next_pc,
-                caller_prog_id: wu.caller_prog_id,
-                caller_scope: wu.caller_scope,
-                caller_arg_base: wu.caller_arg_base,
-                caller_arg_count: wu.caller_arg_count,
-                caller_is_top_level: wu.caller_is_top_level,
-                caller_is_eval: wu.caller_is_eval,
-                caller_this_val: wu.caller_this_val,
-                caller_callee: wu.caller_callee,
-                caller_invoke_type: wu.caller_invoke_type,
-                caller_strict: wu.caller_strict,
-                caller_try_base: wu.caller_try_base,
+                caller: wu.caller,
             };
             match self.start_dynamic_update_op(uc) {
                 CoerceOutcome::Throw(err) => {
@@ -5696,18 +5210,8 @@ impl Vm {
     }
 
     fn resume_reflect_set_cont(&mut self, mut rs: ReflectSetCont, ret_val: JsValue) {
-        self.prog_id = rs.caller_prog_id;
+        self.restore_caller(rs.caller);
         self.pc = rs.caller_pc;
-        self.scope = rs.caller_scope;
-        self.arg_base = rs.caller_arg_base;
-        self.arg_count = rs.caller_arg_count;
-        self.is_top_level = rs.caller_is_top_level;
-        self.is_eval = rs.caller_is_eval;
-        self.this_val = rs.caller_this_val;
-        self.callee = rs.caller_callee;
-        self.invoke_type = rs.caller_invoke_type;
-        self.strict = rs.caller_strict;
-        self.try_base = rs.caller_try_base;
 
         if rs.stage == 1 {
             self.sp = rs.ret_dst;
@@ -5821,17 +5325,7 @@ impl Vm {
     }
 
     fn finish_yield_star_step(&mut self, mut ys: YieldStarCont, iter_res: JsValue) {
-        self.prog_id = ys.caller_prog_id;
-        self.scope = ys.caller_scope;
-        self.arg_base = ys.caller_arg_base;
-        self.arg_count = ys.caller_arg_count;
-        self.is_top_level = ys.caller_is_top_level;
-        self.is_eval = ys.caller_is_eval;
-        self.this_val = ys.caller_this_val;
-        self.callee = ys.caller_callee;
-        self.invoke_type = ys.caller_invoke_type;
-        self.strict = ys.caller_strict;
-        self.try_base = ys.caller_try_base;
+        self.restore_caller(ys.caller);
         self.sp = ys.slot;
 
         // Stage 3: have iterator method `iter_res` (from `@@iterator`); invoke it
@@ -5997,18 +5491,8 @@ impl Vm {
                         _ => awaited_p,
                     };
                     self.attach_promise_reaction(awaited_p, PromiseReaction::ResumeAsync { gen_ref: gc.gen_ref });
-                    self.prog_id = gc.caller_prog_id;
+                    self.restore_caller(gc.caller);
                     self.pc = gc.caller_pc;
-                    self.scope = gc.caller_scope;
-                    self.arg_base = gc.caller_arg_base;
-                    self.arg_count = gc.caller_arg_count;
-                    self.is_top_level = gc.caller_is_top_level;
-                    self.is_eval = gc.caller_is_eval;
-                    self.this_val = gc.caller_this_val;
-                    self.callee = gc.caller_callee;
-                    self.invoke_type = gc.caller_invoke_type;
-                    self.strict = gc.caller_strict;
-                    self.try_base = gc.caller_try_base;
                     if gc.caller_pc != usize::MAX {
                         self.sp = gc.ret_dst;
                         self.ensure_stack(self.sp + 1);
@@ -6091,18 +5575,8 @@ impl Vm {
                         g.saved_try_frames = saved_try_frames;
                     }
                     let out_val = ys.target;
-                    self.prog_id = gc.caller_prog_id;
+                    self.restore_caller(gc.caller);
                     self.pc = gc.caller_pc;
-                    self.scope = gc.caller_scope;
-                    self.arg_base = gc.caller_arg_base;
-                    self.arg_count = gc.caller_arg_count;
-                    self.is_top_level = gc.caller_is_top_level;
-                    self.is_eval = gc.caller_is_eval;
-                    self.this_val = gc.caller_this_val;
-                    self.callee = gc.caller_callee;
-                    self.invoke_type = gc.caller_invoke_type;
-                    self.strict = gc.caller_strict;
-                    self.try_base = gc.caller_try_base;
                     if let Some(cidx) = gc.cont_idx {
                         self.resume_native_continuation(cidx, out_val);
                     } else if gc.caller_pc != usize::MAX {
@@ -6194,18 +5668,8 @@ impl Vm {
             } else {
                 res_obj
             };
-            self.prog_id = gc.caller_prog_id;
+            self.restore_caller(gc.caller);
             self.pc = gc.caller_pc;
-            self.scope = gc.caller_scope;
-            self.arg_base = gc.caller_arg_base;
-            self.arg_count = gc.caller_arg_count;
-            self.is_top_level = gc.caller_is_top_level;
-            self.is_eval = gc.caller_is_eval;
-            self.this_val = gc.caller_this_val;
-            self.callee = gc.caller_callee;
-            self.invoke_type = gc.caller_invoke_type;
-            self.strict = gc.caller_strict;
-            self.try_base = gc.caller_try_base;
             if let Some(cidx) = gc.cont_idx {
                 self.resume_native_continuation(cidx, out_val);
                 return;
@@ -6461,18 +5925,8 @@ impl Vm {
                     is_entry,
                     idx,
                     ret_dst,
-                    caller_prog_id: self.prog_id,
                     caller_pc: self.pc,
-                    caller_scope: self.scope,
-                    caller_arg_base: self.arg_base,
-                    caller_arg_count: self.arg_count,
-                    caller_is_top_level: self.is_top_level,
-                    caller_is_eval: self.is_eval,
-                    caller_this_val: self.this_val,
-                    caller_callee: self.callee,
-                    caller_invoke_type: self.invoke_type,
-                    caller_strict: self.strict,
-                    caller_try_base: self.try_base,
+                    caller: self.save_caller(),
                 };
                 let slot = self.sp;
                 self.ensure_stack(slot + 2);
@@ -6510,18 +5964,8 @@ impl Vm {
                     is_entry,
                     idx,
                     ret_dst,
-                    caller_prog_id: self.prog_id,
                     caller_pc: self.pc,
-                    caller_scope: self.scope,
-                    caller_arg_base: self.arg_base,
-                    caller_arg_count: self.arg_count,
-                    caller_is_top_level: self.is_top_level,
-                    caller_is_eval: self.is_eval,
-                    caller_this_val: self.this_val,
-                    caller_callee: self.callee,
-                    caller_invoke_type: self.invoke_type,
-                    caller_strict: self.strict,
-                    caller_try_base: self.try_base,
+                    caller: self.save_caller(),
                 };
                 let slot = self.sp;
                 self.ensure_stack(slot + 4);
@@ -6583,18 +6027,8 @@ impl Vm {
     }
 
     fn restore_array_spread_caller(&mut self, sc: &ArraySpreadCont) {
-        self.prog_id = sc.caller_prog_id;
+        self.restore_caller(sc.caller);
         self.pc = sc.next_pc;
-        self.scope = sc.caller_scope;
-        self.arg_base = sc.caller_arg_base;
-        self.arg_count = sc.caller_arg_count;
-        self.is_top_level = sc.caller_is_top_level;
-        self.is_eval = sc.caller_is_eval;
-        self.this_val = sc.caller_this_val;
-        self.callee = sc.caller_callee;
-        self.invoke_type = sc.caller_invoke_type;
-        self.strict = sc.caller_strict;
-        self.try_base = sc.caller_try_base;
         self.sp = sc.saved_sp;
     }
 
@@ -6632,18 +6066,8 @@ impl Vm {
     }
 
     fn restore_disposable_caller(&mut self, dm: &DisposableMethodCont) {
-        self.prog_id = dm.caller_prog_id;
+        self.restore_caller(dm.caller);
         self.pc = dm.next_pc;
-        self.scope = dm.caller_scope;
-        self.arg_base = dm.caller_arg_base;
-        self.arg_count = dm.caller_arg_count;
-        self.is_top_level = dm.caller_is_top_level;
-        self.is_eval = dm.caller_is_eval;
-        self.this_val = dm.caller_this_val;
-        self.callee = dm.caller_callee;
-        self.invoke_type = dm.caller_invoke_type;
-        self.strict = dm.caller_strict;
-        self.try_base = dm.caller_try_base;
         self.sp = dm.saved_sp;
     }
 
@@ -6661,18 +6085,8 @@ impl Vm {
     }
 
     fn restore_dispose_resource_caller(&mut self, dc: &DisposeResourceCont) {
-        self.prog_id = dc.caller_prog_id;
+        self.restore_caller(dc.caller);
         self.pc = dc.op_pc;
-        self.scope = dc.caller_scope;
-        self.arg_base = dc.caller_arg_base;
-        self.arg_count = dc.caller_arg_count;
-        self.is_top_level = dc.caller_is_top_level;
-        self.is_eval = dc.caller_is_eval;
-        self.this_val = dc.caller_this_val;
-        self.callee = dc.caller_callee;
-        self.invoke_type = dc.caller_invoke_type;
-        self.strict = dc.caller_strict;
-        self.try_base = dc.caller_try_base;
         self.sp = dc.saved_sp;
     }
 
@@ -6731,18 +6145,8 @@ impl Vm {
                 _ => awaited_p,
             };
             self.attach_promise_reaction(awaited_p, PromiseReaction::ResumeAsync { gen_ref: gc.gen_ref });
-            self.prog_id = gc.caller_prog_id;
+            self.restore_caller(gc.caller);
             self.pc = gc.caller_pc;
-            self.scope = gc.caller_scope;
-            self.arg_base = gc.caller_arg_base;
-            self.arg_count = gc.caller_arg_count;
-            self.is_top_level = gc.caller_is_top_level;
-            self.is_eval = gc.caller_is_eval;
-            self.this_val = gc.caller_this_val;
-            self.callee = gc.caller_callee;
-            self.invoke_type = gc.caller_invoke_type;
-            self.strict = gc.caller_strict;
-            self.try_base = gc.caller_try_base;
             if let Some(cidx) = gc.cont_idx {
                 self.resume_native_continuation(cidx, JsValue::from_obj(async_p));
                 return None;
@@ -6879,18 +6283,8 @@ impl Vm {
     }
 
     fn restore_update_op_caller(&mut self, uc: &UpdateOpCont) {
-        self.prog_id = uc.caller_prog_id;
+        self.restore_caller(uc.caller);
         self.pc = uc.next_pc;
-        self.scope = uc.caller_scope;
-        self.arg_base = uc.caller_arg_base;
-        self.arg_count = uc.caller_arg_count;
-        self.is_top_level = uc.caller_is_top_level;
-        self.is_eval = uc.caller_is_eval;
-        self.this_val = uc.caller_this_val;
-        self.callee = uc.caller_callee;
-        self.invoke_type = uc.caller_invoke_type;
-        self.strict = uc.caller_strict;
-        self.try_base = uc.caller_try_base;
         self.sp = uc.ret_dst;
     }
 
@@ -6970,17 +6364,7 @@ impl Vm {
                     set_result_val: JsValue::UNDEFINED,
                     ret_dst: uc.ret_dst,
                     next_pc: uc.next_pc,
-                    caller_prog_id: uc.caller_prog_id,
-                    caller_scope: uc.caller_scope,
-                    caller_arg_base: uc.caller_arg_base,
-                    caller_arg_count: uc.caller_arg_count,
-                    caller_is_top_level: uc.caller_is_top_level,
-                    caller_is_eval: uc.caller_is_eval,
-                    caller_this_val: uc.caller_this_val,
-                    caller_callee: uc.caller_callee,
-                    caller_invoke_type: uc.caller_invoke_type,
-                    caller_strict: uc.caller_strict,
-                    caller_try_base: uc.caller_try_base,
+                    caller: uc.caller,
                 };
                 let arg_start = uc.ret_dst;
                 let argc = if stage == 2 || stage == 3 {
@@ -7031,17 +6415,7 @@ impl Vm {
                 slot: uc.ret_dst,
                 op_pc: uc.next_pc,
                 saved_sp: uc.ret_dst,
-                caller_prog_id: uc.caller_prog_id,
-                caller_scope: uc.caller_scope,
-                caller_arg_base: uc.caller_arg_base,
-                caller_arg_count: uc.caller_arg_count,
-                caller_is_top_level: uc.caller_is_top_level,
-                caller_is_eval: uc.caller_is_eval,
-                caller_this_val: uc.caller_this_val,
-                caller_callee: uc.caller_callee,
-                caller_invoke_type: uc.caller_invoke_type,
-                caller_strict: uc.caller_strict,
-                caller_try_base: uc.caller_try_base,
+                caller: uc.caller,
                 then_update: Some(Box::new(uc)),
             };
             self.drive_to_primitive_from_step(tp, TP_STAGE_GET_EXOTIC, None)
@@ -7164,7 +6538,7 @@ impl Vm {
                     CallOutcome::Returned => {
                         let trap_ret = self.stack[slot];
                         self.restore_update_op_caller(&uc);
-                        if !self.is_truthy(trap_ret) && uc.caller_strict {
+                        if !self.is_truthy(trap_ret) && uc.caller.strict {
                             let err = make_error_obj(
                                 &mut self.heap,
                                 &mut self.strings,
@@ -7200,17 +6574,7 @@ impl Vm {
                     set_result_val: uc.result_val,
                     ret_dst: uc.ret_dst,
                     next_pc: uc.next_pc,
-                    caller_prog_id: uc.caller_prog_id,
-                    caller_scope: uc.caller_scope,
-                    caller_arg_base: uc.caller_arg_base,
-                    caller_arg_count: uc.caller_arg_count,
-                    caller_is_top_level: uc.caller_is_top_level,
-                    caller_is_eval: uc.caller_is_eval,
-                    caller_this_val: uc.caller_this_val,
-                    caller_callee: uc.caller_callee,
-                    caller_invoke_type: uc.caller_invoke_type,
-                    caller_strict: uc.caller_strict,
-                    caller_try_base: uc.caller_try_base,
+                    caller: uc.caller,
                 };
                 let slot = uc.ret_dst;
                 self.ensure_stack(slot + 3);
@@ -7260,7 +6624,7 @@ impl Vm {
             }
             _ => {
                 self.restore_update_op_caller(&uc);
-                if !self.is_truthy(ret_val) && uc.caller_strict {
+                if !self.is_truthy(ret_val) && uc.caller.strict {
                     let err = make_error_obj(
                         &mut self.heap,
                         &mut self.strings,
@@ -7436,18 +6800,8 @@ impl Vm {
     }
 
     fn restore_instanceof_caller(&mut self, ic: &InstanceOfCont) {
-        self.prog_id = ic.caller_prog_id;
+        self.restore_caller(ic.caller);
         self.pc = ic.next_pc;
-        self.scope = ic.caller_scope;
-        self.arg_base = ic.caller_arg_base;
-        self.arg_count = ic.caller_arg_count;
-        self.is_top_level = ic.caller_is_top_level;
-        self.is_eval = ic.caller_is_eval;
-        self.this_val = ic.caller_this_val;
-        self.callee = ic.caller_callee;
-        self.invoke_type = ic.caller_invoke_type;
-        self.strict = ic.caller_strict;
-        self.try_base = ic.caller_try_base;
         self.sp = ic.ret_slot;
     }
 
@@ -7501,18 +6855,8 @@ impl Vm {
     }
 
     fn finish_object_rest_ok(&mut self, orc: &ObjectRestCont) {
-        self.prog_id = orc.caller_prog_id;
+        self.restore_caller(orc.caller);
         self.pc = orc.next_pc;
-        self.scope = orc.caller_scope;
-        self.arg_base = orc.caller_arg_base;
-        self.arg_count = orc.caller_arg_count;
-        self.is_top_level = orc.caller_is_top_level;
-        self.is_eval = orc.caller_is_eval;
-        self.this_val = orc.caller_this_val;
-        self.callee = orc.caller_callee;
-        self.invoke_type = orc.caller_invoke_type;
-        self.strict = orc.caller_strict;
-        self.try_base = orc.caller_try_base;
         self.sp = orc.slot;
         self.ensure_stack(self.sp + 1);
         self.stack[self.sp] = JsValue::from_obj(orc.out);
@@ -7520,18 +6864,8 @@ impl Vm {
     }
 
     fn finish_object_rest_err(&mut self, orc: &ObjectRestCont, err: JsValue) {
-        self.prog_id = orc.caller_prog_id;
+        self.restore_caller(orc.caller);
         self.pc = orc.next_pc;
-        self.scope = orc.caller_scope;
-        self.arg_base = orc.caller_arg_base;
-        self.arg_count = orc.caller_arg_count;
-        self.is_top_level = orc.caller_is_top_level;
-        self.is_eval = orc.caller_is_eval;
-        self.this_val = orc.caller_this_val;
-        self.callee = orc.caller_callee;
-        self.invoke_type = orc.caller_invoke_type;
-        self.strict = orc.caller_strict;
-        self.try_base = orc.caller_try_base;
         self.sp = orc.slot;
         if !self.throw_value(err) { self.last_error = err; }
     }
@@ -7865,18 +7199,8 @@ impl Vm {
                     orc.index += 1;
                 }
                 CallOutcome::Throw(err) => {
-                    self.prog_id = orc.caller_prog_id;
+                    self.restore_caller(orc.caller);
                     self.pc = orc.next_pc;
-                    self.scope = orc.caller_scope;
-                    self.arg_base = orc.caller_arg_base;
-                    self.arg_count = orc.caller_arg_count;
-                    self.is_top_level = orc.caller_is_top_level;
-                    self.is_eval = orc.caller_is_eval;
-                    self.this_val = orc.caller_this_val;
-                    self.callee = orc.caller_callee;
-                    self.invoke_type = orc.caller_invoke_type;
-                    self.strict = orc.caller_strict;
-                    self.try_base = orc.caller_try_base;
                     self.sp = orc.slot;
                     if !self.throw_value(err) { self.last_error = err; }
                     return;
@@ -7886,18 +7210,8 @@ impl Vm {
                 }
             }
         }
-        self.prog_id = orc.caller_prog_id;
+        self.restore_caller(orc.caller);
         self.pc = orc.next_pc;
-        self.scope = orc.caller_scope;
-        self.arg_base = orc.caller_arg_base;
-        self.arg_count = orc.caller_arg_count;
-        self.is_top_level = orc.caller_is_top_level;
-        self.is_eval = orc.caller_is_eval;
-        self.this_val = orc.caller_this_val;
-        self.callee = orc.caller_callee;
-        self.invoke_type = orc.caller_invoke_type;
-        self.strict = orc.caller_strict;
-        self.try_base = orc.caller_try_base;
         self.sp = orc.slot;
         self.ensure_stack(self.sp + 1);
         self.stack[self.sp] = JsValue::from_obj(orc.out);
@@ -7959,18 +7273,8 @@ impl Vm {
     }
 
     fn restore_apply_decorators_caller(&mut self, dc: &ApplyDecoratorsCont) {
-        self.prog_id = dc.caller_prog_id;
+        self.restore_caller(dc.caller);
         self.pc = dc.next_pc;
-        self.scope = dc.caller_scope;
-        self.arg_base = dc.caller_arg_base;
-        self.arg_count = dc.caller_arg_count;
-        self.is_top_level = dc.caller_is_top_level;
-        self.is_eval = dc.caller_is_eval;
-        self.this_val = dc.caller_this_val;
-        self.callee = dc.caller_callee;
-        self.invoke_type = dc.caller_invoke_type;
-        self.strict = dc.caller_strict;
-        self.try_base = dc.caller_try_base;
         self.sp = dc.saved_sp;
     }
 
@@ -8269,18 +7573,8 @@ impl Vm {
     }
 
     fn restore_class_init_caller(&mut self, cif: &ClassInitFrame) {
-        self.prog_id = cif.caller_prog_id;
+        self.restore_caller(cif.caller);
         self.pc = cif.caller_pc;
-        self.scope = cif.caller_scope;
-        self.arg_base = cif.caller_arg_base;
-        self.arg_count = cif.caller_arg_count;
-        self.is_top_level = cif.caller_is_top_level;
-        self.is_eval = cif.caller_is_eval;
-        self.this_val = cif.caller_this_val;
-        self.callee = cif.caller_callee;
-        self.invoke_type = cif.caller_invoke_type;
-        self.strict = cif.caller_strict;
-        self.try_base = cif.caller_try_base;
     }
 
     /// Throw an error of a field or method in the code that created the instance.
@@ -8586,16 +7880,8 @@ impl Vm {
         self.ensure_stack(self.sp + 1);
         self.stack[self.sp] = result;
         self.sp += 1;
+        self.restore_caller(cf.caller);
         self.pc = cf.caller_pc;
-        self.scope = cf.caller_scope;
-        self.arg_base = cf.caller_arg_base;
-        self.arg_count = cf.caller_arg_count;
-        self.is_top_level = cf.caller_is_top_level;
-        self.this_val = cf.caller_this_val;
-        self.callee = cf.caller_callee;
-        self.invoke_type = cf.caller_invoke_type;
-        self.strict = cf.caller_strict;
-        self.try_base = cf.caller_try_base;
     }
 
     fn dispatch_callback_iteration(&mut self, mut cf: ArrayCallbackFrame) {
@@ -8888,18 +8174,8 @@ impl Vm {
                             args: args_vec,
                             new_target: eff_new_target,
                             ret_dst,
-                            caller_prog_id: self.prog_id,
                             caller_pc: self.pc,
-                            caller_scope: self.scope,
-                            caller_arg_base: self.arg_base,
-                            caller_arg_count: self.arg_count,
-                            caller_is_top_level: self.is_top_level,
-                            caller_is_eval: self.is_eval,
-                            caller_this_val: self.this_val,
-                            caller_callee: self.callee,
-                            caller_invoke_type: self.invoke_type,
-                            caller_strict: self.strict,
-                            caller_try_base: self.try_base,
+                            caller: self.save_caller(),
                         };
                         let slot = self.sp;
                         self.ensure_stack(slot + 2);
@@ -8928,18 +8204,8 @@ impl Vm {
                             args: args_vec,
                             new_target: eff_new_target,
                             ret_dst,
-                            caller_prog_id: self.prog_id,
                             caller_pc: self.pc,
-                            caller_scope: self.scope,
-                            caller_arg_base: self.arg_base,
-                            caller_arg_count: self.arg_count,
-                            caller_is_top_level: self.is_top_level,
-                            caller_is_eval: self.is_eval,
-                            caller_this_val: self.this_val,
-                            caller_callee: self.callee,
-                            caller_invoke_type: self.invoke_type,
-                            caller_strict: self.strict,
-                            caller_try_base: self.try_base,
+                            caller: self.save_caller(),
                         };
                         let slot = self.sp;
                         self.ensure_stack(slot + 4);
@@ -9100,18 +8366,8 @@ impl Vm {
                             gen_frame_base: self.frames.len(),
                             gen_try_base: self.try_frames.len(),
                             ret_dst,
-                            caller_prog_id: self.prog_id,
                             caller_pc: self.pc,
-                            caller_scope: self.scope,
-                            caller_arg_base: self.arg_base,
-                            caller_arg_count: self.arg_count,
-                            caller_is_top_level: self.is_top_level,
-                            caller_is_eval: self.is_eval,
-                            caller_this_val: self.this_val,
-                            caller_callee: self.callee,
-                            caller_invoke_type: self.invoke_type,
-                            caller_strict: self.strict,
-                            caller_try_base: self.try_base,
+                            caller: self.save_caller(),
                             stop_at_pc: body_offset,
                             cont_idx: None,
                         });
@@ -9262,18 +8518,8 @@ impl Vm {
                                 ret_dst: self.sp,
                                 restore_sp: self.sp,
                                 push_receiver: false,
-                                caller_prog_id: self.prog_id,
                                 caller_pc: self.pc,
-                                caller_scope: self.scope,
-                                caller_arg_base: self.arg_base,
-                                caller_arg_count: self.arg_count,
-                                caller_is_top_level: self.is_top_level,
-                                caller_is_eval: self.is_eval,
-                                caller_this_val: self.this_val,
-                                caller_callee: self.callee,
-                                caller_invoke_type: self.invoke_type,
-                                caller_strict: self.strict,
-                                caller_try_base: self.try_base,
+                                caller: self.save_caller(),
                             };
                             let _ = self.drive_class_init_frame(cif);
                         }
@@ -9855,18 +9101,8 @@ impl Vm {
                                                 ret_dst,
                                                 restore_sp: ret_dst + 1,
                                                 push_receiver: true,
-                                                caller_prog_id: self.prog_id,
                                                 caller_pc: self.pc,
-                                                caller_scope: self.scope,
-                                                caller_arg_base: self.arg_base,
-                                                caller_arg_count: self.arg_count,
-                                                caller_is_top_level: self.is_top_level,
-                                                caller_is_eval: self.is_eval,
-                                                caller_this_val: self.this_val,
-                                                caller_callee: self.callee,
-                                                caller_invoke_type: self.invoke_type,
-                                                caller_strict: self.strict,
-                                                caller_try_base: self.try_base,
+                                                caller: self.save_caller(),
                                             };
                                             return self.drive_class_init_frame(cif);
                                         }
@@ -9914,18 +9150,8 @@ impl Vm {
                             ret_dst,
                             restore_sp: ret_dst + 1,
                             push_receiver: true,
-                            caller_prog_id: self.prog_id,
                             caller_pc: self.pc,
-                            caller_scope: self.scope,
-                            caller_arg_base: self.arg_base,
-                            caller_arg_count: self.arg_count,
-                            caller_is_top_level: self.is_top_level,
-                            caller_is_eval: self.is_eval,
-                            caller_this_val: self.this_val,
-                            caller_callee: self.callee,
-                            caller_invoke_type: self.invoke_type,
-                            caller_strict: self.strict,
-                            caller_try_base: self.try_base,
+                            caller: self.save_caller(),
                         };
                         return self.drive_class_init_frame(cif);
                     }
@@ -10051,18 +9277,8 @@ impl Vm {
                                             key: key_val,
                                             val,
                                             ret_dst,
-                                            caller_prog_id: self.prog_id,
                                             caller_pc: self.pc,
-                                            caller_scope: self.scope,
-                                            caller_arg_base: self.arg_base,
-                                            caller_arg_count: self.arg_count,
-                                            caller_is_top_level: self.is_top_level,
-                                            caller_is_eval: self.is_eval,
-                                            caller_this_val: self.this_val,
-                                            caller_callee: self.callee,
-                                            caller_invoke_type: self.invoke_type,
-                                            caller_strict: self.strict,
-                                            caller_try_base: self.try_base,
+                                            caller: self.save_caller(),
                                         };
                                         let k_gopd = self.strings.intern_str("getOwnPropertyDescriptor");
                                         if let Some(PropDesc { kind: PropKind::Data { value: tv, .. }, .. }) =
@@ -10768,18 +9984,8 @@ impl Vm {
                             promise_ref,
                             thenable: vr,
                             saved_sp,
-                            caller_prog_id: self.prog_id,
                             caller_pc: self.pc,
-                            caller_scope: self.scope,
-                            caller_arg_base: self.arg_base,
-                            caller_arg_count: self.arg_count,
-                            caller_is_top_level: self.is_top_level,
-                            caller_is_eval: self.is_eval,
-                            caller_this_val: self.this_val,
-                            caller_callee: self.callee,
-                            caller_invoke_type: self.invoke_type,
-                            caller_strict: self.strict,
-                            caller_try_base: self.try_base,
+                            caller: self.save_caller(),
                         };
                         self.ensure_stack(saved_sp + 2);
                         let saved_flen = self.frames.len();
@@ -10823,18 +10029,8 @@ impl Vm {
                             promise_ref,
                             thenable: vr,
                             saved_sp,
-                            caller_prog_id: self.prog_id,
                             caller_pc: self.pc,
-                            caller_scope: self.scope,
-                            caller_arg_base: self.arg_base,
-                            caller_arg_count: self.arg_count,
-                            caller_is_top_level: self.is_top_level,
-                            caller_is_eval: self.is_eval,
-                            caller_this_val: self.this_val,
-                            caller_callee: self.callee,
-                            caller_invoke_type: self.invoke_type,
-                            caller_strict: self.strict,
-                            caller_try_base: self.try_base,
+                            caller: self.save_caller(),
                         };
                         self.ensure_stack(saved_sp + 4);
                         self.stack[saved_sp] = JsValue::from_obj(target);
@@ -11532,18 +10728,8 @@ impl Vm {
             gen_frame_base: self.frames.len(),
             gen_try_base: self.try_frames.len(),
             ret_dst,
-            caller_prog_id: self.prog_id,
             caller_pc: self.pc,
-            caller_scope: self.scope,
-            caller_arg_base: self.arg_base,
-            caller_arg_count: self.arg_count,
-            caller_is_top_level: self.is_top_level,
-            caller_is_eval: self.is_eval,
-            caller_this_val: self.this_val,
-            caller_callee: self.callee,
-            caller_invoke_type: self.invoke_type,
-            caller_strict: self.strict,
-            caller_try_base: self.try_base,
+            caller: self.save_caller(),
             stop_at_pc: usize::MAX,
             cont_idx: None,
         });
@@ -11712,15 +10898,7 @@ impl Vm {
             acc,
             ret_dst,
             caller_pc: self.pc,
-            caller_scope: self.scope,
-            caller_arg_base: self.arg_base,
-            caller_arg_count: self.arg_count,
-            caller_is_top_level: self.is_top_level,
-            caller_this_val: self.this_val,
-            caller_callee: self.callee,
-            caller_invoke_type: self.invoke_type,
-            caller_strict: self.strict,
-            caller_try_base: self.try_base,
+            caller: self.save_caller(),
         };
         self.dispatch_callback_iteration(cf);
         CallOutcome::EnteredFrame
@@ -11917,18 +11095,8 @@ impl Vm {
     }
 
     fn resume_proxy_call_trap(&mut self, pc: ProxyCallTrapCont, tv: JsValue) {
-        self.prog_id = pc.caller_prog_id;
+        self.restore_caller(pc.caller);
         self.pc = pc.caller_pc;
-        self.scope = pc.caller_scope;
-        self.arg_base = pc.caller_arg_base;
-        self.arg_count = pc.caller_arg_count;
-        self.is_top_level = pc.caller_is_top_level;
-        self.is_eval = pc.caller_is_eval;
-        self.this_val = pc.caller_this_val;
-        self.callee = pc.caller_callee;
-        self.invoke_type = pc.caller_invoke_type;
-        self.strict = pc.caller_strict;
-        self.try_base = pc.caller_try_base;
         let outcome = self.finish_proxy_call_trap(
             pc.p_target, pc.handler, pc.invoke_type, pc.this_val, pc.args, pc.new_target, pc.ret_dst, tv,
         );
@@ -11960,35 +11128,15 @@ impl Vm {
             slot,
             op_pc,
             saved_sp: self.sp,
-            caller_prog_id: self.prog_id,
-            caller_scope: self.scope,
-            caller_arg_base: self.arg_base,
-            caller_arg_count: self.arg_count,
-            caller_is_top_level: self.is_top_level,
-            caller_is_eval: self.is_eval,
-            caller_this_val: self.this_val,
-            caller_callee: self.callee,
-            caller_invoke_type: self.invoke_type,
-            caller_strict: self.strict,
-            caller_try_base: self.try_base,
+            caller: self.save_caller(),
             then_update: None,
         };
         self.drive_to_primitive_from_step(tp, TP_STAGE_GET_EXOTIC, None)
     }
 
     fn restore_to_primitive_caller(&mut self, tp: &ToPrimitiveCont) {
-        self.prog_id = tp.caller_prog_id;
+        self.restore_caller(tp.caller);
         self.pc = tp.op_pc;
-        self.scope = tp.caller_scope;
-        self.arg_base = tp.caller_arg_base;
-        self.arg_count = tp.caller_arg_count;
-        self.is_top_level = tp.caller_is_top_level;
-        self.is_eval = tp.caller_is_eval;
-        self.this_val = tp.caller_this_val;
-        self.callee = tp.caller_callee;
-        self.invoke_type = tp.caller_invoke_type;
-        self.strict = tp.caller_strict;
-        self.try_base = tp.caller_try_base;
         self.sp = tp.saved_sp;
     }
 
@@ -12255,18 +11403,8 @@ impl Vm {
     }
 
     fn resume_call_after_get(&mut self, cag: CallAfterGetCont, method_val: JsValue) {
-        self.prog_id = cag.caller_prog_id;
+        self.restore_caller(cag.caller);
         self.pc = cag.next_pc;
-        self.scope = cag.caller_scope;
-        self.arg_base = cag.caller_arg_base;
-        self.arg_count = cag.caller_arg_count;
-        self.is_top_level = cag.caller_is_top_level;
-        self.is_eval = cag.caller_is_eval;
-        self.this_val = cag.caller_this_val;
-        self.callee = cag.caller_callee;
-        self.invoke_type = cag.caller_invoke_type;
-        self.strict = cag.caller_strict;
-        self.try_base = cag.caller_try_base;
         self.sp = cag.ret_dst + 1;
         if method_val.is_nullish() || !method_val.as_obj().map_or(false, |r| self.is_callable_ref(r)) {
             let msg = match cag.err_kind {
@@ -12353,18 +11491,8 @@ impl Vm {
             _ => awaited_p,
         };
         self.attach_promise_reaction(awaited_p, PromiseReaction::ResumeAsync { gen_ref: gc.gen_ref });
-        self.prog_id = gc.caller_prog_id;
+        self.restore_caller(gc.caller);
         self.pc = gc.caller_pc;
-        self.scope = gc.caller_scope;
-        self.arg_base = gc.caller_arg_base;
-        self.arg_count = gc.caller_arg_count;
-        self.is_top_level = gc.caller_is_top_level;
-        self.is_eval = gc.caller_is_eval;
-        self.this_val = gc.caller_this_val;
-        self.callee = gc.caller_callee;
-        self.invoke_type = gc.caller_invoke_type;
-        self.strict = gc.caller_strict;
-        self.try_base = gc.caller_try_base;
         let ret_val = JsValue::from_obj(async_p);
         if let Some(cidx) = gc.cont_idx {
             if need_settle {
@@ -12404,18 +11532,8 @@ impl Vm {
                 _ => awaited_p,
             };
             self.attach_promise_reaction(awaited_p, PromiseReaction::ResumeAsync { gen_ref: gc.gen_ref });
-            self.prog_id = gc.caller_prog_id;
+            self.restore_caller(gc.caller);
             self.pc = gc.caller_pc;
-            self.scope = gc.caller_scope;
-            self.arg_base = gc.caller_arg_base;
-            self.arg_count = gc.caller_arg_count;
-            self.is_top_level = gc.caller_is_top_level;
-            self.is_eval = gc.caller_is_eval;
-            self.this_val = gc.caller_this_val;
-            self.callee = gc.caller_callee;
-            self.invoke_type = gc.caller_invoke_type;
-            self.strict = gc.caller_strict;
-            self.try_base = gc.caller_try_base;
             if let Some(cidx) = gc.cont_idx {
                 self.resume_native_continuation(cidx, JsValue::from_obj(async_p));
                 return if self.pc == usize::MAX { Some(self.last_result) } else { None };
@@ -12461,18 +11579,8 @@ impl Vm {
     }
 
     fn resume_promise_resolve_ctor(&mut self, prc: PromiseResolveCtorCont, ctor_val: JsValue) {
-        self.prog_id = prc.caller_prog_id;
+        self.restore_caller(prc.caller);
         self.pc = prc.next_pc;
-        self.scope = prc.caller_scope;
-        self.arg_base = prc.caller_arg_base;
-        self.arg_count = prc.caller_arg_count;
-        self.is_top_level = prc.caller_is_top_level;
-        self.is_eval = prc.caller_is_eval;
-        self.this_val = prc.caller_this_val;
-        self.callee = prc.caller_callee;
-        self.invoke_type = prc.caller_invoke_type;
-        self.strict = prc.caller_strict;
-        self.try_base = prc.caller_try_base;
         self.sp = prc.saved_sp;
         let awaited_p = if ctor_val == JsValue::from_obj(self.realm.promise_ctor) {
             prc.awaited.as_obj().unwrap()
@@ -13453,18 +12561,8 @@ impl Vm {
                 g.proto = Some(rp);
             }
         }
-        self.prog_id = gc.caller_prog_id;
+        self.restore_caller(gc.caller);
         self.pc = gc.caller_pc;
-        self.scope = gc.caller_scope;
-        self.arg_base = gc.caller_arg_base;
-        self.arg_count = gc.caller_arg_count;
-        self.is_top_level = gc.caller_is_top_level;
-        self.is_eval = gc.caller_is_eval;
-        self.this_val = gc.caller_this_val;
-        self.callee = gc.caller_callee;
-        self.invoke_type = gc.caller_invoke_type;
-        self.strict = gc.caller_strict;
-        self.try_base = gc.caller_try_base;
         if let Some(cidx) = gc.cont_idx {
             // The continuation expects the suspended generator's registers.
             self.pc = pc;
@@ -14493,17 +13591,7 @@ impl Vm {
                                 set_result_val: result_val,
                                 ret_dst,
                                 next_pc: pc,
-                                caller_prog_id: self.prog_id,
-                                caller_scope: scope,
-                                caller_arg_base: self.arg_base,
-                                caller_arg_count: self.arg_count,
-                                caller_is_top_level: self.is_top_level,
-                                caller_is_eval: self.is_eval,
-                                caller_this_val: self.this_val,
-                                caller_callee: self.callee,
-                                caller_invoke_type: self.invoke_type,
-                                caller_strict: self.strict,
-                                caller_try_base: self.try_base,
+                                caller: Caller { scope, ..self.save_caller() },
                             };
                             let arg_start = sp;
                             self.ensure_stack(arg_start + 3);
@@ -14759,17 +13847,7 @@ impl Vm {
                                 set_result_val: JsValue::UNDEFINED,
                                 ret_dst,
                                 next_pc: pc,
-                                caller_prog_id: self.prog_id,
-                                caller_scope: scope,
-                                caller_arg_base: self.arg_base,
-                                caller_arg_count: self.arg_count,
-                                caller_is_top_level: self.is_top_level,
-                                caller_is_eval: self.is_eval,
-                                caller_this_val: self.this_val,
-                                caller_callee: self.callee,
-                                caller_invoke_type: self.invoke_type,
-                                caller_strict: self.strict,
-                                caller_try_base: self.try_base,
+                                caller: Caller { scope, ..self.save_caller() },
                             };
                             let arg_start = sp;
                             let argc = if stage == 2 || stage == 3 {
@@ -14823,17 +13901,7 @@ impl Vm {
                                 set_result_val: JsValue::UNDEFINED,
                                 ret_dst: base_slot,
                                 next_pc: pc,
-                                caller_prog_id: self.prog_id,
-                                caller_scope: scope,
-                                caller_arg_base: self.arg_base,
-                                caller_arg_count: self.arg_count,
-                                caller_is_top_level: self.is_top_level,
-                                caller_is_eval: self.is_eval,
-                                caller_this_val: self.this_val,
-                                caller_callee: self.callee,
-                                caller_invoke_type: self.invoke_type,
-                                caller_strict: self.strict,
-                                caller_try_base: self.try_base,
+                                caller: Caller { scope, ..self.save_caller() },
                             };
                             sync_to_self!();
                             self.continue_resolve_scope(Some(r), wu);
@@ -14908,17 +13976,7 @@ impl Vm {
                                     set_result_val: JsValue::UNDEFINED,
                                     ret_dst,
                                     next_pc: pc,
-                                    caller_prog_id: self.prog_id,
-                                    caller_scope: scope,
-                                    caller_arg_base: self.arg_base,
-                                    caller_arg_count: self.arg_count,
-                                    caller_is_top_level: self.is_top_level,
-                                    caller_is_eval: self.is_eval,
-                                    caller_this_val: self.this_val,
-                                    caller_callee: self.callee,
-                                    caller_invoke_type: self.invoke_type,
-                                    caller_strict: self.strict,
-                                    caller_try_base: self.try_base,
+                                    caller: Caller { scope, ..self.save_caller() },
                                 };
                                 let arg_start = sp;
                                 let argc = if stage == 2 || stage == 3 {
@@ -15573,17 +14631,7 @@ impl Vm {
                         calling_method: false,
                         ret_slot: sp - 1,
                         next_pc: pc,
-                        caller_prog_id: self.prog_id,
-                        caller_scope: scope,
-                        caller_arg_base: self.arg_base,
-                        caller_arg_count: self.arg_count,
-                        caller_is_top_level: self.is_top_level,
-                        caller_is_eval: self.is_eval,
-                        caller_this_val: self.this_val,
-                        caller_callee: self.callee,
-                        caller_invoke_type: self.invoke_type,
-                        caller_strict: self.strict,
-                        caller_try_base: self.try_base,
+                        caller: Caller { scope, ..self.save_caller() },
                     };
                     match self.get_property_or_env(right, JsValue::from_sym(SYM_HAS_INSTANCE)) {
                         Err(err) => handle_throw!(err),
@@ -15784,17 +14832,7 @@ impl Vm {
                         err_kind: 0,
                         cache_wrapper: None,
                         next_pc: pc,
-                        caller_prog_id: this.prog_id,
-                        caller_scope: scope,
-                        caller_arg_base: this.arg_base,
-                        caller_arg_count: this.arg_count,
-                        caller_is_top_level: this.is_top_level,
-                        caller_is_eval: this.is_eval,
-                        caller_this_val: this.this_val,
-                        caller_callee: this.callee,
-                        caller_invoke_type: this.invoke_type,
-                        caller_strict: this.strict,
-                        caller_try_base: this.try_base,
+                        caller: Caller { scope, ..this.save_caller() },
                     };
                     let iter_method = match self.get_property_or_env(iterable, JsValue::from_sym(SYM_ITERATOR)) {
                         Ok(PropGet::Value(v)) => v,
@@ -15955,17 +14993,7 @@ impl Vm {
                         err_kind: 2,
                         cache_wrapper,
                         next_pc: pc,
-                        caller_prog_id: this.prog_id,
-                        caller_scope: scope,
-                        caller_arg_base: this.arg_base,
-                        caller_arg_count: this.arg_count,
-                        caller_is_top_level: this.is_top_level,
-                        caller_is_eval: this.is_eval,
-                        caller_this_val: this.this_val,
-                        caller_callee: this.callee,
-                        caller_invoke_type: this.invoke_type,
-                        caller_strict: this.strict,
-                        caller_try_base: this.try_base,
+                        caller: Caller { scope, ..this.save_caller() },
                     };
                     // General path: invoke `iter.next()` non-reentrantly (covers Generators, custom iterators, getters & Proxies!)
                     let next_fn = match self.get_property_or_env(iter_val, JsValue::from_str(self.wk.next)) {
@@ -16073,17 +15101,7 @@ impl Vm {
                                         suppress,
                                         saved_sp,
                                         next_pc: pc,
-                                        caller_prog_id: self.prog_id,
-                                        caller_scope: scope,
-                                        caller_arg_base: self.arg_base,
-                                        caller_arg_count: self.arg_count,
-                                        caller_is_top_level: self.is_top_level,
-                                        caller_is_eval: self.is_eval,
-                                        caller_this_val: self.this_val,
-                                        caller_callee: self.callee,
-                                        caller_invoke_type: self.invoke_type,
-                                        caller_strict: self.strict,
-                                        caller_try_base: self.try_base,
+                                        caller: Caller { scope, ..self.save_caller() },
                                     };
                                     sync_to_self!();
                                     let saved_flen = self.frames.len();
@@ -16123,17 +15141,7 @@ impl Vm {
                                 suppress,
                                 saved_sp,
                                 next_pc: pc,
-                                caller_prog_id: self.prog_id,
-                                caller_scope: scope,
-                                caller_arg_base: self.arg_base,
-                                caller_arg_count: self.arg_count,
-                                caller_is_top_level: self.is_top_level,
-                                caller_is_eval: self.is_eval,
-                                caller_this_val: self.this_val,
-                                caller_callee: self.callee,
-                                caller_invoke_type: self.invoke_type,
-                                caller_strict: self.strict,
-                                caller_try_base: self.try_base,
+                                caller: Caller { scope, ..self.save_caller() },
                             };
                             sync_to_self!();
                             let saved_flen = self.frames.len();
@@ -16168,17 +15176,7 @@ impl Vm {
                                 suppress,
                                 saved_sp,
                                 next_pc: pc,
-                                caller_prog_id: self.prog_id,
-                                caller_scope: scope,
-                                caller_arg_base: self.arg_base,
-                                caller_arg_count: self.arg_count,
-                                caller_is_top_level: self.is_top_level,
-                                caller_is_eval: self.is_eval,
-                                caller_this_val: self.this_val,
-                                caller_callee: self.callee,
-                                caller_invoke_type: self.invoke_type,
-                                caller_strict: self.strict,
-                                caller_try_base: self.try_base,
+                                caller: Caller { scope, ..self.save_caller() },
                             };
                             self.ensure_stack(saved_sp + 4);
                             self.stack[saved_sp] = JsValue::from_obj(target);
@@ -16338,17 +15336,7 @@ impl Vm {
                                 index: 0,
                                 slot,
                                 next_pc: pc,
-                                caller_prog_id: self.prog_id,
-                                caller_scope: scope,
-                                caller_arg_base: self.arg_base,
-                                caller_arg_count: self.arg_count,
-                                caller_is_top_level: self.is_top_level,
-                                caller_is_eval: self.is_eval,
-                                caller_this_val: self.this_val,
-                                caller_callee: self.callee,
-                                caller_invoke_type: self.invoke_type,
-                                caller_strict: self.strict,
-                                caller_try_base: self.try_base,
+                                caller: Caller { scope, ..self.save_caller() },
                                 proxy_stage: 1,
                                 proxy_target: Some(pt),
                                 proxy_handler: ph,
@@ -16413,17 +15401,7 @@ impl Vm {
                             index: 0,
                             slot,
                             next_pc: pc,
-                            caller_prog_id: self.prog_id,
-                            caller_scope: scope,
-                            caller_arg_base: self.arg_base,
-                            caller_arg_count: self.arg_count,
-                            caller_is_top_level: self.is_top_level,
-                            caller_is_eval: self.is_eval,
-                            caller_this_val: self.this_val,
-                            caller_callee: self.callee,
-                            caller_invoke_type: self.invoke_type,
-                            caller_strict: self.strict,
-                            caller_try_base: self.try_base,
+                            caller: Caller { scope, ..self.save_caller() },
                             proxy_stage: 0,
                             proxy_target: None,
                             proxy_handler: None,
@@ -17098,17 +16076,7 @@ impl Vm {
                                 set_result_val: res,
                                 ret_dst,
                                 next_pc: pc,
-                                caller_prog_id: self.prog_id,
-                                caller_scope: scope,
-                                caller_arg_base: self.arg_base,
-                                caller_arg_count: self.arg_count,
-                                caller_is_top_level: self.is_top_level,
-                                caller_is_eval: self.is_eval,
-                                caller_this_val: self.this_val,
-                                caller_callee: self.callee,
-                                caller_invoke_type: self.invoke_type,
-                                caller_strict: self.strict,
-                                caller_try_base: self.try_base,
+                                caller: Caller { scope, ..self.save_caller() },
                             };
                             let arg_start = sp;
                             self.ensure_stack(arg_start + 3);
@@ -17474,17 +16442,7 @@ impl Vm {
                         result_val: JsValue::UNDEFINED,
                         ret_dst: sp,
                         next_pc: pc,
-                        caller_prog_id: self.prog_id,
-                        caller_scope: scope,
-                        caller_arg_base: self.arg_base,
-                        caller_arg_count: self.arg_count,
-                        caller_is_top_level: self.is_top_level,
-                        caller_is_eval: self.is_eval,
-                        caller_this_val: self.this_val,
-                        caller_callee: self.callee,
-                        caller_invoke_type: self.invoke_type,
-                        caller_strict: self.strict,
-                        caller_try_base: self.try_base,
+                        caller: Caller { scope, ..self.save_caller() },
                     };
                     sync_to_self!();
                     match self.start_dynamic_update_op(uc) {
@@ -17556,17 +16514,7 @@ impl Vm {
                             result_val: JsValue::UNDEFINED,
                             ret_dst: sp,
                             next_pc: pc,
-                            caller_prog_id: self.prog_id,
-                            caller_scope: scope,
-                            caller_arg_base: self.arg_base,
-                            caller_arg_count: self.arg_count,
-                            caller_is_top_level: self.is_top_level,
-                            caller_is_eval: self.is_eval,
-                            caller_this_val: self.this_val,
-                            caller_callee: self.callee,
-                            caller_invoke_type: self.invoke_type,
-                            caller_strict: self.strict,
-                            caller_try_base: self.try_base,
+                            caller: Caller { scope, ..self.save_caller() },
                         };
                         sync_to_self!();
                         match self.drive_update_op_with_old(uc, old) {
@@ -17694,17 +16642,7 @@ impl Vm {
                                 op_pc,
                                 next_pc: pc,
                                 ret_dst,
-                                caller_prog_id: this.prog_id,
-                                caller_scope: scope,
-                                caller_arg_base: this.arg_base,
-                                caller_arg_count: this.arg_count,
-                                caller_is_top_level: this.is_top_level,
-                                caller_is_eval: this.is_eval,
-                                caller_this_val: this.this_val,
-                                caller_callee: this.callee,
-                                caller_invoke_type: this.invoke_type,
-                                caller_strict: this.strict,
-                                caller_try_base: this.try_base,
+                                caller: Caller { scope, ..this.save_caller() },
                             };
                             let proto_val = match self.get_property_or_env(super_val, JsValue::from_str(self.wk.prototype)) {
                                 Ok(PropGet::Value(v)) => v,
@@ -17961,18 +16899,9 @@ impl Vm {
                             _ => awaited_p,
                         };
                         self.attach_promise_reaction(awaited_p, PromiseReaction::ResumeAsync { gen_ref: gc.gen_ref });
-                        self.prog_id = gc.caller_prog_id;
+                        self.restore_caller(gc.caller);
+                        scope = gc.caller.scope;
                         pc = gc.caller_pc;
-                        scope = gc.caller_scope;
-                        self.arg_base = gc.caller_arg_base;
-                        self.arg_count = gc.caller_arg_count;
-                        self.is_top_level = gc.caller_is_top_level;
-                        self.is_eval = gc.caller_is_eval;
-                        self.this_val = gc.caller_this_val;
-                        self.callee = gc.caller_callee;
-                        self.invoke_type = gc.caller_invoke_type;
-                        self.strict = gc.caller_strict;
-                        self.try_base = gc.caller_try_base;
                         let ret_val = JsValue::from_obj(async_p);
                         if let Some(cidx) = gc.cont_idx {
                             sync_to_self!();
@@ -18019,18 +16948,9 @@ impl Vm {
                     } else {
                         res_obj
                     };
-                    self.prog_id = gc.caller_prog_id;
+                    self.restore_caller(gc.caller);
+                    scope = gc.caller.scope;
                     pc = gc.caller_pc;
-                    scope = gc.caller_scope;
-                    self.arg_base = gc.caller_arg_base;
-                    self.arg_count = gc.caller_arg_count;
-                    self.is_top_level = gc.caller_is_top_level;
-                    self.is_eval = gc.caller_is_eval;
-                    self.this_val = gc.caller_this_val;
-                    self.callee = gc.caller_callee;
-                    self.invoke_type = gc.caller_invoke_type;
-                    self.strict = gc.caller_strict;
-                    self.try_base = gc.caller_try_base;
                     if let Some(cidx) = gc.cont_idx {
                         sync_to_self!();
                         self.resume_native_continuation(cidx, ret_val);
@@ -18179,17 +17099,7 @@ impl Vm {
                             op_pc,
                             next_pc: pc,
                             slot,
-                            caller_prog_id: self.prog_id,
-                            caller_scope: scope,
-                            caller_arg_base: self.arg_base,
-                            caller_arg_count: self.arg_count,
-                            caller_is_top_level: self.is_top_level,
-                            caller_is_eval: self.is_eval,
-                            caller_this_val: self.this_val,
-                            caller_callee: self.callee,
-                            caller_invoke_type: self.invoke_type,
-                            caller_strict: self.strict,
-                            caller_try_base: self.try_base,
+                            caller: Caller { scope, ..self.save_caller() },
                         };
                         sync_to_self!();
                         self.finish_yield_star_step(ys, awaited_val);
@@ -18255,17 +17165,7 @@ impl Vm {
                                         op_pc,
                                         next_pc: pc,
                                         slot,
-                                        caller_prog_id: self.prog_id,
-                                        caller_scope: scope,
-                                        caller_arg_base: self.arg_base,
-                                        caller_arg_count: self.arg_count,
-                                        caller_is_top_level: self.is_top_level,
-                                        caller_is_eval: self.is_eval,
-                                        caller_this_val: self.this_val,
-                                        caller_callee: self.callee,
-                                        caller_invoke_type: self.invoke_type,
-                                        caller_strict: self.strict,
-                                        caller_try_base: self.try_base,
+                                        caller: Caller { scope, ..self.save_caller() },
                                     };
                                     let mut im = JsValue::UNDEFINED;
                                     if is_ag {
@@ -18420,18 +17320,9 @@ impl Vm {
                             } else {
                                 res_obj
                             };
-                            self.prog_id = gc.caller_prog_id;
+                            self.restore_caller(gc.caller);
+                            scope = gc.caller.scope;
                             pc = gc.caller_pc;
-                            scope = gc.caller_scope;
-                            self.arg_base = gc.caller_arg_base;
-                            self.arg_count = gc.caller_arg_count;
-                            self.is_top_level = gc.caller_is_top_level;
-                            self.is_eval = gc.caller_is_eval;
-                            self.this_val = gc.caller_this_val;
-                            self.callee = gc.caller_callee;
-                            self.invoke_type = gc.caller_invoke_type;
-                            self.strict = gc.caller_strict;
-                            self.try_base = gc.caller_try_base;
                             if let Some(cidx) = gc.cont_idx {
                                 sync_to_self!();
                                 self.resume_native_continuation(cidx, ret_val);
@@ -18495,17 +17386,7 @@ impl Vm {
                                         op_pc,
                                         next_pc: pc,
                                         slot,
-                                        caller_prog_id: self.prog_id,
-                                        caller_scope: scope,
-                                        caller_arg_base: self.arg_base,
-                                        caller_arg_count: self.arg_count,
-                                        caller_is_top_level: self.is_top_level,
-                                        caller_is_eval: self.is_eval,
-                                        caller_this_val: self.this_val,
-                                        caller_callee: self.callee,
-                                        caller_invoke_type: self.invoke_type,
-                                        caller_strict: self.strict,
-                                        caller_try_base: self.try_base,
+                                        caller: Caller { scope, ..self.save_caller() },
                                     };
                                     sync_to_self!();
                                     let saved_flen = self.frames.len();
@@ -18551,17 +17432,7 @@ impl Vm {
                                 op_pc,
                                 next_pc: pc,
                                 slot,
-                                caller_prog_id: self.prog_id,
-                                caller_scope: scope,
-                                caller_arg_base: self.arg_base,
-                                caller_arg_count: self.arg_count,
-                                caller_is_top_level: self.is_top_level,
-                                caller_is_eval: self.is_eval,
-                                caller_this_val: self.this_val,
-                                caller_callee: self.callee,
-                                caller_invoke_type: self.invoke_type,
-                                caller_strict: self.strict,
-                                caller_try_base: self.try_base,
+                                caller: Caller { scope, ..self.save_caller() },
                             };
                             sync_to_self!();
                             self.start_yield_star_throw_close(ys);
@@ -18607,17 +17478,7 @@ impl Vm {
                             op_pc,
                             next_pc: pc,
                             slot,
-                            caller_prog_id: self.prog_id,
-                            caller_scope: scope,
-                            caller_arg_base: self.arg_base,
-                            caller_arg_count: self.arg_count,
-                            caller_is_top_level: self.is_top_level,
-                            caller_is_eval: self.is_eval,
-                            caller_this_val: self.this_val,
-                            caller_callee: self.callee,
-                            caller_invoke_type: self.invoke_type,
-                            caller_strict: self.strict,
-                            caller_try_base: self.try_base,
+                            caller: Caller { scope, ..self.save_caller() },
                         };
                         sync_to_self!();
                         let saved_flen = self.frames.len();
@@ -18665,17 +17526,7 @@ impl Vm {
                                         awaited,
                                         saved_sp: sp,
                                         next_pc: pc,
-                                        caller_prog_id: self.prog_id,
-                                        caller_scope: scope,
-                                        caller_arg_base: self.arg_base,
-                                        caller_arg_count: self.arg_count,
-                                        caller_is_top_level: self.is_top_level,
-                                        caller_is_eval: self.is_eval,
-                                        caller_this_val: self.this_val,
-                                        caller_callee: self.callee,
-                                        caller_invoke_type: self.invoke_type,
-                                        caller_strict: self.strict,
-                                        caller_try_base: self.try_base,
+                                        caller: Caller { scope, ..self.save_caller() },
                                     };
                                     let arg_start = sp;
                                     self.ensure_stack(arg_start + 2);
@@ -18709,17 +17560,7 @@ impl Vm {
                                         awaited,
                                         saved_sp: sp,
                                         next_pc: pc,
-                                        caller_prog_id: self.prog_id,
-                                        caller_scope: scope,
-                                        caller_arg_base: self.arg_base,
-                                        caller_arg_count: self.arg_count,
-                                        caller_is_top_level: self.is_top_level,
-                                        caller_is_eval: self.is_eval,
-                                        caller_this_val: self.this_val,
-                                        caller_callee: self.callee,
-                                        caller_invoke_type: self.invoke_type,
-                                        caller_strict: self.strict,
-                                        caller_try_base: self.try_base,
+                                        caller: Caller { scope, ..self.save_caller() },
                                     };
                                     let arg_start = sp;
                                     self.ensure_stack(arg_start + 4);
@@ -18858,18 +17699,8 @@ impl Vm {
                                             ret_dst,
                                             restore_sp: ret_dst + 1,
                                             push_receiver: true,
-                                            caller_prog_id: self.prog_id,
                                             caller_pc: self.pc,
-                                            caller_scope: self.scope,
-                                            caller_arg_base: self.arg_base,
-                                            caller_arg_count: self.arg_count,
-                                            caller_is_top_level: self.is_top_level,
-                                            caller_is_eval: self.is_eval,
-                                            caller_this_val: self.this_val,
-                                            caller_callee: self.callee,
-                                            caller_invoke_type: self.invoke_type,
-                                            caller_strict: self.strict,
-                                            caller_try_base: self.try_base,
+                                            caller: self.save_caller(),
                                         };
                                         match self.drive_class_init_frame(cif) {
                                             CallOutcome::Throw(err) => handle_throw!(err),
@@ -18944,17 +17775,7 @@ impl Vm {
                                     slot,
                                     next_pc: pc,
                                     saved_sp: sp,
-                                    caller_prog_id: self.prog_id,
-                                    caller_scope: scope,
-                                    caller_arg_base: self.arg_base,
-                                    caller_arg_count: self.arg_count,
-                                    caller_is_top_level: self.is_top_level,
-                                    caller_is_eval: self.is_eval,
-                                    caller_this_val: self.this_val,
-                                    caller_callee: self.callee,
-                                    caller_invoke_type: self.invoke_type,
-                                    caller_strict: self.strict,
-                                    caller_try_base: self.try_base,
+                                    caller: Caller { scope, ..self.save_caller() },
                                 };
                                 match self.get_property_or_env(iterable, JsValue::from_sym(SYM_ITERATOR)) {
                                     Ok(PropGet::Value(im)) => {
@@ -19232,18 +18053,8 @@ impl Vm {
                                 ret_dst: sp,
                                 restore_sp: sp,
                                 push_receiver: false,
-                                caller_prog_id: self.prog_id,
                                 caller_pc: self.pc,
-                                caller_scope: self.scope,
-                                caller_arg_base: self.arg_base,
-                                caller_arg_count: self.arg_count,
-                                caller_is_top_level: self.is_top_level,
-                                caller_is_eval: self.is_eval,
-                                caller_this_val: self.this_val,
-                                caller_callee: self.callee,
-                                caller_invoke_type: self.invoke_type,
-                                caller_strict: self.strict,
-                                caller_try_base: self.try_base,
+                                caller: self.save_caller(),
                             };
                             match self.drive_class_init_frame(cif) {
                                 CallOutcome::EnteredFrame | CallOutcome::Returned => sync_from_self!(),
@@ -19381,17 +18192,7 @@ impl Vm {
                         slot: sp,
                         next_pc: pc,
                         saved_sp: sp,
-                        caller_prog_id: self.prog_id,
-                        caller_scope: scope,
-                        caller_arg_base: self.arg_base,
-                        caller_arg_count: self.arg_count,
-                        caller_is_top_level: self.is_top_level,
-                        caller_is_eval: self.is_eval,
-                        caller_this_val: self.this_val,
-                        caller_callee: self.callee,
-                        caller_invoke_type: self.invoke_type,
-                        caller_strict: self.strict,
-                        caller_try_base: self.try_base,
+                        caller: Caller { scope, ..self.save_caller() },
                     };
                     sync_to_self!();
                     if is_async {
@@ -19428,17 +18229,7 @@ impl Vm {
                                 is_fallback,
                                 op_pc,
                                 saved_sp: slot,
-                                caller_prog_id: self.prog_id,
-                                caller_scope: scope,
-                                caller_arg_base: self.arg_base,
-                                caller_arg_count: self.arg_count,
-                                caller_is_top_level: self.is_top_level,
-                                caller_is_eval: self.is_eval,
-                                caller_this_val: self.this_val,
-                                caller_callee: self.callee,
-                                caller_invoke_type: self.invoke_type,
-                                caller_strict: self.strict,
-                                caller_try_base: self.try_base,
+                                caller: Caller { scope, ..self.save_caller() },
                             };
                             sync_to_self!();
                             let saved_flen = self.frames.len();
@@ -19635,17 +18426,7 @@ impl Vm {
                         slot: sp,
                         next_pc: pc,
                         saved_sp: sp,
-                        caller_prog_id: self.prog_id,
-                        caller_scope: scope,
-                        caller_arg_base: self.arg_base,
-                        caller_arg_count: self.arg_count,
-                        caller_is_top_level: self.is_top_level,
-                        caller_is_eval: self.is_eval,
-                        caller_this_val: self.this_val,
-                        caller_callee: self.callee,
-                        caller_invoke_type: self.invoke_type,
-                        caller_strict: self.strict,
-                        caller_try_base: self.try_base,
+                        caller: Caller { scope, ..self.save_caller() },
                     };
                     sync_to_self!();
                     self.drive_apply_decorators(dc);
@@ -19670,18 +18451,8 @@ impl Vm {
                                 ret_dst: sp,
                                 restore_sp: sp + 1,
                                 push_receiver: true,
-                                caller_prog_id: self.prog_id,
                                 caller_pc: self.pc,
-                                caller_scope: self.scope,
-                                caller_arg_base: self.arg_base,
-                                caller_arg_count: self.arg_count,
-                                caller_is_top_level: self.is_top_level,
-                                caller_is_eval: self.is_eval,
-                                caller_this_val: self.this_val,
-                                caller_callee: self.callee,
-                                caller_invoke_type: self.invoke_type,
-                                caller_strict: self.strict,
-                                caller_try_base: self.try_base,
+                                caller: self.save_caller(),
                             };
                             match self.drive_class_init_frame(cif) {
                                 CallOutcome::EnteredFrame | CallOutcome::Returned => {
