@@ -2636,7 +2636,8 @@
         let k = n >= 0 ? n : len + n;
         if (k < 0) k = 0;
         for (; k < len; k++) {
-            if (k in O && O[k] === searchElement) return k;
+            k = vmNextPresentIndex(O, k, len);
+            if (k < len && k in O && O[k] === searchElement) return k;
         }
         return -1;
     }, 1);
@@ -2649,7 +2650,8 @@
         const n = arguments.length >= 2 ? toIntOrInf(fromIndex) : len - 1;
         let k = n >= 0 ? mathMin(n, len - 1) : len + n;
         for (; k >= 0; k--) {
-            if (k in O && O[k] === searchElement) return k;
+            k = vmPrevPresentIndex(O, k);
+            if (k >= 0 && k in O && O[k] === searchElement) return k;
         }
         return -1;
     }, 1);
@@ -4987,7 +4989,10 @@
             }
             return keysIterator(keys);
         });
-        // `new` of a native constructor when reading `newTarget.prototype` runs user code
+        // `new` when reading `newTarget.prototype` runs user code: a function in JS, or a native constructor
+        const constructWith = __vm__.constructWith;
+        __vm__.defineRootHook("[constructScript]", (F, args, newTarget) =>
+            constructWith(F, args, newTarget, protoFor(newTarget, ObjectCtor.prototype)));
         __vm__.defineRootHook("[constructExotic]", (Ctor, args, newTarget) => {
             if (Ctor === PromiseCtor && typeof args[0] !== "function") throw new TypeErrorCtor("Promise resolver is not a function");
             const defaultProto = Ctor.prototype;

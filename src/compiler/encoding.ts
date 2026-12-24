@@ -140,23 +140,26 @@ export function generateData(
                 (modifier: ts.Modifier | ts.ModifierLike) => modifier.kind === ts.SyntaxKind.AsyncKeyword
             ) ?? false)
 
+            // On entry, the `Expression` types bind the name of the function in its body
+            const kind = op.preData[1] === 'noSelfName' && ts.isFunctionExpression(func) ? ts.SyntaxKind.FunctionDeclaration : func.kind
+
             let resolvedType: FunctionTypes
             if (hasAsterisk && hasAsync) {
-                switch (func.kind) {
+                switch (kind) {
                     case ts.SyntaxKind.FunctionDeclaration: resolvedType = FunctionTypes.AsyncGeneratorDeclaration; break
                     case ts.SyntaxKind.FunctionExpression: resolvedType = FunctionTypes.AsyncGeneratorExpression; break
                     case ts.SyntaxKind.MethodDeclaration: resolvedType = FunctionTypes.AsyncGeneratorMethod; break
                     default: throw new Error('unexpected async generator kind')
                 }
             } else if (hasAsterisk) {
-                switch (func.kind) {
+                switch (kind) {
                     case ts.SyntaxKind.FunctionDeclaration: resolvedType = FunctionTypes.GeneratorDeclaration; break
                     case ts.SyntaxKind.FunctionExpression: resolvedType = FunctionTypes.GeneratorExpression; break
                     case ts.SyntaxKind.MethodDeclaration: resolvedType = FunctionTypes.GeneratorMethod; break
                     default: throw new Error('unexpected generator kind')
                 }
             } else if (hasAsync) {
-                switch (func.kind) {
+                switch (kind) {
                     case ts.SyntaxKind.FunctionDeclaration: resolvedType = FunctionTypes.AsyncFunctionDeclaration; break
                     case ts.SyntaxKind.FunctionExpression: resolvedType = FunctionTypes.AsyncFunctionExpression; break
                     case ts.SyntaxKind.ArrowFunction: resolvedType = FunctionTypes.AsyncArrowFunction; break
@@ -191,7 +194,7 @@ export function generateData(
                         [ts.SyntaxKind.ClassStaticBlockDeclaration]: FunctionTypes.MethodDeclaration,
                         [ts.SyntaxKind.PropertyDeclaration]: FunctionTypes.MethodDeclaration,
                     }
-                    resolvedType = typeMap[func.kind]
+                    resolvedType = typeMap[kind]
                     if (resolvedType == null) {
                         throw new Error('unexpected function kind')
                     }

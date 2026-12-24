@@ -264,7 +264,7 @@ impl Vm {
                     ("function", label, false)
                 }
                 HeapObj::BoundFn(_) => ("function", "ƒ bound()".to_string(), false),
-                HeapObj::Array(a) => ("object", format!("Array({})", a.elements.len()), true),
+                HeapObj::Array(a) => ("object", format!("Array({})", a.len()), true),
                 HeapObj::Map(m) => ("object", format!("Map({})", m.len()), true),
                 HeapObj::Set(s) => ("object", format!("Set({})", s.len()), true),
                 HeapObj::RegExp(re) => ("object", format!("/{}/{}", self.str_utf8(re.source), self.str_utf8(re.flags)), true),
@@ -420,7 +420,9 @@ impl Vm {
         let mut count = 0usize;
         match self.heap.get(r) {
             HeapObj::Array(a) => {
-                for (i, &v) in a.elements.iter().enumerate() {
+                let holes = a.elements.iter().copied().enumerate();
+                let tail = a.present().skip_while(|(i, _)| *i < a.elements.len());
+                for (i, v) in holes.chain(tail) {
                     if count >= max_items { break; }
                     if !first { out.push(','); }
                     first = false;
@@ -433,7 +435,7 @@ impl Vm {
                     if !first { out.push(','); }
                     first = false;
                     let _ = write!(out, "{{\"name\":\"length\",");
-                    self.write_value_descriptor_json(&mut out, JsValue::from_i32(a.elements.len() as i32));
+                    self.write_value_descriptor_json(&mut out, JsValue::from_number(a.len() as f64));
                     out.push('}');
                 }
             }

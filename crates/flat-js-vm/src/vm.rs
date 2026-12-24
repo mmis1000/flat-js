@@ -94,6 +94,12 @@ pub(crate) struct ClassInitFrame {
     caller_try_base: usize,
 }
 
+impl ClassInitFrame {
+    fn without_items(&self) -> Self {
+        Self { items: Vec::new(), ..*self }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct DecoratedElement {
     name: JsValue,
@@ -936,6 +942,8 @@ pub struct Vm {
     pub(crate) pending_compile: Option<PendingCompile>,
     pub(crate) last_vm_error: Option<VmError>,
     pub(crate) pending_new_target: Option<JsValue>,
+    /// The prototype for the instance that the next construct call creates, if user code supplied it
+    pub(crate) pending_instance_proto: Option<GcRef>,
     pub(crate) new_target: JsValue,
     pub strings: StringPool,
     pub symbols: SymbolTable,
@@ -1285,6 +1293,7 @@ impl Vm {
             pending_compile: None,
             last_vm_error: None,
             pending_new_target: None,
+            pending_instance_proto: None,
             new_target: JsValue::UNDEFINED,
             strings,
             symbols,
@@ -2156,6 +2165,7 @@ impl Vm {
         self.last_vm_error = None;
         self.last_error = JsValue::UNDEFINED;
         self.pending_new_target = None;
+        self.pending_instance_proto = None;
         self.new_target = JsValue::UNDEFINED;
     }
 
@@ -2281,6 +2291,7 @@ impl Vm {
         self.pending_compile = None;
         self.last_vm_error = None;
         self.pending_new_target = None;
+        self.pending_instance_proto = None;
         self.new_target = JsValue::UNDEFINED;
     }
 
@@ -2419,6 +2430,7 @@ impl Vm {
         if let Some(nt) = self.pending_new_target {
             t.val(nt);
         }
+        t.opt(self.pending_instance_proto);
         for &(_, _, _, tr) in &self.template_cache {
             t.obj(tr);
         }
@@ -2674,7 +2686,7 @@ impl Vm {
             HeapObj::Array(a) => match index {
                 Some(i) => a.get_present(i).map(PropDesc::data),
                 None if sr == self.wk.length => {
-                    let mut d = frozen(JsValue::from_f64(a.elements.len() as f64), false);
+                    let mut d = frozen(JsValue::from_number(a.len() as f64), false);
                     if let PropKind::Data { writable, .. } = &mut d.kind { *writable = true; }
                     Some(d)
                 }
@@ -2800,6 +2812,19 @@ impl Vm {
         Ok(None)
     }
 
+    /// Whether a proxy or a typed array is on the prototype chain
+    fn has_exotic_proto(&self, start: GcRef) -> bool {
+        let mut cur = self.heap.proto_of(start);
+        for _ in 0..64 {
+            let Some(r) = cur else { return false };
+            if matches!(self.heap.get(r), HeapObj::Proxy(_) | HeapObj::TypedArray(_)) {
+                return true;
+            }
+            cur = self.heap.proto_of(r);
+        }
+        false
+    }
+
     /// Walks `start`'s prototype chain; returns `Some(proxy_ref)` if a `Proxy` is encountered
     /// before any own property matching `key`.
     fn find_proto_proxy(&self, start: GcRef, key: PropKey) -> Option<GcRef> {
@@ -2903,12 +2928,7 @@ impl Vm {
             return None;
         }
         if key.is_str() {
-            let s = self.strings.get(key.as_str_unchecked()).to_rust_string();
-            if let Ok(idx) = s.parse::<usize>() {
-                if idx.to_string() == s {
-                    return Some(idx);
-                }
-            }
+            return self.strings.get(key.as_str_unchecked()).array_index();
         }
         None
     }
@@ -3385,10 +3405,10 @@ impl Vm {
                     }
                     return Ok(PropGet::Value(JsValue::UNDEFINED));
                 }
-                let len = arr.elements.len();
+                let len = arr.len();
                 let k = self.to_property_key(key);
                 if k == PropKey::Str(self.wk.length) {
-                    return Ok(PropGet::Value(JsValue::from_i32(len as i32)));
+                    return Ok(PropGet::Value(JsValue::from_number(len as f64)));
                 }
                 if let Some(d) = self.lookup_proto_prop(Some(r), k) {
                     return Ok(self.desc_to_prop_get(d, target));
@@ -3775,7 +3795,19 @@ impl Vm {
             HeapObj::Array(_) => {
                 if let Some(idx) = self.parse_array_index(key) {
                     let k = self.to_property_key(key);
-                    if let Some(desc) = self.lookup_proto_prop(Some(r), k) {
+                    let mut ends_chain = false;
+                    if self.has_exotic_proto(r) && matches!(self.heap.get(r), HeapObj::Array(a) if a.get_present(idx).is_none()) {
+                        if let Some(ta) = self.inherited_typed_array(r, k) {
+                            // The typed array ignores writes to an invalid index
+                            if idx >= self.typed_array_len(ta) {
+                                return Ok(PropSet::Done);
+                            }
+                            ends_chain = true;
+                        } else if let Some(pr) = self.find_proto_proxy(r, k) {
+                            return Ok(self.set_through_proxy(pr, key, val, target));
+                        }
+                    }
+                    if let Some(desc) = self.lookup_proto_prop(Some(r), k).filter(|_| !ends_chain) {
                         match desc.kind {
                             PropKind::Accessor { set, .. } => {
                                 if let Some(s) = set {
@@ -3818,11 +3850,11 @@ impl Vm {
                         }
                     }
                     let fixed_len = match self.heap.get(r) {
-                        HeapObj::Array(a) => idx >= a.elements.len() && !self.heap.array_len_writable(a, self.wk.length),
+                        HeapObj::Array(a) => idx >= a.len() && !self.heap.array_len_writable(a, self.wk.length),
                         _ => false,
                     };
                     if let HeapObj::Array(arr) = self.heap.get_mut(r) {
-                        if fixed_len || !arr.extensible && (idx >= arr.elements.len() || arr.elements[idx].is_empty()) {
+                        if fixed_len || !arr.extensible && arr.get_present(idx).is_none() {
                             if self.strict {
                                 return Err(make_error_obj(
                                     &mut self.heap,
@@ -3874,7 +3906,7 @@ impl Vm {
                         ));
                     }
                     let new_len = f as usize;
-                    if new_len <= 1_000_000 && !self.heap.set_array_len(r, new_len, &self.strings) && self.strict {
+                    if !self.heap.set_array_len(r, new_len, &self.strings) && self.strict {
                         return Err(make_error_obj(
                             &mut self.heap,
                             &mut self.strings,
@@ -4128,8 +4160,12 @@ impl Vm {
                 if let Some(idx) = self.typed_array_key(key) {
                     if let Some(ta) = self.inherited_typed_array(r, k) {
                         // The typed array ignores writes to an invalid index
-                        if idx.map_or(false, |i| i < self.typed_array_len(ta)) && self.heap.is_extensible(r) {
-                            self.heap.define_own_prop(r, k, PropDesc::data(val));
+                        if idx.map_or(false, |i| i < self.typed_array_len(ta)) {
+                            if self.heap.is_extensible(r) {
+                                self.heap.define_own_prop(r, k, PropDesc::data(val));
+                            } else if self.strict {
+                                return Err(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Cannot add property, object is not extensible"));
+                            }
                         }
                         return Ok(PropSet::Done);
                     }
@@ -4232,6 +4268,7 @@ impl Vm {
     pub(crate) fn throw_value(&mut self, value: JsValue) -> bool {
         self.note_error(value);
         self.pending_new_target = None;
+        self.pending_instance_proto = None;
         loop {
             // Check if the current function frame has an active TryFrame
             while self.try_frames.len() > self.try_base {
@@ -6639,7 +6676,7 @@ impl Vm {
             }
         };
         let len: usize = match self.heap.get(ar) {
-            HeapObj::Array(a) => a.elements.len(),
+            HeapObj::Array(a) => a.len(),
             HeapObj::TypedArray(t) => match t.effective_length(&self.heap) {
                 Some(eff) => eff,
                 None => {
@@ -7787,7 +7824,7 @@ impl Vm {
         let mut keys = Vec::new();
         match self.heap.get(r) {
             HeapObj::Array(arr) => {
-                let elems = arr.elements.clone();
+                let elems = arr.to_vec();
                 for v in elems {
                     if let Some(sr) = v.as_str() {
                         keys.push(PropKey::Str(sr));
@@ -8423,6 +8460,9 @@ impl Vm {
                         );
                     }
                 }
+                if !self.heap.is_extensible(receiver) {
+                    return Err(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Cannot add private member to a non-extensible object"));
+                }
                 if let HeapObj::PrivateBrand(pb) = self.heap.get_mut(brand_ref) {
                     if crate::limits::scanned(&pb.entries).iter().any(|(k, _)| *k == receiver) {
                         return Err(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Cannot initialize private field twice on the same object"));
@@ -8509,7 +8549,31 @@ impl Vm {
         }
     }
 
+    fn restore_class_init_caller(&mut self, cif: &ClassInitFrame) {
+        self.prog_id = cif.caller_prog_id;
+        self.pc = cif.caller_pc;
+        self.scope = cif.caller_scope;
+        self.arg_base = cif.caller_arg_base;
+        self.arg_count = cif.caller_arg_count;
+        self.is_top_level = cif.caller_is_top_level;
+        self.is_eval = cif.caller_is_eval;
+        self.this_val = cif.caller_this_val;
+        self.callee = cif.caller_callee;
+        self.invoke_type = cif.caller_invoke_type;
+        self.strict = cif.caller_strict;
+        self.try_base = cif.caller_try_base;
+    }
+
+    /// Throw an error of a field or method in the code that created the instance.
+    fn throw_from_class_init(&mut self, caller: &ClassInitFrame, err: JsValue) {
+        self.restore_class_init_caller(caller);
+        if !self.throw_value(err) {
+            self.last_error = err;
+        }
+    }
+
     fn advance_class_init_frame(&mut self, mut cif: ClassInitFrame, init_ret: JsValue) {
+        let caller = cif.without_items();
         if cif.skip_finalize {
             cif.skip_finalize = false;
         } else {
@@ -8519,7 +8583,7 @@ impl Vm {
                     match self.define_proxy_class_field(cif, name, init_ret) {
                         CallOutcome::EnteredFrame | CallOutcome::Returned => {}
                         CallOutcome::Throw(err) => {
-                            if !self.throw_value(err) { self.last_error = err; }
+                            self.throw_from_class_init(&caller, err);
                         }
                         _ => {}
                     }
@@ -8527,20 +8591,14 @@ impl Vm {
                 }
             }
             if let Err(err) = self.finalize_class_init_item(cif.receiver, &item, init_ret) {
-                if !self.throw_value(err) {
-                    self.last_error = err;
-                }
+                self.throw_from_class_init(&caller, err);
                 return;
             }
         }
         cif.index += 1;
         match self.drive_class_init_frame(cif) {
             CallOutcome::EnteredFrame | CallOutcome::Returned => {}
-            CallOutcome::Throw(err) => {
-                if !self.throw_value(err) {
-                    self.last_error = err;
-                }
-            }
+            CallOutcome::Throw(err) => self.throw_from_class_init(&caller, err),
             _ => {}
         }
     }
@@ -8550,6 +8608,9 @@ impl Vm {
             let item = cif.items[cif.index].clone();
             match item {
                 ClassInitItem::PrivateBrandInstall { brand } => {
+                    if !self.heap.is_extensible(cif.receiver) {
+                        return CallOutcome::Throw(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Cannot add private member to a non-extensible object"));
+                    }
                     let dup = match self.heap.get_mut(brand) {
                         HeapObj::PrivateBrand(pb) => {
                             if crate::limits::scanned(&pb.entries).iter().any(|(k, _)| *k == cif.receiver) {
@@ -8660,19 +8721,8 @@ impl Vm {
                 }
             }
         }
-        // All items finished; restore caller state
-        self.prog_id = cif.caller_prog_id;
-        self.pc = cif.caller_pc;
-        self.scope = cif.caller_scope;
-        self.arg_base = cif.caller_arg_base;
-        self.arg_count = cif.caller_arg_count;
-        self.is_top_level = cif.caller_is_top_level;
-        self.is_eval = cif.caller_is_eval;
-        self.this_val = cif.caller_this_val;
-        self.callee = cif.caller_callee;
-        self.invoke_type = cif.caller_invoke_type;
-        self.strict = cif.caller_strict;
-        self.try_base = cif.caller_try_base;
+        // All items finished
+        self.restore_class_init_caller(&cif);
         if cif.push_receiver {
             self.sp = cif.ret_dst;
             self.ensure_stack(self.sp + 1);
@@ -8686,7 +8736,7 @@ impl Vm {
 
     fn array_like_len(&mut self, r: GcRef) -> usize {
         match self.heap.get(r) {
-            HeapObj::Array(a) => return a.elements.len(),
+            HeapObj::Array(a) => return a.len(),
             HeapObj::TypedArray(t) => return t.effective_length(&self.heap).unwrap_or(0),
             HeapObj::Object(o) => {
                 if let Some(pv) = o.primitive {
@@ -9419,11 +9469,28 @@ impl Vm {
                             .unwrap_or(self.realm.object_proto)
                     };
                     let proto_src = self.forwarded_target(nt_ref);
-                    let proto = self
-                        .lookup_proto_prop(Some(proto_src), PropKey::Str(self.wk.prototype))
-                        .and_then(|d| match d.kind {
-                            PropKind::Data { value, .. } => value.as_obj(),
-                            _ => None,
+                    let known_proto = self.pending_instance_proto.take();
+                    // The constructors of the JS built-ins read it themselves
+                    let is_builtin = matches!(self.heap.get(cr), HeapObj::Fn(f) if f.is_builtin);
+                    if known_proto.is_none() && !is_builtin && fn_type != FN_TYPE_DERIVED_CTOR && self.has_exotic_prototype(proto_src) {
+                        if let Some(hook) = self.root_hook("[constructScript]") {
+                            let mut args = JsArray::new(Some(self.realm.array_proto));
+                            args.elements.extend_from_slice(&self.stack[arg_start..arg_start + arg_count]);
+                            let args = self.heap.alloc(HeapObj::Array(args));
+                            self.ensure_stack(ret_dst + 4);
+                            self.stack[ret_dst] = callee_val;
+                            self.stack[ret_dst + 1] = JsValue::from_obj(args);
+                            self.stack[ret_dst + 2] = eff_new_target;
+                            self.sp = ret_dst + 3;
+                            return self.invoke_callable(JsValue::from_obj(hook), JsValue::UNDEFINED, ret_dst, 3, ret_dst, INVOKE_APPLY, false);
+                        }
+                    }
+                    let proto = known_proto
+                        .or_else(|| {
+                            self.lookup_proto_prop(Some(proto_src), PropKey::Str(self.wk.prototype)).and_then(|d| match d.kind {
+                                PropKind::Data { value, .. } => value.as_obj(),
+                                _ => None,
+                            })
                         })
                         .or(Some(nt_realm_proto));
                     JsValue::from_obj(self.heap.alloc(HeapObj::Object(JsObject::new(proto))))
@@ -9598,7 +9665,7 @@ impl Vm {
         let needs_js = |v: JsValue| v.is_obj() || v.is_sym() || (v.is_bigint() && mode & FB_BIGINT_OK == 0);
         // A list the native code reads without running user code
         let is_array = |v: JsValue| match v.as_obj().map(|r| self.heap.get(r)) {
-            Some(HeapObj::Array(a)) => !a.elements.iter().any(|v| v.is_empty()),
+            Some(HeapObj::Array(a)) => a.sparse.is_none() && !a.elements.iter().any(|v| v.is_empty()),
             Some(HeapObj::Object(o)) if o.cls == CLS_ARGUMENTS => {
                 o.props.iter().all(|(_, d)| matches!(d.kind, PropKind::Data { .. }))
             }
@@ -9617,6 +9684,7 @@ impl Vm {
                 match this_val.as_obj().map(|r| self.heap.get(r)) {
                     Some(HeapObj::Array(a)) => {
                         !a.extensible
+                            || a.sparse.is_some()
                             || a.props.as_ref().map_or(false, |p| !p.is_empty())
                             || (mode & FB_HOLES != 0
                                 && if id == crate::builtins::B_ARRAY_POP {
@@ -9646,7 +9714,7 @@ impl Vm {
         use crate::builtins::{B_ARRAY_VALUES, B_MAP_CTOR, B_MAP_SET, B_SET_ADD};
         let is_map = id == B_MAP_CTOR;
         let Some(HeapObj::Array(a)) = v.as_obj().map(|r| self.heap.get(r)) else { return false };
-        let plain = |a: &JsArray| a.props.is_none() && a.elements.iter().all(|e| !e.is_empty());
+        let plain = |a: &JsArray| a.props.is_none() && a.sparse.is_none() && a.elements.iter().all(|e| !e.is_empty());
         let native_is = |obj: GcRef, key: PropKey, want: u16| {
             self.heap.own_props(obj).and_then(|p| prop_list_get(p, key)).map_or(false, |d| match d.kind {
                 PropKind::Data { value, .. } => value
@@ -9720,6 +9788,19 @@ impl Vm {
                     && matches!(own(c, PropKey::Sym(crate::heap::SYM_SPECIES)), Some(PropKind::Accessor { get: Some(g), .. })
                         if native(g) == crate::builtins::B_ITER_SELF)
             })
+    }
+
+    /// Whether the realm of a function can't be found because of a revoked proxy
+    fn is_revoked_function(&self, mut cur: GcRef) -> bool {
+        for _ in 0..10_000 {
+            match self.heap.get(cur) {
+                HeapObj::BoundFn(bf) => cur = bf.target,
+                HeapObj::Proxy(px) if px.handler.is_none() => return true,
+                HeapObj::Proxy(px) => cur = px.target,
+                _ => break,
+            }
+        }
+        false
     }
 
     /// ES262 7.3.22 GetFunctionRealm, as an index into `realms`.
@@ -9889,7 +9970,7 @@ impl Vm {
                         B_ASYNC_GENERATOR_FUNCTION_CTOR => "async function*",
                         _ => "function",
                     };
-                    let src = format!("({prefix} anonymous({}) {{\n{}\n}})", params.join(","), body);
+                    let src = format!("({prefix} anonymous({}\n) {{\n{}\n}})", params.join(","), body);
                     // Support subclassing via super(): set [[Prototype]] to newTarget.prototype
                     let override_proto = if invoke_type == INVOKE_CONSTRUCT {
                         self.heap
@@ -10750,9 +10831,29 @@ impl Vm {
                     self.sp += 1;
                     return CallOutcome::Returned;
                 }
+                if id == crate::builtins::B_VM_CONSTRUCT_WITH {
+                    // constructWith(F, args, newTarget, proto) with a JS function F that creates its own instance
+                    let given: Vec<JsValue> = self.stack[arg_start..arg_start + arg_count].to_vec();
+                    let &[f, list, new_target, proto] = given.as_slice() else { unreachable!() };
+                    let call_args = match list.as_obj().map(|r| self.array_like_args(r)) {
+                        Some(Ok(items)) => items,
+                        Some(Err(err)) => return CallOutcome::Throw(err),
+                        None => Vec::new(),
+                    };
+                    let new_start = self.sp;
+                    self.ensure_stack(new_start + call_args.len() + 2);
+                    self.stack[new_start..new_start + call_args.len()].copy_from_slice(&call_args);
+                    self.sp = new_start + call_args.len();
+                    self.pending_new_target = Some(new_target);
+                    self.pending_instance_proto = proto.as_obj();
+                    return self.invoke_callable(f, JsValue::UNDEFINED, new_start, call_args.len(), ret_dst, INVOKE_CONSTRUCT, false);
+                }
                 if id == crate::builtins::B_VM_REALM_PROTO {
                     let nt = if arg_count >= 1 { self.stack[arg_start].as_obj() } else { None };
                     let def = if arg_count >= 2 { self.stack[arg_start + 1] } else { JsValue::UNDEFINED };
+                    if nt.map_or(false, |nt| self.is_revoked_function(nt)) {
+                        return CallOutcome::Throw(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Cannot use a proxy that has been revoked as a constructor"));
+                    }
                     let out = match (nt, def.as_obj()) {
                         (Some(nt), Some(d)) => JsValue::from_obj(self.realm_counterpart(d, self.function_realm_id(nt))),
                         _ => def,
@@ -11830,8 +11931,8 @@ impl Vm {
 
         let result_arr = if matches!(id, B_ARRAY_MAP | B_ARRAY_FILTER) {
             let mut arr = JsArray::new(Some(self.realm.array_proto));
-            if id == B_ARRAY_MAP && len <= 100_000 {
-                arr.elements.resize(len, JsValue::EMPTY);
+            if id == B_ARRAY_MAP {
+                arr.resize(len);
             }
             Some(self.heap.alloc(HeapObj::Array(arr)))
         } else {
@@ -13412,11 +13513,8 @@ impl Vm {
                 if let HeapObj::Fn(f) = self.heap.get(cr) {
                     let self_name = f.name;
                     if self_name != self.wk.empty {
-                        let existing_val = self.heap.get_env(scope).resolve_index(self_name)
-                            .map(|idx| self.heap.get_env(scope).get_slot(idx));
-                        if existing_val.is_none() || existing_val == Some(JsValue::UNDEFINED) {
-                            self.heap.get_env_mut(scope).push_binding(self_name, self.callee, SLOT_FN_NAME);
-                        }
+                        // The compiler picks another type if something in the function hides the name
+                        self.heap.get_env_mut(scope).push_binding(self_name, self.callee, SLOT_FN_NAME);
                     }
                 }
             }
@@ -13746,6 +13844,8 @@ impl Vm {
                 }
                 // The caller checked the elements and `length` of `start` itself
                 HeapObj::Array(a) if cur == start => (a.props.as_deref(), a.proto),
+                // Array.prototype
+                HeapObj::Array(a) if a.len() == 0 && key != PropKey::Str(self.wk.length) => (a.props.as_deref(), a.proto),
                 HeapObj::Fn(f) => (f.props.as_deref(), f.proto),
                 _ => return None,
             };
@@ -13773,7 +13873,7 @@ impl Vm {
                 }
                 let name = key.as_str()?;
                 if name == self.wk.length {
-                    return Some(JsValue::from_i32(a.elements.len() as i32));
+                    return Some(JsValue::from_number(a.len() as f64));
                 }
                 // A name starting with a digit may be an element index.
                 if self.strings.get(name).code_unit_at(0).map_or(true, |c| (48..58).contains(&c)) {
@@ -15504,7 +15604,7 @@ impl Vm {
                     let arr_val = self.stack[sp];
                     if let Some(ar) = arr_val.as_obj() {
                         if let HeapObj::Array(arr) = self.heap.get(ar) {
-                            let elems = arr.elements.clone();
+                            let elems = arr.to_vec();
                             let len = elems.len();
                             self.ensure_stack(sp + len + 1);
                             for e in elems {
@@ -15803,11 +15903,7 @@ impl Vm {
                             let mut str_keys: Vec<StrRef> = Vec::new();
                             match self.heap.get(cur) {
                                 HeapObj::Array(arr) => {
-                                    let alen = arr.elements.len();
-                                    let present: Vec<u32> = (0..alen)
-                                        .filter(|&i| !arr.elements[i].is_empty())
-                                        .map(|i| i as u32)
-                                        .collect();
+                                    let present: Vec<u32> = arr.present().map(|(i, _)| i as u32).collect();
                                     for i in present {
                                         let ks = self.strings.intern_str(&i.to_string());
                                         if !crate::limits::scanned(&seen).contains(&ks) {
@@ -16680,7 +16776,10 @@ impl Vm {
                         Some(rr)
                     } else {
                         let k_probe = self.to_property_key(left);
-                        let has_own = self.heap.own_props(rr).map_or(false, |p| prop_list_get(p, k_probe).is_some());
+                        let has_own = self.heap.own_props(rr).map_or(false, |p| prop_list_get(p, k_probe).is_some())
+                            || self.exotic_own_prop(rr, k_probe).is_some()
+                            // A typed array never looks further for an index
+                            || matches!(self.heap.get(rr), HeapObj::TypedArray(_)) && self.typed_array_key(left).is_some();
                         if !has_own { self.find_proto_proxy(rr, k_probe) } else { None }
                     };
                     if let Some(pr) = proxy_in_target {
@@ -16710,7 +16809,7 @@ impl Vm {
                     let has = match self.heap.get(rr) {
                         HeapObj::Array(a) => {
                             if let Some(idx) = self.parse_array_index(left) {
-                                if idx < a.elements.len() && !a.elements[idx].is_empty() {
+                                if a.get_present(idx).is_some() {
                                     true
                                 } else {
                                     let k = self.to_property_key(left);
@@ -17502,9 +17601,7 @@ impl Vm {
                                     }
                                     if ok {
                                         if let HeapObj::Array(arr) = self.heap.get_mut(r) {
-                                            if idx < arr.elements.len() {
-                                                arr.elements[idx] = JsValue::EMPTY;
-                                            }
+                                            arr.clear(idx);
                                         }
                                     }
                                 } else {
@@ -19044,7 +19141,7 @@ impl Vm {
                             }
                         } else if let Some(ir) = iterable.as_obj() {
                             let fast_items: Option<Vec<JsValue>> = match self.heap.get(ir) {
-                                HeapObj::Array(src) => Some(src.elements.clone()),
+                                HeapObj::Array(src) => Some(src.to_vec()),
                                 HeapObj::Set(s) => Some(s.live().collect()),
                                 HeapObj::TypedArray(t) => {
                                     let len = t.effective_length(&self.heap).unwrap_or(0);

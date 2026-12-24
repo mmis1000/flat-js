@@ -696,6 +696,7 @@ pub const B_VM_MOD_SET_STATUS: u16 = 456;
 pub const B_VM_EXEC_MOD_BODY: u16 = 457;
 pub const B_VM_SET_FALLBACK: u16 = 458;
 pub const B_VM_REALM_PROTO: u16 = 459;
+pub const B_VM_CONSTRUCT_WITH: u16 = 479;
 pub const B_NUMBER_VALUE_OF: u16 = 460;
 pub const B_BOOL_VALUE_OF: u16 = 461;
 pub const B_MAP_ITER_NEXT: u16 = 462;
@@ -861,7 +862,7 @@ pub fn init_realm(
 ) -> Realm {
     let object_proto = heap.alloc(HeapObj::Object(JsObject::new(None)));
     let function_proto = make_native_fn(heap, strings, object_proto, B_FUNCTION_PROTO, "", 0);
-    let array_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
+    let array_proto = heap.alloc(HeapObj::Array(JsArray::from_vec(Vec::new(), Some(object_proto))));
     heap.define_own_str_prop(
         array_proto,
         wk.length,
@@ -1896,7 +1897,12 @@ fn no_inherited_indices(heap: &Heap, strings: &StringPool, start: Option<GcRef>)
     let mut cur = start;
     for _ in 0..64 {
         let Some(r) = cur else { return true };
-        let HeapObj::Object(o) = heap.get(r) else { return false };
+        let (props, proto) = match heap.get(r) {
+            HeapObj::Object(o) if o.primitive.is_none() => (Some(&o.props), o.proto),
+            // Array.prototype
+            HeapObj::Array(a) if a.len() == 0 => (a.props.as_deref(), a.proto),
+            _ => return false,
+        };
         let is_index = |k: &PropKey| match k {
             PropKey::Str(s) => match strings.get(*s) {
                 JsString::Latin1(b) => b.first().map_or(false, |c| c.is_ascii_digit()),
@@ -1904,10 +1910,10 @@ fn no_inherited_indices(heap: &Heap, strings: &StringPool, start: Option<GcRef>)
             },
             PropKey::Sym(_) => false,
         };
-        if o.primitive.is_some() || o.props.iter().any(|(k, _)| is_index(k)) {
+        if props.map_or(false, |p| p.iter().any(|(k, _)| is_index(k))) {
             return false;
         }
-        cur = o.proto;
+        cur = proto;
     }
     false
 }
@@ -1968,7 +1974,7 @@ pub fn value_to_string(
     if let Some(r) = v.as_obj() {
         match heap.get(r) {
             HeapObj::Array(arr) => {
-                let elems = arr.elements.clone();
+                let elems = arr.to_vec();
                 let mut out = String::new();
                 for (i, elem) in elems.into_iter().enumerate() {
                     if i > 0 {
@@ -2520,11 +2526,8 @@ pub fn call_leaf_builtin(
                             .collect(),
                         HeapObj::Array(a) => {
                             let mut v: Vec<(StrRef, JsValue)> = a
-                                .elements
-                                .iter()
-                                .enumerate()
-                                .filter(|(_, val)| !val.is_empty())
-                                .map(|(i, &val)| (strings.intern_str(&i.to_string()), val))
+                                .present()
+                                .map(|(i, val)| (strings.intern_str(&i.to_string()), val))
                                 .collect();
                             if let Some(props) = &a.props {
                                 for (k, d) in props.iter().filter(|(_, d)| d.enumerable) {
@@ -2695,12 +2698,8 @@ pub fn call_leaf_builtin(
                         if key == PropKey::Str(wk.length) {
                             true
                         } else if let PropKey::Str(sr) = key {
-                            if let Ok(idx) = strings.get(sr).to_rust_string().parse::<usize>() {
-                                (idx < a.elements.len() && !a.elements[idx].is_empty())
-                                    || a.props.as_deref().map_or(false, |p| prop_list_get(p, key).is_some())
-                            } else {
-                                a.props.as_deref().map_or(false, |p| prop_list_get(p, key).is_some())
-                            }
+                            strings.get(sr).array_index().map_or(false, |i| a.get_present(i).is_some())
+                                || a.props.as_deref().map_or(false, |p| prop_list_get(p, key).is_some())
                         } else {
                             a.props.as_deref().map_or(false, |p| prop_list_get(p, key).is_some())
                         }
@@ -2748,11 +2747,8 @@ pub fn call_leaf_builtin(
                     }
                     HeapObj::Array(a) => {
                         a.extensible = false;
-                        let elems: Vec<(usize, JsValue)> = a.elements.iter().enumerate()
-                            .filter(|(_, v)| !v.is_empty())
-                            .map(|(i, &v)| (i, v))
-                            .collect();
-                        let len = a.elements.len();
+                        let elems: Vec<(usize, JsValue)> = a.present().collect();
+                        let len = a.len();
                         let props = a.props.get_or_insert_with(|| Box::new(Vec::new()));
                         for (_, d) in props.iter_mut() {
                             d.configurable = false;
@@ -2880,7 +2876,7 @@ pub fn call_leaf_builtin(
                             .and_then(|p| prop_list_get(p, PropKey::Str(wk.length)))
                             .and_then(|d| match d.kind { PropKind::Data { writable, .. } => Some(writable), _ => None })
                             .unwrap_or(true);
-                        (a.elements.len(), cw)
+                        (a.len(), cw)
                     }
                     _ => (0, true),
                 };
@@ -2898,12 +2894,12 @@ pub fn call_leaf_builtin(
                 if !cur_writable && ((has_w && writable) || (has_val && final_len != cur_len)) {
                     return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot redefine property: length"));
                 }
-                let shrunk = !has_val || final_len > 1_000_000 || heap.set_array_len(tr, final_len, strings);
+                let shrunk = !has_val || heap.set_array_len(tr, final_len, strings);
                 let new_w = if has_w { writable } else { cur_writable };
                 if !shrunk {
                     final_len = heap.array_len(tr);
                 }
-                if !new_w || final_len > 1_000_000 {
+                if !new_w {
                     heap.define_own_prop(
                         tr,
                         PropKey::Str(wk.length),
@@ -2945,9 +2941,7 @@ pub fn call_leaf_builtin(
             }).or_else(|| {
                 let idx = array_idx_opt?;
                 match heap.get(tr) {
-                    HeapObj::Array(a) if idx < a.elements.len() && !a.elements[idx].is_empty() => {
-                        Some(PropDesc::data(a.elements[idx]))
-                    }
+                    HeapObj::Array(a) => a.get_present(idx).map(PropDesc::data),
                     _ => None,
                 }
             });
@@ -3004,7 +2998,7 @@ pub fn call_leaf_builtin(
                 }
                 let beyond_fixed_len = match heap.get(tr) {
                     HeapObj::Array(a) => {
-                        array_idx_opt.map_or(false, |i| i >= a.elements.len()) && !heap.array_len_writable(a, wk.length)
+                        array_idx_opt.map_or(false, |i| i >= a.len()) && !heap.array_len_writable(a, wk.length)
                     }
                     _ => false,
                 };
@@ -3019,20 +3013,18 @@ pub fn call_leaf_builtin(
             };
             if let Some(idx) = array_idx_opt {
                 if let HeapObj::Array(a) = heap.get_mut(tr) {
-                    if idx >= a.elements.len() && idx < 1_000_000 {
-                        a.elements.resize(idx + 1, JsValue::EMPTY);
-                    }
                     match desc.kind {
-                        PropKind::Data { value, writable: true } if desc.enumerable && desc.configurable && idx < a.elements.len() => {
-                            a.elements[idx] = value;
+                        PropKind::Data { value, writable: true } if desc.enumerable && desc.configurable => {
+                            a.set(idx, value);
                             if let Some(props) = &mut a.props {
                                 prop_list_delete(props, key);
                             }
                         }
                         _ => {
-                            if idx < a.elements.len() {
-                                a.elements[idx] = JsValue::EMPTY;
+                            if idx >= a.len() {
+                                a.resize(idx + 1);
                             }
+                            a.clear(idx);
                             heap.define_own_prop(tr, key, desc);
                         }
                     }
@@ -3159,17 +3151,12 @@ pub fn call_leaf_builtin(
                     HeapObj::Array(a) => {
                         if key == PropKey::Str(wk.length) {
                             Some(PropDesc {
-                                kind: PropKind::Data { value: JsValue::from_i32(a.elements.len() as i32), writable: true },
+                                kind: PropKind::Data { value: JsValue::from_number(a.len() as f64), writable: true },
                                 enumerable: false,
                                 configurable: false,
                             })
                         } else if let PropKey::Str(sr) = key {
-                            let s = strings.get(sr).to_rust_string();
-                            if let Ok(idx) = s.parse::<usize>() {
-                                if idx < a.elements.len() && !a.elements[idx].is_empty() {
-                                    Some(PropDesc::data(a.elements[idx]))
-                                } else { None }
-                            } else { None }
+                            strings.get(sr).array_index().and_then(|i| a.get_present(i)).map(PropDesc::data)
                         } else { None }
                     }
                     HeapObj::Fn(f) => {
@@ -3221,11 +3208,8 @@ pub fn call_leaf_builtin(
             if let Some(r) = arg(0).as_obj() {
                 let mut str_keys: Vec<(StrRef, ())> = Vec::new();
                 if let HeapObj::Array(a) = heap.get(r) {
-                    let len = a.elements.len();
-                    for i in 0..len {
-                        if !a.elements[i].is_empty() {
-                            str_keys.push((strings.intern_str(&i.to_string()), ()));
-                        }
+                    for (i, _) in a.present() {
+                        str_keys.push((strings.intern_str(&i.to_string()), ()));
                     }
                     str_keys.push((wk.length, ()));
                 }
@@ -3368,10 +3352,7 @@ pub fn call_leaf_builtin(
                     }
                     HeapObj::Array(a) => {
                         a.extensible = false;
-                        let elems: Vec<(usize, JsValue)> = a.elements.iter().enumerate()
-                            .filter(|(_, v)| !v.is_empty())
-                            .map(|(i, &v)| (i, v))
-                            .collect();
+                        let elems: Vec<(usize, JsValue)> = a.present().collect();
                         let props = a.props.get_or_insert_with(|| Box::new(Vec::new()));
                         for (_, d) in props.iter_mut() {
                             d.configurable = false;
@@ -3550,7 +3531,7 @@ pub fn call_leaf_builtin(
                         PropKey::Sym(_) => None,
                     };
                     index.map_or(false, |i| match heap.get(this_r) {
-                        HeapObj::Array(a) => a.elements.get(i).map_or(false, |v| !v.is_empty()),
+                        HeapObj::Array(a) => a.get_present(i).is_some(),
                         HeapObj::TypedArray(t) => i < t.effective_length(heap).unwrap_or(0),
                         HeapObj::Object(o) => o.primitive.and_then(|p| p.as_str()).map_or(false, |s| i < strings.len_of(s)),
                         _ => false,
@@ -3961,7 +3942,7 @@ pub fn call_leaf_builtin(
             } else if k.is_int32() {
                 if let HeapObj::Array(a) = heap.get_mut(r) {
                     let i = k.as_i32_unchecked();
-                    if a.extensible && a.props.is_none() && i >= 0 && i as usize <= a.elements.len() {
+                    if a.extensible && a.props.is_none() && a.sparse.is_none() && i >= 0 && i as usize <= a.elements.len() {
                         if i as usize == a.elements.len() { a.elements.push(v) } else { a.elements[i as usize] = v }
                         return Ok(JsValue::TRUE);
                     }
@@ -4051,10 +4032,7 @@ pub fn call_leaf_builtin(
                 let n = args[0].to_f64();
                 if n >= 0.0 && n.is_finite() && n.fract() == 0.0 && n < 4294967296.0 {
                     let len = n as usize;
-                    if len > 4 * 1024 * 1024 || !crate::limits::fits(len * size_of::<JsValue>()) {
-                        return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Array length exceeds VM memory limit"));
-                    }
-                    arr.elements.resize(len, JsValue::EMPTY);
+                    arr.resize(len);
                 } else {
                     return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Invalid array length"));
                 }
@@ -4202,7 +4180,7 @@ pub fn call_leaf_builtin(
             let search = arg(0);
             if let Some(r) = this_val.as_obj() {
                 if let HeapObj::Array(arr) = heap.get(r) {
-                    if arr.props.is_some() {
+                    if arr.props.is_some() || arr.sparse.is_some() {
                         return Ok(JsValue::from_i32(-2));
                     }
                     let from = if args.len() >= 2 {
@@ -4479,11 +4457,9 @@ pub fn call_leaf_builtin(
                 return Ok(JsValue::FALSE);
             }
             if let (PropKey::Str(s), HeapObj::Array(a)) = (key, heap.get_mut(r)) {
-                if let Some(v) = strings.get(s).array_index().and_then(|i| a.elements.get_mut(i)) {
-                    if !v.is_empty() {
-                        *v = JsValue::EMPTY;
-                        return Ok(JsValue::TRUE);
-                    }
+                if let Some(i) = strings.get(s).array_index().filter(|&i| a.get_present(i).is_some()) {
+                    a.clear(i);
+                    return Ok(JsValue::TRUE);
                 }
             }
             let ok = heap.own_props_mut(r).map_or(true, |p| prop_list_delete(p, key));
@@ -4505,11 +4481,8 @@ pub fn call_leaf_builtin(
             let mut sym_keys: Vec<u32> = Vec::new();
             match heap.get(r) {
                 HeapObj::Array(a) => {
-                    let len = a.elements.len();
-                    for i in 0..len {
-                        if !a.elements[i].is_empty() {
-                            str_keys.push((strings.intern_str(&i.to_string()), ()));
-                        }
+                    for (i, _) in a.present() {
+                        str_keys.push((strings.intern_str(&i.to_string()), ()));
                     }
                     str_keys.push((wk.length, ()));
                 }
@@ -4751,7 +4724,7 @@ pub fn call_leaf_builtin(
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Math.sumPrecise requires an iterable"));
             };
             let items: Vec<JsValue> = match heap.get(r) {
-                HeapObj::Array(a) => a.elements.clone(),
+                HeapObj::Array(a) => a.to_vec(),
                 HeapObj::Set(s) => s.live().collect(),
                 _ => return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Math.sumPrecise requires an iterable")),
             };
@@ -4873,7 +4846,7 @@ pub fn call_leaf_builtin(
                 }
             } else if let Some(r) = src.as_obj() {
                 match heap.get(r) {
-                    HeapObj::Array(a) => elems = a.elements.clone(),
+                    HeapObj::Array(a) => elems = a.to_vec(),
                     HeapObj::Set(s) => elems = s.live().collect(),
                     HeapObj::Map(m) => {
                         let pairs: Vec<_> = m.live().collect();
@@ -6170,17 +6143,8 @@ pub fn call_leaf_builtin(
                     if arr.props.is_none() && start >= 0.0 {
                         let safe = no_inherited_indices(heap, strings, arr.proto);
                         if safe {
-                            let start_u = start as usize;
-                            let end_u = (len_f as usize).min(arr.elements.len());
-                            if start_u >= end_u {
-                                return Ok(JsValue::from_number(len_f));
-                            }
-                            for i in start_u..end_u {
-                                if !arr.elements[i].is_empty() {
-                                    return Ok(JsValue::from_number(i as f64));
-                                }
-                            }
-                            return Ok(JsValue::from_number(len_f));
+                            let next = arr.next_present(start as usize, (len_f as usize).min(arr.len()));
+                            return Ok(JsValue::from_number(next.map_or(len_f, |i| i as f64)));
                         }
                     }
                 }
@@ -6194,19 +6158,7 @@ pub fn call_leaf_builtin(
                     if arr.props.is_none() && start >= 0.0 {
                         let safe = no_inherited_indices(heap, strings, arr.proto);
                         if safe {
-                            if arr.elements.is_empty() {
-                                return Ok(JsValue::from_i32(-1));
-                            }
-                            let mut i = (start as usize).min(arr.elements.len() - 1);
-                            loop {
-                                if !arr.elements[i].is_empty() {
-                                    return Ok(JsValue::from_number(i as f64));
-                                }
-                                if i == 0 {
-                                    return Ok(JsValue::from_i32(-1));
-                                }
-                                i -= 1;
-                            }
+                            return Ok(JsValue::from_number(arr.prev_present(start as usize).map_or(-1.0, |i| i as f64)));
                         }
                     }
                 }
@@ -6290,7 +6242,7 @@ pub fn call_leaf_builtin(
                     let offset = if args.len() >= 2 { value_to_f64(arg(1), strings).max(0.0) as usize } else { 0 };
                     let src_vals: Vec<f64> = if let Some(sr) = arg(0).as_obj() {
                         match heap.get(sr) {
-                            HeapObj::Array(a) => a.elements.iter().map(|&v| value_to_f64(v, strings)).collect(),
+                            HeapObj::Array(a) => a.to_vec().into_iter().map(|v| value_to_f64(v, strings)).collect(),
                             _ => Vec::new(),
                         }
                     } else { Vec::new() };
@@ -6593,7 +6545,7 @@ pub fn call_leaf_builtin(
                         }))));
                     }
                     HeapObj::Array(a) => {
-                        let elems = a.elements.clone();
+                        let elems = a.to_vec();
                         let length = elems.len();
                         let mut data = vec![0u8; length * esize];
                         for (i, v) in elems.into_iter().enumerate() {
@@ -7456,13 +7408,13 @@ pub fn advance_builtin_iterator(
                     let k = ks[cur_i];
                     let still_enum = if let Some(mut tr) = *target_opt {
                         let pk = PropKey::Str(k);
-                        let k_idx = strings.get(k).to_rust_string().parse::<usize>().ok();
+                        let k_idx = strings.get(k).array_index();
                         let mut exists = false;
                         for _ in 0..64 {
                             match heap.get(tr) {
                                 HeapObj::Array(arr) => {
                                     if let Some(ai) = k_idx {
-                                        if ai < arr.elements.len() && !arr.elements[ai].is_empty() {
+                                        if arr.get_present(ai).is_some() {
                                             exists = true;
                                             break;
                                         }
@@ -7550,9 +7502,8 @@ pub fn advance_builtin_iterator(
         }
         Action::Array(ar) => match heap.get(ar) {
             HeapObj::Array(a) => {
-                if idx < a.elements.len() {
-                    let v = a.elements[idx];
-                    if !v.is_empty() {
+                if idx < a.len() {
+                    if let Some(v) = a.get_present(idx) {
                         (false, v)
                     } else {
                         // Sparse hole or accessor property in a.props / prototype: fall back to slow path
@@ -7574,7 +7525,7 @@ pub fn advance_builtin_iterator(
             }
         },
         Action::ArrayKeys(ar) => match heap.get(ar) {
-            HeapObj::Array(a) if idx < a.elements.len() => (false, JsValue::from_i32(idx as i32)),
+            HeapObj::Array(a) if idx < a.len() => (false, JsValue::from_number(idx as f64)),
             HeapObj::Array(_) => (true, JsValue::UNDEFINED),
             _ => {
                 if let HeapObj::Iterator(it) = heap.get_mut(ir) {
@@ -7591,9 +7542,8 @@ pub fn advance_builtin_iterator(
             }
             let elem = match heap.get(ar) {
                 HeapObj::Array(a) => {
-                    if idx < a.elements.len() {
-                        let v = a.elements[idx];
-                        if !v.is_empty() { EntryRes::Val(v) } else { EntryRes::Slow }
+                    if idx < a.len() {
+                        a.get_present(idx).map_or(EntryRes::Slow, EntryRes::Val)
                     } else {
                         EntryRes::Done
                     }
@@ -7603,7 +7553,7 @@ pub fn advance_builtin_iterator(
             match elem {
                 EntryRes::Val(v) => {
                     let mut pair = JsArray::new(Some(realm.array_proto));
-                    pair.elements.push(JsValue::from_i32(idx as i32));
+                    pair.elements.push(JsValue::from_number(idx as f64));
                     pair.elements.push(v);
                     (false, JsValue::from_obj(heap.alloc(HeapObj::Array(pair))))
                 }
@@ -8637,6 +8587,7 @@ pub fn make_stdlib_internals(
     def_method(heap, strings, function_proto, obj, "boundTarget", B_VM_BOUND_TARGET, 1);
     def_method(heap, strings, function_proto, obj, "setFallback", B_VM_SET_FALLBACK, 3);
     def_method(heap, strings, function_proto, obj, "realmProto", B_VM_REALM_PROTO, 2);
+    def_method(heap, strings, function_proto, obj, "constructWith", B_VM_CONSTRUCT_WITH, 4);
     def_method(heap, strings, function_proto, obj, "builtinTag", B_VM_BUILTIN_TAG, 1);
     def_method(heap, strings, function_proto, obj, "slotOf", B_VM_SLOT_OF, 1);
     def_method(heap, strings, function_proto, obj, "createData", B_VM_CREATE_DATA, 3);

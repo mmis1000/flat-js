@@ -2,7 +2,7 @@ import { hasResources, resourceScope } from './resources'
 import * as ts from 'typescript'
 
 import { getFunctionBodyScopeNode, hasParameterExpressions, type Functions, type ParentMap, type Scopes, type VariableRoot } from '../analysis'
-import { FunctionTypes, OpCode, SpecialVariable, StatementFlag } from '../shared'
+import { FunctionTypes, OpCode, SpecialVariable, StatementFlag, VariableType } from '../shared'
 import { generateBindingInitialization } from './binding-patterns'
 import { createCodegenContext } from './context'
 import { generateClassValue } from './handlers/classes'
@@ -239,7 +239,11 @@ export function generateSegment(
     if (ts.isSourceFile(node) && !withStrict && !(withRuntimeEval && strictRoot)) {
         entry.push(op(OpCode.Literal, 2, [withRuntimeEval ? FunctionTypes.EvalSourceFileInPlace : FunctionTypes.SourceFileInPlace]))
     } else {
-        entry.push(op(OpCode.NodeFunctionType, 2, [node]))
+        // A name from a property or variable is not visible in the body, and a parameter or
+        // declaration of the same name hides the function's own name
+        const ownName = ts.isFunctionExpression(node) && node.name ? scopes.get(node)?.get(node.name.text) : undefined
+        const bindsOwnName = ownName?.type === VariableType.Function && ownName.node === node
+        entry.push(op(OpCode.NodeFunctionType, 2, bindsOwnName ? [node] : [node, 'noSelfName']))
     }
     entry.push(op(OpCode.Literal, 2, [strictRoot ? 1 : 0]))
     const enterFunction = op(OpCode.EnterFunction)

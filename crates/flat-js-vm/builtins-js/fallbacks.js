@@ -419,6 +419,19 @@
         return rConstruct(target, listFrom(argumentsList), nt);
     }, LIST_1);
 
+    // --- Function constructors: every argument becomes a string first ---
+    function functionFallback(Ctor) {
+        setFallback(Ctor, function () {
+            const args = [];
+            for (let i = 0; i < arguments.length; i++) createData(args, i, toStr(arguments[i]));
+            return rConstruct(Ctor, args, new.target === undefined ? Ctor : new.target);
+        }, ARG_OBJ);
+    }
+    functionFallback(Function);
+    functionFallback(getProto(function* () {}).constructor);
+    functionFallback(getProto(async function () {}).constructor);
+    functionFallback(getProto(async function* () {}).constructor);
+
     // --- Map and Set constructors with an iterable ---
     function collectionFallback(Ctor, adderName, isMap) {
         const defaultProto = Ctor.prototype;

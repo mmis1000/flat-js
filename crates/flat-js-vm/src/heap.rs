@@ -3,7 +3,7 @@
 //! and WTF-16 / Latin-1 interned strings.
 
 use std::cell::{Cell, OnceCell};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::bigint::JsBigInt;
 use crate::value::{GcRef, JsValue, StrRef};
@@ -1008,9 +1008,25 @@ impl JsObject {
     }
 }
 
-/// Dense JS array backed by a contiguous `Vec<JsValue>`.
+/// Indexes and lengths up to this are always stored without gaps.
+const DENSE_LEN: usize = 1_000_000;
+/// A longer array still grows without gaps when a write skips at most this many indexes.
+const DENSE_GAP: usize = 1024;
+
+/// The part of an array that lies too far behind `JsArray::elements` to store without gaps.
+pub struct SparseTail {
+    /// The `length` of the array, which is more than `elements.len()`.
+    len: usize,
+    /// Plain data elements, all at or behind `elements.len()`.
+    elements: BTreeMap<u32, JsValue>,
+}
+
+/// JS array: a contiguous `Vec<JsValue>`, in which `EMPTY` marks a hole, and rarely a sparse tail.
+/// Elements that are not plain data are in `props`.
 pub struct JsArray {
+    /// Not the whole array if there is a `sparse` tail; see `len`, `get_present` and `present`.
     pub elements: Vec<JsValue>,
+    pub sparse: Option<Box<SparseTail>>,
     pub proto: Option<GcRef>,
     pub props: Option<Box<PropList>>,
     pub extensible: bool,
@@ -1021,6 +1037,7 @@ impl JsArray {
     pub fn new(proto: Option<GcRef>) -> Self {
         Self {
             elements: Vec::with_capacity(8),
+            sparse: None,
             proto,
             props: None,
             extensible: true,
@@ -1031,6 +1048,7 @@ impl JsArray {
     pub fn from_vec(elements: Vec<JsValue>, proto: Option<GcRef>) -> Self {
         Self {
             elements,
+            sparse: None,
             proto,
             props: None,
             extensible: true,
@@ -1039,29 +1057,147 @@ impl JsArray {
 
     #[inline(always)]
     pub fn get(&self, idx: usize) -> JsValue {
-        self.elements
-            .get(idx)
-            .copied()
-            .filter(|v| !v.is_empty())
-            .unwrap_or(JsValue::UNDEFINED)
+        self.get_present(idx).unwrap_or(JsValue::UNDEFINED)
     }
 
     #[inline(always)]
     pub fn get_present(&self, idx: usize) -> Option<JsValue> {
-        self.elements.get(idx).copied().filter(|v| !v.is_empty())
+        match self.elements.get(idx) {
+            Some(v) => Some(*v).filter(|v| !v.is_empty()),
+            None if self.sparse.is_none() => None,
+            None => self.get_sparse(idx),
+        }
     }
 
+    #[cold]
+    fn get_sparse(&self, idx: usize) -> Option<JsValue> {
+        self.sparse.as_ref()?.elements.get(&(idx as u32)).copied()
+    }
+
+    /// The `length` property
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        match &self.sparse {
+            None => self.elements.len(),
+            Some(tail) => tail.len,
+        }
+    }
+
+    /// Store the plain data element `idx`, which is below 2**32 - 1.
     #[inline(always)]
     pub fn set(&mut self, idx: usize, v: JsValue) {
-        if idx >= 1_000_000 {
-            return;
+        if idx < self.elements.len() {
+            self.elements[idx] = v;
+        } else {
+            self.set_beyond(idx, v);
         }
-        if idx >= self.elements.len() {
-            self.elements.resize(idx + 1, JsValue::EMPTY);
+    }
+
+    fn set_beyond(&mut self, idx: usize, v: JsValue) {
+        if idx < DENSE_LEN || idx - self.elements.len() <= DENSE_GAP {
+            if self.sparse.is_none() && idx == self.elements.len() {
+                self.elements.push(v);
+                return;
+            }
+            self.grow_elements(idx + 1);
+            self.elements[idx] = v;
+        } else {
+            let len = self.len();
+            let tail = self.sparse.get_or_insert_with(|| Box::new(SparseTail { len, elements: BTreeMap::new() }));
+            tail.len = len.max(idx + 1);
+            tail.elements.insert(idx as u32, v);
         }
-        self.elements[idx] = v;
+    }
+
+    /// Lengthen `elements`, which takes over what the sparse tail has there.
+    fn grow_elements(&mut self, len: usize) {
+        self.elements.resize(len, JsValue::EMPTY);
+        let Some(tail) = &mut self.sparse else { return };
+        while let Some(first) = tail.elements.first_entry() {
+            let i = *first.key() as usize;
+            if i >= len {
+                break;
+            }
+            self.elements[i] = first.remove();
+        }
+        if tail.len <= len {
+            self.sparse = None;
+        }
+    }
+
+    /// Set the length, dropping every element from there on.
+    pub fn resize(&mut self, len: usize) {
+        if len <= self.elements.len() {
+            self.elements.truncate(len);
+            self.sparse = None;
+        } else if len <= DENSE_LEN && crate::limits::fits(len * size_of::<JsValue>()) {
+            self.grow_elements(len);
+            self.sparse = None;
+        } else {
+            let tail = self.sparse.get_or_insert_with(|| Box::new(SparseTail { len, elements: BTreeMap::new() }));
+            tail.len = len;
+            drop(tail.elements.split_off(&(len.min(u32::MAX as usize) as u32)));
+        }
+    }
+
+    /// Turn a plain data element into a hole.
+    pub fn clear(&mut self, idx: usize) {
+        if let Some(v) = self.elements.get_mut(idx) {
+            *v = JsValue::EMPTY;
+        } else if let Some(tail) = &mut self.sparse {
+            tail.elements.remove(&(idx as u32));
+        }
+    }
+
+    /// The indexes and values of the plain data elements in ascending order
+    pub fn present(&self) -> impl Iterator<Item = (usize, JsValue)> + '_ {
+        let tail = self.sparse.iter().flat_map(|t| t.elements.iter()).map(|(&i, &v)| (i as usize, v));
+        self.elements.iter().copied().enumerate().filter(|(_, v)| !v.is_empty()).chain(tail)
+    }
+
+    /// The first plain data element in `from..to`
+    pub fn next_present(&self, from: usize, to: usize) -> Option<usize> {
+        let dense = from..to.min(self.elements.len());
+        if let Some(i) = dense.into_iter().find(|&i| !self.elements[i].is_empty()) {
+            return Some(i);
+        }
+        if from >= to {
+            return None;
+        }
+        self.sparse.as_ref()?.elements.range(from as u32..to as u32).next().map(|(&i, _)| i as usize)
+    }
+
+    /// The last plain data element at or before `from`
+    pub fn prev_present(&self, from: usize) -> Option<usize> {
+        if let Some((&i, _)) = self.sparse.as_ref().and_then(|t| t.elements.range(..=from as u32).next_back()) {
+            return Some(i as usize);
+        }
+        let end = from.saturating_add(1).min(self.elements.len());
+        (0..end).rev().find(|&i| !self.elements[i].is_empty())
+    }
+
+    /// Every slot with `EMPTY` for holes, or none if that takes too much memory, which ends the run.
+    pub fn to_vec(&self) -> Vec<JsValue> {
+        let mut out = self.elements.clone();
+        if let Some(tail) = &self.sparse {
+            if !crate::limits::spend(tail.len as u64) {
+                return out;
+            }
+            if tail.len >= MAX_COPY || !crate::limits::fits(tail.len * size_of::<JsValue>()) {
+                crate::limits::exceed(crate::limits::Exceeded::Memory);
+                return out;
+            }
+            out.resize(tail.len, JsValue::EMPTY);
+            for (&i, &v) in &tail.elements {
+                out[i as usize] = v;
+            }
+        }
+        out
     }
 }
+
+/// The most slots that `JsArray::to_vec` fills in
+const MAX_COPY: usize = 1 << 26;
 
 /// JS function closure capturing a bytecode entry point and lexical `Env`.
 #[derive(Clone)]
@@ -1743,6 +1879,11 @@ impl Tracer<'_> {
             HeapObj::Array(a) => {
                 self.opt(a.proto);
                 self.vals(&a.elements);
+                if let Some(tail) = &a.sparse {
+                    for &v in tail.elements.values() {
+                        self.val(v);
+                    }
+                }
                 self.opt_props(&a.props);
             }
             HeapObj::Fn(f) => {
@@ -2313,7 +2454,7 @@ impl Heap {
 
     pub fn array_len(&self, r: GcRef) -> usize {
         match self.get(r) {
-            HeapObj::Array(a) => a.elements.len(),
+            HeapObj::Array(a) => a.len(),
             _ => 0,
         }
     }
@@ -2338,7 +2479,7 @@ impl Heap {
     pub fn set_array_len(&mut self, r: GcRef, new_len: usize, strings: &StringPool) -> bool {
         let HeapObj::Array(a) = self.get_mut(r) else { return true };
         let mut len = new_len;
-        if let Some(props) = a.props.as_mut().filter(|_| new_len < a.elements.len()) {
+        if let Some(props) = a.props.as_mut().filter(|_| new_len < a.elements.len().max(a.sparse.as_ref().map_or(0, |t| t.len))) {
             let index = |k: &PropKey| match k {
                 PropKey::Str(s) => strings.get(*s).array_index(),
                 _ => None,
@@ -2350,7 +2491,7 @@ impl Heap {
             }
             props.retain(|(k, _)| index(k).map_or(true, |i| i < len));
         }
-        a.elements.resize(len, JsValue::EMPTY);
+        a.resize(len);
         len == new_len
     }
 

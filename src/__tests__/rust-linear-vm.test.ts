@@ -1237,4 +1237,77 @@ describe('Rust linear-memory Wasm VM conformance', () => {
             sess.dispose()
         }
     })
+
+    describe('arrays with large indexes', () => {
+        test.each([
+            ['set, read and list', 'const a = []; a[5000000] = 1; a[4294967294] = 2; a[4294967295] = 3; JSON.stringify([a.length, a[5000000], a[4294967294], a[7], Object.keys(a), 5000000 in a, 5000001 in a])'],
+            ['set length', 'const a = [1, 2]; a.length = 4294967295; const long = a.length; a.length = 1; JSON.stringify([long, a.length, a])'],
+            ['push past the largest length', 'const a = []; a.length = 4294967295; let r; try { a.push(1) } catch (e) { r = [e.name, a.length, a[4294967295]] } JSON.stringify(r)'],
+            ['delete and define', 'const a = []; a[3e6] = 1; delete a[3e6]; Object.defineProperty(a, 4e6, { get() { return 7 }, configurable: true }); JSON.stringify([a.length, 3e6 in a, a[4e6], Object.keys(a).length])'],
+            ['freeze', '"use strict"; const a = [1]; a[3e6] = 1; Object.freeze(a); let r; try { a[3e6] = 2 } catch (e) { r = e.name } JSON.stringify([r, a[3e6], Object.isFrozen(a)])'],
+            ['for-in, spread and pop', 'const a = [1]; a[2e6] = 5; const keys = []; for (const k in a) keys.push(k); JSON.stringify([keys, [...a].length, a.pop(), a.length])'],
+            ['fill in up to the far element', 'const a = []; a[1000005] = "x"; for (let i = 0; i < 1000005; i++) a[i] = i; a.push("y"); JSON.stringify([a.length, a[0], a[1000004], a[1000005], a[1000006]])'],
+            ['subclass', 'class A extends Array {} const a = new A(); a[3e6] = 1; JSON.stringify([a.length, a instanceof A, Array.isArray(a)])'],
+        ])('%s', (_name, source) => expectSameAsNode(source))
+
+        test('only the elements that exist are visited', () => {
+            expect(evalRustVm(`
+                const a = [1]; a[3e9] = 5;
+                let sum = 0; a.forEach((v, i) => { sum += i });
+                const tail = a.slice(2999999999);
+                JSON.stringify([sum, a.indexOf(5), a.lastIndexOf(1), a.filter(x => x), a.reduce((x, y) => x + y), tail.length, tail[1]])
+            `)).toBe('[3000000000,3000000000,0,[1,5],6,2,5]')
+        })
+
+        test('far elements survive garbage collection', () => {
+            expect(evalRustVm(`
+                const a = []; a[3e9] = { v: ["kept"] };
+                for (let i = 0; i < 300000; i++) ({ i, s: "x" + i });
+                a[3e9].v[0]
+            `)).toBe('kept')
+        })
+    })
+
+    test.each([
+        ['Function converts its arguments', 'JSON.stringify([Function({ toString() { return "a" } }, "return a")(5), (() => { try { Function(Symbol()) } catch (e) { return e.name } })(), new (class extends Function {})("return 3")(), Function("a", "b", "return a*b").toString()])'],
+        ['Array.prototype is an array', 'JSON.stringify([Array.isArray(Array.prototype), Array.prototype.length, {}.toString.call(Array.prototype)])'],
+        ['a field that cannot be added throws in the code that creates the instance', `
+            class B { constructor(o) { return o } }
+            class C extends B { x = 1 }
+            const log = [];
+            function f() { try { new C(Object.freeze({})); log.push("no") } catch (e) { log.push(e.name) } log.push("end") }
+            f(); try { new C(Object.freeze({})) } catch (e) { log.push(e.name) }
+            log.join()`],
+        ['new reads the prototype through a proxy', `
+            const log = [], proto = { z: 9 };
+            function F(a) { this.a = a; this.same = new.target === p }
+            const p = new Proxy(F, { get(t, k, r) { log.push(String(k)); return k === "prototype" ? proto : Reflect.get(t, k, r) } });
+            const o = new p(4);
+            let gone = Proxy.revocable(function () {}, { get() { gone.revoke() } }), error;
+            try { new gone.proxy } catch (e) { error = e.name }
+            JSON.stringify([log, o.a, o.z, o.same, error])`],
+        ['an array element write reaches a proxy in the prototype chain', `
+            let seen; const a = new Array(1);
+            Object.setPrototypeOf(a, new Proxy({}, { set(t, k, v, r) { seen = [k, v, r === a]; return true } }));
+            a[0] = 1; JSON.stringify([seen, Object.keys(a)])`],
+        ['a typed array ends the lookup of an index', `
+            const ta = new Uint8Array(1); Object.setPrototypeOf(ta, new Proxy({}, { has() { throw new Error("has") } }));
+            const o = Object.create(new Uint8Array(1)); o[5] = 1;
+            JSON.stringify([0 in ta, 5 in ta, Object.keys(o)])`],
+    ])('%s', (_name, source) => expectSameAsNode(source))
+
+    // Node 24 still allows this
+    test('private members need an extensible object', () => {
+        expect(evalRustVm(`
+            class B { constructor(o) { return o } }
+            class C extends B { #x = 1; static has(o) { return #x in o } }
+            class D extends B { #m() {} static has(o) { return #m in o } }
+            class Again extends B { #x = 1 }
+            const o = Object.preventExtensions({}), r = [];
+            for (const K of [C, D]) { try { new K(o); r.push("added") } catch (e) { r.push(e.name) } r.push(K.has(o)) }
+            const twice = {}; new Again(twice);
+            try { new Again(twice) } catch (e) { r.push(e.name) }
+            JSON.stringify(r)
+        `)).toBe('["TypeError",false,"TypeError",false,"TypeError"]')
+    })
 })
