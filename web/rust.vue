@@ -245,6 +245,7 @@ import type { DebugInfo } from '../src/compiler'
 import { createSimulationSession, Sim, SimulationRunner, StageMode, TICKS_PER_SECOND } from './game/sim'
 import { CODE_SNIPPETS, CodeSnippet } from './game/code-snippets'
 import { createTickWaiter } from './game/tick-waiter'
+import { resetVmMathRandom, vmMathRandom } from './vm-deterministic-math'
 import { createRustSession } from './rust-host'
 import {
     linkAndLoadRustModules,
@@ -276,11 +277,10 @@ function sameSourceLoc(
     ))
 }
 
-/** Every run gets the same random numbers. */
-const RANDOM_SEED = 0x9e3779b1n
-
 const HOST_SETUP = `(host, publish) => {
     const { stringify, parse } = JSON
+    // The same numbers in every run, and on the page of the JS VM
+    Math.random = host.random
     for (const name of ['clear', 'rotate', 'move', 'shoot', 'won']) publish(name, host[name])
     publish('print', function print(val) {
         host.print(stringify(val, undefined, 2))
@@ -533,6 +533,7 @@ export default defineComponent({
         },
         async setupExecution(): Promise<boolean> {
             this.releaseVmExecution()
+            resetVmMathRandom()
             this.selectedFrameIndex = 0
             try {
                 if (!this.wasmModule) {
@@ -545,9 +546,11 @@ export default defineComponent({
                 this.simRunner = runner
 
                 const session = createRustSession(this.wasmModule, {
-                    seed: RANDOM_SEED,
                     setup: HOST_SETUP,
                     functions: {
+                        random: ctx => {
+                            ctx.returnNumber(vmMathRandom())
+                        },
                         print: ctx => {
                             this.result += ctx.argString(0) + '\n'
                         },
