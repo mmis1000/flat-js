@@ -6,6 +6,7 @@ export interface VmExports {
     vm_prepare(vm: number, length: number): number
     vm_put_extra_word(vm: number, index: number, word: number): void
     vm_prepare_extra(vm: number, length: number): number
+    vm_prepare_private(vm: number, length: number): number
     vm_set_program_source(vm: number, program: number, sourceLength: number, spanCount: number): void
     vm_set_program_lines(vm: number, program: number, nameLength: number, count: number): void
     vm_current_prog_id(vm: number): number

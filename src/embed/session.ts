@@ -56,6 +56,18 @@ export interface SessionOptions {
     onUnhandledError?: (error: GuestError) => void
 }
 
+export interface EvaluateOptions {
+    /** Name for error stacks */
+    name?: string
+    /** Values that the script sees as the array `__args__`. They are copied like arguments of host calls. */
+    args?: unknown[]
+    /**
+     * Let the script see `__host__`, an object that is the same for all privileged scripts of the session. Other
+     * scripts cannot reach it, so never set this for untrusted code. Default: false
+     */
+    privileged?: boolean
+}
+
 export interface HostCall {
     callId: number
     name: string
@@ -82,7 +94,7 @@ type Job = {
     /** Milliseconds that it ran so far */
     spent: number
 } & (
-    | { kind: 'script'; code?: Bytecode }
+    | { kind: 'script'; code?: Bytecode; bindings?: Encoded[] }
     /** For the dispatcher in `guest/kernel.js` */
     | { kind: 'message'; text: string }
     /** Put a loaded graph into the VM, then answer the `import()` with this id or evaluate it */
@@ -90,7 +102,7 @@ type Job = {
 )
 
 /** What the VM does for the current job */
-type Stage = 'main' | 'result' | 'error' | 'drain' | 'rejection'
+type Stage = 'bindings' | 'main' | 'result' | 'error' | 'drain' | 'rejection'
 
 type SavedState = {
     calls: [number, { name: string; args: Encoded; deferred: boolean }][]
@@ -233,10 +245,10 @@ export class Session {
      * Run a script and return its completion value. If that is a promise, wait for it. A value that cannot be
      * passed to the host, such as a function, becomes `undefined`.
      */
-    evaluate(source: string | Bytecode, options: { name?: string } = {}): Promise<unknown> {
+    evaluate(source: string | Bytecode, options: EvaluateOptions = {}): Promise<unknown> {
         return this.#attempt(() => {
             this.#assertAlive()
-            const job: Job = { kind: 'script', id: this.#nextId++, spent: 0 }
+            const job: Job = { kind: 'script', id: this.#nextId++, spent: 0, bindings: bindingsOf(options) }
             const result = this.#outcome(job.id!)
             const fail = (error: unknown) => {
                 this.#queue = this.#queue.filter(other => other !== job)
@@ -260,9 +272,10 @@ export class Session {
      * Like `evaluate`, but return the value right away. It fails if the script waits for the host: for a sync host
      * call that `onHostCall` did not answer, or for a promise that did not settle.
      */
-    evaluateSync(source: string | Bytecode, options: { name?: string } = {}): unknown {
+    evaluateSync(source: string | Bytecode, options: EvaluateOptions = {}): unknown {
         this.#assertAlive()
         if (this.#running || this.#waiting) throw new Error('The session is busy; use evaluate()')
+        const bindings = bindingsOf(options)
         let code: Bytecode | Promise<Bytecode>
         try {
             code = this.#compile(source, options.name)
@@ -279,7 +292,7 @@ export class Session {
             resolve: value => { outcome = { value } },
             reject: error => { outcome = { error } },
         })
-        const job: Job = { kind: 'script', id, spent: 0, code }
+        const job: Job = { kind: 'script', id, spent: 0, code, bindings }
         this.#queue.push(job)
         this.#run(Infinity)
         if (this.#queue.includes(job)) {
@@ -692,14 +705,24 @@ export class Session {
                 return this.#dispatch(vm, job, ['settle', job.importId, true, id])
             }
             if (job.kind === 'message') return this.#dispatch(vm, job, job.text)
-            const { words } = job.code!
-            words.forEach((word, i) => vm.vm_put_extra_word(VM, i, word))
-            if (vm.vm_prepare_extra(VM, words.length) !== 0) {
-                return this.#settle(job.id, false, new GuestError('Error', 'This is not valid bytecode', ''))
-            }
-            describeProgram(vm, vm.vm_current_prog_id(VM), job.code!)
-            this.#current = job
+            if (!job.bindings) return this.#start(vm, job, job.code!)
+            this.#stage = 'bindings'
+            this.#dispatch(vm, job, job.bindings)
         })
+    }
+
+    /** Start a script. In the stage 'bindings' the VM has just made its private constants. */
+    #start(vm: VmExports, job: Job, code: Bytecode) {
+        const { words } = code
+        words.forEach((word, i) => vm.vm_put_extra_word(VM, i, word))
+        const status = this.#stage === 'bindings' ? vm.vm_prepare_private(VM, words.length) : vm.vm_prepare_extra(VM, words.length)
+        if (status !== 0) {
+            this.#current = undefined
+            return this.#settle(job.id, false, new GuestError('Error', 'This is not valid bytecode', ''))
+        }
+        this.#stage = 'main'
+        describeProgram(vm, vm.vm_current_prog_id(VM), code)
+        this.#current = job
     }
 
     #dispatch(vm: VmExports, job: Job, message: string | Encoded[]) {
@@ -752,6 +775,9 @@ export class Session {
 
     #finishStage(vm: VmExports, job: Job) {
         switch (this.#stage) {
+            case 'bindings':
+                if (job.kind === 'script') this.#start(vm, job, job.code!)
+                return
             case 'main':
                 if (job.id !== undefined) {
                     this.#stage = 'result'
@@ -840,6 +866,7 @@ export class Session {
     snapshot(): Uint8Array {
         const vm = this.#assertAlive()
         if (this.#running) throw new Error('The session is running')
+        if (this.#stage === 'bindings' && this.#current) throw new Error('The session still has scripts to run')
         const messages = this.#queue.flatMap(job => {
             // It is still among the imports, and will be loaded again
             if (job.kind === 'link' && job.importId !== undefined) return []
@@ -869,6 +896,10 @@ function callHandler(run: () => void) {
     } catch (error) {
         queueMicrotask(() => { throw error })
     }
+}
+
+function bindingsOf({ args, privileged = false }: EvaluateOptions): Encoded[] | undefined {
+    return args || privileged ? ['bind', privileged, encode(args ?? [])] : undefined
 }
 
 function isPromise<T>(value: T | Promise<T>): value is Promise<T> {

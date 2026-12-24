@@ -116,6 +116,100 @@ describe('scripts', () => {
     })
 })
 
+describe('private state', () => {
+    const setup = `(() => {
+        const handlers = { __proto__: null }
+        let count = 0
+        __host__.trigger = args => {
+            const results = []
+            for (let i = 0; i < count; i++) {
+                const handler = handlers[i]
+                results[i] = handler(...args)
+            }
+            return results
+        }
+        globalThis.onEvent = handler => { handlers[count++] = handler }
+    })()`
+    const names = '[typeof __host__, typeof __args__, "__host__" in globalThis, "__args__" in globalThis]'
+
+    test('the host can trigger events that the guest cannot', async () => {
+        const session = start()
+        session.evaluateSync(setup, { privileged: true })
+        session.evaluateSync('onEvent(e => { e.n++; return e.n }); onEvent(async (e, x) => x)')
+        const event = { n: 1 }
+        expect(session.evaluateSync('__host__.trigger(__args__)[0]', { privileged: true, args: [event, 'x'] })).toBe(2)
+        expect(event).toEqual({ n: 1 })
+        await expect(session.evaluate('__host__.trigger(__args__)[1]', { privileged: true, args: [event, new Map([[1, 2n]])] }))
+            .resolves.toEqual(new Map([[1, 2n]]))
+    })
+
+    test('other scripts do not see it', async () => {
+        const session = start()
+        session.evaluateSync('__host__.secret = 1; globalThis.probe = () => (0, eval)("typeof __host__") + new Function("return typeof __host__")()', { privileged: true })
+        const hidden = ['undefined', 'undefined', false, false]
+        expect(session.evaluateSync(names)).toEqual(hidden)
+        expect(session.evaluateSync(names, { args: [1] })).toEqual(['undefined', 'object', false, false])
+        expect(session.evaluateSync('probe()', { privileged: true, args: [1] })).toBe('undefinedundefined')
+        expect(session.evaluateSync(`function guest() { return ${names} } guest()`)).toEqual(hidden)
+        expect(session.evaluateSync('[guest(), eval("typeof __host__"), Object.getPrototypeOf(__host__)]', { privileged: true })).toEqual([hidden, 'object', null])
+        await expect(session.evaluate(names)).resolves.toEqual(hidden)
+    })
+
+    test('the guest cannot intercept what is stored', () => {
+        const session = start()
+        session.evaluateSync(`
+            globalThis.caught = []
+            Object.defineProperty(Object.prototype, 'trigger', { set(v) { caught.push(v) }, configurable: true })
+            globalThis.__host__ = { fake: true }
+        `)
+        session.evaluateSync('__host__.trigger = 5', { privileged: true })
+        expect(session.evaluateSync('[__host__.trigger, __host__.fake, caught.length]', { privileged: true })).toEqual([5, undefined, 0])
+        expect(session.evaluateSync('__host__')).toEqual({ fake: true })
+    })
+
+    test('the guest cannot reach the handlers of others', () => {
+        const session = start()
+        session.evaluateSync(setup, { privileged: true })
+        session.evaluateSync(`
+            globalThis.leaks = []
+            for (const p of [Array.prototype, Object.prototype]) {
+                Object.defineProperty(p, '0', { set(v) { leaks.push('setter') }, configurable: true })
+            }
+            onEvent(function () { if (this !== globalThis) leaks.push('this') })
+            delete Array.prototype[0]
+            delete Object.prototype[0]
+        `)
+        session.evaluateSync('__host__.trigger(__args__)', { privileged: true, args: [] })
+        expect(session.evaluateSync('leaks')).toEqual([])
+    })
+
+    test('a script that cannot start leaves nothing behind', () => {
+        const session = start()
+        session.evaluateSync('let taken = 1; Promise.resolve().then(() => { globalThis.seen = (0, eval)("typeof __host__") })')
+        expect(() => session.evaluateSync('let taken = 2', { privileged: true })).toThrow(/already been declared/)
+        expect(session.evaluateSync('[seen, typeof __host__, (0, eval)("typeof __host__")]')).toEqual(['undefined', 'undefined', 'undefined'])
+    })
+
+    test('declarations are still global', () => {
+        const session = start()
+        session.evaluateSync('let a = __args__[0]; var b = a + 1; function c() { return __args__[0] + b } class D {}', { args: [1] })
+        expect(session.evaluateSync('[a, b, c(), globalThis.b, typeof D]')).toEqual([1, 2, 3, 2, 'function'])
+        expect(() => session.evaluateSync('__args__ = 1', { args: [] })).toThrow(GuestError)
+        expect(() => session.evaluateSync('1', { args: [() => {}] })).toThrow(/Functions cannot be passed/)
+        expect(session.evaluateSync('__args__.length', { args: [] })).toBe(0)
+    })
+
+    test('it is part of snapshots, and works with bytecode', async () => {
+        const session = new Session({ wasm: loadWasm() })
+        open.push(session)
+        session.evaluateSync(compiler.script(setup, 'setup.js'), { privileged: true })
+        const copy = restoreSession(session.snapshot())
+        open.push(copy)
+        copy.evaluateSync('onEvent(x => x * 2)')
+        expect(copy.evaluateSync('__host__.trigger(__args__)', { privileged: true, args: [21] })).toEqual([42])
+    })
+})
+
 describe('host functions', () => {
     test('a sync call returns the answer, or throws the error', () => {
         const session = start()

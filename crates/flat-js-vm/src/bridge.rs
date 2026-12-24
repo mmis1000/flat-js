@@ -2,7 +2,7 @@
 //! call into the guest.
 
 use crate::builtins::{lookup_data_prop_chain, make_error_obj, value_to_string};
-use crate::heap::{prop_list_define, prop_list_get, HeapObj, PropDesc, PropKey, PROMISE_REJECTED};
+use crate::heap::{prop_list_define, prop_list_get, HeapObj, JsEnv, PropDesc, PropKey, PROMISE_REJECTED, SLOT_FROZEN};
 use crate::value::{GcRef, JsValue};
 use crate::vm::{CallOutcome, FrameType, StepResult, Vm, INVOKE_APPLY};
 
@@ -28,6 +28,22 @@ impl Vm {
         self.dispatcher = dispatcher;
         let key = self.strings.intern_str("hostImport");
         self.heap.define_own_str_prop(self.internals, key, PropDesc::data(import));
+        self.last_result = JsValue::UNDEFINED;
+        true
+    }
+
+    /// Prepare the staged script, and let it see the constants in the last result: `[name, value, ...]`.
+    pub fn prepare_private(&mut self, end: usize) -> bool {
+        let Some(HeapObj::Array(list)) = self.last_result.as_obj().map(|r| self.heap.get(r)) else { return false };
+        let list = list.elements.clone();
+        if self.prepare_extra(end).is_err() {
+            return false;
+        }
+        let mut env = JsEnv::new(Some(self.root_env), &[]);
+        for pair in list.chunks_exact(2) {
+            env.push_binding(pair[0].as_str_unchecked(), pair[1], SLOT_FROZEN);
+        }
+        self.private_scope = Some(self.heap.alloc(HeapObj::Env(env)));
         self.last_result = JsValue::UNDEFINED;
         true
     }

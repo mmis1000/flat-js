@@ -256,6 +256,9 @@
 
     const timers = create(null)
 
+    /** `__host__` of privileged scripts. It inherits nothing, so user code cannot intercept what they store. */
+    const privateState = create(null)
+
     /** The result of a run for the host. A promise is reported once it settles. */
     function report(id, value) {
         try {
@@ -298,6 +301,11 @@
                 if (!timer.repeat) delete timers[id]
                 apply(timer.callback, globalThis, timer.args)
                 return
+            }
+            case 'bind': {
+                const names = ['__args__', decode(message[2])]
+                if (message[1]) { push(names, '__host__'); push(names, privateState) }
+                return names
             }
             case 'globals':
                 for (let i = 1; i < message.length; i++) installers[message[i]]()

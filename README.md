@@ -131,6 +131,29 @@ session.evaluateSync(`(() => {
 
 A sync call may also be answered later: the script stays paused, and only `evaluate` can be used. `rejectHostCall(callId, error)` throws the error in the script. `session.pendingHostCalls` lists the calls without an answer, and `await session.idle()` waits until nothing is pending. Arguments come from the script, so check them. Setup code should also keep the built-ins it uses in local constants, because later scripts can replace them. `fetch`, `crypto` and files are left to you.
 
+### Private state and arguments
+
+```js
+session.evaluateSync(`(() => {
+  const handlers = { __proto__: null }
+  let count = 0
+  __host__.trigger = args => {
+    for (let i = 0; i < count; i++) {
+      const handler = handlers[i]
+      handler(...args)
+    }
+  }
+  globalThis.onEvent = handler => { handlers[count++] = handler }
+})()`, { privileged: true })
+
+session.evaluateSync('onEvent(e => { /* untrusted */ })')
+session.evaluateSync('__host__.trigger(__args__)', { privileged: true, args: [{ type: 'click' }] })
+```
+
+`args` passes values to a script, which sees them as the array `__args__`. With `privileged` it also sees `__host__`, one object that all privileged scripts of the session share. Both are constants of that script, not globals, so other scripts, `eval` and `new Function` cannot reach them. Never set `privileged` for untrusted code, and do not hand `__host__` to a guest function. Variables that a privileged script declares at its top level are still global, so wrap it in a function.
+
+The example is careful because the guest can change built-ins: `push`, array iterators or a setter on `Array.prototype` would reveal a normal array, and `handlers[i]()` would pass `handlers` as `this`.
+
 ### Limits
 
 | Limit | Default | When exceeded |

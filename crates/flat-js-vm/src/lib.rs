@@ -158,6 +158,18 @@ pub extern "C" fn vm_prepare_extra(handle: u32, end: u32) -> i32 {
     }
 }
 
+/// Like `vm_prepare_extra`, with constants that only this script sees. They are the last result:
+/// `[name, value, ...]`.
+#[no_mangle]
+pub extern "C" fn vm_prepare_private(handle: u32, end: u32) -> i32 {
+    unsafe {
+        match get_slot_mut(handle) {
+            Some(slot) => if slot.vm.prepare_private(end as usize) { 0 } else { -1 },
+            None => -1,
+        }
+    }
+}
+
 /// Attaches UTF-8 source text and static `(bytecode_offset, utf16_start, utf16_end)` triples
 /// Attaches source text and function spans from `io_buf` to the specified `prog_id`
 /// for lazy `Function.prototype.toString()`.

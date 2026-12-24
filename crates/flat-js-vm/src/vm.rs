@@ -979,6 +979,8 @@ pub struct Vm {
     pub(crate) internals: GcRef,
     /// See `vm_install_bridge`
     pub(crate) dispatcher: JsValue,
+    /// Scope between the globals and the script that starts next, with names that only this script sees
+    pub(crate) private_scope: Option<GcRef>,
     /// Record error stacks and unhandled rejections.
     pub track_errors: bool,
     pub(crate) rejections: VecDeque<GcRef>,
@@ -1321,6 +1323,7 @@ impl Vm {
             temp_roots: Vec::new(),
             internals: root_env,
             dispatcher: JsValue::UNDEFINED,
+            private_scope: None,
             track_errors: false,
             rejections: VecDeque::new(),
             max_depth: DEFAULT_MAX_DEPTH,
@@ -2123,6 +2126,7 @@ impl Vm {
 
     /// Forget whatever ran, so that something new can start.
     pub(crate) fn enter_idle_state(&mut self) {
+        self.private_scope = None;
         self.active_microtask_running = false;
         self.active_microtask_target = None;
         self.active_thenable_reject = None;
@@ -2408,6 +2412,7 @@ impl Vm {
             t.val(v);
         }
         t.obj(self.internals);
+        t.opt(self.private_scope);
         for &r in &self.rejections {
             t.obj(r);
         }
@@ -13330,6 +13335,7 @@ impl Vm {
         sp -= 1;
         let param_count = self.stack[sp].to_i32_fast();
         let is_global_script = scope == self.root_env && ((self.is_top_level && !self.is_eval) || self.is_script_eval);
+        let private_scope = if is_global_script { self.private_scope.take() } else { None };
         let new_scope = if is_global_script {
             self.instantiate_global_declarations()?
         } else {
@@ -13503,7 +13509,7 @@ impl Vm {
             }
         }
         self.sp = sp;
-        self.scope = scope;
+        self.scope = private_scope.unwrap_or(scope);
         Ok(())
     }
 
