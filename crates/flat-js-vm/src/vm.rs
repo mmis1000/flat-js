@@ -2821,7 +2821,7 @@ impl Vm {
         let mut cur = self.heap.proto_of(start);
         for _ in 0..64 {
             let Some(r) = cur else { return false };
-            if matches!(self.heap.get(r), HeapObj::Proxy(_) | HeapObj::TypedArray(_)) {
+            if self.is_exotic(r) {
                 return true;
             }
             cur = self.heap.proto_of(r);
@@ -2829,13 +2829,27 @@ impl Vm {
         false
     }
 
+    /// Whether an object has its own rules for writes, also for those to objects that inherit from it
+    fn is_exotic(&self, r: GcRef) -> bool {
+        match self.heap.get(r) {
+            HeapObj::Proxy(_) | HeapObj::TypedArray(_) => true,
+            HeapObj::Object(o) => o.module_ns.is_some(),
+            _ => false,
+        }
+    }
+
     /// Walks `start`'s prototype chain; returns `Some(proxy_ref)` if a `Proxy` is encountered
     /// before any own property matching `key`.
     fn find_proto_proxy(&self, start: GcRef, key: PropKey) -> Option<GcRef> {
+        self.find_inherited(start, key, |o| matches!(o, HeapObj::Proxy(_)))
+    }
+
+    /// The first matching object that `start` inherits from, unless one before it has the property
+    fn find_inherited(&self, start: GcRef, key: PropKey, is_match: impl Fn(&HeapObj) -> bool) -> Option<GcRef> {
         let mut cur = self.heap.proto_of(start);
         for _ in 0..64 {
             let Some(r) = cur else { break; };
-            if matches!(self.heap.get(r), HeapObj::Proxy(_)) {
+            if is_match(self.heap.get(r)) {
                 return Some(r);
             }
             if let Some(props) = self.heap.own_props(r) {
@@ -3580,36 +3594,8 @@ impl Vm {
             } else {
                 None
             };
-            if let Some(proto) = prim_proto {
-                let k = self.to_property_key(key);
-                if let Some(d) = self.lookup_proto_prop(Some(proto), k) {
-                    match d.kind {
-                        PropKind::Accessor { set: Some(setter), .. } => {
-                            return Ok(PropSet::Setter(setter, target, val));
-                        }
-                        PropKind::Accessor { set: None, .. } | PropKind::Data { writable: false, .. } => {
-                            if self.strict {
-                                return Err(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Cannot assign to read only or getter-only property"));
-                            }
-                            return Ok(PropSet::Done);
-                        }
-                        PropKind::Data { writable: true, .. } => {}
-                    }
-                } else if let Some(pr) = self.find_proto_proxy(proto, k) {
-                    return Ok(self.set_through_proxy(pr, key, val, target));
-                }
-            }
-            if self.strict {
-                return Err(make_error_obj(
-                    &mut self.heap,
-                    &mut self.strings,
-                    &self.wk,
-                    self.realm.type_error_proto,
-                    "TypeError",
-                    "Cannot create property on primitive",
-                ));
-            }
-            return Ok(PropSet::Done);
+            let Some(proto) = prim_proto else { return self.set_fails("Cannot create property on primitive") };
+            return self.ordinary_set(proto, key, val, target);
         };
         if let Some(br) = key.as_obj() {
             if matches!(self.heap.get(br), HeapObj::PrivateBrand(_)) {
@@ -3798,298 +3784,36 @@ impl Vm {
             }
             HeapObj::Array(_) => {
                 if let Some(idx) = self.parse_array_index(key) {
-                    let k = self.to_property_key(key);
-                    let mut ends_chain = false;
-                    if self.has_exotic_proto(r) && matches!(self.heap.get(r), HeapObj::Array(a) if a.get_present(idx).is_none()) {
-                        if let Some(ta) = self.inherited_typed_array(r, k) {
-                            // The typed array ignores writes to an invalid index
-                            if idx >= self.typed_array_len(ta) {
-                                return Ok(PropSet::Done);
-                            }
-                            ends_chain = true;
-                        } else if let Some(pr) = self.find_proto_proxy(r, k) {
-                            return Ok(self.set_through_proxy(pr, key, val, target));
-                        }
-                    }
-                    // An element hides what the prototypes have, unless it is a property with attributes
-                    ends_chain |= matches!(self.heap.get(r), HeapObj::Array(a) if a.get_present(idx).is_some())
-                        && self.heap.own_props(r).map_or(true, |p| prop_list_get(p, k).is_none());
-                    if let Some(desc) = self.lookup_proto_prop(Some(r), k).filter(|_| !ends_chain) {
-                        match desc.kind {
-                            PropKind::Accessor { set, .. } => {
-                                if let Some(s) = set {
-                                    return Ok(PropSet::Setter(s, target, val));
-                                }
-                                if self.strict {
-                                    return Err(make_error_obj(
-                                        &mut self.heap,
-                                        &mut self.strings,
-                                        &self.wk,
-                                        self.realm.type_error_proto,
-                                        "TypeError",
-                                        "Cannot set property which has only a getter",
-                                    ));
-                                }
-                                return Ok(PropSet::Done);
-                            }
-                            PropKind::Data { writable: false, .. } => {
-                                if self.strict {
-                                    return Err(make_error_obj(
-                                        &mut self.heap,
-                                        &mut self.strings,
-                                        &self.wk,
-                                        self.realm.type_error_proto,
-                                        "TypeError",
-                                        "Cannot assign to read only property",
-                                    ));
-                                }
-                                return Ok(PropSet::Done);
-                            }
-                            PropKind::Data { writable: true, .. } => {
-                                // Own data descriptor in a.props (e.g. non-enumerable/non-configurable)
-                                if let Some(props) = self.heap.own_props_mut(r) {
-                                    if prop_list_get(props, k).is_some() {
-                                        prop_list_set_data(props, k, val);
-                                        return Ok(PropSet::Done);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    let fixed_len = match self.heap.get(r) {
-                        HeapObj::Array(a) => idx >= a.len() && !self.heap.array_len_writable(a, self.wk.length),
-                        _ => false,
-                    };
-                    if let HeapObj::Array(arr) = self.heap.get_mut(r) {
-                        if fixed_len || !arr.extensible && arr.get_present(idx).is_none() {
-                            if self.strict {
-                                return Err(make_error_obj(
-                                    &mut self.heap,
-                                    &mut self.strings,
-                                    &self.wk,
-                                    self.realm.type_error_proto,
-                                    "TypeError",
-                                    "Cannot add property, object is not extensible",
-                                ));
-                            }
-                            return Ok(PropSet::Done);
-                        }
-                        arr.set(idx, val);
-                    }
-                    return Ok(PropSet::Done);
+                    return self.set_element(r, idx, key, val);
                 }
-                let k = self.to_property_key(key);
-                if k == PropKey::Str(self.wk.length) {
-                    let len_readonly = self.heap.own_props(r)
-                        .and_then(|p| prop_list_get(p, k))
-                        .map_or(false, |d| matches!(d.kind, PropKind::Data { writable: false, .. }));
-                    if len_readonly {
-                        if self.strict {
-                            return Err(make_error_obj(
-                                &mut self.heap,
-                                &mut self.strings,
-                                &self.wk,
-                                self.realm.type_error_proto,
-                                "TypeError",
-                                "Cannot assign to read only property 'length'",
-                            ));
-                        }
-                        return Ok(PropSet::Done);
-                    }
-                    if val.is_obj() {
-                        if let Some(hook) = self.root_hook(if self.strict { "[setLengthStrict]" } else { "[setLengthSloppy]" }) {
-                            return Ok(PropSet::Setter(hook, target, val));
-                        }
-                    }
-                    let f = value_to_f64(val, &self.strings);
-                    if !f.is_finite() || f < 0.0 || f > 4294967295.0 || f.trunc() != f {
-                        return Err(make_error_obj(
-                            &mut self.heap,
-                            &mut self.strings,
-                            &self.wk,
-                            self.realm.range_error_proto,
-                            "RangeError",
-                            "Invalid array length",
-                        ));
-                    }
-                    let new_len = f as usize;
-                    if !self.heap.set_array_len(r, new_len, &self.strings) && self.strict {
-                        return Err(make_error_obj(
-                            &mut self.heap,
-                            &mut self.strings,
-                            &self.wk,
-                            self.realm.type_error_proto,
-                            "TypeError",
-                            "Cannot delete property of array",
-                        ));
-                    }
-                    return Ok(PropSet::Done);
+                if self.to_property_key(key) == PropKey::Str(self.wk.length) {
+                    return self.set_length(r, val);
                 }
-                if let Some(desc) = self.lookup_proto_prop(Some(r), k) {
-                    match desc.kind {
-                        PropKind::Accessor { set, .. } => {
-                            if let Some(s) = set {
-                                return Ok(PropSet::Setter(s, target, val));
-                            }
-                            if self.strict {
-                                return Err(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Cannot set property which has only a getter"));
-                            }
-                            return Ok(PropSet::Done);
-                        }
-                        PropKind::Data { writable: false, .. } => {
-                            if self.strict {
-                                return Err(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Cannot assign to read only property"));
-                            }
-                            return Ok(PropSet::Done);
-                        }
-                        PropKind::Data { writable: true, .. } => {}
-                    }
-                }
-                let arr_not_ext = matches!(self.heap.get(r), HeapObj::Array(a) if !a.extensible);
-                let has_own = self.heap.own_props(r).map_or(false, |p| prop_list_get(p, k).is_some());
-                if arr_not_ext && !has_own {
-                    if self.strict {
-                        return Err(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Cannot add property, object is not extensible"));
-                    }
-                    return Ok(PropSet::Done);
-                }
-                let mapped_target = match self.heap.get(r) {
-                    HeapObj::Object(o) => o.mapped_args.as_ref().and_then(|ma| {
-                        ma.1.iter().find(|(pk, _)| *pk == k).map(|&(_, slot)| (ma.0, slot))
-                    }),
-                    _ => None,
-                };
-                if let Some((env, slot)) = mapped_target {
-                    self.heap.get_env_mut(env).set_slot(slot, val);
-                }
-                if let Some(props) = self.heap.own_props_mut(r) {
-                    prop_list_set_data(props, k, val);
-                }
-                // Sync globalThis property writes back to root_env var bindings
-                if r == self.realm.global_obj {
-                    if let PropKey::Str(sr) = k {
-                        let env = self.heap.get_env_mut(self.root_env);
-                        if let Some(slot) = env.resolve_index(sr) {
-                            if (env.get_flag(slot) & SLOT_VAR) != 0 {
-                                env.set_slot(slot, val);
-                            }
-                        }
-                    }
-                }
-                Ok(PropSet::Done)
+                self.ordinary_set(r, key, val, target)
             }
             HeapObj::TypedArray(ta) => {
                 let is_big = matches!(ta.kind, TypedArrayKind::BigInt64 | TypedArrayKind::BigUint64);
                 let immutable = ta.is_immutable(&self.heap);
-                if let Some(idx) = self.typed_array_key(key) {
-                    if immutable {
-                        if self.strict {
-                            return Err(make_error_obj(
-                                &mut self.heap,
-                                &mut self.strings,
-                                &self.wk,
-                                self.realm.type_error_proto,
-                                "TypeError",
-                                "Cannot write to an immutable ArrayBuffer",
-                            ));
-                        }
-                        return Ok(PropSet::Done);
-                    }
-                    if val.is_obj() || val.is_sym() || val.is_bigint() != is_big {
-                        // Converting the value takes user code or throws
-                        if let Some(trap) = self.root_hook("[setElement]") {
-                            return Ok(PropSet::ProxyTrap { trap, handler: r, target: r, key, val, receiver: target });
-                        }
-                    }
-                    if let Some(idx) = idx {
-                        self.write_typed_array(r, idx, val);
-                    }
-                    return Ok(PropSet::Done);
-                }
-                let k = self.to_property_key(key);
-                if let Some(desc) = self.lookup_proto_prop(Some(r), k) {
-                    match desc.kind {
-                        PropKind::Accessor { set, .. } => {
-                            if let Some(s) = set {
-                                return Ok(PropSet::Setter(s, target, val));
-                            }
-                            if self.strict {
-                                return Err(make_error_obj(
-                                    &mut self.heap, &mut self.strings, &self.wk,
-                                    self.realm.type_error_proto, "TypeError",
-                                    "Cannot set property which has only a getter",
-                                ));
-                            }
-                            return Ok(PropSet::Done);
-                        }
-                        PropKind::Data { writable: false, .. } => {
-                            if self.strict {
-                                return Err(make_error_obj(
-                                    &mut self.heap, &mut self.strings, &self.wk,
-                                    self.realm.type_error_proto, "TypeError",
-                                    "Cannot assign to read only property",
-                                ));
-                            }
-                            return Ok(PropSet::Done);
-                        }
-                        PropKind::Data { writable: true, .. } => {}
-                    }
-                }
-                let mapped_target = match self.heap.get(r) {
-                    HeapObj::Object(o) => o.mapped_args.as_ref().and_then(|ma| {
-                        ma.1.iter().find(|(pk, _)| *pk == k).map(|&(_, slot)| (ma.0, slot))
-                    }),
-                    _ => None,
+                let Some(idx) = self.typed_array_key(key) else {
+                    return self.ordinary_set(r, key, val, target);
                 };
-                if let Some((env, slot)) = mapped_target {
-                    self.heap.get_env_mut(env).set_slot(slot, val);
+                if immutable {
+                    return self.set_fails("Cannot write to an immutable ArrayBuffer");
                 }
-                if let Some(props) = self.heap.own_props_mut(r) {
-                    prop_list_set_data(props, k, val);
-                }
-                Ok(PropSet::Done)
-            }
-            HeapObj::RegExp(_) => {
-                let k = self.to_property_key(key);
-                match self.lookup_proto_prop(Some(r), k).map(|d| d.kind) {
-                    Some(PropKind::Accessor { set: Some(s), .. }) => return Ok(PropSet::Setter(s, target, val)),
-                    Some(PropKind::Accessor { set: None, .. }) | Some(PropKind::Data { writable: false, .. }) => {
-                        if self.strict {
-                            return Err(make_error_obj(
-                                &mut self.heap,
-                                &mut self.strings,
-                                &self.wk,
-                                self.realm.type_error_proto,
-                                "TypeError",
-                                "Cannot assign to read only property of a RegExp",
-                            ));
-                        }
-                        return Ok(PropSet::Done);
+                if val.is_obj() || val.is_sym() || val.is_bigint() != is_big {
+                    // Converting the value takes user code or throws
+                    if let Some(trap) = self.root_hook("[setElement]") {
+                        return Ok(PropSet::ProxyTrap { trap, handler: r, target: r, key, val, receiver: target });
                     }
-                    _ => {}
                 }
-                if !self.heap.is_extensible(r) && self.heap.own_props(r).map_or(true, |p| prop_list_get(p, k).is_none()) {
-                    if self.strict {
-                        return Err(make_error_obj(
-                            &mut self.heap,
-                            &mut self.strings,
-                            &self.wk,
-                            self.realm.type_error_proto,
-                            "TypeError",
-                            "Cannot add property, object is not extensible",
-                        ));
-                    }
-                    return Ok(PropSet::Done);
-                }
-                if let Some(props) = self.heap.own_props_mut(r) {
-                    prop_list_set_data(props, k, val);
+                if let Some(idx) = idx {
+                    self.write_typed_array(r, idx, val);
                 }
                 Ok(PropSet::Done)
             }
             HeapObj::SuperRef(sr) => {
                 let receiver = sr.receiver;
-                let proto = sr.proto;
-                let Some(proto_ref) = proto else {
+                let Some(proto) = sr.proto else {
                     return Err(make_error_obj(
                         &mut self.heap,
                         &mut self.strings,
@@ -4099,196 +3823,159 @@ impl Vm {
                         "Cannot set properties of null",
                     ));
                 };
-                let k = self.to_property_key(key);
-                if receiver.as_obj().map_or(false, |r| matches!(self.heap.get(r), HeapObj::Proxy(_) | HeapObj::TypedArray(_)))
-                    || self.find_proto_proxy(proto_ref, k).is_some()
+                // `Reflect.set` knows how these define a property
+                if receiver.as_obj().map_or(false, |r| matches!(self.heap.get(r), HeapObj::Array(_)) || self.is_exotic(r))
+                    || self.is_exotic(proto)
+                    || self.has_exotic_proto(proto)
                 {
                     if let Some(trap) = self.root_hook(if self.strict { "[superSetStrict]" } else { "[superSetSloppy]" }) {
-                        return Ok(PropSet::ProxyTrap { trap, handler: proto_ref, target: proto_ref, key, val, receiver });
+                        return Ok(PropSet::ProxyTrap { trap, handler: proto, target: proto, key, val, receiver });
                     }
                 }
-                if let Some(d) = self.lookup_proto_prop_checked(Some(proto_ref), k)? {
-                    match d.kind {
-                        PropKind::Accessor { set: Some(setter), .. } => {
-                            return Ok(PropSet::Setter(setter, receiver, val));
-                        }
-                        PropKind::Accessor { set: None, .. } => {
-                            if self.strict {
-                                return Err(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Cannot set property which has only a getter"));
-                            }
-                            return Ok(PropSet::Done);
-                        }
-                        PropKind::Data { writable: false, .. } => {
-                            if self.strict {
-                                return Err(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Cannot assign to read only property"));
-                            }
-                            return Ok(PropSet::Done);
-                        }
-                        PropKind::Data { writable: true, .. } => {}
-                    }
-                }
-                let Some(recv_ref) = receiver.as_obj() else {
-                    if self.strict {
-                        return Err(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Cannot create property on primitive"));
-                    }
-                    return Ok(PropSet::Done);
-                };
-                if let HeapObj::Object(o) = self.heap.get(recv_ref) {
-                    if let Some(mns) = &o.module_ns {
-                        if let PropKey::Str(ksr) = k {
-                            if let Some(&(_, tenv, tname)) = mns.iter().find(|(en, _, _)| *en == ksr) {
-                                let te = self.heap.get_env(tenv);
-                                if let Some(slot) = te.resolve_index(tname) {
-                                    if (te.get_flag(slot) & SLOT_TDZ) != 0 {
-                                        let nstr = self.strings.get(tname).to_rust_string();
-                                        return Err(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.reference_error_proto, "ReferenceError", &format!("Cannot access '{nstr}' before initialization")));
-                                    }
-                                    if JsValue::same_value(te.get_slot(slot), val) {
-                                        return Ok(PropSet::Done);
-                                    }
-                                }
-                            }
-                        }
-                        if self.strict {
-                            return Err(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Cannot assign to property of module namespace"));
-                        }
-                        return Ok(PropSet::Done);
-                    }
-                }
-                if let Some(existing) = self.heap.own_props(recv_ref).and_then(|p| prop_list_get(p, k)) {
-                    match existing.kind {
-                        PropKind::Accessor { .. } | PropKind::Data { writable: false, .. } => {
-                            if self.strict {
-                                return Err(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Cannot assign to read only or accessor property"));
-                            }
-                            return Ok(PropSet::Done);
-                        }
-                        PropKind::Data { writable: true, .. } => {
-                            self.heap.define_own_prop(recv_ref, k, PropDesc {
-                                kind: PropKind::Data { value: val, writable: true },
-                                enumerable: existing.enumerable,
-                                configurable: existing.configurable,
-                            });
-                            return Ok(PropSet::Done);
-                        }
-                    }
-                }
-                if matches!(self.heap.get(recv_ref), HeapObj::Object(o) if !o.extensible) {
-                    if self.strict {
-                        return Err(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Cannot add property, object is not extensible"));
-                    }
-                    return Ok(PropSet::Done);
-                }
-                self.heap.define_own_prop(recv_ref, k, PropDesc::data(val));
-                Ok(PropSet::Done)
+                self.ordinary_set(proto, key, val, receiver)
             }
             HeapObj::Proxy(_) => Ok(self.set_through_proxy(r, key, val, target)),
-            _ => {
-                let k = self.to_property_key(key);
-                if let Some(idx) = self.typed_array_key(key) {
-                    if let Some(ta) = self.inherited_typed_array(r, k) {
-                        // The typed array ignores writes to an invalid index
-                        if idx.map_or(false, |i| i < self.typed_array_len(ta)) {
-                            if self.heap.is_extensible(r) {
-                                self.heap.define_own_prop(r, k, PropDesc::data(val));
-                            } else if self.strict {
-                                return Err(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Cannot add property, object is not extensible"));
-                            }
-                        }
-                        return Ok(PropSet::Done);
-                    }
-                }
-                // Check prototype chain for setter accessor or non-writable data property
-                if let Some(desc) = self.lookup_proto_prop(Some(r), k) {
-                    match desc.kind {
-                        PropKind::Accessor { set, .. } => {
-                            if let Some(s) = set {
-                                return Ok(PropSet::Setter(s, target, val));
-                            }
-                            if self.strict {
-                                return Err(make_error_obj(
-                                    &mut self.heap,
-                                    &mut self.strings,
-                                    &self.wk,
-                                    self.realm.type_error_proto,
-                                    "TypeError",
-                                    "Cannot set property which has only a getter",
-                                ));
-                            }
-                            return Ok(PropSet::Done);
-                        }
-                        PropKind::Data { writable: false, .. } => {
-                            if self.strict {
-                                return Err(make_error_obj(
-                                    &mut self.heap,
-                                    &mut self.strings,
-                                    &self.wk,
-                                    self.realm.type_error_proto,
-                                    "TypeError",
-                                    "Cannot assign to read only property",
-                                ));
-                            }
-                            return Ok(PropSet::Done);
-                        }
-                        PropKind::Data { writable: true, .. } => {}
-                    }
-                } else if let Some(pr) = self.find_proto_proxy(r, k) {
-                    return Ok(self.set_through_proxy(pr, key, val, target));
-                }
-                if let HeapObj::Object(o) = self.heap.get(r) {
-                    if o.module_ns.is_some() {
-                        if self.strict {
-                            return Err(make_error_obj(
-                                &mut self.heap,
-                                &mut self.strings,
-                                &self.wk,
-                                self.realm.type_error_proto,
-                                "TypeError",
-                                "Cannot assign to read only property of Module Namespace",
-                            ));
-                        }
-                        return Ok(PropSet::Done);
-                    }
-                }
-                if !self.heap.is_extensible(r) && self.heap.own_props(r).map_or(true, |p| prop_list_get(p, k).is_none()) {
-                    if self.strict {
-                        return Err(make_error_obj(
-                            &mut self.heap,
-                            &mut self.strings,
-                            &self.wk,
-                            self.realm.type_error_proto,
-                            "TypeError",
-                            "Cannot add property, object is not extensible",
-                        ));
-                    }
-                    return Ok(PropSet::Done);
-                }
-                let mapped_target = match self.heap.get(r) {
-                    HeapObj::Object(o) => o.mapped_args.as_ref().and_then(|ma| {
-                        ma.1.iter().find(|(pk, _)| *pk == k).map(|&(_, slot)| (ma.0, slot))
-                    }),
-                    _ => None,
-                };
-                if let Some((env, slot)) = mapped_target {
-                    self.heap.get_env_mut(env).set_slot(slot, val);
-                }
-                if let Some(props) = self.heap.own_props_mut(r) {
-                    prop_list_set_data(props, k, val);
-                }
-                // Sync globalThis property writes back to root_env var bindings
-                if r == self.realm.global_obj {
-                    if let PropKey::Str(sr) = k {
-                        let env = self.heap.get_env_mut(self.root_env);
-                        if let Some(slot) = env.resolve_index(sr) {
-                            if (env.get_flag(slot) & SLOT_VAR) != 0 {
-                                env.set_slot(slot, val);
-                            }
-                        }
-                    }
-                }
-                Ok(PropSet::Done)
+            HeapObj::Object(o) if o.module_ns.is_some() => {
+                self.set_fails("Cannot assign to read only property of Module Namespace")
+            }
+            _ => self.ordinary_set(r, key, val, target),
+        }
+    }
+
+    /// The result of a write that is not allowed
+    fn set_fails(&mut self, message: &str) -> Result<PropSet, JsValue> {
+        if !self.strict {
+            return Ok(PropSet::Done);
+        }
+        Err(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", message))
+    }
+
+    /// Write a property by the rules of ordinary objects: look for it from `start` on, then define it on `receiver`.
+    /// Other objects use this for the keys that are not special to them.
+    fn ordinary_set(&mut self, start: GcRef, key: JsValue, val: JsValue, receiver: JsValue) -> Result<PropSet, JsValue> {
+        let k = self.to_property_key(key);
+        if let Some(result) = self.set_on_chain(start, k, key, val, receiver)? {
+            return Ok(result);
+        }
+        let Some(r) = receiver.as_obj() else { return self.set_fails("Cannot create property on primitive") };
+        let own = self.heap.own_props(r).and_then(|p| prop_list_get(p, k)).map(|d| d.kind);
+        match own {
+            // Only `super` gets here with one of these
+            Some(PropKind::Accessor { .. } | PropKind::Data { writable: false, .. }) => {
+                return self.set_fails("Cannot assign to read only or accessor property");
+            }
+            None if !self.heap.is_extensible(r) => {
+                return self.set_fails("Cannot add property, object is not extensible");
+            }
+            _ => {}
+        }
+        if let HeapObj::Object(crate::heap::JsObject { mapped_args: Some(ma), .. }) = self.heap.get(r) {
+            if let Some(&(_, slot)) = ma.1.iter().find(|(pk, _)| *pk == k) {
+                let env = ma.0;
+                self.heap.get_env_mut(env).set_slot(slot, val);
             }
         }
+        if let Some(props) = self.heap.own_props_mut(r) {
+            prop_list_set_data(props, k, val);
+        }
+        // Sync globalThis property writes back to root_env var bindings
+        if r == self.realm.global_obj {
+            if let PropKey::Str(sr) = k {
+                let env = self.heap.get_env_mut(self.root_env);
+                if let Some(slot) = env.resolve_index(sr) {
+                    if (env.get_flag(slot) & SLOT_VAR) != 0 {
+                        env.set_slot(slot, val);
+                    }
+                }
+            }
+        }
+        Ok(PropSet::Done)
+    }
+
+    /// What the property that an object has or inherits does with a write. None if the receiver gets the value.
+    fn set_on_chain(&mut self, start: GcRef, k: PropKey, key: JsValue, val: JsValue, receiver: JsValue) -> Result<Option<PropSet>, JsValue> {
+        if self.has_exotic_proto(start) {
+            if let Some(idx) = self.typed_array_key(key) {
+                if let Some(ta) = self.inherited_typed_array(start, k) {
+                    // The typed array ignores writes to an invalid index
+                    let is_valid = idx.map_or(false, |i| i < self.typed_array_len(ta));
+                    return Ok(if is_valid { None } else { Some(PropSet::Done) });
+                }
+            }
+            let has_all_keys = |o: &HeapObj| matches!(o, HeapObj::Proxy(_)) || matches!(o, HeapObj::Object(o) if o.module_ns.is_some());
+            if let Some(pr) = self.find_inherited(start, k, has_all_keys) {
+                if self.heap.own_props(start).map_or(true, |p| prop_list_get(p, k).is_none()) {
+                    return if matches!(self.heap.get(pr), HeapObj::Proxy(_)) {
+                        Ok(Some(self.set_through_proxy(pr, key, val, receiver)))
+                    } else {
+                        self.set_fails("Cannot assign to read only property of Module Namespace").map(Some)
+                    };
+                }
+            }
+        }
+        match self.lookup_proto_prop(Some(start), k).map(|d| d.kind) {
+            Some(PropKind::Accessor { set: Some(setter), .. }) => Ok(Some(PropSet::Setter(setter, receiver, val))),
+            Some(PropKind::Accessor { set: None, .. }) => self.set_fails("Cannot set property which has only a getter").map(Some),
+            Some(PropKind::Data { writable: false, .. }) => self.set_fails("Cannot assign to read only property").map(Some),
+            Some(PropKind::Data { writable: true, .. }) | None => Ok(None),
+        }
+    }
+
+    /// `array[idx] = val`
+    fn set_element(&mut self, r: GcRef, idx: usize, key: JsValue, val: JsValue) -> Result<PropSet, JsValue> {
+        let k = self.to_property_key(key);
+        let has_element = matches!(self.heap.get(r), HeapObj::Array(a) if a.get_present(idx).is_some());
+        let has_attributes = self.heap.own_props(r).map_or(false, |p| prop_list_get(p, k).is_some());
+        // An element hides what the prototypes have, unless it is a property with attributes
+        if !has_element || has_attributes {
+            if let Some(result) = self.set_on_chain(r, k, key, val, JsValue::from_obj(r))? {
+                return Ok(result);
+            }
+        }
+        if has_attributes {
+            if let Some(props) = self.heap.own_props_mut(r) {
+                prop_list_set_data(props, k, val);
+            }
+            return Ok(PropSet::Done);
+        }
+        let can_add = match self.heap.get(r) {
+            HeapObj::Array(a) => a.extensible && (idx < a.len() || self.heap.array_len_writable(a, self.wk.length)),
+            _ => false,
+        };
+        if !has_element && !can_add {
+            return self.set_fails("Cannot add property, object is not extensible");
+        }
+        if let HeapObj::Array(a) = self.heap.get_mut(r) {
+            a.set(idx, val);
+        }
+        Ok(PropSet::Done)
+    }
+
+    /// `array.length = val`
+    fn set_length(&mut self, r: GcRef, val: JsValue) -> Result<PropSet, JsValue> {
+        if matches!(self.heap.get(r), HeapObj::Array(a) if !self.heap.array_len_writable(a, self.wk.length)) {
+            return self.set_fails("Cannot assign to read only property 'length'");
+        }
+        if val.is_obj() {
+            if let Some(hook) = self.root_hook(if self.strict { "[setLengthStrict]" } else { "[setLengthSloppy]" }) {
+                return Ok(PropSet::Setter(hook, JsValue::from_obj(r), val));
+            }
+        }
+        let f = value_to_f64(val, &self.strings);
+        if !f.is_finite() || f < 0.0 || f > 4294967295.0 || f.trunc() != f {
+            return Err(make_error_obj(
+                &mut self.heap,
+                &mut self.strings,
+                &self.wk,
+                self.realm.range_error_proto,
+                "RangeError",
+                "Invalid array length",
+            ));
+        }
+        if !self.heap.set_array_len(r, f as usize, &self.strings) {
+            return self.set_fails("Cannot delete property of array");
+        }
+        Ok(PropSet::Done)
     }
 
     /// Unwind the VM frames to handle a thrown JS exception.
