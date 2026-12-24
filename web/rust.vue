@@ -245,7 +245,7 @@ import type { DebugInfo } from '../src/compiler'
 import { createSimulationSession, Sim, SimulationRunner, StageMode, TICKS_PER_SECOND } from './game/sim'
 import { CODE_SNIPPETS, CodeSnippet } from './game/code-snippets'
 import { createTickWaiter } from './game/tick-waiter'
-import { resetVmMathRandom, vmMathRandom } from './vm-deterministic-math'
+import { createRustSession } from './rust-host'
 import {
     linkAndLoadRustModules,
     LoadedRustModule,
@@ -276,20 +276,24 @@ function sameSourceLoc(
     ))
 }
 
-const HOST_PREAMBLE_SOURCE = `
-globalThis.Math.random = __vmMathRandom;
-globalThis.print = function print(val) {
-    __vmPrintRaw(JSON.stringify(val, undefined, 2));
-};
-globalThis.scan = function scan(rays) {
-    __vmWaitForScan(rays);
-    return JSON.parse(__vmGetScanResultJson());
-};
-globalThis.lastMoveDistance = function lastMoveDistance() {
-    __vmWaitForLastMoveDrain();
-    return __vmGetLastMoveDistanceResult();
-};
-`
+/** Every run gets the same random numbers. */
+const RANDOM_SEED = 0x9e3779b1n
+
+const HOST_SETUP = `(host, publish) => {
+    const { stringify, parse } = JSON
+    for (const name of ['clear', 'rotate', 'move', 'shoot', 'won']) publish(name, host[name])
+    publish('print', function print(val) {
+        host.print(stringify(val, undefined, 2))
+    })
+    publish('scan', function scan(rays) {
+        host.waitForScan(rays)
+        return parse(host.getScanResult())
+    })
+    publish('lastMoveDistance', function lastMoveDistance() {
+        host.waitForLastMove()
+        return host.getLastMoveDistance()
+    })
+}`
 
 export default defineComponent({
     components: {
@@ -529,7 +533,6 @@ export default defineComponent({
         },
         async setupExecution(): Promise<boolean> {
             this.releaseVmExecution()
-            resetVmMathRandom()
             this.selectedFrameIndex = 0
             try {
                 if (!this.wasmModule) {
@@ -537,94 +540,59 @@ export default defineComponent({
                     this.wasmModule = await loadRustVmModule(wasmUrl)
                     this.result = ''
                 }
-                const instance = new WebAssembly.Instance(this.wasmModule)
-                const session = new RustVmSession(instance, (src, flags, hasPrivateName) => {
-                    const [evalWords] = compile(src, {
-                        evalMode: true,
-                        runtimeEval: (flags & 1) !== 0,
-                        withStrict: (flags & 2) !== 0,
-                        allowDirectEvalNewTarget: (flags & 4) !== 0,
-                        allowDirectEvalSuperProperty: (flags & 8) !== 0,
-                        inClassInitializer: (flags & 16) !== 0,
-                        hasPrivateName,
-                    })
-                    return evalWords
-                })
-                session.setDebugEnabled(true)
-
                 const { sim, runner } = createSimulationSession({ stageMode: this.stageMode })
                 this.sim = sim
                 this.simRunner = runner
+
+                const session = createRustSession(this.wasmModule, {
+                    seed: RANDOM_SEED,
+                    setup: HOST_SETUP,
+                    functions: {
+                        print: ctx => {
+                            this.result += ctx.argString(0) + '\n'
+                        },
+                        clear: () => {
+                            this.result = ''
+                        },
+                        rotate: ctx => {
+                            const deg = ctx.argNumber(0) || 0
+                            if (deg !== 0) sim.beginRotateRadians((deg * Math.PI) / 180)
+                        },
+                        move: ctx => {
+                            const dist = ctx.argNumber(0) || 0
+                            if (dist !== 0) sim.beginMove(dist)
+                            ctx.returnNumber(0)
+                        },
+                        shoot: () => {
+                            sim.beginShoot()
+                        },
+                        won: ctx => {
+                            ctx.returnBoolean(sim.view.won)
+                        },
+                        waitForScan: ctx => {
+                            sim.armScanBarrier(ctx.argNumber(0) || 36)
+                        },
+                        getScanResult: ctx => {
+                            let json = '[]'
+                            sim.deliverScanResult(res => {
+                                json = JSON.stringify(res)
+                            })
+                            ctx.returnString(json)
+                        },
+                        waitForLastMove: () => {
+                            sim.armLastMoveDistanceBarrier()
+                        },
+                        getLastMoveDistance: ctx => {
+                            let dist = 0
+                            sim.deliverLastMoveDistanceResult(d => {
+                                dist = d
+                            })
+                            ctx.returnNumber(dist)
+                        },
+                    },
+                })
+                session.setDebugEnabled(true)
                 session.setHostYieldCheck(() => sim.vmBarrierBlocksExecution())
-
-                session.registerHostFunction('__vmMathRandom', ctx => {
-                    ctx.returnNumber(vmMathRandom())
-                })
-                session.registerHostFunction('__vmPrintRaw', ctx => {
-                    this.result += ctx.argString(0) + '\n'
-                    ctx.returnUndefined()
-                })
-                session.registerHostFunction('clear', ctx => {
-                    this.result = ''
-                    ctx.returnUndefined()
-                })
-                session.registerHostFunction('rotate', ctx => {
-                    const deg = ctx.argNumber(0) || 0
-                    if (deg !== 0) sim.beginRotateRadians((deg * Math.PI) / 180)
-                    ctx.returnUndefined()
-                })
-                session.registerHostFunction('move', ctx => {
-                    const dist = ctx.argNumber(0) || 0
-                    if (dist !== 0) sim.beginMove(dist)
-                    ctx.returnNumber(0)
-                })
-                session.registerHostFunction('shoot', ctx => {
-                    sim.beginShoot()
-                    ctx.returnUndefined()
-                })
-                session.registerHostFunction('won', ctx => {
-                    ctx.returnBoolean(sim.view.won)
-                })
-                session.registerHostFunction('__vmWaitForScan', ctx => {
-                    sim.armScanBarrier(ctx.argNumber(0) || 36)
-                    ctx.returnUndefined()
-                })
-                session.registerHostFunction('__vmGetScanResultJson', ctx => {
-                    let json = '[]'
-                    sim.deliverScanResult(res => {
-                        json = JSON.stringify(res)
-                    })
-                    ctx.returnString(json)
-                })
-                session.registerHostFunction('__vmWaitForLastMoveDrain', ctx => {
-                    sim.armLastMoveDistanceBarrier()
-                    ctx.returnUndefined()
-                })
-                session.registerHostFunction('__vmGetLastMoveDistanceResult', ctx => {
-                    let dist = 0
-                    sim.deliverLastMoveDistanceResult(d => {
-                        dist = d
-                    })
-                    ctx.returnNumber(dist)
-                })
-
-                // Install JS wrappers for `scan` and `lastMoveDistance` on globalThis
-                const [preambleProgram] = compile(HOST_PREAMBLE_SOURCE, { evalMode: true })
-                const preSt = session.loadProgram(preambleProgram)
-                if (preSt !== VM_STATUS.DONE) {
-                    session.dispose()
-                    this.result += 'Failed to load host preamble into Rust VM\n'
-                    return false
-                }
-                while (true) {
-                    const st = session.step(50000)
-                    if (st === VM_STATUS.DONE) break
-                    if (st === VM_STATUS.THROWN || st === VM_STATUS.ERROR) {
-                        session.dispose()
-                        this.result += `Failed to initialize host globals: ${st === VM_STATUS.THROWN ? session.formatError() : session.formatVmError()}\n`
-                        return false
-                    }
-                }
 
                 const linked = linkAndLoadRustModules(session, this.files, entryName)
                 this.moduleOrder = linked.order

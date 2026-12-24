@@ -185,6 +185,10 @@ export class RustVmSession {
         this.exp.vm_seed_random(this.handle, crypto.getRandomValues(new BigUint64Array(1))[0])
     }
 
+    seedRandom(seed: bigint): void {
+        this.exp.vm_seed_random(this.handle, seed)
+    }
+
     dispose(): void {
         this.exp.vm_free(this.handle)
     }

@@ -168,6 +168,7 @@ import {
     RustVmSession,
     VM_STATUS,
 } from './rust-vm-adapter'
+import { createRustSession } from './rust-host'
 import wasmUrl from '../lib/wasm-lab/core-rust-linear.wasm'
 
 type State = 'play' | 'paused' | 'idle'
@@ -259,20 +260,24 @@ console.log([...range(1, 10)])
     },
 ]
 
-const HOST_PREAMBLE_SOURCE = `
-function __vmFormatArg(v) {
-  if (typeof v === 'object' && v !== null) {
-    try { return JSON.stringify(v, null, 2); } catch (e) {}
-  }
-  return String(v);
-}
-function print() {
-  var out = [];
-  for (var i = 0; i < arguments.length; i++) out.push(__vmFormatArg(arguments[i]));
-  __vmPrintRaw(out.join(' '));
-}
-var console = { log: print, info: print, warn: print, error: print };
-`
+const HOST_SETUP = `(host, publish) => {
+    const { stringify } = JSON
+    const format = value => {
+        if (typeof value === 'object' && value !== null) {
+            try { return stringify(value, null, 2) } catch {}
+        }
+        return String(value)
+    }
+    const write = (...args) => host.print(args.map(format).join(' '))
+    publish('clear', host.clear)
+    publish('print', function print(...args) { write(...args) })
+    publish('console', {
+        log(...args) { write(...args) },
+        info(...args) { write(...args) },
+        warn(...args) { write(...args) },
+        error(...args) { write(...args) },
+    })
+}`
 
 function sameSourceLoc(
     progA: number,
@@ -521,58 +526,24 @@ export default defineComponent({
             }
             return this.wasmModule
         },
-        async createBaseSession(): Promise<RustVmSession | null> {
-            const wasmModule = await this.ensureWasmModule()
-            const instance = new WebAssembly.Instance(wasmModule)
-            const session = new RustVmSession(instance, (src, flags, hasPrivateName) => {
-                const [evalWords] = compile(src, {
-                    evalMode: true,
-                    runtimeEval: (flags & 1) !== 0,
-                    withStrict: (flags & 2) !== 0,
-                    allowDirectEvalNewTarget: (flags & 4) !== 0,
-                    allowDirectEvalSuperProperty: (flags & 8) !== 0,
-                    inClassInitializer: (flags & 16) !== 0,
-                    hasPrivateName,
-                })
-                return evalWords
+        async createBaseSession(): Promise<RustVmSession> {
+            return createRustSession(await this.ensureWasmModule(), {
+                setup: HOST_SETUP,
+                functions: {
+                    print: ctx => {
+                        this.result += ctx.argString(0) + '\n'
+                    },
+                    clear: () => {
+                        this.result = ''
+                    },
+                },
             })
-            session.registerHostFunction('__vmPrintRaw', ctx => {
-                this.result += ctx.argString(0) + '\n'
-                ctx.returnUndefined()
-            })
-            session.registerHostFunction('clear', ctx => {
-                this.result = ''
-                ctx.returnUndefined()
-            })
-
-            const [preambleProgram] = compile(HOST_PREAMBLE_SOURCE, { evalMode: true })
-            const preSt = session.loadProgram(
-                preambleProgram,
-                getProgramSource(preambleProgram),
-                getProgramFunctionSpans(preambleProgram)
-            )
-            if (preSt !== VM_STATUS.DONE) {
-                session.dispose()
-                this.result += 'Failed to load host preamble into Rust VM\n'
-                return null
-            }
-            while (true) {
-                const st = session.step(50000)
-                if (st === VM_STATUS.DONE) break
-                if (st === VM_STATUS.THROWN || st === VM_STATUS.ERROR) {
-                    session.dispose()
-                    this.result += `Failed to initialize host globals: ${st === VM_STATUS.THROWN ? session.formatError() : session.formatVmError()}\n`
-                    return null
-                }
-            }
-            return session
         },
         async setupExecution(): Promise<boolean> {
             this.releaseVmExecution()
             this.selectedFrameIndex = 0
             try {
                 const session = await this.createBaseSession()
-                if (!session) return false
                 session.setDebugEnabled(true)
 
                 const linked = linkAndLoadRustModules(session, this.files, entryName)
@@ -911,9 +882,7 @@ export default defineComponent({
             // When idle, evaluate in a persistent global Rust VM REPL session
             try {
                 if (!this.replSession) {
-                    const s = await this.createBaseSession()
-                    if (!s) return
-                    this.replSession = s
+                    this.replSession = await this.createBaseSession()
                 }
                 const rs = this.replSession
                 const loadSt = rs.loadExtraProgram(

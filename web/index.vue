@@ -335,22 +335,21 @@ function makeGlobalThis() {
 
     const obj: any = {}
 
-    for (let name of names) {
-        if (Reflect.has(globalThis, name)) {
-            obj[name] = (globalThis as any)[name]
-        }
+    const define = (name: string, value: unknown) => {
+        // Not enumerable, like in a real global object
+        Reflect.defineProperty(obj, name, { value, writable: true, configurable: true })
     }
 
-    Reflect.defineProperty(obj, 'globalThis', {
-        enumerable: true,
-        configurable: false,
-        value: obj
-    })
+    for (const name of names) {
+        if (Reflect.has(globalThis, name)) define(name, (globalThis as any)[name])
+    }
+    define('globalThis', obj)
 
     return obj
 }
 
-const fakeGlobalThis = makeGlobalThis()
+/** Global object of the current run. Each run gets a new one, so that globals of the last run are gone. */
+let vmGlobalThis = makeGlobalThis()
 
 function sameSourceMapPos(
     a: [number, number, number, number] | undefined,
@@ -948,6 +947,7 @@ export default defineComponent({
         },
         setupExecution(): boolean {
             resetVmMathRandom()
+            vmGlobalThis = makeGlobalThis()
             this.selectedDebugFrameIndex = null
             this.debugPausePtr = null
             const clear = () => { this.result = '' }
@@ -991,7 +991,7 @@ export default defineComponent({
             }
             const won = () => sim.view.won
 
-            const hostRedirects = createVmHostRedirects(compile, () => this.getDebugPauseCallback(), fakeGlobalThis)
+            const hostRedirects = createVmHostRedirects(compile, () => this.getDebugPauseCallback(), vmGlobalThis)
             this.vmHostRedirects = hostRedirects.redirects
 
             const [scanPolyProgram] = compile(`function vmScanPoly(rays) {
@@ -1005,7 +1005,7 @@ vmScanPoly`, { evalMode: true })
             const scan = run(
                 scanPolyProgram,
                 0,
-                fakeGlobalThis,
+                vmGlobalThis,
                 [{ waitForScan, getScanResult, __proto__: null }],
                 undefined,
                 [],
@@ -1025,7 +1025,7 @@ vmLastMovePoly`, { evalMode: true })
             const lastMoveDistance = run(
                 lastMovePolyProgram,
                 0,
-                fakeGlobalThis,
+                vmGlobalThis,
                 [{ waitForLastMoveDrain, getLastMoveDistanceResult, __proto__: null }],
                 undefined,
                 [],
@@ -1038,8 +1038,8 @@ vmLastMovePoly`, { evalMode: true })
             const debug = () => this.getDebugPauseCallback()
             try {
                 if (this.selectedSnippetId === 'modules' || this.files.length > 1) {
-                    const project = linkProject(this.files, fakeGlobalThis, record =>
-                        getExecution(record.compiled.program, 0, fakeGlobalThis, [bindings, record.environment],
+                    const project = linkProject(this.files, vmGlobalThis, record =>
+                        getExecution(record.compiled.program, 0, vmGlobalThis, [bindings, record.environment],
                             undefined, [], debug, compile, hostRedirects.redirects))
                     this.sections = project.sections
                     this.execution = markRaw(project.cursor)
@@ -1048,7 +1048,7 @@ vmLastMovePoly`, { evalMode: true })
                     const [program, info] = compile(this.files[0].code, { range: true })
                     this.debugInfo = markRaw(info)
                     this.sections = new Map([[program, { name: entryName, info }]])
-                    this.execution = markRaw(getExecution(program, 0, fakeGlobalThis, [bindings],
+                    this.execution = markRaw(getExecution(program, 0, vmGlobalThis, [bindings],
                         undefined, [], debug, compile, hostRedirects.redirects))
                 }
             } catch (error) {
@@ -1130,7 +1130,7 @@ vmLastMovePoly`, { evalMode: true })
                     result = run(
                         programData,
                         0,
-                        fakeGlobalThis,
+                        vmGlobalThis,
                         replScopes,
                         undefined,
                         [],
