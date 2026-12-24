@@ -8,6 +8,7 @@
     const AtomicsObj = Atomics;
     const NumberCtor = Number;
     const ProxyCtor = Proxy;
+    const ErrorCtor = Error;
     const ReferenceErrorCtor = ReferenceError;
     const StringCtor = String;
     let SuppressedErrorCtor = SuppressedError;
@@ -16,7 +17,8 @@
     const arrIndexOf = Array.prototype.indexOf;
     const arrJoin = Array.prototype.join;
     const arrPop = Array.prototype.pop;
-    const arrPush = Array.prototype.push;
+    // Appends without the setters that a program may have put on Array.prototype or Object.prototype
+    const arrPush = __vm__.append;
     const indirectEval = eval;
     const isFiniteFn = isFinite;
     const mathCeil = Math.ceil;
@@ -603,7 +605,7 @@
                 let found = false;
                 for (let i = 0; i < open.length; i++) {
                     if (!found && open[i] === iter) found = true;
-                    else open[n++] = open[i];
+                    else createData(open, n++, open[i]);
                 }
                 open.length = n;
             };
@@ -1150,6 +1152,14 @@
         const arrayValues = arrProto.values;
         const arrayIterProto = Object.getPrototypeOf([].values());
         const arrayIterNext = arrayIterProto.next;
+        const { moveArrayIterator } = __vm__;
+        // A step of an array iterator that reads a getter or a proxy. The VM ended the iterator, in case this throws.
+        __vm__.defineRootHook("[arrayStep]", (iter, O, index, kind) => {
+            if (index >= toLength(O.length)) return { value: undefined, done: true };
+            const value = kind === 1 ? index : O[index];
+            moveArrayIterator(iter, index + 1);
+            return { value: kind === 2 ? [index, value] : value, done: false };
+        });
         function valuesOf(obj, method) {
             const list = rawList();
             let n = 0;
@@ -1437,7 +1447,7 @@
                 if (from + count > curLen) count = curLen - from;
                 if (to + count > curLen) count = curLen - to;
                 if (count > 0) {
-                    const tmp = new ArrayCtor(count);
+                    const tmp = rawList();
                     for (let i = 0; i < count; i++) tmp[i] = this[from + i];
                     for (let i = 0; i < count; i++) this[to + i] = tmp[i];
                 }
@@ -1876,6 +1886,13 @@
         return target;
     });
 
+    // The constructor would iterate `errors`, which a program can observe
+    function allRejected(errors) {
+        const err = rawSetProto(new ErrorCtor("All promises were rejected"), AggregateErrorCtor.prototype);
+        defineProperty(err, "errors", { __proto__: null, value: errors, writable: true, enumerable: false, configurable: true });
+        return err;
+    }
+
     // --- Promise.try, Promise.resolve/reject, Promise.prototype.catch/finally, Promise.all/race/allSettled/any ---
     function newPromiseCapability(C) {
         if (typeof C !== "function") {
@@ -2198,13 +2215,13 @@
                     alreadyCalled = true;
                     defineProperty(errors, curIdx, { __proto__: null, value: r, writable: true, enumerable: true, configurable: true });
                     remaining--;
-                    if (remaining === 0) rApply(cap.reject, undefined, [new AggregateErrorCtor(errors, "All promises were rejected")]);
+                    if (remaining === 0) rApply(cap.reject, undefined, [allRejected(errors)]);
                 };
                 __vm__.setMeta(onRejected, "", 1, false);
                 nextPromise.then(cap.resolve, onRejected); // observable
             });
             remaining--;
-            if (remaining === 0) rApply(cap.reject, undefined, [new AggregateErrorCtor(errors, "All promises were rejected")]);
+            if (remaining === 0) rApply(cap.reject, undefined, [allRejected(errors)]);
         } catch (e) {
             rApply(cap.reject, undefined, [e]);
         }
@@ -2633,7 +2650,7 @@
         if (actual < 0 || actual >= len) throw new RangeErrorCtor("Invalid index");
         const A = new ArrayCtor(len);
         for (let k = 0; k < len; k++) {
-            A[k] = k === actual ? value : O[k];
+            createData(A, k, k === actual ? value : O[k]);
         }
         return A;
     }, 2);
@@ -2643,7 +2660,7 @@
         const O = ObjectCtor(this);
         const len = toLength(O.length);
         const A = new ArrayCtor(len);
-        for (let k = 0; k < len; k++) A[k] = O[len - 1 - k];
+        for (let k = 0; k < len; k++) createData(A, k, O[len - 1 - k]);
         return A;
     }, 0);
 
@@ -2662,9 +2679,9 @@
         if (newLen > 9007199254740991) throw new TypeErrorCtor("Invalid array length");
         const A = new ArrayCtor(newLen);
         let i = 0;
-        for (; i < actualStart; i++) A[i] = O[i];
-        for (let j = 0; j < insertCount; j++) A[i++] = arguments[2 + j];
-        for (let r = actualStart + actualSkip; r < len; r++) A[i++] = O[r];
+        for (; i < actualStart; i++) createData(A, i, O[i]);
+        for (let j = 0; j < insertCount; j++) createData(A, i++, arguments[2 + j]);
+        for (let r = actualStart + actualSkip; r < len; r++) createData(A, i++, O[r]);
         return A;
     }, 2);
 
@@ -4555,13 +4572,13 @@
             if (!isElementKey(O, key)) return origGetOwnDesc(O, key);
             if (!(key in O)) return undefined;
             const mutable = !vmTaInfo(O, 4);
-            return { __proto__: null, value: O[key], writable: mutable, enumerable: true, configurable: mutable };
+            return fromPropDesc({ __proto__: null, value: O[key], writable: mutable, enumerable: true, configurable: mutable });
         }
         // [[DefineOwnProperty]] of a typed array element, or undefined when `key` is an ordinary key
         function defineElement(O, key, desc) {
             if (!isElementKey(O, key)) return undefined;
             if (!(key in O)) return false;
-            if (vmTaInfo(O, 4)) return isCompatiblePropDesc(true, desc, getOwnDesc(O, key));
+            if (vmTaInfo(O, 4)) return isCompatiblePropDesc(true, desc, internalDesc(O, key));
             if (desc.configurable === false || desc.enumerable === false || desc.writable === false || isAccessorDesc(desc)) return false;
             if ("value" in desc) O[key] = desc.value;
             return true;
@@ -4580,7 +4597,7 @@
                 const descObj = fromPropDesc(desc);
                 const ok = !!rApply(trap, handler, [target, key, descObj]);
                 if (!ok) return false;
-                const targetDesc = reflGetOwnPropDesc(target, key);
+                const targetDesc = internalDesc(target, key);
                 const ext = reflIsExtensible(target);
                 const settingConfigFalse = ("configurable" in desc) && !desc.configurable;
                 if (targetDesc === undefined) {
@@ -4631,6 +4648,11 @@
             return origDefProp(O, key, desc);
         }
 
+        // A descriptor for the built-ins, which has nothing to do with what a program put on Object.prototype
+        function internalDesc(O, P) {
+            const desc = reflGetOwnPropDesc(O, P);
+            return desc === undefined ? undefined : rawSetProto(desc, null);
+        }
         function reflGetOwnPropDesc(O, P) {
             if (!isObjLike(O)) throw new TypeErrorCtor("Reflect.getOwnPropertyDescriptor called on non-object");
             const key = toPropKey(P);
@@ -4644,7 +4666,7 @@
                 if (res !== undefined && !isObjLike(res)) {
                     throw new TypeErrorCtor("'getOwnPropertyDescriptor' on proxy: trap returned neither object nor undefined");
                 }
-                const targetDesc = reflGetOwnPropDesc(target, key);
+                const targetDesc = internalDesc(target, key);
                 if (res === undefined) {
                     if (targetDesc !== undefined && (!targetDesc.configurable || !reflIsExtensible(target))) {
                         throw new TypeErrorCtor("'getOwnPropertyDescriptor' on proxy: trap returned undefined for non-configurable property");
@@ -4696,7 +4718,7 @@
             const key = toPropKey(V);
             if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
             const obj = ObjectCtor(this);
-            const d = reflGetOwnPropDesc(obj, key);
+            const d = internalDesc(obj, key);
             return d !== undefined && !!d.enumerable;
         }, 1);
 
@@ -4777,7 +4799,7 @@
                 const targetCfg = [];
                 for (let i = 0; i < targetKeys.length; i++) {
                     const tk = targetKeys[i];
-                    const td = reflGetOwnPropDesc(target, tk);
+                    const td = internalDesc(target, tk);
                     if (td !== undefined && !td.configurable) vmCall(arrPush, targetNonCfg, tk);
                     else if (td !== undefined) vmCall(arrPush, targetCfg, tk);
                 }
@@ -4837,7 +4859,7 @@
                 const out = [];
                 for (let i = 0; i < all.length; i++) {
                     if (typeof all[i] === "string") {
-                        const d = reflGetOwnPropDesc(O, all[i]);
+                        const d = internalDesc(O, all[i]);
                         if (d !== undefined && d.enumerable) vmCall(arrPush, out, all[i]);
                     }
                 }
@@ -4857,7 +4879,7 @@
                 if (trap === undefined) return reflHas(target, key);
                 const ok = !!rApply(trap, handler, [target, key]);
                 if (!ok) {
-                    const td = reflGetOwnPropDesc(target, key);
+                    const td = internalDesc(target, key);
                     if (td !== undefined && (!td.configurable || !reflIsExtensible(target))) {
                         throw new TypeErrorCtor("'has' on proxy: trap returned falsish for non-configurable or non-extensible property");
                     }
@@ -4878,7 +4900,7 @@
                 if (trap === undefined) return reflDeleteProperty(target, key);
                 const ok = !!rApply(trap, handler, [target, key]);
                 if (!ok) return false;
-                const td = reflGetOwnPropDesc(target, key);
+                const td = internalDesc(target, key);
                 if (td !== undefined && (!td.configurable || !reflIsExtensible(target))) {
                     throw new TypeErrorCtor("'deleteProperty' on proxy: trap returned truish for non-configurable property");
                 }
@@ -5011,7 +5033,7 @@
         }
 
         full.ownKeys = reflOwnKeys;
-        full.getOwnDesc = reflGetOwnPropDesc;
+        full.getOwnDesc = internalDesc;
         full.defineProperty = objDefineProperty;
         full.keys = objKeys;
         const Reflect_construct = Reflect.construct;
@@ -5029,7 +5051,7 @@
                 const trap = getTrap(handler, "get");
                 if (trap === undefined) return reflGet(target, key, recv);
                 const res = rApply(trap, handler, [target, key, recv]);
-                const td = reflGetOwnPropDesc(target, key);
+                const td = internalDesc(target, key);
                 if (td !== undefined && !td.configurable) {
                     if (isDataDesc(td) && !td.writable && !objectIs(res, td.value)) {
                         throw new TypeErrorCtor("'get' on proxy: property is read-only and non-configurable but trap did not return its actual value");
@@ -5054,7 +5076,7 @@
             if (isDataDesc(ownDesc)) {
                 if (!ownDesc.writable) return false;
                 if (!isObjLike(Receiver)) return false;
-                const existing = reflGetOwnPropDesc(Receiver, P);
+                const existing = internalDesc(Receiver, P);
                 if (existing !== undefined) {
                     if (isAccessorDesc(existing)) return false;
                     if (!existing.writable) return false;
@@ -5080,7 +5102,7 @@
                 if (trap === undefined) return reflSet(target, key, V, recv);
                 const ok = !!rApply(trap, handler, [target, key, V, recv]);
                 if (!ok) return false;
-                const td = reflGetOwnPropDesc(target, key);
+                const td = internalDesc(target, key);
                 if (td !== undefined && !td.configurable) {
                     if (isDataDesc(td) && !td.writable && !objectIs(V, td.value)) {
                         throw new TypeErrorCtor("'set' on proxy: trap returned truish for read-only non-configurable property with different value");
@@ -5100,7 +5122,7 @@
                 }
                 if (!(key in O)) return true;
             }
-            const ownDesc = getOwnDesc(O, key);
+            const ownDesc = internalDesc(O, key);
             return ordinarySetWithOwnDesc(O, key, V, recv, ownDesc);
         }
 
@@ -5133,7 +5155,7 @@
                 for (let i = 0; i < own.length; i++) {
                     const k = own[i];
                     if (typeof k !== "string" || k in seen) continue;
-                    const d = reflGetOwnPropDesc(cur, k);
+                    const d = internalDesc(cur, k);
                     if (d === undefined) continue;
                     seen[k] = true;
                     if (d.enumerable) createData(keys, n++, k);
@@ -5159,9 +5181,9 @@
             if (!reflSet(O, P, V, receiver)) throw new TypeErrorCtor("'set' on proxy: trap returned falsish");
         });
         __vm__.defineRootHook("[setLengthStrict]", function (value) {
-            if (!reflDefineProperty(this, "length", { value })) throw new TypeErrorCtor("Cannot assign to read only property 'length'");
+            if (!reflDefineProperty(this, "length", { __proto__: null, value })) throw new TypeErrorCtor("Cannot assign to read only property 'length'");
         });
-        __vm__.defineRootHook("[setLengthSloppy]", function (value) { reflDefineProperty(this, "length", { value }); });
+        __vm__.defineRootHook("[setLengthSloppy]", function (value) { reflDefineProperty(this, "length", { __proto__: null, value }); });
         __vm__.defineRootHook("[defineField]", function (obj, key, val) {
             defineProperty(obj, key, { __proto__: null, value: val, writable: true, enumerable: true, configurable: true });
         });
@@ -5176,16 +5198,16 @@
             const keys = reflOwnKeys(O);
             if (level === "sealed") {
                 for (let i = 0; i < keys.length; i++) {
-                    if (!reflDefineProperty(O, keys[i], { configurable: false })) {
+                    if (!reflDefineProperty(O, keys[i], { __proto__: null, configurable: false })) {
                         throw new TypeErrorCtor("Cannot redefine property");
                     }
                 }
             } else {
                 for (let i = 0; i < keys.length; i++) {
                     const k = keys[i];
-                    const cur = reflGetOwnPropDesc(O, k);
+                    const cur = internalDesc(O, k);
                     if (cur !== undefined) {
-                        const desc = isAccessorDesc(cur) ? { configurable: false } : { configurable: false, writable: false };
+                        const desc = isAccessorDesc(cur) ? { __proto__: null, configurable: false } : { __proto__: null, configurable: false, writable: false };
                         if (!reflDefineProperty(O, k, desc)) {
                             throw new TypeErrorCtor("Cannot redefine property");
                         }
@@ -5199,7 +5221,7 @@
             if (reflIsExtensible(O)) return false;
             const keys = reflOwnKeys(O);
             for (let i = 0; i < keys.length; i++) {
-                const d = reflGetOwnPropDesc(O, keys[i]);
+                const d = internalDesc(O, keys[i]);
                 if (d !== undefined) {
                     if (d.configurable) return false;
                     if (level === "frozen" && isDataDesc(d) && d.writable) return false;
@@ -5245,7 +5267,7 @@
             const list = [];
             let n = 0;
             for (let i = 0; i < keys.length; i++) {
-                const d = reflGetOwnPropDesc(props, keys[i]);
+                const d = internalDesc(props, keys[i]);
                 if (d !== undefined && d.enumerable) createData(list, n++, [keys[i], toPropDesc(props[keys[i]])]);
             }
             for (let i = 0; i < n; i++) objDefineProperty(O, list[i][0], list[i][1]);
@@ -5268,7 +5290,7 @@
                 if (plain) {
                     if (!rApply(origIsEnumerable, from, [k])) continue;
                 } else {
-                    const d = reflGetOwnPropDesc(from, k);
+                    const d = internalDesc(from, k);
                     if (d === undefined || !d.enumerable) continue;
                 }
                 fn(k);
@@ -5380,7 +5402,7 @@
     objIsPrototypeOf = Object.prototype.isPrototypeOf;
     objectCreate = Object.create;
     objectFreeze = Object.freeze;
-    objectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+    objectGetOwnPropertyDescriptor = full.getOwnDesc;
     objectGetOwnPropertyNames = Object.getOwnPropertyNames;
     objectGetPrototypeOf = Object.getPrototypeOf;
     objectIs = Object.is;
@@ -5390,7 +5412,7 @@
     reflectDefineProperty = Reflect.defineProperty;
     reflectDeleteProperty = Reflect.deleteProperty;
     reflectGet = Reflect.get;
-    reflectGetOwnPropertyDescriptor = Reflect.getOwnPropertyDescriptor;
+    reflectGetOwnPropertyDescriptor = full.getOwnDesc;
     reflectHas = Reflect.has;
     reflectOwnKeys = Reflect.ownKeys;
     rejectPromise = Promise.reject;

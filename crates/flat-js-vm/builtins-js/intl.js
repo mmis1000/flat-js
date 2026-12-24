@@ -1539,7 +1539,7 @@
                 } else {
                     const general = calendarData(base, "buddhist").list;
                     for (let i = 0; i < general.length; i++) push(list, general[i]);
-                    for (let i = 0; i < indexes.length; i++) list[s.changes[i]] = strings[indexes[i]];
+                    for (let i = 0; i < indexes.length; i++) createData(list, s.changes[i], strings[indexes[i]]);
                 }
                 s.list = setPrototypeOf(list, null);
             }

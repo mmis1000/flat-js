@@ -18,7 +18,7 @@ use crate::builtins::{
     B_AGGREGATE_ERROR_CTOR, B_ERROR_CTOR, B_VM_CALL, B_VM_MOD_SET_DEFERRED_NS, B_VM_EXEC_MOD_BODY, B_VM_CALLER_NAME, B_VM_MOD_INFO, B_VM_MOD_SET_STATUS,
 };
 use crate::heap::{
-    prop_list_define, prop_list_delete, prop_list_get, prop_list_get_mut, prop_list_set_data, ENV_CATCH, ENV_GLOBAL,
+    is_plain_array, prop_list_define, prop_list_delete, prop_list_get, prop_list_get_mut, prop_list_set_data, ENV_CATCH, ENV_GLOBAL,
     ENV_PARAM, ENV_VAR, Heap, HeapObj, JsArray,
     JsAutoAccessorFn, JsEnv, JsFn, JsGenerator, JsIterKind, JsIterator, JsObject, JsPrivateBrand,
     JsPromise, JsPromiseResolver, JsProxy, JsRegExp, JsSuperRef,
@@ -403,8 +403,10 @@ pub(crate) struct ArraySpreadCont {
     pub dst_arr: GcRef,
     pub iterable: JsValue,
     pub iter_obj: JsValue,
+    /// The `next` method, read once; EMPTY before that
+    pub next_fn: JsValue,
     pub step_res: JsValue,
-    /// 0 = waiting for @@iterator(), 1 = waiting for next(), 2 = waiting for done getter, 3 = waiting for value getter, 4 = waiting for @@iterator getter/proxy trap
+    /// 0 = waiting for @@iterator(), 1 = waiting for next(), 2 = waiting for done getter, 3 = waiting for value getter, 4 = waiting for @@iterator getter/proxy trap, 5 = waiting for the getter of next
     pub stage: u8,
     pub slot: usize,
     pub next_pc: usize,
@@ -509,15 +511,6 @@ pub(crate) struct ReflectSetCont {
     pub receiver_proxy: GcRef,
     pub key: JsValue,
     pub val: JsValue,
-    pub ret_dst: usize,
-    pub caller_pc: usize,
-    pub caller: Caller,
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct IterWrapCont {
-    pub is_entry: bool,
-    pub idx: usize,
     pub ret_dst: usize,
     pub caller_pc: usize,
     pub caller: Caller,
@@ -629,7 +622,6 @@ pub(crate) enum NativeContinuation {
     InstanceOfCheck(InstanceOfCont),
     WithUnscopables(WithUnscopablesCont),
     ReflectSet(ReflectSetCont),
-    IterWrapResult(IterWrapCont),
     IterClose(IterCloseCont),
     ToPrimitive(ToPrimitiveCont),
     ProxyCallTrap(ProxyCallTrapCont),
@@ -798,6 +790,9 @@ pub struct Vm {
     pub wk: WellKnownStrings,
     pub heap: Heap,
     pub realm: Realm,
+    /// The state in which Array.prototype and Object.prototype had no indexed property: the array prototype,
+    /// the lengths of both property lists and `REMOVED_PROPS`
+    no_index_state: std::cell::Cell<Option<(GcRef, usize, usize, u32)>>,
     pub realms: Vec<Realm>,
     pub cur_realm_id: u16,
 
@@ -919,6 +914,7 @@ pub(crate) fn trace_suspended_state(
                 sc.caller.trace(t);
                 t.val(sc.iterable);
                 t.val(sc.iter_obj);
+                t.val(sc.next_fn);
                 t.val(sc.step_res);
             }
             NativeContinuation::DisposableMethod(dm) => {
@@ -960,9 +956,6 @@ pub(crate) fn trace_suspended_state(
                 t.val(rs.key);
                 t.val(rs.val);
                 rs.caller.trace(t);
-            }
-            NativeContinuation::IterWrapResult(iw) => {
-                iw.caller.trace(t);
             }
             NativeContinuation::IterClose(ic) => {
                 t.val(ic.iter_val);
@@ -1137,6 +1130,7 @@ impl Vm {
             pending_host_call: None,
             last_result: JsValue::UNDEFINED,
             last_error: JsValue::UNDEFINED,
+            no_index_state: std::cell::Cell::new(None),
             debug_enabled: false,
             debug_saved_state: None,
             name_scratch: Vec::with_capacity(16),
@@ -2651,6 +2645,101 @@ impl Vm {
     }
 
     /// The first matching object that `start` inherits from, unless one before it has the property
+    /// Whether `iter` is a built-in iterator and `f` its own `next`, so that the VM can do a step without the call.
+    fn is_builtin_next(&self, iter: GcRef, f: JsValue) -> bool {
+        use crate::builtins::{B_MAP_ITER_NEXT, B_SET_ITER_NEXT, B_STRING_ITER_NEXT};
+        let HeapObj::Iterator(it) = self.heap.get(iter) else { return false };
+        let id = match it.kind {
+            JsIterKind::Array(_) | JsIterKind::ArrayKeys(_) | JsIterKind::ArrayEntries(_) => B_ITER_NEXT,
+            JsIterKind::Map(_) | JsIterKind::MapKeys(_) | JsIterKind::MapValues(_) => B_MAP_ITER_NEXT,
+            JsIterKind::Set(_) | JsIterKind::SetEntries(_) => B_SET_ITER_NEXT,
+            JsIterKind::String(_) => B_STRING_ITER_NEXT,
+            JsIterKind::Keys(..) | JsIterKind::Custom(..) => return false,
+        };
+        matches!(f.as_obj().map(|r| self.heap.get(r)), Some(HeapObj::NativeFn(nf)) if nf.id == id)
+    }
+
+    /// The iterator record of `GetIterator`. A built-in iterator is its own record, unless a program replaced its `next`.
+    fn wrap_iterator(&mut self, iter: JsValue) -> JsValue {
+        let Some(ir) = iter.as_obj() else { return iter };
+        let mut next = JsValue::EMPTY;
+        if matches!(self.heap.get(ir), HeapObj::Iterator(_)) {
+            if let Ok(PropGet::Value(v)) = self.get_property_or_env(iter, JsValue::from_str(self.wk.next)) {
+                if self.is_builtin_next(ir, v) {
+                    return iter;
+                }
+                next = v;
+            }
+        }
+        JsValue::from_obj(self.heap.alloc(HeapObj::Iterator(JsIterator {
+            kind: JsIterKind::Custom(ir, next),
+            index: 0,
+            done: false,
+            proto: None,
+        })))
+    }
+
+    /// Whether iterating the array `r` is certain to give its elements and to run no code of the program.
+    fn is_plain_iterable(&self, r: GcRef) -> bool {
+        let HeapObj::Array(a) = self.heap.get(r) else { return false };
+        a.proto == Some(self.realm.array_proto)
+            && a.props.is_none()
+            && (is_plain_array(a) || !self.inherits_indexes(a.proto))
+            && self.has_builtin_array_iteration()
+    }
+
+    fn has_builtin_array_iteration(&self) -> bool {
+        self.has_native(self.realm.array_proto, PropKey::Sym(SYM_ITERATOR), crate::builtins::B_ARRAY_VALUES)
+            && self.has_native(self.realm.array_iterator_proto, PropKey::Str(self.wk.next), B_ITER_NEXT)
+    }
+
+    /// Whether the own property `key` of `obj` is still the built-in function `id`.
+    fn has_native(&self, obj: GcRef, key: PropKey, id: u16) -> bool {
+        self.heap.own_props(obj).and_then(|p| prop_list_get(p, key)).map_or(false, |d| match d.kind {
+            PropKind::Data { value, .. } => value
+                .as_obj()
+                .map_or(false, |r| matches!(self.heap.get(r), HeapObj::NativeFn(nf) if nf.id == id)),
+            _ => false,
+        })
+    }
+
+    /// Whether a new element of an array with the prototype `proto` could meet a setter or a read-only property.
+    fn inherits_indexes(&self, proto: Option<GcRef>) -> bool {
+        let has_index = |r: GcRef| {
+            self.heap.own_props(r).map_or(false, |p| {
+                p.iter().any(|(k, _)| matches!(k, PropKey::Str(s) if self.strings.get(*s).array_index().is_some()))
+            })
+        };
+        let len = |r: GcRef| self.heap.own_props(r).map_or(0, |p| p.len());
+        let mut cur = proto;
+        for _ in 0..64 {
+            let Some(r) = cur else { return false };
+            match self.heap.get(r) {
+                HeapObj::Array(a) if a.len() == 0 => {}
+                HeapObj::Object(o) if o.primitive.is_none() && o.module_ns.is_none() => {}
+                _ => return true,
+            }
+            cur = self.heap.proto_of(r);
+            if r == self.realm.array_proto && cur == Some(self.realm.object_proto) {
+                let object_proto = self.realm.object_proto;
+                let removed = crate::heap::REMOVED_PROPS.load(std::sync::atomic::Ordering::Relaxed);
+                let state = (r, len(r), len(object_proto), removed);
+                if self.no_index_state.get() == Some(state) {
+                    return false;
+                }
+                if has_index(r) || has_index(object_proto) {
+                    return true;
+                }
+                self.no_index_state.set(Some(state));
+                return false;
+            }
+            if has_index(r) {
+                return true;
+            }
+        }
+        true
+    }
+
     fn find_inherited(&self, start: GcRef, key: PropKey, is_match: impl Fn(&HeapObj) -> bool) -> Option<GcRef> {
         let mut cur = self.heap.proto_of(start);
         for _ in 0..64 {
@@ -3970,11 +4059,6 @@ impl Vm {
                                 self.pc = rs.caller_pc;
                                 self.sp = rs.ret_dst;
                             }
-                            NativeContinuation::IterWrapResult(iw) => {
-                                self.restore_caller(iw.caller);
-                                self.pc = iw.caller_pc;
-                                self.sp = iw.ret_dst;
-                            }
                             NativeContinuation::IterClose(ic) => {
                                 self.restore_caller(ic.caller);
                                 self.pc = ic.next_pc;
@@ -4227,22 +4311,7 @@ impl Vm {
         let effective = match caller.kind {
             FrameType::OverrideReturn(v) => v,
             FrameType::TypeofResult => JsValue::from_str(self.typeof_val(effective)),
-            FrameType::WrapCustomIter => {
-                if let Some(ir) = effective.as_obj() {
-                    if matches!(self.heap.get(ir), HeapObj::Iterator(_)) {
-                        effective
-                    } else {
-                        JsValue::from_obj(self.heap.alloc(HeapObj::Iterator(JsIterator {
-                            kind: JsIterKind::Custom(ir, JsValue::EMPTY),
-                            index: 0,
-                            done: false,
-                            proto: None,
-                        })))
-                    }
-                } else {
-                    effective
-                }
-            }
+            FrameType::WrapCustomIter => self.wrap_iterator(effective),
             _ => effective,
         };
         let mut derived_init_after: Option<GcRef> = None;
@@ -4375,25 +4444,10 @@ impl Vm {
                     }
                     0 => {
                         sc.iter_obj = ret_val;
-                        sc.stage = 1;
                         self.drive_array_spread(sc);
                     }
-                    1 => {
-                        self.advance_array_spread_step(sc, ret_val);
-                    }
-                    2 => {
-                        if self.is_truthy(ret_val) {
-                            self.restore_array_spread_caller(&sc);
-                        } else {
-                            self.advance_array_spread_value(sc);
-                        }
-                    }
-                    _ => {
-                        if let Err(err) = self.push_spread_dst(sc.dst_arr, ret_val) {
-                            self.restore_array_spread_caller(&sc);
-                            if !self.throw_value(err) { self.last_error = err; }
-                        } else {
-                            sc.stage = 1;
+                    stage => {
+                        if let Some(sc) = self.advance_array_spread(sc, stage, ret_val) {
                             self.drive_array_spread(sc);
                         }
                     }
@@ -4426,23 +4480,6 @@ impl Vm {
             NativeContinuation::InstanceOfCheck(ic) => self.advance_instanceof(ic, ret_val),
             NativeContinuation::WithUnscopables(wu) => self.resume_with_unscopables_cont(wu, ret_val),
             NativeContinuation::ReflectSet(rs) => self.resume_reflect_set_cont(rs, ret_val),
-            NativeContinuation::IterWrapResult(iw) => {
-                let final_val = if iw.is_entry {
-                    let mut pair = JsArray::new(Some(self.realm.array_proto));
-                    pair.elements.push(JsValue::from_i32(iw.idx as i32));
-                    pair.elements.push(ret_val);
-                    JsValue::from_obj(self.heap.alloc(HeapObj::Array(pair)))
-                } else {
-                    ret_val
-                };
-                let iter_res = self.make_iter_result(final_val, false);
-                self.restore_caller(iw.caller);
-                self.pc = iw.caller_pc;
-                self.sp = iw.ret_dst;
-                self.ensure_stack(self.sp + 1);
-                self.stack[self.sp] = iter_res;
-                self.sp += 1;
-            }
             NativeContinuation::IterClose(ic) => {
                 self.restore_caller(ic.caller);
                 self.pc = ic.next_pc;
@@ -5818,204 +5855,106 @@ impl Vm {
     }
 
     fn invoke_builtin_iter_next(&mut self, this_val: JsValue, ret_dst: usize) -> CallOutcome {
-        let Some(ir) = this_val.as_obj() else {
-            let res = self.make_iter_result(JsValue::UNDEFINED, true);
-            self.sp = ret_dst;
-            self.ensure_stack(self.sp + 1);
-            self.stack[self.sp] = res;
-            self.sp += 1;
-            return CallOutcome::Returned;
+        let (done, value) = match this_val.as_obj() {
+            None => (true, JsValue::UNDEFINED),
+            Some(ir) => match advance_builtin_iterator(ir, &mut self.heap, &mut self.strings, &self.realm) {
+                Some(step) => step,
+                None => match self.slow_array_step(ir) {
+                    Ok(Some(step)) => step,
+                    Ok(None) => return self.call_array_step(ir, ret_dst),
+                    Err(err) => return CallOutcome::Throw(err),
+                },
+            },
         };
-        if let Some((done, val)) = advance_builtin_iterator(ir, &mut self.heap, &mut self.strings, &self.realm) {
-            let res = self.make_iter_result(val, done);
-            self.sp = ret_dst;
-            self.ensure_stack(self.sp + 1);
-            self.stack[self.sp] = res;
-            self.sp += 1;
-            return CallOutcome::Returned;
+        let res = self.make_iter_result(value, done);
+        self.sp = ret_dst;
+        self.ensure_stack(self.sp + 1);
+        self.stack[self.sp] = res;
+        self.sp += 1;
+        CallOutcome::Returned
+    }
+
+    /// The array, index and kind (0 values, 1 keys, 2 entries) of an array iterator.
+    fn array_iter_state(&self, ir: GcRef) -> Option<(GcRef, usize, i32)> {
+        match self.heap.get(ir) {
+            HeapObj::Iterator(it) => match it.kind {
+                JsIterKind::Array(ar) => Some((ar, it.index, 0)),
+                JsIterKind::ArrayKeys(ar) => Some((ar, it.index, 1)),
+                JsIterKind::ArrayEntries(ar) => Some((ar, it.index, 2)),
+                _ => None,
+            },
+            _ => None,
         }
-        // Slow path: Array / ArrayEntries / ArrayKeys on sparse hole, accessor, or array-like/Proxy
-        let (idx, ar, is_entry, is_keys) = match self.heap.get_mut(ir) {
-            HeapObj::Iterator(it) => {
-                let cur = it.index;
-                it.index += 1;
-                match it.kind {
-                    JsIterKind::Array(ar) => (cur, ar, false, false),
-                    JsIterKind::ArrayEntries(ar) => (cur, ar, true, false),
-                    JsIterKind::ArrayKeys(ar) => (cur, ar, false, true),
-                    _ => {
-                        let res = self.make_iter_result(JsValue::UNDEFINED, true);
-                        self.sp = ret_dst;
-                        self.ensure_stack(self.sp + 1);
-                        self.stack[self.sp] = res;
-                        self.sp += 1;
-                        return CallOutcome::Returned;
-                    }
-                }
-            }
-            _ => {
-                let res = self.make_iter_result(JsValue::UNDEFINED, true);
-                self.sp = ret_dst;
-                self.ensure_stack(self.sp + 1);
-                self.stack[self.sp] = res;
-                self.sp += 1;
-                return CallOutcome::Returned;
-            }
-        };
-        let len: usize = match self.heap.get(ar) {
+    }
+
+    /// A step over a hole, or over something that isn't an array. Returns None if this has to call a function.
+    fn slow_array_step(&mut self, ir: GcRef) -> Result<Option<(bool, JsValue)>, JsValue> {
+        let Some((ar, idx, kind)) = self.array_iter_state(ir) else { return Ok(Some((true, JsValue::UNDEFINED))) };
+        let len = match self.heap.get(ar) {
             HeapObj::Array(a) => a.len(),
             HeapObj::TypedArray(t) => match t.effective_length(&self.heap) {
-                Some(eff) => eff,
+                Some(len) => len,
                 None => {
-                    let err = make_error_obj(
+                    return Err(make_error_obj(
                         &mut self.heap,
                         &mut self.strings,
                         &self.wk,
                         self.realm.type_error_proto,
                         "TypeError",
                         "TypedArray buffer is detached or out of bounds",
-                    );
-                    return CallOutcome::Throw(err);
+                    ));
                 }
             },
-            _ => match self.get_property_or_env(JsValue::from_obj(ar), JsValue::from_str(self.wk.length)) {
-                Ok(PropGet::Value(v)) => {
+            _ => match self.get_property_or_env(JsValue::from_obj(ar), JsValue::from_str(self.wk.length))? {
+                PropGet::Value(v) if !v.is_obj() && !v.is_sym() => {
                     let f = value_to_f64(v, &self.strings);
-                    if f.is_nan() || f <= 0.0 { 0 } else { (f.trunc() as u64).min(usize::MAX as u64) as usize }
+                    if f > 0.0 { f as usize } else { 0 }
                 }
-                Err(err) => return CallOutcome::Throw(err),
-                _ => 0,
+                _ => return Ok(None),
             },
         };
         if idx >= len {
             if let HeapObj::Iterator(it) = self.heap.get_mut(ir) {
                 it.done = true;
             }
-            let res = self.make_iter_result(JsValue::UNDEFINED, true);
-            self.sp = ret_dst;
-            self.ensure_stack(self.sp + 1);
-            self.stack[self.sp] = res;
-            self.sp += 1;
-            return CallOutcome::Returned;
+            return Ok(Some((true, JsValue::UNDEFINED)));
         }
-        if is_keys {
-            let res = self.make_iter_result(JsValue::from_i32(idx as i32), false);
-            self.sp = ret_dst;
-            self.ensure_stack(self.sp + 1);
-            self.stack[self.sp] = res;
-            self.sp += 1;
-            return CallOutcome::Returned;
+        let index = JsValue::from_number(idx as f64);
+        let value = if kind == 1 {
+            index
+        } else {
+            let PropGet::Value(v) = self.get_property_or_env(JsValue::from_obj(ar), index)? else { return Ok(None) };
+            if kind == 2 {
+                let mut pair = JsArray::new(Some(self.realm.array_proto));
+                pair.elements.extend([index, v]);
+                JsValue::from_obj(self.heap.alloc(HeapObj::Array(pair)))
+            } else {
+                v
+            }
+        };
+        if let HeapObj::Iterator(it) = self.heap.get_mut(ir) {
+            it.index += 1;
         }
-        let key_val = JsValue::from_i32(idx as i32);
-        match self.get_property_or_env(JsValue::from_obj(ar), key_val) {
-            Ok(PropGet::Value(v)) => {
-                let final_val = if is_entry {
-                    let mut pair = JsArray::new(Some(self.realm.array_proto));
-                    pair.elements.push(JsValue::from_i32(idx as i32));
-                    pair.elements.push(v);
-                    JsValue::from_obj(self.heap.alloc(HeapObj::Array(pair)))
-                } else {
-                    v
-                };
-                let res = self.make_iter_result(final_val, false);
-                self.sp = ret_dst;
-                self.ensure_stack(self.sp + 1);
-                self.stack[self.sp] = res;
-                self.sp += 1;
-                CallOutcome::Returned
-            }
-            Ok(PropGet::Getter(getter, recv)) => {
-                let iw = IterWrapCont {
-                    is_entry,
-                    idx,
-                    ret_dst,
-                    caller_pc: self.pc,
-                    caller: self.save_caller(),
-                };
-                let slot = self.sp;
-                self.ensure_stack(slot + 2);
-                let saved_flen = self.frames.len();
-                let saved_glen = self.gen_callers.len();
-                match self.invoke_callable(JsValue::from_obj(getter), recv, slot, 0, slot, INVOKE_APPLY, false) {
-                    CallOutcome::EnteredFrame => {
-                        let cidx = self.continuations.len();
-                        self.continuations.push(NativeContinuation::IterWrapResult(iw));
-                        self.attach_continuation(saved_flen, saved_glen, cidx);
-                        CallOutcome::EnteredFrame
-                    }
-                    CallOutcome::Returned => {
-                        let v = self.stack[slot];
-                        let final_val = if is_entry {
-                            let mut pair = JsArray::new(Some(self.realm.array_proto));
-                            pair.elements.push(JsValue::from_i32(idx as i32));
-                            pair.elements.push(v);
-                            JsValue::from_obj(self.heap.alloc(HeapObj::Array(pair)))
-                        } else {
-                            v
-                        };
-                        let res = self.make_iter_result(final_val, false);
-                        self.sp = ret_dst;
-                        self.ensure_stack(self.sp + 1);
-                        self.stack[self.sp] = res;
-                        self.sp += 1;
-                        CallOutcome::Returned
-                    }
-                    other => other,
-                }
-            }
-            Ok(PropGet::ProxyTrap { trap, target, handler, .. }) => {
-                let iw = IterWrapCont {
-                    is_entry,
-                    idx,
-                    ret_dst,
-                    caller_pc: self.pc,
-                    caller: self.save_caller(),
-                };
-                let slot = self.sp;
-                self.ensure_stack(slot + 4);
-                let k_sr = self.strings.intern_str(&idx.to_string());
-                self.stack[slot] = JsValue::from_obj(target);
-                self.stack[slot + 1] = JsValue::from_str(k_sr);
-                self.stack[slot + 2] = JsValue::from_obj(ar);
-                let saved_flen = self.frames.len();
-                let saved_glen = self.gen_callers.len();
-                match self.invoke_callable(JsValue::from_obj(trap), JsValue::from_obj(handler), slot, 3, slot, INVOKE_APPLY, false) {
-                    CallOutcome::EnteredFrame => {
-                        let cidx = self.continuations.len();
-                        self.continuations.push(NativeContinuation::IterWrapResult(iw));
-                        self.attach_continuation(saved_flen, saved_glen, cidx);
-                        CallOutcome::EnteredFrame
-                    }
-                    CallOutcome::Returned => {
-                        let v = self.stack[slot];
-                        let final_val = if is_entry {
-                            let mut pair = JsArray::new(Some(self.realm.array_proto));
-                            pair.elements.push(JsValue::from_i32(idx as i32));
-                            pair.elements.push(v);
-                            JsValue::from_obj(self.heap.alloc(HeapObj::Array(pair)))
-                        } else {
-                            v
-                        };
-                        let res = self.make_iter_result(final_val, false);
-                        self.sp = ret_dst;
-                        self.ensure_stack(self.sp + 1);
-                        self.stack[self.sp] = res;
-                        self.sp += 1;
-                        CallOutcome::Returned
-                    }
-                    other => other,
-                }
-            }
-            Err(err) => CallOutcome::Throw(err),
-            _ => {
-                let res = self.make_iter_result(JsValue::UNDEFINED, false);
-                self.sp = ret_dst;
-                self.ensure_stack(self.sp + 1);
-                self.stack[self.sp] = res;
-                self.sp += 1;
-                CallOutcome::Returned
-            }
+        Ok(Some((false, value)))
+    }
+
+    /// A step that calls a getter or a proxy trap. This is a JS function and not a continuation, because the caller
+    /// of `next` may attach a continuation to the frame that this enters.
+    fn call_array_step(&mut self, ir: GcRef, ret_dst: usize) -> CallOutcome {
+        let Some((ar, idx, kind)) = self.array_iter_state(ir) else { return CallOutcome::Throw(JsValue::UNDEFINED) };
+        // It stays done if the step throws
+        if let HeapObj::Iterator(it) = self.heap.get_mut(ir) {
+            it.done = true;
         }
+        let hook = self.root_hook("[arrayStep]").map_or(JsValue::UNDEFINED, JsValue::from_obj);
+        let slot = self.sp;
+        self.ensure_stack(slot + 6);
+        self.stack[slot] = JsValue::from_obj(ir);
+        self.stack[slot + 1] = JsValue::from_obj(ar);
+        self.stack[slot + 2] = JsValue::from_number(idx as f64);
+        self.stack[slot + 3] = JsValue::from_i32(kind);
+        self.sp = slot + 4;
+        self.invoke_callable(hook, JsValue::UNDEFINED, slot, 4, ret_dst, INVOKE_APPLY, false)
     }
 
     fn push_spread_dst(&mut self, dst: GcRef, val: JsValue) -> Result<(), JsValue> {
@@ -6058,7 +5997,6 @@ impl Vm {
             }
             CallOutcome::Returned => {
                 sc.iter_obj = self.stack[slot];
-                sc.stage = 1;
                 self.drive_array_spread(sc);
             }
             CallOutcome::Throw(err) => {
@@ -6649,110 +6587,84 @@ impl Vm {
         }
     }
 
-    fn advance_array_spread_step(&mut self, mut sc: ArraySpreadCont, step_res: JsValue) {
-        sc.step_res = step_res;
-        match self.get_property_or_env(step_res, JsValue::from_str(self.wk.done)) {
-            Ok(PropGet::Value(v)) => {
-                if self.is_truthy(v) {
-                    self.restore_array_spread_caller(&sc);
-                    return;
-                }
-                self.advance_array_spread_value(sc);
-            }
-            Ok(PropGet::Getter(getter, recv)) => {
-                let slot = sc.slot;
-                self.ensure_stack(slot + 2);
-                self.sp = slot;
-                sc.stage = 2;
-                let saved_flen = self.frames.len();
-                let saved_glen = self.gen_callers.len();
-                match self.invoke_callable(JsValue::from_obj(getter), recv, slot, 0, slot, INVOKE_APPLY, false) {
-                    CallOutcome::EnteredFrame => {
-                        let cidx = self.continuations.len();
-                        self.continuations.push(NativeContinuation::ArraySpread(sc));
-                        self.attach_continuation(saved_flen, saved_glen, cidx);
-                    }
-                    CallOutcome::Returned => {
-                        let v = self.stack[slot];
-                        if self.is_truthy(v) {
-                            self.restore_array_spread_caller(&sc);
-                        } else {
-                            self.advance_array_spread_value(sc);
-                        }
-                    }
-                    CallOutcome::Throw(err) => {
-                        self.restore_array_spread_caller(&sc);
-                        if !self.throw_value(err) { self.last_error = err; }
-                    }
-                    _ => {}
-                }
+    fn throw_from_array_spread(&mut self, sc: &ArraySpreadCont, err: JsValue) {
+        self.restore_array_spread_caller(sc);
+        if !self.throw_value(err) { self.last_error = err; }
+    }
+
+    /// Reads `obj[key]`. Returns None if that threw, or if it entered a function, whose result
+    /// then arrives in `resume_native_continuation` with `stage`.
+    fn read_for_array_spread(&mut self, mut sc: ArraySpreadCont, obj: JsValue, key: JsValue, stage: u8) -> Option<(ArraySpreadCont, JsValue)> {
+        let slot = sc.slot;
+        self.ensure_stack(slot + 5);
+        let (f, this_val, argc) = match self.get_property_or_env(obj, key) {
+            Ok(PropGet::Value(v)) => return Some((sc, v)),
+            Ok(PropGet::WithUnscopables { .. }) => return Some((sc, JsValue::UNDEFINED)),
+            Ok(PropGet::Getter(getter, recv)) => (getter, recv, 0),
+            Ok(PropGet::ProxyTrap { trap, handler, target, key, receiver }) => {
+                self.stack[slot] = JsValue::from_obj(target);
+                self.stack[slot + 1] = key;
+                self.stack[slot + 2] = receiver;
+                (trap, JsValue::from_obj(handler), 3)
             }
             Err(err) => {
-                self.restore_array_spread_caller(&sc);
-                if !self.throw_value(err) { self.last_error = err; }
+                self.throw_from_array_spread(&sc, err);
+                return None;
             }
-            _ => {
-                self.restore_array_spread_caller(&sc);
+        };
+        self.sp = slot + argc;
+        let saved_flen = self.frames.len();
+        let saved_glen = self.gen_callers.len();
+        match self.invoke_callable(JsValue::from_obj(f), this_val, slot, argc, slot, INVOKE_APPLY, false) {
+            CallOutcome::EnteredFrame => {
+                sc.stage = stage;
+                let cidx = self.continuations.len();
+                self.continuations.push(NativeContinuation::ArraySpread(sc));
+                self.attach_continuation(saved_flen, saved_glen, cidx);
+                None
             }
+            CallOutcome::Returned => {
+                let v = self.stack[slot];
+                Some((sc, v))
+            }
+            CallOutcome::Throw(err) => {
+                self.throw_from_array_spread(&sc, err);
+                None
+            }
+            _ => None,
         }
     }
 
-    fn advance_array_spread_value(&mut self, mut sc: ArraySpreadCont) {
-        let step_res = sc.step_res;
-        match self.get_property_or_env(step_res, JsValue::from_str(self.wk.value)) {
-            Ok(PropGet::Value(val)) => {
-                if let Err(err) = self.push_spread_dst(sc.dst_arr, val) {
-                    self.restore_array_spread_caller(&sc);
-                    if !self.throw_value(err) { self.last_error = err; }
-                    return;
-                }
-                sc.stage = 1;
-                self.drive_array_spread(sc);
-            }
-            Ok(PropGet::Getter(getter, recv)) => {
-                let slot = sc.slot;
-                self.ensure_stack(slot + 2);
-                self.sp = slot;
-                sc.stage = 3;
-                let saved_flen = self.frames.len();
-                let saved_glen = self.gen_callers.len();
-                match self.invoke_callable(JsValue::from_obj(getter), recv, slot, 0, slot, INVOKE_APPLY, false) {
-                    CallOutcome::EnteredFrame => {
-                        let cidx = self.continuations.len();
-                        self.continuations.push(NativeContinuation::ArraySpread(sc));
-                        self.attach_continuation(saved_flen, saved_glen, cidx);
-                    }
-                    CallOutcome::Returned => {
-                        let val = self.stack[slot];
-                        if let Err(err) = self.push_spread_dst(sc.dst_arr, val) {
-                            self.restore_array_spread_caller(&sc);
-                            if !self.throw_value(err) { self.last_error = err; }
-                            return;
-                        }
-                        sc.stage = 1;
-                        self.drive_array_spread(sc);
-                    }
-                    CallOutcome::Throw(err) => {
-                        self.restore_array_spread_caller(&sc);
-                        if !self.throw_value(err) { self.last_error = err; }
-                    }
-                    _ => {}
-                }
-            }
-            Err(err) => {
-                self.restore_array_spread_caller(&sc);
-                if !self.throw_value(err) { self.last_error = err; }
-            }
-            _ => {
-                if let Err(err) = self.push_spread_dst(sc.dst_arr, JsValue::UNDEFINED) {
-                    self.restore_array_spread_caller(&sc);
-                    if !self.throw_value(err) { self.last_error = err; }
-                    return;
-                }
-                sc.stage = 1;
-                self.drive_array_spread(sc);
-            }
+    /// Goes on after `next()` (1), `done` (2), `value` (3) or `next` (5) gave `val`. Returns the state if the next step
+    /// is due. The caller loops then, because a call from here would nest once for each element.
+    fn advance_array_spread(&mut self, mut sc: ArraySpreadCont, mut stage: u8, mut val: JsValue) -> Option<ArraySpreadCont> {
+        if stage == 5 {
+            sc.next_fn = val;
+            return Some(sc);
         }
+        if stage == 1 {
+            if !val.is_obj() {
+                let err = make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Iterator result is not an object");
+                self.throw_from_array_spread(&sc, err);
+                return None;
+            }
+            sc.step_res = val;
+            (sc, val) = self.read_for_array_spread(sc, val, JsValue::from_str(self.wk.done), 2)?;
+            stage = 2;
+        }
+        if stage == 2 {
+            if self.is_truthy(val) {
+                self.restore_array_spread_caller(&sc);
+                return None;
+            }
+            let step_res = sc.step_res;
+            (sc, val) = self.read_for_array_spread(sc, step_res, JsValue::from_str(self.wk.value), 3)?;
+        }
+        if let Err(err) = self.push_spread_dst(sc.dst_arr, val) {
+            self.throw_from_array_spread(&sc, err);
+            return None;
+        }
+        Some(sc)
     }
 
     fn ordinary_has_instance(&mut self, left: JsValue, rr: GcRef) -> Result<bool, JsValue> {
@@ -7222,40 +7134,37 @@ impl Vm {
         self.sp += 1;
     }
 
-    fn drive_array_spread(&mut self, sc: ArraySpreadCont) {
+    fn drive_array_spread(&mut self, mut sc: ArraySpreadCont) {
         loop {
+            if sc.next_fn.is_empty() {
+                let iter_obj = sc.iter_obj;
+                let Some((next_sc, next_fn)) = self.read_for_array_spread(sc, iter_obj, JsValue::from_str(self.wk.next), 5) else { return };
+                sc = next_sc;
+                sc.next_fn = next_fn;
+            }
             if let Some(it_ref) = sc.iter_obj.as_obj() {
-                if matches!(self.heap.get(it_ref), HeapObj::Iterator(_)) {
+                if self.is_builtin_next(it_ref, sc.next_fn) {
                     if let Some((done, val)) = advance_builtin_iterator(it_ref, &mut self.heap, &mut self.strings, &self.realm) {
                         if done {
                             self.restore_array_spread_caller(&sc);
                             return;
                         }
                         if let Err(err) = self.push_spread_dst(sc.dst_arr, val) {
-                            self.restore_array_spread_caller(&sc);
-                            if !self.throw_value(err) { self.last_error = err; }
+                            self.throw_from_array_spread(&sc, err);
                             return;
                         }
                         continue;
                     }
                 }
             }
-            let next_fn = match self.get_property_or_env(sc.iter_obj, JsValue::from_str(self.wk.next)) {
-                Ok(PropGet::Value(v)) => v,
-                Err(err) => {
-                    self.restore_array_spread_caller(&sc);
-                    if !self.throw_value(err) { self.last_error = err; }
-                    return;
-                }
-                _ => JsValue::UNDEFINED,
-            };
             let slot = sc.slot;
             self.ensure_stack(slot + 2);
             self.sp = slot;
             let saved_flen = self.frames.len();
             let saved_glen = self.gen_callers.len();
-            match self.invoke_callable(next_fn, sc.iter_obj, slot, 0, slot, INVOKE_APPLY, false) {
+            match self.invoke_callable(sc.next_fn, sc.iter_obj, slot, 0, slot, INVOKE_APPLY, false) {
                 CallOutcome::EnteredFrame => {
+                    sc.stage = 1;
                     let cidx = self.continuations.len();
                     self.continuations.push(NativeContinuation::ArraySpread(sc));
                     self.attach_continuation(saved_flen, saved_glen, cidx);
@@ -7263,12 +7172,13 @@ impl Vm {
                 }
                 CallOutcome::Returned => {
                     let step_res = self.stack[slot];
-                    self.advance_array_spread_step(sc, step_res);
-                    return;
+                    match self.advance_array_spread(sc, 1, step_res) {
+                        Some(next) => sc = next,
+                        None => return,
+                    }
                 }
                 CallOutcome::Throw(err) => {
-                    self.restore_array_spread_caller(&sc);
-                    if !self.throw_value(err) { self.last_error = err; }
+                    self.throw_from_array_spread(&sc, err);
                     return;
                 }
                 _ => return,
@@ -8670,7 +8580,7 @@ impl Vm {
                             || (mode & FB_ELEM_OBJ != 0 && a.elements.iter().any(|v| v.is_obj() || v.is_sym()))
                             // New elements can run into setters and read-only properties of Array.prototype
                             || (matches!(id, crate::builtins::B_ARRAY_PUSH | crate::builtins::B_ARRAY_UNSHIFT)
-                                && matches!(a.proto.map(|p| self.heap.get(p)), Some(HeapObj::Array(p)) if p.len() > 0))
+                                && self.inherits_indexes(a.proto))
                     }
                     _ => true,
                 }
@@ -8689,32 +8599,22 @@ impl Vm {
 
     /// Whether `new Map(v)` / `new Set(v)` can copy the array `v` without anyone noticing.
     fn plain_iterable(&self, id: u16, v: JsValue) -> bool {
-        use crate::builtins::{B_ARRAY_VALUES, B_MAP_CTOR, B_MAP_SET, B_SET_ADD};
+        use crate::builtins::{B_MAP_CTOR, B_MAP_SET, B_SET_ADD};
         let is_map = id == B_MAP_CTOR;
         let Some(HeapObj::Array(a)) = v.as_obj().map(|r| self.heap.get(r)) else { return false };
-        let plain = |a: &JsArray| a.props.is_none() && a.sparse.is_none() && a.elements.iter().all(|e| !e.is_empty());
-        let native_is = |obj: GcRef, key: PropKey, want: u16| {
-            self.heap.own_props(obj).and_then(|p| prop_list_get(p, key)).map_or(false, |d| match d.kind {
-                PropKind::Data { value, .. } => value
-                    .as_obj()
-                    .map_or(false, |r| matches!(self.heap.get(r), HeapObj::NativeFn(nf) if nf.id == want)),
-                _ => false,
-            })
-        };
         let (proto, adder, want) = if is_map {
             (self.realm.map_proto, self.wk.set, B_MAP_SET)
         } else {
             (self.realm.set_proto, self.wk.add, B_SET_ADD)
         };
         a.proto == Some(self.realm.array_proto)
-            && plain(a)
+            && is_plain_array(a)
             && (!is_map
                 || a.elements.iter().all(|e| {
-                    matches!(e.as_obj().map(|r| self.heap.get(r)), Some(HeapObj::Array(p)) if p.elements.len() >= 2 && plain(p))
+                    matches!(e.as_obj().map(|r| self.heap.get(r)), Some(HeapObj::Array(p)) if p.elements.len() >= 2 && is_plain_array(p))
                 }))
-            && native_is(proto, PropKey::Str(adder), want)
-            && native_is(self.realm.array_proto, PropKey::Sym(SYM_ITERATOR), B_ARRAY_VALUES)
-            && native_is(self.realm.array_iterator_proto, PropKey::Str(self.wk.next), B_ITER_NEXT)
+            && self.has_native(proto, PropKey::Str(adder), want)
+            && self.has_builtin_array_iteration()
     }
 
     fn is_plain_bind_target(&self, v: JsValue) -> bool {
@@ -11424,17 +11324,7 @@ impl Vm {
             }
             CallOutcome::Returned => {
                 if cag.err_kind == 0 {
-                    if let Some(ir) = self.stack[cag.ret_dst].as_obj() {
-                        if !matches!(self.heap.get(ir), HeapObj::Iterator(_)) {
-                            let wrapped = self.heap.alloc(HeapObj::Iterator(JsIterator {
-                                kind: JsIterKind::Custom(ir, JsValue::EMPTY),
-                                index: 0,
-                                done: false,
-                                proto: None,
-                            }));
-                            self.stack[cag.ret_dst] = JsValue::from_obj(wrapped);
-                        }
-                    }
+                    self.stack[cag.ret_dst] = self.wrap_iterator(self.stack[cag.ret_dst]);
                 }
             }
             CallOutcome::Throw(err) => {
@@ -14908,17 +14798,7 @@ impl Vm {
                             sync_from_self!();
                         }
                         CallOutcome::Returned => {
-                            if let Some(ir) = self.stack[slot].as_obj() {
-                                if !matches!(self.heap.get(ir), HeapObj::Iterator(_)) {
-                                    let wrapped = self.heap.alloc(HeapObj::Iterator(JsIterator {
-                                        kind: JsIterKind::Custom(ir, JsValue::EMPTY),
-                                        index: 0,
-                                        done: false,
-                                        proto: None,
-                                    }));
-                                    self.stack[slot] = JsValue::from_obj(wrapped);
-                                }
-                            }
+                            self.stack[slot] = self.wrap_iterator(self.stack[slot]);
                             sync_from_self!();
                         }
                         CallOutcome::HostCall(id) => return StepResult::HostCall(id),
@@ -17110,100 +16990,40 @@ impl Vm {
                         sp -= 1;
                         let iterable = self.stack[sp];
                         let is_ag = matches!(self.heap.get(gc.gen_ref), HeapObj::Generator(g) if g.is_async_gen);
-                        let iter_obj = if let Some(sr) = iterable.as_str().filter(|_| !is_ag) {
-                            self.heap.alloc(HeapObj::Iterator(JsIterator {
-                                kind: JsIterKind::String(sr),
-                                index: 0,
-                                done: false,
-                                proto: Some(self.realm.iterator_proto),
-                            }))
-                        } else if !iterable.is_nullish() {
-                            let fast_obj = iterable.as_obj().filter(|_| !is_ag).and_then(|ir| match self.heap.get(ir) {
-                                HeapObj::Array(_) => Some(self.heap.alloc(HeapObj::Iterator(JsIterator {
-                                    kind: JsIterKind::Array(ir),
-                                    index: 0,
-                                    done: false,
-                                    proto: Some(self.realm.iterator_proto),
-                                }))),
-                                HeapObj::Set(_) => Some(self.heap.alloc(HeapObj::Iterator(JsIterator {
-                                    kind: JsIterKind::Set(ir),
-                                    index: 0,
-                                    done: false,
-                                    proto: Some(self.realm.iterator_proto),
-                                }))),
-                                HeapObj::Map(_) => Some(self.heap.alloc(HeapObj::Iterator(JsIterator {
-                                    kind: JsIterKind::Map(ir),
-                                    index: 0,
-                                    done: false,
-                                    proto: Some(self.realm.iterator_proto),
-                                }))),
-                                HeapObj::Generator(_) | HeapObj::Iterator(_) => Some(ir),
-                                _ => None,
-                            });
-                            match fast_obj {
-                                Some(f_ir) => f_ir,
-                                None => {
-                                    // Get & call `[Symbol.iterator]()`, which may be a getter
-                                    let slot = sp;
-                                    self.ensure_stack(slot + 1);
-                                    let base_ys = YieldStarCont {
-                                        gen_ref: gc.gen_ref,
-                                        stage: YS_STAGE_GET_ITER,
-                                        target: iterable,
-                                        resume_kind: GEN_RESUME_NEXT,
-                                        resume_val: JsValue::UNDEFINED,
-                                        has_arg: false,
-                                        done_flag: false,
-                                        op_pc,
-                                        next_pc: pc,
-                                        slot,
-                                        caller: Caller { scope, ..self.save_caller() },
-                                    };
-                                    let mut im = JsValue::UNDEFINED;
-                                    if is_ag {
-                                        im = self.root_hook("[asyncIteratorOf]").map_or(JsValue::UNDEFINED, JsValue::from_obj);
-                                    }
-                                    if im.is_nullish() {
-                                        match self.get_property_or_env(iterable, JsValue::from_sym(SYM_ITERATOR)) {
-                                            Ok(PropGet::Value(v)) => { im = v; }
-                                            Ok(PropGet::Getter(getter, recv)) => {
-                                                let mut ys = base_ys.clone();
-                                                ys.stage = YS_STAGE_GET_SYNC_ITER_GETTER;
-                                                sync_to_self!();
-                                                let saved_flen = self.frames.len();
-                                                let saved_glen = self.gen_callers.len();
-                                                match self.invoke_callable(JsValue::from_obj(getter), recv, slot, 0, slot, INVOKE_APPLY, false) {
-                                                    CallOutcome::EnteredFrame => {
-                                                        let cidx = self.continuations.len();
-                                                        self.continuations.push(NativeContinuation::YieldStarNext(ys));
-                                                        self.attach_continuation(saved_flen, saved_glen, cidx);
-                                                        sync_from_self!();
-                                                        continue;
-                                                    }
-                                                    CallOutcome::Returned => {
-                                                        let gv = self.stack[slot];
-                                                        self.finish_yield_star_step(ys, gv);
-                                                        sync_from_self!();
-                                                        continue;
-                                                    }
-                                                    CallOutcome::HostCall(id) => return StepResult::HostCall(id),
-                                                    CallOutcome::CompileRequest => return StepResult::CompileRequest,
-                                                    CallOutcome::Throw(err) => handle_throw!(err),
-                                                }
-                                            }
-                                            Err(err) => handle_throw!(err),
-                                            _ => {}
-                                        }
-                                    }
-                                    if !im.as_obj().map_or(false, |r| self.is_callable_ref(r)) {
-                                        let err = make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Value is not iterable");
-                                        handle_throw!(err);
-                                    }
-                                    let ys = base_ys;
+                        if iterable.is_nullish() {
+                            let err = make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Value is not iterable");
+                            handle_throw!(err);
+                        }
+                        // Get & call `[Symbol.iterator]()`, which may be a getter
+                        let slot = sp;
+                        self.ensure_stack(slot + 1);
+                        let base_ys = YieldStarCont {
+                            gen_ref: gc.gen_ref,
+                            stage: YS_STAGE_GET_ITER,
+                            target: iterable,
+                            resume_kind: GEN_RESUME_NEXT,
+                            resume_val: JsValue::UNDEFINED,
+                            has_arg: false,
+                            done_flag: false,
+                            op_pc,
+                            next_pc: pc,
+                            slot,
+                            caller: Caller { scope, ..self.save_caller() },
+                        };
+                        let mut im = JsValue::UNDEFINED;
+                        if is_ag {
+                            im = self.root_hook("[asyncIteratorOf]").map_or(JsValue::UNDEFINED, JsValue::from_obj);
+                        }
+                        if im.is_nullish() {
+                            match self.get_property_or_env(iterable, JsValue::from_sym(SYM_ITERATOR)) {
+                                Ok(PropGet::Value(v)) => { im = v; }
+                                Ok(PropGet::Getter(getter, recv)) => {
+                                    let mut ys = base_ys.clone();
+                                    ys.stage = YS_STAGE_GET_SYNC_ITER_GETTER;
                                     sync_to_self!();
                                     let saved_flen = self.frames.len();
                                     let saved_glen = self.gen_callers.len();
-                                    match self.invoke_callable(im, iterable, slot, 0, slot, INVOKE_APPLY, false) {
+                                    match self.invoke_callable(JsValue::from_obj(getter), recv, slot, 0, slot, INVOKE_APPLY, false) {
                                         CallOutcome::EnteredFrame => {
                                             let cidx = self.continuations.len();
                                             self.continuations.push(NativeContinuation::YieldStarNext(ys));
@@ -17212,8 +17032,8 @@ impl Vm {
                                             continue;
                                         }
                                         CallOutcome::Returned => {
-                                            let iter_res = self.stack[slot];
-                                            self.finish_yield_star_step(ys, iter_res);
+                                            let gv = self.stack[slot];
+                                            self.finish_yield_star_step(ys, gv);
                                             sync_from_self!();
                                             continue;
                                         }
@@ -17222,15 +17042,36 @@ impl Vm {
                                         CallOutcome::Throw(err) => handle_throw!(err),
                                     }
                                 }
+                                Err(err) => handle_throw!(err),
+                                _ => {}
                             }
-                        } else {
+                        }
+                        if !im.as_obj().map_or(false, |r| self.is_callable_ref(r)) {
                             let err = make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Value is not iterable");
                             handle_throw!(err);
-                        };
-                        if let HeapObj::Generator(g) = self.heap.get_mut(gc.gen_ref) {
-                            g.delegate = Some(iter_obj);
                         }
-                        iter_obj
+                        let ys = base_ys;
+                        sync_to_self!();
+                        let saved_flen = self.frames.len();
+                        let saved_glen = self.gen_callers.len();
+                        match self.invoke_callable(im, iterable, slot, 0, slot, INVOKE_APPLY, false) {
+                            CallOutcome::EnteredFrame => {
+                                let cidx = self.continuations.len();
+                                self.continuations.push(NativeContinuation::YieldStarNext(ys));
+                                self.attach_continuation(saved_flen, saved_glen, cidx);
+                                sync_from_self!();
+                                continue;
+                            }
+                            CallOutcome::Returned => {
+                                let iter_res = self.stack[slot];
+                                self.finish_yield_star_step(ys, iter_res);
+                                sync_from_self!();
+                                continue;
+                            }
+                            CallOutcome::HostCall(id) => return StepResult::HostCall(id),
+                            CallOutcome::CompileRequest => return StepResult::CompileRequest,
+                            CallOutcome::Throw(err) => handle_throw!(err),
+                        }
                     };
                     // ES262 27.6.3.7 AsyncGeneratorUnwrapYieldResumption: await return value before GetMethod(iterator, "return")
                     if saved_ys_kind == 0 && existing_del.is_some() {
@@ -17254,7 +17095,9 @@ impl Vm {
                     }
                     // Advance built-in iterator directly (fast path for dense elements when resuming normally)
                     let is_normal_resume = matches!(self.heap.get(gc.gen_ref), HeapObj::Generator(g) if g.pending_resume_kind == GEN_RESUME_NEXT);
-                    let fast_iter = if is_normal_resume && matches!(self.heap.get(del_ref), HeapObj::Iterator(_)) {
+                    // Only when `next`, which the first step read, is the built-in one
+                    let has_builtin_next = matches!(self.heap.get(gc.gen_ref), HeapObj::Generator(g) if g.delegate_next.map_or(false, |f| self.is_builtin_next(del_ref, f)));
+                    let fast_iter = if is_normal_resume && has_builtin_next {
                         advance_builtin_iterator(del_ref, &mut self.heap, &mut self.strings, &self.realm)
                     } else {
                         None
@@ -17728,27 +17571,9 @@ impl Vm {
                     let iterable = self.stack[sp];
                     let arr_val = self.stack[sp - 1];
                     if let Some(ar) = arr_val.as_obj() {
-                        if iterable.is_str() {
-                            let sr = iterable.as_str_unchecked();
-                            let s = self.strings.get(sr).to_rust_string();
-                            let mut chars = Vec::new();
-                            for ch in s.chars() {
-                                let mut buf = [0u8; 4];
-                                chars.push(JsValue::from_str(self.strings.intern_str(ch.encode_utf8(&mut buf))));
-                            }
-                            if let HeapObj::Array(dst) = self.heap.get_mut(ar) {
-                                dst.elements.extend(chars);
-                            }
-                        } else if let Some(ir) = iterable.as_obj() {
-                            let fast_items: Option<Vec<JsValue>> = match self.heap.get(ir) {
-                                HeapObj::Array(src) => Some(src.to_vec()),
-                                HeapObj::Set(s) => Some(s.live().collect()),
-                                HeapObj::TypedArray(t) => {
-                                    let len = t.effective_length(&self.heap).unwrap_or(0);
-                                    let mut v = Vec::with_capacity(len);
-                                    for i in 0..len { v.push(self.read_typed_array(ir, i)); }
-                                    Some(v)
-                                }
+                        if !iterable.is_nullish() {
+                            let fast_items: Option<Vec<JsValue>> = match iterable.as_obj().map(|ir| (ir, self.heap.get(ir))) {
+                                Some((ir, HeapObj::Array(src))) if self.is_plain_iterable(ir) => Some(src.to_vec()),
                                 _ => None,
                             };
                             if let Some(items) = fast_items {
@@ -17762,6 +17587,7 @@ impl Vm {
                                     dst_arr: ar,
                                     iterable,
                                     iter_obj: JsValue::UNDEFINED,
+                                    next_fn: JsValue::EMPTY,
                                     step_res: JsValue::UNDEFINED,
                                     stage: 0,
                                     slot,
@@ -17769,79 +17595,17 @@ impl Vm {
                                     saved_sp: sp,
                                     caller: Caller { scope, ..self.save_caller() },
                                 };
-                                match self.get_property_or_env(iterable, JsValue::from_sym(SYM_ITERATOR)) {
-                                    Ok(PropGet::Value(im)) => {
-                                        sync_to_self!();
-                                        self.start_array_spread_with_method(sc, im);
-                                        sync_from_self!();
-                                        if !self.last_error.is_undefined() {
-                                            let err = self.last_error;
-                                            self.last_error = JsValue::UNDEFINED;
-                                            handle_throw!(err);
-                                        }
-                                        continue;
-                                    }
-                                    Ok(PropGet::Getter(getter, recv)) => {
-                                        let mut sc = sc;
-                                        sc.stage = 4;
-                                        sync_to_self!();
-                                        self.ensure_stack(slot + 2);
-                                        let saved_flen = self.frames.len();
-                                        let saved_glen = self.gen_callers.len();
-                                        match self.invoke_callable(JsValue::from_obj(getter), recv, slot, 0, slot, INVOKE_APPLY, false) {
-                                            CallOutcome::EnteredFrame => {
-                                                let cidx = self.continuations.len();
-                                                self.continuations.push(NativeContinuation::ArraySpread(sc));
-                                                self.attach_continuation(saved_flen, saved_glen, cidx);
-                                                sync_from_self!();
-                                                continue;
-                                            }
-                                            CallOutcome::Returned => {
-                                                let im = self.stack[slot];
-                                                self.start_array_spread_with_method(sc, im);
-                                                sync_from_self!();
-                                                continue;
-                                            }
-                                            CallOutcome::Throw(err) => handle_throw!(err),
-                                            CallOutcome::HostCall(id) => return StepResult::HostCall(id),
-                                            CallOutcome::CompileRequest => return StepResult::CompileRequest,
-                                        }
-                                    }
-                                    Ok(PropGet::ProxyTrap { handler, trap, target: pt, key, receiver }) => {
-                                        let mut sc = sc;
-                                        sc.stage = 4;
-                                        sync_to_self!();
-                                        self.ensure_stack(slot + 5);
-                                        self.stack[slot] = JsValue::from_obj(pt);
-                                        self.stack[slot + 1] = key;
-                                        self.stack[slot + 2] = receiver;
-                                        let saved_flen = self.frames.len();
-                                        let saved_glen = self.gen_callers.len();
-                                        match self.invoke_callable(JsValue::from_obj(trap), JsValue::from_obj(handler), slot, 3, slot, INVOKE_APPLY, false) {
-                                            CallOutcome::EnteredFrame => {
-                                                let cidx = self.continuations.len();
-                                                self.continuations.push(NativeContinuation::ArraySpread(sc));
-                                                self.attach_continuation(saved_flen, saved_glen, cidx);
-                                                sync_from_self!();
-                                                continue;
-                                            }
-                                            CallOutcome::Returned => {
-                                                let im = self.stack[slot];
-                                                self.start_array_spread_with_method(sc, im);
-                                                sync_from_self!();
-                                                continue;
-                                            }
-                                            CallOutcome::Throw(err) => handle_throw!(err),
-                                            CallOutcome::HostCall(id) => return StepResult::HostCall(id),
-                                            CallOutcome::CompileRequest => return StepResult::CompileRequest,
-                                        }
-                                    }
-                                    Err(err) => handle_throw!(err),
-                                    _ => {
-                                        let err = make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Value is not iterable");
-                                        handle_throw!(err);
-                                    }
+                                sync_to_self!();
+                                if let Some((sc, method)) = self.read_for_array_spread(sc, iterable, JsValue::from_sym(SYM_ITERATOR), 4) {
+                                    self.start_array_spread_with_method(sc, method);
                                 }
+                                sync_from_self!();
+                                if !self.last_error.is_undefined() {
+                                    let err = self.last_error;
+                                    self.last_error = JsValue::UNDEFINED;
+                                    handle_throw!(err);
+                                }
+                                continue;
                             }
                         } else {
                             let err = make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Value is not iterable");

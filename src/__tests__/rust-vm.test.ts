@@ -55,6 +55,55 @@ test.each([
     expect(JSON.stringify(start().evaluateSync(source))).toBe(JSON.stringify(runInNewContext(source)))
 })
 
+// Programs may replace the array iterator, put setters on Array.prototype or fields on Object.prototype. The language
+// has to use these where the specification says so, and the built-ins must not where it doesn't.
+test.each([
+    String.raw`(()=>{Array.prototype[Symbol.iterator]=()=>{throw Error('hit')};const a=(...r)=>r.length;try{return a(...[])}catch(e){return e.message}})()`,
+    String.raw`(()=>{Array.prototype[Symbol.iterator]=()=>{throw Error('hit')};try{return Math.max(...[1,2])}catch(e){return e.message}})()`,
+    String.raw`(()=>{Array.prototype[Symbol.iterator]=()=>{throw Error('hit')};try{return [...[1,2]].length}catch(e){return e.message}})()`,
+    String.raw`(()=>{Array.prototype[Symbol.iterator]=()=>{throw Error('hit')};try{return new Date(...[1,2]).length}catch(e){return e.message}})()`,
+    String.raw`(()=>{Object.defineProperty(Array.prototype,Symbol.iterator,{value(){throw Error('hit')},configurable:true});try{return Math.max(...[1,2])}catch(e){return e.message}})()`,
+    String.raw`(()=>{let s='';const T=f=>{try{f();s+='-,'}catch(e){s+=e.message+','}};const P=Object.getPrototypeOf([][Symbol.iterator]());P.next=()=>{throw Error('hit')};T(()=>Math.max(...[1]));T(()=>[...[1]]);T(()=>{for(const x of [1]);});T(()=>{const [x]=[1]});T(()=>new Set([1]));T(()=>new Map([[1,1]]));T(()=>Array.from([1]));T(()=>[...(function*(){yield*[1]})()]);T(()=>new Uint8Array([1]));T(()=>Object.fromEntries([[1,1]]));T(()=>new WeakSet([{}]));return s})()`,
+    String.raw`(()=>{let s='';const T=f=>{try{f();s+='-,'}catch(e){s+=e.message+','}};String.prototype[Symbol.iterator]=()=>{throw Error('hit')};T(()=>[..."ab"]);T(()=>Math.max(..."12"));T(()=>{for(const x of "a");});T(()=>{const [x]="a"});T(()=>Array.from("a"));T(()=>new Set("a"));T(()=>[...(function*(){yield*"a"})()]);return s})()`,
+    String.raw`(()=>{let s='';const T=f=>{try{f();s+='-,'}catch(e){s+=e.message+','}};const P=Object.getPrototypeOf(""[Symbol.iterator]());P.next=()=>{throw Error('hit')};T(()=>[..."ab"]);T(()=>Math.max(..."12"));T(()=>{for(const x of "a");});T(()=>Array.from("a"));T(()=>new Set("a"));T(()=>[...(function*(){yield*"a"})()]);return s})()`,
+    String.raw`(()=>{let s='';const T=f=>{try{f();s+='-,'}catch(e){s+=e.message+','}};const P=Object.getPrototypeOf(new Set().values()),Q=Object.getPrototypeOf(new Map().entries());P.next=Q.next=()=>{throw Error('hit')};T(()=>[...new Set([1])]);T(()=>{for(const x of new Map([[1,1]]));});T(()=>new Set(new Set([1])));T(()=>Array.from(new Set([1])));T(()=>new Map(new Map([[1,1]])));T(()=>[...(function*(){yield*new Set([1])})()]);return s})()`,
+    String.raw`(()=>{let s='';for(let i=0;i<4;i++)Object.defineProperty(Array.prototype,i,{set(v){s+=i+':'+v+','},configurable:true});const a=[1,2];a.push(3);const b=[1,2];b.unshift(0);const c=[];c.push(7,8);return s+[a.length,b.length,c.length]+Object.keys(b)})()`,
+    String.raw`(()=>{let s='';Object.defineProperty(Object.prototype,2,{set(v){s+=v+','},configurable:true});const a=[1,2];a.push(3);const b=[1,2,,4];b.reverse();const c=[1,2,,];c.fill(5);const d=[3,,,1];d.sort();const e=[1,2,3,4];delete e[2];e.copyWithin(2,0);const g=[1,2,3];delete g[2];g.splice(0,0,9);class X extends Array{};const x=new X(1,2);x.push(4);return s+x.length})()`,
+    String.raw`(()=>{let s='';const T=f=>{try{f();s+='-,'}catch(e){s+=e.name+','}};Object.defineProperty(Array.prototype,'0',{value:1,writable:false,configurable:true});T(()=>[].push(1));T(()=>[].unshift(1));T(()=>[1].map(x=>x));T(()=>[1].with(0,2));T(()=>[1].toReversed());T(()=>[1].toSpliced(0,0,3));T(()=>[...[1]]);T(()=>{const [...q]=[1];return q});T(()=>{let q;[...q]=[1];return q});T(()=>Array.of(1));T(()=>JSON.parse('[1]'));T(()=>'a'.split(''));T(()=>/a/.exec('a'));T(()=>((...z)=>z)(1));T(()=>[1].concat([2]));T(()=>[1].sort());delete Array.prototype[0];T(()=>[].push(1));return s})()`,
+    "(()=>{let s='';Object.defineProperty(Object.prototype,'0',{set(v){s+=v+','},configurable:true});let [...q]=[1];const {...z}={0:1};const o={};o[0]=5;const w=((...z)=>z)(1);const [,...t]=[1,2];(function(){return arguments})(1);String.raw`a${1}`;return s+Object.keys(z)+q[0]+t[0]})()",
+    String.raw`(()=>{let n=0;const it={[Symbol.iterator](){let i=0;return{get next(){n++;return()=>({done:i>2,value:i++})}}}};const a=[...it],b=n;n=0;let s=0;for(const x of it)s+=x;const c=n;n=0;Math.max(...it);return [a,b,c,n,s]})()`,
+    String.raw`(()=>{const it=new Proxy([1,2],{});const p={[Symbol.iterator](){let i=0;return new Proxy({},{get:(t,k)=>k==='next'?()=>({done:i>1,value:i++}):undefined})}};return [[...it],[...p],Math.max(...p)]})()`,
+    String.raw`(()=>[[..."a\ud800b\u{1f600}"].map(x=>x.length+':'+x.charCodeAt(0)),[...new Map([[1,2]])],[...new Uint8Array([1,2])],[...[1,,3]]])()`,
+    String.raw`(()=>{let s='';for(const v of [1,1.5,true,Symbol.iterator,null,undefined])try{[...v]}catch(e){s+=e.name+','}return s})()`,
+    String.raw`(()=>{const a=[1,2];const r=[];for(const x of a){if(a.length<4)a.push(9);r[r.length]=x}const b=[1,2,3];const it=b[Symbol.iterator]();it.next();const c=[...it];return [r,c,[...it]]})()`,
+    String.raw`(()=>{Object.defineProperty(Object.prototype,'value',{value:9,configurable:true});let t='';const o={get y(){return 3}};t+=typeof o.__lookupGetter__('y');const d=Object.getOwnPropertyDescriptor(new Uint8Array(1),'0');t+=Object.getPrototypeOf(d)===Object.prototype;t+=Reflect.get(new Proxy(o,{}),'y');t+=Object.isFrozen(Object.freeze(new Proxy({q:1},{})));delete Object.prototype.value;return t})()`,
+    String.raw`(()=>{Object.defineProperty(Object.prototype,'enumerable',{value:false,configurable:true});const o=Object.freeze({a:1,b:2});const p=Object.seal(new Proxy({a:1},{}));const r=[Object.keys(o),Object.keys(p)];delete Object.prototype.enumerable;return r})()`,
+    String.raw`(()=>{let s='';for(let i=0;i<3;i++)Object.defineProperty(Object.prototype,i,{set(v){s+='!'},configurable:true});JSON.stringify([1,{a:2}]);Object.entries({a:1});new Uint8Array([1,2]).filter(x=>x);[1,2].values().map(x=>x).toArray();Object.values({a:1});"a-b".split("-");/a/d.exec("a");"ab".match(/./g);Object.groupBy([1],x=>x);[1,[2]].flat();[1].concat(2);Array.from({length:2});return s})()`,
+    String.raw`(()=>{const M=Object.getPrototypeOf(new Map().keys()),N=Object.getPrototypeOf(new Set().keys());N.next=M.next;try{return [...new Set([1])]}catch(e){return e.name}})()`,
+    String.raw`(async () => { const { reject, promise } = Promise.withResolvers(); reject(1); const all = Promise.any([promise]); Array.prototype[Symbol.iterator] = () => { throw Error('hit') }; try { await all } catch (e) { return [e.name, e instanceof AggregateError, e.errors, e.message] } })()`,
+    // Steps without a call of a script function must not nest
+    `(() => { Object.defineProperty(Array.prototype, 5, { get: () => 'p', configurable: true }); const a = [...Array(200000)]; return [a.length, a[4], a[5]] })()`,
+    `(() => { let i = 0; const p = { [Symbol.iterator]: () => ({ next: () => new Proxy({ done: i > 2, value: i++ }, {}) }) }; return [[...p], [...{ [Symbol.iterator]: () => ({ next: () => new Proxy({}, { get: (t, k) => k === 'done' ? i++ > 6 : 'v' }) }) }]] })()`,
+    String.raw`(() => { Object.defineProperty(Array.prototype, 1, { get: () => 'p', configurable: true }); const r=[]; for (const x of [0,,2]) r[r.length]=x; function* g(){ yield* [0,,2] } const it=g(); return [r[1], it.next().value, it.next().value, it.next().value] })()`,
+    String.raw`(() => { const a=[0]; Object.defineProperty(a, 1, { get: () => 'q' }); return [[...a], Math.max(...[1]), new Set(a).size, [...a.entries()][1], [...new Proxy([1,2],{get:(t,k,r)=>Reflect.get(t,k,r)})]] })()`,
+    String.raw`(() => { let n = 0; try { return [...{ [Symbol.iterator]: () => ({ next: () => { if (n++ > 5) throw Error('endless'); return 1 } }) }] } catch (e) { return e.name } })()`,
+    String.raw`(() => { const log = []; const p = new Proxy([1, 2], { get(t, k, r) { log.push(typeof t + String(k) + (r === p)); return t[k] } }); return [[...p], Math.max(...p), log] })()`,
+])('replaced iterators and setters: %s', async (source) => {
+    expect(JSON.stringify(await start().evaluate(source))).toBe(JSON.stringify(await runInNewContext(source)))
+})
+
+test('an array iterator ends when a step throws', () => {
+    // As the specification says. V8 goes on instead.
+    expect(start().evaluateSync(`
+        let n = 0
+        const list = { get length() { if (n++ === 1) throw Error('length'); return { valueOf: () => 3 } }, 0: 'a' }
+        const iterator = Array.prototype.values.call(list), steps = [iterator.next().value]
+        try { iterator.next() } catch (e) { steps.push(e.message) }
+        steps.push(iterator.next().done)
+        steps
+    `)).toEqual(['a', 'length', true])
+})
+
 describe('programs that nothing uses are freed', () => {
     const SETUP = `
         var log = []

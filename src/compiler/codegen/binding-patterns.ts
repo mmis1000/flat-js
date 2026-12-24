@@ -313,7 +313,7 @@ const generateArrayRestIntoTemp = (
             op(OpCode.Literal, 2, ['length']),
             op(OpCode.Get),
             ...getTempValue(valueTemp),
-            op(OpCode.SetKeepCtx),
+            op(OpCode.DefineKeepCtx),
         ]),
         op(OpCode.NodeOffset, 2, [loop]),
         op(OpCode.Jump),

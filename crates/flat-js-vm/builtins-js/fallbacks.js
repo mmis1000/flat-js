@@ -206,7 +206,7 @@
             // Date.UTC reads the years 0 to 99 as 1900 to 1999
             const y = f[0];
             const shift = y > -1 && y < 100;
-            if (shift) f[0] = y + 400;
+            if (shift) createData(f, 0, y + 400);
             const res = rApply(nativeUTC, undefined, f);
             return rApply(nativeSetTime, this, [shift ? res - MS_400_YEARS : res]);
         };
@@ -633,10 +633,11 @@
             settle(get());
             this[name] = v; // observable
         });
-        pending[pendingCount++] = () => {
+        pendingCount++;
+        createData(pending, pending.length, () => {
             const d = getOwnDescriptor(globalObject, name);
-            if (d !== undefined && d.get === getter) settle(get());
-        };
+            if (d !== undefined && setProto(d, null).get === getter) settle(get());
+        });
         markAll(true);
         return get;
     };

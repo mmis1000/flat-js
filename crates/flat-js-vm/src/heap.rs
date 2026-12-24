@@ -928,6 +928,11 @@ impl PropDesc {
 
 pub type PropList = Vec<(PropKey, PropDesc)>;
 
+/// Whether every element is there and is an ordinary data property.
+pub fn is_plain_array(a: &JsArray) -> bool {
+    a.props.is_none() && a.sparse.is_none() && a.elements.iter().all(|e| !e.is_empty())
+}
+
 pub fn prop_list_get(props: &PropList, key: PropKey) -> Option<&PropDesc> {
     crate::limits::scan(props.len());
     for (k, d) in props {
@@ -970,6 +975,10 @@ pub fn prop_list_define(props: &mut PropList, key: PropKey, desc: PropDesc) {
     props.push((key, desc));
 }
 
+/// How many properties were removed so far. Together with the length of a list, which otherwise only grows,
+/// this tells whether a list may have got a new key.
+pub static REMOVED_PROPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 pub fn prop_list_delete(props: &mut PropList, key: PropKey) -> bool {
     crate::limits::scan(props.len());
     if let Some(pos) = props.iter().position(|(k, _)| *k == key) {
@@ -977,6 +986,7 @@ pub fn prop_list_delete(props: &mut PropList, key: PropKey) -> bool {
             return false;
         }
         props.remove(pos);
+        REMOVED_PROPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     true
 }
@@ -2600,6 +2610,7 @@ impl Heap {
                 }
             }
             props.retain(|(k, _)| index(k).map_or(true, |i| i < len));
+            REMOVED_PROPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         a.resize(len);
         len == new_len

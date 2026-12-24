@@ -867,7 +867,7 @@
             for (let i = 0; i < (before === after ? 1 : 2); i++) {
                 const offset = i === 0 ? before : after;
                 const ns = utc - BigIntCtor(offset) * 1000000000n;
-                if (zoneOffset(zone.index, floorSeconds(ns)) === offset) result[result.length] = checkInstant(ns);
+                if (zoneOffset(zone.index, floorSeconds(ns)) === offset) createData(result, result.length, checkInstant(ns));
             }
             return result;
         }

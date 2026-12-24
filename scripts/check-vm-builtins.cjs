@@ -25,21 +25,23 @@ function checkBuiltins(fileName, source) {
         while (!ts.isBlock(p) && !ts.isFunctionLike(p) && !ts.isSourceFile(p) && !ts.isIterationStatement(p, false)) p = p.parent
         return p
     }
-    const isTable = (id) => {
-        if (id.text === '__vm__') return true
+    const declOf = (id) => {
         const decls = tables.get(id.text) || []
         for (let p = id.parent; p; p = p.parent) {
             const d = decls.find((d) => d.scope === p)
-            if (d) return d.safe
+            if (d) return d
         }
-        return false
     }
+    const isTable = (id) => id.text === '__vm__' || !!declOf(id)?.safe
+    // An array whose elements don't exist yet: writing one runs a setter of Array.prototype or Object.prototype
+    const isUnfilledArray = (n) => n && (ts.isArrayLiteralExpression(n) && n.elements.length === 0 ||
+        (ts.isNewExpression(n) || ts.isCallExpression(n)) && /^(ArrayCtor|arrayCreate)$/.test(n.expression.getText()))
     const collect = (n) => {
         if ((ts.isVariableDeclaration(n) || ts.isParameter(n)) && n.name) {
             declare(n.name)
             const name = n.name.getText()
             if (!tables.has(name)) tables.set(name, [])
-            tables.get(name).push({ scope: scopeOf(n), safe: isNullProtoLiteral(n.initializer) || !!n.initializer && /^__vm__\b/.test(n.initializer.getText()) })
+            tables.get(name).push({ scope: scopeOf(n), init: n.initializer, safe: isNullProtoLiteral(n.initializer) || !!n.initializer && /^__vm__\b/.test(n.initializer.getText()) })
         } else if ((ts.isFunctionLike(n) || ts.isClassLike(n)) && n.name && ts.isIdentifier(n.name)) {
             if (!ts.isMethodDeclaration(n) && !ts.isAccessor(n)) declared.add(n.name.text)
         }
@@ -64,7 +66,7 @@ function checkBuiltins(fileName, source) {
     // A property descriptor inherits `get` or `value` from Object.prototype
     const isDescriptor = (n) => {
         const keys = n.properties.map((p) => p.name && p.name.getText())
-        return (keys.includes('value') || keys.includes('get')) && ['writable', 'enumerable', 'configurable'].some((k) => keys.includes(k))
+        return ['writable', 'enumerable', 'configurable'].some((k) => keys.includes(k))
     }
     // Only functions run after boot; an IIFE runs during it
     const isIife = (n) => {
@@ -81,6 +83,8 @@ function checkBuiltins(fileName, source) {
                 if (!(ts.isIdentifier(obj) && (isTable(obj) || !declared.has(obj.text) && !CONSTANTS.has(obj.text)))) report(n, 'method')
             }
             if (ts.isObjectLiteralExpression(n) && !isNullProtoLiteral(n) && isDescriptor(n)) report(n, 'descriptor')
+            if (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isElementAccessExpression(n.left)
+                && ts.isIdentifier(n.left.expression) && isUnfilledArray(declOf(n.left.expression)?.init)) report(n, 'array write')
             if (ts.isForOfStatement(n) || ts.isSpreadElement(n) || ts.isArrayBindingPattern(n)) report(n, 'iterator')
         }
         ts.forEachChild(n, (c) => visit(c, late))

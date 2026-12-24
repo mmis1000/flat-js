@@ -664,6 +664,8 @@ pub const B_VM_REALM_HOOK: u16 = 487;
 pub const B_VM_COMPILE_INFO: u16 = 488;
 pub const B_NUMBER_VALUE_OF: u16 = 460;
 pub const B_BOOL_VALUE_OF: u16 = 461;
+/// `moveArrayIterator(iterator, index)`: goes on with `index`
+pub const B_VM_MOVE_ARRAY_ITERATOR: u16 = 376;
 pub const B_MAP_ITER_NEXT: u16 = 462;
 pub const B_SET_ITER_NEXT: u16 = 463;
 pub const B_STRING_ITER_NEXT: u16 = 464;
@@ -7139,6 +7141,13 @@ pub fn call_leaf_builtin(
             let proto = Some(if is_map { realm.map_iterator_proto } else { realm.set_iterator_proto });
             Ok(JsValue::from_obj(heap.alloc(HeapObj::Iterator(JsIterator { kind, index: 0, done: false, proto }))))
         }
+        B_VM_MOVE_ARRAY_ITERATOR => {
+            if let Some(HeapObj::Iterator(it)) = arg(0).as_obj().map(|r| heap.get_mut(r)) {
+                it.index = value_to_f64(arg(1), strings) as usize;
+                it.done = false;
+            }
+            Ok(JsValue::UNDEFINED)
+        }
         B_ITER_NEXT => {
             let (done, val) = if let Some(ir) = this_val.as_obj() {
                 advance_builtin_iterator(ir, heap, strings, realm).unwrap_or((true, JsValue::UNDEFINED))
@@ -8414,6 +8423,8 @@ pub fn make_stdlib_internals(
     def_method(heap, strings, function_proto, obj, "builtinTag", B_VM_BUILTIN_TAG, 1);
     def_method(heap, strings, function_proto, obj, "slotOf", B_VM_SLOT_OF, 1);
     def_method(heap, strings, function_proto, obj, "createData", B_VM_CREATE_DATA, 3);
+    def_method(heap, strings, function_proto, obj, "append", B_ARRAY_PUSH, 1);
+    def_method(heap, strings, function_proto, obj, "moveArrayIterator", B_VM_MOVE_ARRAY_ITERATOR, 2);
     def_method(heap, strings, function_proto, obj, "keysIterator", B_VM_KEYS_ITERATOR, 1);
     def_method(heap, strings, function_proto, obj, "bind", B_VM_BIND, 2);
     def_method(heap, strings, function_proto, obj, "promiseThen", B_VM_PROMISE_THEN, 3);

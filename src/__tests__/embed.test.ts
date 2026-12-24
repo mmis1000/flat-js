@@ -15,7 +15,13 @@ function start(options?: NodeOptions): Session {
     open.push(session)
     return session
 }
-afterEach(() => { for (const session of open.splice(0)) session.close() })
+afterEach(() => {
+    for (const session of open.splice(0)) session.close()
+    jest.useRealTimers()
+})
+
+/** Let virtual time pass. The host's timers decide the order of the guest's, so a test must not depend on real ones. */
+const pass = (ms: number) => jest.advanceTimersByTimeAsync(ms)
 
 async function failure(run: () => unknown): Promise<any> {
     try {
@@ -27,6 +33,9 @@ async function failure(run: () => unknown): Promise<any> {
 }
 
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
+async function until(isTrue: () => unknown) {
+    while (!isTrue()) await sleep(1)
+}
 
 test('the prelude is current', () => {
     // If this fails, run `npm run build:embed-prelude`
@@ -245,7 +254,7 @@ describe('host functions', () => {
         session.injectHostFunction('ask')
         session.onHostCall(call => calls.push(call))
         const result = session.evaluate('let log = []; Promise.resolve().then(() => log.push("callback")); log.push(host__ask()); log')
-        await sleep(5)
+        await until(() => calls.length)
         expect(session.pendingHostCalls).toEqual(calls)
         expect(() => session.evaluateSync('1')).toThrow(/busy/)
         const next = session.evaluate('log')
@@ -271,7 +280,7 @@ describe('host functions', () => {
             order.push(host__now())
             Promise.all([a, b]).then(() => order)
         `)
-        await sleep(5)
+        await until(() => calls.length === 3)
         expect(calls.map(call => call.name)).toEqual(['later', 'later', 'now'])
         session.rejectHostCall(calls[1].callId, new Error('B'))
         session.resolveHostCall(calls[0].callId, 'A')
@@ -300,7 +309,7 @@ describe('host functions', () => {
         // Far less than was allocated, so the collector ran
         expect(session.memoryUsed - before).toBeLessThan(60e6)
         const paused = session.evaluate('(() => { const local = { text: ["kept"] }; return host__now() + local.text[0] })()')
-        await sleep(5)
+        await until(() => calls.length === 21)
         session.resolveHostCall(calls[20].callId, 'is ')
         await expect(paused).resolves.toBe('is kept')
         for (const { callId, args: [i] } of calls.slice(0, 20)) {
@@ -339,8 +348,9 @@ describe('globals', () => {
     })
 
     test('timers and microtasks', async () => {
+        jest.useFakeTimers()
         const session = start({ globals: true })
-        await expect(session.evaluate(`new Promise(done => {
+        const result = session.evaluate(`new Promise(done => {
             const log = []
             const dropped = setTimeout(() => log.push('dropped'), 1)
             clearTimeout(dropped)
@@ -352,7 +362,9 @@ describe('globals', () => {
             setTimeout((a, b) => log.push(a + b), 0, 'x', 'y')
             queueMicrotask(() => log.push('micro'))
             log.push('sync')
-        })`)).resolves.toEqual(['sync', 'micro', 'xy', 1, 2])
+        })`)
+        await pass(20)
+        expect(await result).toEqual(['sync', 'micro', 'xy', 1, 2])
         await session.idle()
     })
 
@@ -510,6 +522,7 @@ describe('limits', () => {
 
 describe('snapshots', () => {
     test('keep pending calls, timers, modules and evaluations', async () => {
+        jest.useFakeTimers()
         const options: NodeOptions = { globals: true, modules: { load: () => 'export const m = { n: 1 }' } }
         const session = start(options)
         session.injectHostFunction('sleep', { deferred: true })
@@ -518,7 +531,7 @@ describe('snapshots', () => {
         await session.evaluate('import("app:/m.js").then(({ m }) => { m.n++; setTimeout(() => { m.n += 10 }, 20) })')
         session.evaluate('host__sleep([1, 2]).then(async v => [v, host__ask(), (await import("app:/m.js")).m.n])').catch(() => {})
         session.evaluate('host__ask("sync") + 1').catch(() => {})
-        await sleep(5)
+        await pass(5)
         const image = session.snapshot()
         expect(image.length).toBeLessThan(8 * 1024 * 1024)
         session.close()
@@ -533,7 +546,7 @@ describe('snapshots', () => {
             copy.onHostCall(({ callId }) => copy.resolveHostCall(callId, 'again'))
             copy.resolveHostCall(asking.callId, 41)
             await expect(copy.unfinished[1]).resolves.toBe(42)
-            await sleep(40)
+            await pass(40)
             copy.resolveHostCall(sleeping.callId, round)
             await expect(copy.unfinished[0]).resolves.toEqual([round, 'again', 12])
         }
@@ -544,8 +557,7 @@ describe('snapshots', () => {
         const slow = { ...compiler, eval: (...args: Parameters<typeof compiler.eval>) => new Promise<void>(done => { release = done }).then(() => compiler.eval(...args)) }
         const session = start({ compiler: slow })
         session.evaluate('class A { #x = 6; get() { return eval("this.#x") } } new A().get() * 7').catch(() => {})
-        await sleep(5)
-        expect(release).toBeDefined()
+        await until(() => release)
         const copy = restoreSession(session.snapshot())
         open.push(copy)
         await expect(copy.unfinished[0]).resolves.toBe(42)
@@ -595,20 +607,28 @@ describe('Atomics.waitAsync', () => {
     const wait = (ms: string) => `Atomics.waitAsync(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ${ms}).value`
 
     test('it times out', async () => {
+        jest.useFakeTimers()
         const session = start()
-        const began = Date.now()
-        expect(await session.evaluate(`Promise.all([${wait('60')}, ${wait('20')}]).then(r => r.join())`)).toBe('timed-out,timed-out')
-        expect(Date.now() - began).toBeGreaterThanOrEqual(50)
+        session.evaluateSync(`globalThis.log = []; for (const ms of [60, 20]) ${wait('ms')}.then(r => log.push(ms, r)); 0`)
+        await pass(19)
+        expect(session.evaluateSync('log')).toEqual([])
+        await pass(1)
+        expect(session.evaluateSync('log')).toEqual([20, 'timed-out'])
+        await pass(40)
+        expect(session.evaluateSync('log')).toEqual([20, 'timed-out', 60, 'timed-out'])
     })
 
     test('a wait that ends in time does not time out', async () => {
+        jest.useFakeTimers()
         const session = start({ globals: ['timers'] })
-        expect(await session.evaluate(`
+        const result = session.evaluate(`
             const a = new Int32Array(new SharedArrayBuffer(4))
             const { value } = Atomics.waitAsync(a, 0, 0, 1000)
             setTimeout(() => { globalThis.woken = Atomics.notify(a, 0) }, 5)
             value.then(result => result + woken)
-        `)).toBe('ok1')
+        `)
+        await pass(10)
+        expect(await result).toBe('ok1')
         await session.idle()
     })
 
