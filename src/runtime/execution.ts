@@ -2122,7 +2122,7 @@ export const getExecution = (
                 case OpCode.Throw:
                 case OpCode.ThrowReferenceError:
                 case OpCode.AddDisposableResource:
-                case OpCode.CloseResourceIterator:
+                case OpCode.PendingCompletion:
                 case OpCode.DisposeResources:
                 case OpCode.InitTryCatch:
                 case OpCode.ReturnInTryCatchFinally:
@@ -2157,6 +2157,9 @@ export const getExecution = (
                 case OpCode.IteratorNext:
                 case OpCode.AsyncIteratorNext:
                 case OpCode.IteratorClose:
+                case OpCode.AsyncIteratorReturn:
+                case OpCode.RequireObjectCoercible:
+                case OpCode.RequireIteratorResult:
                 case OpCode.NextEntry:
                 case OpCode.EntryIsDone:
                 case OpCode.EntryGetValue:

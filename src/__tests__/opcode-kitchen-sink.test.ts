@@ -48,6 +48,8 @@ test('opcode kitchen sink fixture keeps broad opcode coverage', () => {
         // Direct eval call sites now pre-read callees for spec evaluation order,
         // so the resolved eval-call opcode is the emitted coverage target.
         OpCode.CallAsEval,
+        // Calls evaluate their callee first, so only the resolved form is emitted.
+        OpCode.Call,
     ])
 
     const missing = getOpcodeNames()

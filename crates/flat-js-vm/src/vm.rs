@@ -15851,10 +15851,11 @@ impl Vm {
                         CallOutcome::Throw(err) => handle_throw!(err),
                     }
                 }
-                // 66: GetAsyncIterator
-                66 => {
+                // 66: GetAsyncIterator | 162: AsyncIteratorReturn
+                66 | 162 => {
                     let iterable = self.stack[sp - 1];
-                    let Some(hook) = self.root_hook("[asyncIteratorOf]") else { return StepResult::Error(VmError::TypeError) };
+                    let name = if op == 66 { "[asyncIteratorOf]" } else { "[asyncIteratorReturn]" };
+                    let Some(hook) = self.root_hook(name) else { return StepResult::Error(VmError::TypeError) };
                     sync_to_self!();
                     match self.invoke_callable(JsValue::from_obj(hook), iterable, sp, 0, sp - 1, INVOKE_APPLY, false) {
                         CallOutcome::EnteredFrame | CallOutcome::Returned => sync_from_self!(),
@@ -19446,11 +19447,15 @@ impl Vm {
                         }
                     }
                 }
-                // 152: CloseResourceIterator
+                // 152: PendingCompletion
                 152 => {
-                    sp -= 1; // abruptOnly
+                    let completion = match self.try_frames.last().map(|tf| tf.resolve_kind) {
+                        Some(ResolveKind::Throw) => 1,
+                        Some(ResolveKind::Return) => 2,
+                        _ => 0,
+                    };
                     self.ensure_stack(sp + 1);
-                    self.stack[sp] = JsValue::UNDEFINED;
+                    self.stack[sp] = JsValue::from_i32(completion);
                     sp += 1;
                 }
                 // 154: CollectDecorators
@@ -19682,6 +19687,19 @@ impl Vm {
                     } else if !v.is_str() {
                         let sr = value_to_string(v, &self.heap, &mut self.strings, &self.wk);
                         self.stack[sp - 1] = JsValue::from_str(sr);
+                    }
+                }
+                // 160: RequireObjectCoercible | 161: RequireIteratorResult
+                160 | 161 => {
+                    let v = self.stack[sp - 1];
+                    let problem = if op == 160 {
+                        v.is_nullish().then_some("Cannot convert undefined or null to object")
+                    } else {
+                        (!v.is_obj()).then_some("Iterator result is not an object")
+                    };
+                    if let Some(msg) = problem {
+                        let err = make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", msg);
+                        handle_throw!(err);
                     }
                 }
                 other => {

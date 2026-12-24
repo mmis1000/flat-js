@@ -1040,7 +1040,12 @@ export const enum OpCode {
     DefinePrivateMethod,
     AddDisposableResource,
     DisposeResources,
-    CloseResourceIterator,
+    /**
+     * Reports why the running `finally` region was entered.
+     * Stack (bottom to top): <empty>
+     * Result: `ResolveType.throw`, `ResolveType.return`, or 0 for anything else
+     */
+    PendingCompletion,
     DefineAutoAccessor,
     CollectDecorators,
     BeginDecorators,
@@ -1049,6 +1054,16 @@ export const enum OpCode {
     FinishDecorators,
     /** Converts the top of stack to a string using ES262 `ToString` (`ToPrimitive(..., "string")`). */
     ToString,
+    /** Throws a TypeError if the top of stack is null or undefined. Leaves the value. */
+    RequireObjectCoercible,
+    /** Throws a TypeError if the top of stack is not an iterator result object. Leaves the value. */
+    RequireIteratorResult,
+    /**
+     * Calls `return` of the iterator of a `for await...of` loop.
+     * Stack (bottom to top): asyncIteratorRecord
+     * Result: `{ value }` with the value to await, or undefined if there is no such method
+     */
+    AsyncIteratorReturn,
 }
 
 export const enum ResolveType {

@@ -1,4 +1,4 @@
-import { registerResource, resourceIteration } from '../resources'
+import { registerResource } from '../resources'
 import * as ts from 'typescript'
 
 import { findAncient } from '../../analysis'
@@ -6,7 +6,7 @@ import { OpCode, SpecialVariable, StatementFlag } from '../../shared'
 import { generateBindingInitialization } from '../binding-patterns'
 import { generateClassValue } from './classes'
 import { generateFunctionDefinition } from './functions'
-import { generateEnterScope, generateIteratorClose, generateLeaveScope, markInternals, op } from '../helpers'
+import { generateEnterScope, generateLeaveScope, markInternals, op } from '../helpers'
 import type { CodegenContext } from '../context'
 import type { Segment } from '../types'
 
@@ -24,22 +24,6 @@ function generateNamedInitializer(initializer: ts.Expression, name: string, flag
     if (ts.isClassExpression(rawInitializer) && rawInitializer.name == null) {
         return generateClassValue(rawInitializer, flag, ctx, name)
     }
-}
-
-function findContainingForOfWithoutInnerTry(node: ts.Node, ctx: CodegenContext): ts.ForOfStatement | null {
-    const target = findAncient(node, ctx.parentMap, (ancestor) => {
-        if (resourceIteration(ancestor) || ts.isTryStatement(ancestor) || ctx.functions.has(ancestor as any)) {
-            return true
-        }
-        return ts.isForOfStatement(ancestor)
-    })
-    return target != null && ts.isForOfStatement(target) && !resourceIteration(target) ? target : null
-}
-
-function generateContainingForOfClose(node: ts.Node, ctx: CodegenContext, suppressErrors: boolean): Segment {
-    return findContainingForOfWithoutInnerTry(node, ctx) == null
-        ? []
-        : generateIteratorClose(suppressErrors)
 }
 
 function isAsyncModifier(modifier: ts.ModifierLike): boolean {
@@ -281,14 +265,12 @@ export function generateBasics(node: ts.Node, flag: number, ctx: CodegenContext)
             return [
                 ...ctx.generate(node.expression, flag),
                 ...(isInsideAsyncGenerator(node, ctx) ? [op(OpCode.Await)] : []),
-                ...generateContainingForOfClose(node, ctx, false),
                 (flag & StatementFlag.TryCatchFlags) ? op(OpCode.ReturnInTryCatchFinally) : op(OpCode.Return)
             ]
         }
 
         return [
             op(OpCode.UndefinedLiteral),
-            ...generateContainingForOfClose(node, ctx, false),
             (flag & StatementFlag.TryCatchFlags) ? op(OpCode.ReturnInTryCatchFinally) : op(OpCode.Return)
         ]
     }

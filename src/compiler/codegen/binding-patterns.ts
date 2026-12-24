@@ -141,69 +141,11 @@ const generateSyntheticScopeLeave = (): Segment => markInternals([
     op(OpCode.LeaveScope),
 ])
 
-const generateThrowTypeError = (message: string): Segment => [
-    op(OpCode.GetRecord),
-    op(OpCode.Literal, 2, ['TypeError']),
-    op(OpCode.Get),
-    op(OpCode.Literal, 2, [message]),
-    op(OpCode.Literal, 2, [1]),
-    op(OpCode.New),
-    op(OpCode.Throw),
+const generateRequireObjectCoercible = (sourceTemp: TempBinding): Segment => [
+    ...getTempValue(sourceTemp),
+    op(OpCode.RequireObjectCoercible),
+    op(OpCode.Pop),
 ]
-
-const generateRequireObjectTemp = (resultTemp: TempBinding): Segment => {
-    const fail = op(OpCode.Nop, 0)
-    const done = op(OpCode.Nop, 0)
-
-    return [
-        op(OpCode.NodeOffset, 2, [fail]),
-        ...getTempValue(resultTemp),
-        op(OpCode.NullLiteral),
-        op(OpCode.BEqualsEqualsEquals),
-        op(OpCode.JumpIf),
-
-        op(OpCode.NodeOffset, 2, [done]),
-        ...getTempValue(resultTemp),
-        op(OpCode.Typeof),
-        op(OpCode.Literal, 2, ['object']),
-        op(OpCode.BEqualsEqualsEquals),
-        op(OpCode.JumpIf),
-
-        op(OpCode.NodeOffset, 2, [done]),
-        ...getTempValue(resultTemp),
-        op(OpCode.Typeof),
-        op(OpCode.Literal, 2, ['function']),
-        op(OpCode.BEqualsEqualsEquals),
-        op(OpCode.JumpIf),
-
-        fail,
-        ...generateThrowTypeError('iterator result must be an object'),
-        done,
-    ]
-}
-
-const generateRequireObjectCoercible = (sourceTemp: TempBinding): Segment => {
-    const throwNull = op(OpCode.Nop, 0)
-    const after = op(OpCode.Nop, 0)
-
-    return [
-        op(OpCode.NodeOffset, 2, [throwNull]),
-        ...getTempValue(sourceTemp),
-        op(OpCode.NullLiteral),
-        op(OpCode.BEqualsEqualsEquals),
-        op(OpCode.JumpIf),
-
-        op(OpCode.NodeOffset, 2, [after]),
-        ...getTempValue(sourceTemp),
-        op(OpCode.UndefinedLiteral),
-        op(OpCode.BEqualsEqualsEquals),
-        op(OpCode.JumpIfNot),
-
-        throwNull,
-        ...generateThrowTypeError('Cannot convert undefined or null to object'),
-        after,
-    ]
-}
 
 const generateApplyDefault = (
     targetTemp: TempBinding,
@@ -295,13 +237,7 @@ const captureBindingIdentifierTarget = (target: ts.Identifier, temp: TempBinding
 
 const generateIteratorFromTemp = (sourceTemp: TempBinding): Segment => [
     ...getTempValue(sourceTemp),
-    op(OpCode.GetRecord),
-    op(OpCode.Literal, 2, ['Symbol']),
-    op(OpCode.Get),
-    op(OpCode.Literal, 2, ['iterator']),
-    op(OpCode.Get),
-    op(OpCode.Literal, 2, [0]),
-    op(OpCode.Call),
+    op(OpCode.GetIterator),
 ]
 
 const generateArrayElementValue = (
@@ -344,7 +280,7 @@ const generateAdvanceIterator = (
         ...setTempValue(doneTemp, [op(OpCode.Literal, 2, [true])]),
         ...setTempValue(entryTemp, [
             ...getTempValue(iteratorTemp),
-            op(OpCode.NextEntry),
+            op(OpCode.IteratorNext),
         ]),
         ...setTempValue(doneTemp, [
             ...getTempValue(entryTemp),
@@ -388,36 +324,18 @@ const generateArrayRestIntoTemp = (
 const generateIteratorClose = (
     iteratorTemp: TempBinding,
     doneTemp: TempBinding,
-    temps: TempState
+    suppressErrors: boolean
 ): Segment => {
     const skip = op(OpCode.Nop, 0)
-    const noReturn = op(OpCode.Nop, 0)
-    const returnTemp = temps.allocate('binding.return')
-    const returnResultTemp = temps.allocate('binding.returnResult')
 
     return [
         op(OpCode.NodeOffset, 2, [skip]),
         ...getTempValue(doneTemp),
         op(OpCode.JumpIf),
         ...setTempValue(doneTemp, [op(OpCode.Literal, 2, [true])]),
-        ...setTempValue(returnTemp, [
-            ...getTempValue(iteratorTemp),
-            op(OpCode.Literal, 2, ['return']),
-            op(OpCode.Get),
-        ]),
-        op(OpCode.NodeOffset, 2, [noReturn]),
-        ...getTempValue(returnTemp),
-        op(OpCode.NullLiteral),
-        op(OpCode.BEqualsEquals),
-        op(OpCode.JumpIf),
         ...getTempValue(iteratorTemp),
-        op(OpCode.Literal, 2, ['return']),
-        ...getTempValue(returnTemp),
-        op(OpCode.Literal, 2, [0]),
-        op(OpCode.CallResolved),
-        ...setTempValue(returnResultTemp, []),
-        ...generateRequireObjectTemp(returnResultTemp),
-        noReturn,
+        op(OpCode.Literal, 2, [suppressErrors]),
+        op(OpCode.IteratorClose),
         skip,
     ]
 }
@@ -426,45 +344,32 @@ const generateProtectedIteratorPatternBody = (
     body: Segment,
     iteratorTemp: TempBinding,
     doneTemp: TempBinding,
-    temps: TempState,
     ctx: CodegenContext,
     prefix: string
 ): Segment => {
     const catchName = ctx.allocateInternalName(`${prefix}.error`)
-    const closeErrorName = ctx.allocateInternalName(`${prefix}.closeError`)
-    const outerCatch = op(OpCode.Nop, 0)
-    const outerFinally = op(OpCode.Nop, 0)
-    const outerExit = op(OpCode.Nop, 0)
-    const innerCatch = op(OpCode.Nop, 0)
-    const innerExit = op(OpCode.Nop, 0)
+    const catchEntry = op(OpCode.Nop, 0)
+    const finallyEntry = op(OpCode.Nop, 0)
+    const exit = op(OpCode.Nop, 0)
 
     return [
-        op(OpCode.NodeOffset, 2, [outerExit]),
-        op(OpCode.NodeOffset, 2, [outerCatch]),
-        op(OpCode.NodeOffset, 2, [outerFinally]),
+        op(OpCode.NodeOffset, 2, [exit]),
+        op(OpCode.NodeOffset, 2, [catchEntry]),
+        op(OpCode.NodeOffset, 2, [finallyEntry]),
         op(OpCode.Literal, 2, [catchName]),
         op(OpCode.InitTryCatch),
         ...body,
         op(OpCode.ExitTryCatchFinally),
-        outerCatch,
-        op(OpCode.NodeOffset, 2, [innerExit]),
-        op(OpCode.NodeOffset, 2, [innerCatch]),
-        op(OpCode.Literal, 2, [-1]),
-        op(OpCode.Literal, 2, [closeErrorName]),
-        op(OpCode.InitTryCatch),
-        ...shiftStaticDepths(generateIteratorClose(iteratorTemp, doneTemp, temps), 1),
-        op(OpCode.ExitTryCatchFinally),
-        innerCatch,
-        op(OpCode.ExitTryCatchFinally),
-        innerExit,
+        catchEntry,
+        ...shiftStaticDepths(generateIteratorClose(iteratorTemp, doneTemp, true), 1),
         op(OpCode.GetRecord),
         op(OpCode.Literal, 2, [catchName]),
         op(OpCode.Get),
         op(OpCode.Throw),
-        outerFinally,
-        ...generateIteratorClose(iteratorTemp, doneTemp, temps),
+        finallyEntry,
+        ...generateIteratorClose(iteratorTemp, doneTemp, false),
         op(OpCode.ExitTryCatchFinally),
-        outerExit,
+        exit,
     ]
 }
 
@@ -561,8 +466,7 @@ function generateBindingPatternIntoTemp(
         return [
             ...setTempValue(iteratorTemp, generateIteratorFromTemp(sourceTemp)),
             ...setTempValue(doneTemp, [op(OpCode.Literal, 2, [false])]),
-            ...generateProtectedIteratorPatternBody(body, iteratorTemp, doneTemp, temps, ctx, 'binding'),
-            ...generateIteratorClose(iteratorTemp, doneTemp, temps),
+            ...generateProtectedIteratorPatternBody(body, iteratorTemp, doneTemp, ctx, 'binding'),
         ]
     }
 
@@ -932,8 +836,7 @@ function generateAssignmentPatternIntoTemp(
         return [
             ...setTempValue(iteratorTemp, generateIteratorFromTemp(sourceTemp)),
             ...setTempValue(doneTemp, [op(OpCode.Literal, 2, [false])]),
-            ...generateProtectedIteratorPatternBody(body, iteratorTemp, doneTemp, temps, ctx, 'assign'),
-            ...generateIteratorClose(iteratorTemp, doneTemp, temps),
+            ...generateProtectedIteratorPatternBody(body, iteratorTemp, doneTemp, ctx, 'assign'),
         ]
     }
 

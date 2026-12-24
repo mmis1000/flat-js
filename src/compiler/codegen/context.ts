@@ -57,10 +57,6 @@ export function createCodegenContext(
         || evalTaintedFunctions.has(root)
         || containsWithStatement(root)
     let preservedRuntimeBindingNames: Map<ts.Node, Set<string>> | null = null
-    const rootHasParameterExpressions = !ts.isSourceFile(root) && !ts.isPropertyDeclaration(root) && hasParameterExpressions(root)
-    const rootExpressionBody = rootHasParameterExpressions && root.body != null && !ts.isBlock(root.body)
-        ? root.body
-        : null
 
     function stampSource(ops: Segment, node: ts.Node): Segment {
         if (!withPos) {
@@ -99,17 +95,6 @@ export function createCodegenContext(
             node = node.expression
         }
         return node
-    }
-
-    function isWithinNode(node: ts.Node, ancestor: ts.Node) {
-        let current: ts.Node | undefined = node
-        while (current != null) {
-            if (current === ancestor) {
-                return true
-            }
-            current = parentMap.get(current)?.node
-        }
-        return false
     }
 
     function isFunctionBodyRuntimeScopeNode(node: ts.Node) {
@@ -335,7 +320,6 @@ export function createCodegenContext(
 
         let current: ts.Node | undefined = node
         let depth = 0
-        const hiddenExpressionBodyScopeDepth = rootExpressionBody != null && isWithinNode(node, rootExpressionBody)
         while (current) {
             const parent: ts.Node | undefined = parentMap.get(current)?.node
             if (parent != null && ts.isWithStatement(parent) && parent.statement === current) {
@@ -349,10 +333,6 @@ export function createCodegenContext(
                 && current.variableDeclaration.name.text === name
             ) {
                 return { depth, index: 0, type: VariableType.Var }
-            }
-
-            if (current === root && hiddenExpressionBodyScopeDepth) {
-                depth += 1
             }
 
             if ((ts.isComputedPropertyName(current) || ts.isDecorator(current)) && parent && (ts.isPropertyDeclaration(parent) || ts.isFunctionLike(parent))) {
@@ -384,6 +364,10 @@ export function createCodegenContext(
                 }
             }
             depth += getHiddenRuntimeScopeDepth(current)
+            // The body of such an arrow function runs in a scope of its own
+            if (parent != null && ts.isArrowFunction(parent) && parent.body === current && !ts.isBlock(current) && hasParameterExpressions(parent)) {
+                depth++
+            }
             current = parent
         }
 

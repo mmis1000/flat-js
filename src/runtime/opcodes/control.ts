@@ -9,8 +9,6 @@ import {
     environments,
     RealmField,
     getRealmIntrinsics,
-    iteratorClose,
-    IteratorRecord,
     functionDescriptors,
     markVmOwned,
 } from "../shared"
@@ -124,32 +122,10 @@ export const handleControlOpcode = (command: OpCode, ctx: RuntimeOpcodeContext):
             resources.push(markVmOwned([value, method, async, fallback] as [unknown, Function | undefined, boolean, boolean]))
             break
         }
-        case OpCode.CloseResourceIterator: {
-            const frame = ctx[OpcodeContextField.currentFrame] as TryFrame
-            const abruptOnly = ctx[OpcodeContextField.popCurrentFrameStack]()
-            const completion = frame[Fields.resolveType]
-            const throwing = abruptOnly && completion === ResolveType.throw
-            if (!abruptOnly || throwing || completion === ResolveType.return) {
-                const record: IteratorRecord = ctx[OpcodeContextField.getValue](frame, SpecialVariable.LoopIterator)
-                if (record.asyncFromSync === undefined) iteratorClose(record, !!throwing)
-                else if (!record.done) {
-                    record.done = true
-                    try {
-                        const close = record.iterator.return
-                        if (close != null) {
-                            const result: any = Reflect.apply(close, record.iterator, [])
-                            if (record.asyncFromSync && Object(result) !== result) throw new TypeError('Invalid iterator result')
-                            const promise = Promise.resolve(record.asyncFromSync ? result.value : result).then(value => {
-                                if (!record.asyncFromSync && Object(value) !== value) throw new TypeError('Invalid iterator result')
-                            })
-                            return { [Fields.done]: false, [Fields.await]: true, [Fields.value]: throwing ? promise.catch(() => {}) : promise }
-                        }
-                    } catch (error) {
-                        if (!throwing) throw error
-                    }
-                }
-            }
-            ctx[OpcodeContextField.pushCurrentFrameStack](undefined)
+        case OpCode.PendingCompletion: {
+            const completion = (ctx[OpcodeContextField.currentFrame] as TryFrame)[Fields.resolveType]
+            const abrupt = completion === ResolveType.throw || completion === ResolveType.return
+            ctx[OpcodeContextField.pushCurrentFrameStack](abrupt ? completion : 0)
             break
         }
         case OpCode.DisposeResources: {

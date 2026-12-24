@@ -1930,6 +1930,12 @@
         return iter;
     });
 
+    __vm__.defineRootHook("[asyncIteratorReturn]", function () {
+        const method = this.return;
+        if (method === undefined || method === null) return undefined;
+        return { __proto__: null, value: rApply(method, this, []) };
+    });
+
     // The native `then` always creates an intrinsic promise; this is for the other species
     const vmThen = __vm__.promiseThen;
     const FB_SPECIES = 2048;

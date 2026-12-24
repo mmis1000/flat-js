@@ -1,0 +1,42 @@
+const out = globalThis.report;
+const log = [];
+const it = (name, n = 3, ret) => ({ [Symbol.iterator]() { let i = 0; return {
+    next() { return { value: i, done: i++ >= n } }, return() { log.push("close " + name); if (ret) return ret(); return {} } } } });
+const run = (name, f) => { log.push(name + ":"); try { log.push("=" + f()) } catch (e) { log.push("!" + (e instanceof TypeError ? "TypeError" : e.message)) } };
+const boom = () => { throw Error("boom") };
+run("call throws", () => { for (const x of it("a")) boom() });
+run("literal throw", () => { for (const x of it("a")) throw Error("t") });
+run("caught inside", () => { let s = 0; for (const x of it("a")) { try { boom() } catch { s++ } } return s });
+run("thrown from catch", () => { for (const x of it("a")) { try { boom() } catch { boom() } } });
+run("thrown from finally", () => { for (const x of it("a")) { try { return 1 } finally { boom() } } });
+run("nested throw", () => { for (const x of it("a")) for (const y of it("b")) boom() });
+run("nested return", () => { for (const x of it("a")) for (const y of it("b")) return x + y });
+run("return in try", () => { for (const x of it("a")) { try { return 5 } finally { log.push("fin") } } });
+run("break", () => { for (const x of it("a")) break; return 1 });
+run("continue", () => { let s = 0; for (const x of it("a")) { if (x == 1) continue; s += x } return s });
+run("break outer", () => { o: for (const x of it("a")) for (const y of it("b")) for (const z of it("c")) break o; return 1 });
+run("continue outer", () => { let n = 0; o: for (const x of it("a")) for (const y of it("b")) { n++; continue o } return n });
+run("continue outer for", () => { let n = 0; o: for (let i = 0; i < 2; i++) { let q = i; for (const y of it("b")) { try { let w = n++; continue o } finally { log.push("f") } } } return n });
+run("break outer try", () => { o: { try { for (const x of it("a")) { switch (x) { case 0: let k = 1; break o } } } finally { log.push("f") } } return 1 });
+run("return throws", () => { for (const x of it("a")) for (const y of it("b", 3, () => { throw Error("ret") })) return 1 });
+run("return not object", () => { for (const x of it("a", 3, () => 1)) break });
+run("throw hides close error", () => { for (const x of it("a", 3, () => { throw Error("ret") })) boom() });
+run("break close error", () => { for (const x of it("a")) { o: for (const y of it("b", 3, () => { throw Error("ret") })) break o } });
+run("next throws", () => { for (const x of { [Symbol.iterator]: () => ({ next() { boom() }, return() { log.push("BAD") } }) }); });
+run("binding throws", () => { for (const { a = boom() } of it("a")); });
+run("assign throws", () => { const o = { set p(v) { boom() } }; for (o.p of it("a")); });
+run("closures", () => { const f = []; for (const x of it("a")) f.push(() => x); return f.map(g => g()).join() });
+function* g(src) { for (const x of src) yield x }
+run("gen return", () => { const q = g(it("a")); q.next(); return JSON.stringify(q.return(7)) });
+run("gen throw", () => { const q = g(it("a")); q.next(); q.throw(Error("gt")) });
+run("destructure", () => { const [a, , b] = it("a", 9); return a + b });
+run("destructure throws", () => { const [a, b = boom()] = it("a", 1) });
+run("destructure default throws", () => { const [{ x = boom() }] = it("a", 2) });
+run("destructure rest", () => { const [a, ...r] = it("a", 4); return a + "|" + r });
+run("destructure assign", () => { let a, r = {}; [a, r.x, ...r.y] = it("a", 4); return a + r.x + r.y });
+run("destructure close error", () => { const [a] = it("a", 4, () => 5) });
+run("destructure next once", () => { let n = 0; const [a, b] = { [Symbol.iterator]: () => ({ get next() { n++; return () => ({ value: 1, get done() { log.push("done"); return false } }) } }) }; return n });
+run("destructure non iterable", () => { try { const [a] = 5 } catch (e) { return e.name } });
+run("done getter", () => { for (const x of { [Symbol.iterator]: () => ({ i: 0, next() { const i = this.i++; return { value: i, get done() { log.push("done"); return i > 0 } } } }) }); });
+const q = new Array; for (const [k, v] of new Map([[1, 2], [3, 4]])) q.push(k + v);
+log.push(q.join()); out(log)

@@ -1,17 +1,13 @@
-import { closeResourceIterator, hasResources, resourceIteration } from '../resources'
+import { closeIterator, hasResources } from '../resources'
 import * as ts from 'typescript'
 
 import { extractVariable, findAncient, isLexicalSwitchFunctionDeclaration } from '../../analysis'
 import { OpCode, SpecialVariable, StatementFlag, VariableType } from '../../shared'
 import { generateBindingInitialization } from '../binding-patterns'
-import { headOf, op, generateEnterScope, generateIteratorClose, generateLeaveScope } from '../helpers'
+import { headOf, op, generateEnterScope, generateLeaveScope } from '../helpers'
 import { generateFunctionDefinitionWithStackName } from './functions'
 import type { CodegenContext } from '../context'
 import type { Op, Segment } from '../types'
-
-function closeIteration(loop: ts.ForOfStatement): Segment {
-    return resourceIteration(loop) ? closeResourceIterator(false) : generateIteratorClose(false)
-}
 
 function unwrapLabeledIterationTarget(statement: ts.Statement): ts.IterationStatement | null {
     let current: ts.Statement = statement
@@ -51,14 +47,71 @@ function hasSyntheticRuntimeScope(node: ts.Node): boolean {
     return ts.isSwitchStatement(node) || ts.isWithStatement(node)
 }
 
-function shouldCloseContainingForOf(node: ts.Node, ctx: CodegenContext): boolean {
-    const target = findAncient(node, ctx.parentMap, (ancestor) => {
-        if (resourceIteration(ancestor) || ts.isTryStatement(ancestor) || ctx.functions.has(ancestor as any)) {
+/**
+ * Jumps from `node` to `destination`, which belongs to the enclosing statement `target`: either
+ * after it, or, for `continue`, at the end of its body.
+ */
+function generateJump(node: ts.Node, target: ts.Node, destination: Op, continues: boolean, ctx: CodegenContext): Segment {
+    const ops: Segment = []
+    let crossedTryCatch = 0
+    let scopeCount = 0
+
+    const leave = () => {
+        if (crossedTryCatch > 0) {
+            const next = op(OpCode.Nop, 0)
+            ops.push(
+                op(OpCode.Literal, 2, [crossedTryCatch]),
+                op(OpCode.NodeOffset, 2, [next]),
+                op(OpCode.BreakInTryCatchFinally),
+                next
+            )
+        }
+        ops.push(...new Array(scopeCount).fill(0).map(() => op(OpCode.LeaveScope)))
+        crossedTryCatch = 0
+        scopeCount = 0
+    }
+    // Leaving a region also leaves the scopes entered inside it
+    const crossRegion = () => {
+        crossedTryCatch++
+        scopeCount = 0
+    }
+
+    findAncient(node, ctx.parentMap, (ancestor) => {
+        if (ctx.functions.has(ancestor as any)) {
+            throw new Error('bug check')
+        }
+
+        const reached = ancestor === target
+        if (ts.isForOfStatement(ancestor)) {
+            crossRegion()
+            if (!reached || !continues) {
+                // Each loop is left before its iterator is closed, so that the next one sees errors from closing
+                leave()
+                ops.push(...closeIterator(ancestor))
+            }
+        }
+        if (reached && continues) {
             return true
         }
-        return ts.isForOfStatement(ancestor)
+
+        if ((ctx.scopes.get(ancestor)?.size ?? 0) > 0) {
+            scopeCount++
+        }
+        if (hasSyntheticRuntimeScope(ancestor)) {
+            scopeCount++
+        }
+        if (!reached && (ts.isTryStatement(ancestor) || (hasResources(ancestor) && !ts.isForOfStatement(ancestor)))) {
+            crossRegion()
+        }
+        return reached
     })
-    return target != null && ts.isForOfStatement(target) && !resourceIteration(target)
+    leave()
+
+    return [
+        ...ops,
+        op(OpCode.NodeOffset, 2, [destination]),
+        op(OpCode.Jump),
+    ]
 }
 
 function hasUseStrictDirective(statements: readonly ts.Statement[]): boolean {
@@ -195,10 +248,6 @@ export function generateControlFlow(node: ts.Node, flag: number, ctx: CodegenCon
     if (ts.isThrowStatement(node)) {
         const ops: Segment = []
         ops.push(...ctx.generate(node.expression, flag))
-        if (shouldCloseContainingForOf(node, ctx)) {
-            ops.push(...generateIteratorClose(true))
-        }
-
         if (flag & StatementFlag.TryCatchFlags) {
             ops.push(op(OpCode.ThrowInTryCatchFinally))
         } else {
@@ -443,289 +492,28 @@ export function generateControlFlow(node: ts.Node, flag: number, ctx: CodegenCon
         ]
     }
 
-    if (ts.isBreakStatement(node) && node.label != null) {
-        let crossedTryCatch = 0
-        let scopeCount = 0
-        let close: Segment = []
-        const target = findAncient(node, ctx.parentMap, (ancestor) => {
-            if (resourceIteration(ancestor)) {
-                crossedTryCatch++
-                scopeCount = 0
-            }
-            if ((ctx.scopes.get(ancestor)?.size ?? 0) > 0) {
-                scopeCount++
-            }
-
-            if (hasSyntheticRuntimeScope(ancestor)) {
-                scopeCount++
-            }
-
-            if (ts.isForOfStatement(ancestor)) {
-                if (!close.length) close = closeIteration(ancestor)
-            }
-
-            if (ts.isLabeledStatement(ancestor) && ancestor.label.text === node.label!.text) {
-                return true
-            }
-
-            if (ctx.functions.has(ancestor as any)) {
-                throw new Error('bug check')
-            }
-
-            if (ts.isTryStatement(ancestor) || (hasResources(ancestor) && !ts.isForOfStatement(ancestor))) {
-                crossedTryCatch++
-                scopeCount = 0
-            }
-
-            return false
-        })
-
-        if (target == null || !ts.isLabeledStatement(target)) {
+    if (ts.isBreakStatement(node)) {
+        const target = findAncient(node, ctx.parentMap, (ancestor) => node.label != null
+            ? ts.isLabeledStatement(ancestor) && ancestor.label.text === node.label.text
+            : !ts.isLabeledStatement(ancestor) && ctx.nextOps.has(ancestor))
+        const destination = target && ctx.nextOps.get(target)
+        if (target == null || destination == null) {
             throw new SyntaxError('cannot find break target')
         }
-
-        const nextNode = ctx.nextOps.get(target)
-        if (nextNode == null) {
-            throw new Error('did not get nextNode')
-        }
-
-        if (crossedTryCatch === 0) {
-            return [
-                ...close,
-                ...new Array(scopeCount).fill(0).map(() => op(OpCode.LeaveScope)),
-                op(OpCode.NodeOffset, 2, [nextNode]),
-                op(OpCode.Jump)
-            ]
-        }
-
-        const exitStub: Op[] = [
-            op(OpCode.Nop, 0),
-            ...close,
-            ...new Array(scopeCount).fill(0).map(() => op(OpCode.LeaveScope)),
-            op(OpCode.NodeOffset, 2, [nextNode]),
-            op(OpCode.Jump)
-        ]
-        const breakCommand: Op[] = [
-            op(OpCode.Literal, 2, [crossedTryCatch]),
-            op(OpCode.NodeOffset, 2, [exitStub[0]]),
-            op(OpCode.BreakInTryCatchFinally)
-        ]
-        return [
-            ...breakCommand,
-            ...exitStub
-        ]
+        return generateJump(node, target, destination, false, ctx)
     }
 
-    if (ts.isBreakStatement(node) && node.label == null) {
-        let crossedTryCatch = 0
-        let scopeCount = 0
-        let close: Segment = []
-        const target = findAncient(node, ctx.parentMap, (ancestor) => {
-            if (resourceIteration(ancestor)) {
-                crossedTryCatch++
-                scopeCount = 0
-            }
-            if ((ctx.scopes.get(ancestor)?.size ?? 0) > 0) {
-                scopeCount++
-            }
-
-            if (hasSyntheticRuntimeScope(ancestor)) {
-                scopeCount++
-            }
-
-            if (ts.isForOfStatement(ancestor)) {
-                if (!close.length) close = closeIteration(ancestor)
-            }
-
-            if (ctx.nextOps.has(ancestor)) {
-                return true
-            }
-            if (ctx.functions.has(ancestor as any)) {
-                throw new Error('bug check')
-            }
-
-            if (ts.isTryStatement(ancestor) || (hasResources(ancestor) && !ts.isForOfStatement(ancestor))) {
-                crossedTryCatch++
-                scopeCount = 0
-            }
-
-            return false
-        })
-
-        if (target == null) {
-            throw new SyntaxError('cannot find break target')
-        }
-
-        const nextNode = ctx.nextOps.get(target)
-        if (nextNode == null) {
-            throw new Error('did not get nextNode')
-        }
-
-        if (crossedTryCatch === 0) {
-            return [
-                ...close,
-                ...new Array(scopeCount).fill(0).map(() => op(OpCode.LeaveScope)),
-                op(OpCode.NodeOffset, 2, [nextNode]),
-                op(OpCode.Jump)
-            ]
-        }
-
-        const exitStub: Op[] = [
-            op(OpCode.Nop, 0),
-            ...close,
-            ...new Array(scopeCount).fill(0).map(() => op(OpCode.LeaveScope)),
-            op(OpCode.NodeOffset, 2, [nextNode]),
-            op(OpCode.Jump)
-        ]
-        const breakCommand: Op[] = [
-            op(OpCode.Literal, 2, [crossedTryCatch]),
-            op(OpCode.NodeOffset, 2, [exitStub[0]]),
-            op(OpCode.BreakInTryCatchFinally)
-        ]
-        return [
-            ...breakCommand,
-            ...exitStub
-        ]
-    }
-
-    if (ts.isContinueStatement(node) && node.label != null) {
-        let crossedTryCatch = 0
-        let scopeCount = 0
-        let crossedForOf: ts.ForOfStatement | null = null
-        const target = findAncient(node, ctx.parentMap, (ancestor) => {
-            if (resourceIteration(ancestor)) {
-                crossedTryCatch++
-                scopeCount = 0
-            }
-            if ((ctx.scopes.get(ancestor)?.size ?? 0) > 0) {
-                scopeCount++
-            }
-
-            if (hasSyntheticRuntimeScope(ancestor)) {
-                scopeCount++
-            }
-
-            if (ts.isForOfStatement(ancestor) && crossedForOf == null) {
-                crossedForOf = ancestor
-            }
-
-            if (ts.isLabeledStatement(ancestor) && ancestor.label.text === node.label!.text) {
-                return true
-            }
-
-            if (ts.isTryStatement(ancestor) || (hasResources(ancestor) && !ts.isForOfStatement(ancestor))) {
-                crossedTryCatch++
-                scopeCount = 0
-            }
-
-            return false
-        })
-
-        if (target == null || !ts.isLabeledStatement(target)) {
+    if (ts.isContinueStatement(node)) {
+        const label = node.label
+        const labeled = label && findAncient(node, ctx.parentMap, (ancestor) =>
+            ts.isLabeledStatement(ancestor) && ancestor.label.text === label.text)
+        const target = label != null
+            ? labeled && unwrapLabeledIterationTarget((labeled as ts.LabeledStatement).statement)
+            : findAncient(node, ctx.parentMap, (ancestor) => ctx.continueOps.has(ancestor))
+        const destination = target && ctx.continueOps.get(target)
+        if (target == null || destination == null) {
             throw new SyntaxError('cannot find continue target')
         }
-
-        const loopTarget = unwrapLabeledIterationTarget(target.statement)
-        if (loopTarget == null) {
-            throw new SyntaxError('cannot find continue target')
-        }
-
-        const nextNode = ctx.continueOps.get(loopTarget)
-        if (nextNode == null) {
-            throw new Error('did not get nextNode')
-        }
-
-        const loopHasScope = (ctx.scopes.get(loopTarget)?.size ?? 0) !== 0
-        const closesForOf = crossedForOf != null && loopTarget !== crossedForOf
-
-        const continueOps: Segment = [
-            ...(closesForOf ? closeIteration(crossedForOf!) : []),
-            ...new Array(loopHasScope ? scopeCount - 1 : scopeCount).fill(0).map(() => op(OpCode.LeaveScope)),
-            op(OpCode.NodeOffset, 2, [nextNode]),
-            op(OpCode.Jump)
-        ]
-
-        if (crossedTryCatch === 0) {
-            return continueOps
-        }
-
-        const exitStub: Op[] = [
-            op(OpCode.Nop, 0),
-            ...continueOps,
-        ]
-        return [
-            op(OpCode.Literal, 2, [crossedTryCatch]),
-            op(OpCode.NodeOffset, 2, [exitStub[0]]),
-            op(OpCode.BreakInTryCatchFinally),
-            ...exitStub,
-        ]
-    }
-
-    if (ts.isContinueStatement(node) && node.label == null) {
-        let crossedTryCatch = 0
-        let scopeCount = 0
-        let crossedForOf: ts.ForOfStatement | null = null
-        const target = findAncient(node, ctx.parentMap, (ancestor) => {
-            if (resourceIteration(ancestor)) {
-                crossedTryCatch++
-                scopeCount = 0
-            }
-            if ((ctx.scopes.get(ancestor)?.size ?? 0) > 0) {
-                scopeCount++
-            }
-
-            if (hasSyntheticRuntimeScope(ancestor)) {
-                scopeCount++
-            }
-
-            if (ts.isForOfStatement(ancestor) && crossedForOf == null) {
-                crossedForOf = ancestor
-            }
-
-            if (ctx.continueOps.has(ancestor)) {
-                return true
-            }
-
-            if (ts.isTryStatement(ancestor) || (hasResources(ancestor) && !ts.isForOfStatement(ancestor))) {
-                crossedTryCatch++
-                scopeCount = 0
-            }
-
-            return false
-        })
-
-        if (target == null) {
-            throw new SyntaxError('cannot find continue target')
-        }
-
-        const nextNode = ctx.continueOps.get(target)
-        if (nextNode == null) {
-            throw new Error('did not get nextNode')
-        }
-
-        const forHasScope = (ctx.scopes.get(target)?.size ?? 0) !== 0
-        const closesForOf = crossedForOf != null && target !== crossedForOf
-
-        const continueOps: Segment = [
-            ...(closesForOf ? closeIteration(crossedForOf!) : []),
-            ...new Array(forHasScope ? scopeCount - 1 : scopeCount).fill(0).map(() => op(OpCode.LeaveScope)),
-            op(OpCode.NodeOffset, 2, [nextNode]),
-            op(OpCode.Jump)
-        ]
-
-        if (crossedTryCatch === 0) {
-            return continueOps
-        }
-
-        const exitStub: Op[] = [
-            op(OpCode.Nop, 0),
-            ...continueOps,
-        ]
-        return [
-            op(OpCode.Literal, 2, [crossedTryCatch]),
-            op(OpCode.NodeOffset, 2, [exitStub[0]]),
-            op(OpCode.BreakInTryCatchFinally),
-            ...exitStub,
-        ]
+        return generateJump(node, target, destination, true, ctx)
     }
 }

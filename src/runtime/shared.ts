@@ -513,13 +513,13 @@ const getIterator = (iterable: unknown, method: unknown) => {
         throw new TypeError('object is not iterable')
     }
     const iterator: any = Reflect.apply(method, iterable, [])
-    if (iterator == null || typeof iterator !== 'object') {
+    if (iterator == null || (typeof iterator !== 'object' && typeof iterator !== 'function')) {
         throw new TypeError('iterator must be an object')
     }
     return iterator
 }
 
-/** ECMA-262 IteratorRecord creation captures the `next` method once. */
+/** ECMA-262 IteratorRecord creation captures the `next` method once. It is only checked when called. */
 const getIteratorRecord = (iterable: unknown, intrinsic: ObjectConstructor): IteratorRecord => {
     const method = getIteratorMethod(iterable, intrinsic, Symbol.iterator)
     if (
@@ -531,11 +531,7 @@ const getIteratorRecord = (iterable: unknown, intrinsic: ObjectConstructor): Ite
     }
 
     const iterator = getIterator(iterable, method)
-    const next = (iterator as any).next
-    if (typeof next !== 'function') {
-        throw new TypeError('iterator must have next method')
-    }
-    return markVmOwned({ iterator, next, done: false })
+    return markVmOwned({ iterator, next: iterator.next, done: false })
 }
 
 const getAsyncIteratorRecord = (iterable: unknown, intrinsic: ObjectConstructor): IteratorRecord => {
@@ -545,11 +541,7 @@ const getAsyncIteratorRecord = (iterable: unknown, intrinsic: ObjectConstructor)
             throw new TypeError('async iterator method must be callable')
         }
         const iterator = getIterator(iterable, asyncMethod)
-        const next = iterator.next
-        if (typeof next !== 'function') {
-            throw new TypeError('iterator must have next method')
-        }
-        return markVmOwned({ iterator, next, done: false, asyncFromSync: false })
+        return markVmOwned({ iterator, next: iterator.next, done: false, asyncFromSync: false })
     }
 
     const syncMethod = getIteratorMethod(iterable, intrinsic, Symbol.iterator)
@@ -557,11 +549,7 @@ const getAsyncIteratorRecord = (iterable: unknown, intrinsic: ObjectConstructor)
         throw new TypeError('object is not async iterable')
     }
     const iterator = getIterator(iterable, syncMethod)
-    const next = iterator.next
-    if (typeof next !== 'function') {
-        throw new TypeError('iterator must have next method')
-    }
-    return markVmOwned({ iterator, next, done: false, asyncFromSync: true })
+    return markVmOwned({ iterator, next: iterator.next, done: false, asyncFromSync: true })
 }
 
 const iteratorNext = (iterator: { next: unknown }, value?: unknown) => {
@@ -595,9 +583,6 @@ const iteratorRecordNext = (record: IteratorRecord, value?: unknown) => {
         : record.next.call(record.iterator, value)
     if (result == null || typeof result !== 'object') {
         throw new TypeError('iterator result must be an object')
-    }
-    if (Boolean((result as { done?: unknown }).done)) {
-        record.done = true
     }
     return result
 }
@@ -676,6 +661,19 @@ const iteratorClose = (record: IteratorRecord, suppressErrors: boolean) => {
             throw error
         }
     }
+}
+
+const asyncIteratorReturn = (record: IteratorRecord) => {
+    if (record.done) return undefined
+    record.done = true
+    const method = record.iterator.return
+    if (method == null) return undefined
+    if (typeof method !== 'function') throw new TypeError('iterator return method must be callable')
+    const result = Reflect.apply(method, record.iterator, [])
+    if (!record.asyncFromSync) return markVmOwned({ value: result })
+    // Awaiting the result of an async-from-sync iterator awaits the value in it
+    const value = (assertIteratorResult(result) as { value?: unknown }).value
+    return markVmOwned({ value: Promise.resolve(value).then(() => ({})) })
 }
 
 const iteratorComplete = (result: { done?: unknown }) => Boolean(result.done)
@@ -880,6 +878,7 @@ export {
     isResultYield,
     isSmallNumber,
     iteratorComplete,
+    asyncIteratorReturn,
     iteratorClose,
     iteratorNext,
     iteratorRecordNext,

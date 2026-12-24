@@ -1,10 +1,10 @@
-import { registerResource, resourceScope, resourceIteration } from '../resources'
+import { forOfIteration, registerResource } from '../resources'
 import * as ts from 'typescript'
 
 import { extractVariable } from '../../analysis'
 import { OpCode, SetFlag, SpecialVariable, StatementFlag } from '../../shared'
 import { generateAssignmentPattern, generateBindingInitialization } from '../binding-patterns'
-import { headOf, markInternals, op, generateEnterScope, generateIteratorClose, generateLeaveScope } from '../helpers'
+import { headOf, markInternals, op, generateEnterScope, generateLeaveScope } from '../helpers'
 import type { CodegenContext } from '../context'
 import type { Segment } from '../types'
 
@@ -17,29 +17,6 @@ const generateLoopEvalResultReset = (flag: number): Segment =>
     flag & StatementFlag.Eval
         ? [op(OpCode.UndefinedLiteral), op(OpCode.SetEvalResult), op(OpCode.Pop)]
         : []
-
-function generateProtectedForOfEntryBinding(body: Segment, ctx: CodegenContext): Segment {
-    const catchName = ctx.allocateInternalName('forOf.error')
-    const catchEntry = op(OpCode.Nop, 0)
-    const exit = op(OpCode.Nop, 0)
-
-    return [
-        op(OpCode.NodeOffset, 2, [exit]),
-        op(OpCode.NodeOffset, 2, [catchEntry]),
-        op(OpCode.Literal, 2, [-1]),
-        op(OpCode.Literal, 2, [catchName]),
-        op(OpCode.InitTryCatch),
-        ...body,
-        op(OpCode.ExitTryCatchFinally),
-        catchEntry,
-        ...generateIteratorClose(true),
-        op(OpCode.GetRecord),
-        op(OpCode.Literal, 2, [catchName]),
-        op(OpCode.Get),
-        op(OpCode.Throw),
-        exit,
-    ]
-}
 
 function generateLoopScopeCopy(node: ts.Node, items: LoopScopeCopyItem[], ctx: CodegenContext): Segment {
     const staticItems = items.map((item) => ({
@@ -524,9 +501,7 @@ export function generateLoops(node: ts.Node, flag: number, ctx: CodegenContext):
             op(OpCode.Pop),
         ]
 
-        const body = resourceIteration(node)
-            ? resourceScope(flag, inner => [...generateEntryBinding(), ...ctx.generate(node.statement, inner)], true)
-            : [...generateProtectedForOfEntryBinding(generateEntryBinding(), ctx), ...ctx.generate(node.statement, flag)]
+        const body = forOfIteration(node, flag, inner => [...generateEntryBinding(), ...ctx.generate(node.statement, inner)])
 
         const continueOrLeave = [
             ...generateLoopScopeCopy(node, [

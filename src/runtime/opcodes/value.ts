@@ -11,6 +11,8 @@ import {
     getIterator,
     getIteratorMethod,
     getIteratorRecord,
+    assertIteratorResult,
+    asyncIteratorReturn,
     iteratorClose,
     iteratorRecordNext,
     iteratorComplete,
@@ -279,6 +281,21 @@ export const handleValueOpcode = (command: OpCode, ctx: RuntimeOpcodeContext): O
             const suppressErrors = ctx[OpcodeContextField.popCurrentFrameStack]<boolean>()
             const record = ctx[OpcodeContextField.popCurrentFrameStack]<IteratorRecord>()
             iteratorClose(record, suppressErrors)
+        }
+            break
+        case OpCode.AsyncIteratorReturn: {
+            const record = ctx[OpcodeContextField.popCurrentFrameStack]<IteratorRecord>()
+            ctx[OpcodeContextField.pushCurrentFrameStack](asyncIteratorReturn(record))
+        }
+            break
+        case OpCode.RequireObjectCoercible: {
+            const value = ctx[OpcodeContextField.popCurrentFrameStack]()
+            if (value == null) throw new TypeError('Cannot convert undefined or null to object')
+            ctx[OpcodeContextField.pushCurrentFrameStack](value)
+        }
+            break
+        case OpCode.RequireIteratorResult: {
+            ctx[OpcodeContextField.pushCurrentFrameStack](assertIteratorResult(ctx[OpcodeContextField.popCurrentFrameStack]()))
         }
             break
         case OpCode.NextEntry: {
