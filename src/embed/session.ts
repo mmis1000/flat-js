@@ -1,8 +1,8 @@
 import { describeProgram, type Bytecode } from './bytecode'
-import { decode, decodeThrown, encode, GuestError, type Encoded } from './codec'
+import { bytesToText, decode, decodeThrown, encode, GuestError, textToBytes, type Encoded, type Parcel } from './codec'
 import type { Compiler } from './compiler'
 import {
-    instantiate, instantiateFrom, loadImage, prepare, Program, readSource, readText, saveImage, VM, VmStatus, writeText, writeWords,
+    instantiate, instantiateFrom, loadImage, prepare, Program, readIo, readSource, readText, saveImage, VM, VmStatus, writeMessage, writeText, writeWords,
     type Prepared, type VmExports,
 } from './image'
 import { ModuleRegistry, type Graph, type ModuleHooks, type ModuleRecord, type ValueModule } from './modules'
@@ -104,9 +104,9 @@ type Job = {
     /** Milliseconds that it ran so far */
     spent: number
 } & (
-    | { kind: 'script'; code?: Bytecode; bindings?: Encoded[] }
+    | { kind: 'script'; code?: Bytecode; bindings?: Message }
     /** For the dispatcher in `guest/kernel.js` */
-    | { kind: 'message'; text: string }
+    | ({ kind: 'message' } & Message)
     /** Put a loaded graph into the VM, then answer the `import()` with this id or evaluate it */
     | { kind: 'link'; root: string; graph: Graph; importId?: number; realm?: number }
 )
@@ -114,14 +114,18 @@ type Job = {
 /** What the VM does for the current job */
 type Stage = 'bindings' | 'main' | 'result' | 'error' | 'drain' | 'rejection'
 
+/** Text for the dispatcher, and the bytes that it refers to */
+type Message = { text: string; bytes: Uint8Array[] }
+type PendingCall = { name: string; args: Parcel; deferred: boolean }
+
 type SavedState = {
-    calls: [number, { name: string; args: Encoded; deferred: boolean }][]
+    calls: [number, { name: string; args: Encoded; bytes: string[]; deferred: boolean }][]
     timers: [number, { left: number; every?: number }][]
     imports: [number, [string, string, string, number]][]
     records: ModuleRecord[][]
     results: number[]
     nextId: number
-    messages: { id?: number; text: string }[]
+    messages: { id?: number; text: string; bytes: string[] }[]
     spent: number
     current?: { id?: number; spent: number }
     stage: Stage
@@ -168,7 +172,7 @@ export class Session {
 
     #nextId = 1
     #results = new Map<number, Outcome>()
-    #calls = new Map<number, { name: string; args: Encoded; deferred: boolean }>()
+    #calls = new Map<number, PendingCall>()
     #imports = new Map<number, [specifier: string, type: string, referrer: string, realm: number]>()
     #timers = new Map<number, { handle: ReturnType<typeof setTimeout>; due: number; every?: number }>()
     #idleWaiters: Outcome[] = []
@@ -227,15 +231,16 @@ export class Session {
     #resume(state: SavedState) {
         this.#nextId = state.nextId
         this.#spent = state.spent
-        this.#calls = new Map(state.calls)
+        this.#calls = new Map(state.calls.map(([id, { args, bytes, ...call }]) =>
+            [id, { ...call, args: { node: args, bytes: bytes.map(textToBytes) } }]))
         for (const id of state.results) {
             const result = this.#outcome(id)
             result.catch(() => {})
             this.unfinished.push(result)
         }
-        this.#queue = state.messages.map(message => ({ kind: 'message', spent: 0, ...message }))
+        this.#queue = state.messages.map(({ id, text, bytes }) => ({ kind: 'message', spent: 0, id, text, bytes: bytes.map(textToBytes) }))
         this.#stage = state.stage
-        if (state.current) this.#current = { kind: 'message', text: '', ...state.current }
+        if (state.current) this.#current = { kind: 'message', text: '', bytes: [], ...state.current }
         if (state.waiting?.kind === 'compile') this.#status = VmStatus.CompileRequest
         else this.#waiting = state.waiting
         for (const [id, { left, every }] of state.timers) this.#startTimer(id, left, every)
@@ -446,30 +451,38 @@ export class Session {
         const encoded = encode(value)
         this.#calls.delete(callId)
         if (call.deferred) {
-            this.#send(['settle', callId, ok, encoded])
+            this.#send(['settle', callId, ok, encoded.node], encoded.bytes)
         } else {
             this.#waiting = undefined
-            this.#reply([ok, encoded])
+            this.#reply([ok, encoded.node], encoded.bytes)
             this.#schedule()
         }
     }
 
     /** Answer the message that the VM is paused for. */
-    #reply(answer?: Encoded) {
+    #reply(answer?: Encoded, bytes: Uint8Array[] = []) {
         this.#guard(vm => {
             if (answer === undefined) vm.vm_host_return_bits(VM, UNDEFINED)
-            else vm.vm_host_return_string(VM, writeText(vm, JSON.stringify(answer)))
+            else vm.vm_host_return_string(VM, writeMessage(vm, JSON.stringify(answer), bytes))
         })
     }
 
-    #send(message: Encoded[]) {
-        this.#queue.push({ kind: 'message', text: JSON.stringify(message), spent: 0 })
+    #send(message: Encoded[], bytes: Uint8Array[] = []) {
+        this.#queue.push({ kind: 'message', text: JSON.stringify(message), bytes, spent: 0 })
         this.#schedule()
     }
 
     #receiveCall(vm: VmExports) {
         const length = vm.vm_host_call_arg_string(VM, 0)
-        if (length > this.#limits.messageBytes) {
+        let total = length
+        const text = total > this.#limits.messageBytes ? '' : readText(vm, length)
+        const bytes: Uint8Array[] = []
+        for (let i = 1; i < vm.vm_host_call_argc(VM) && total <= this.#limits.messageBytes; i++) {
+            const size = vm.vm_host_call_arg_bytes(VM, i)
+            total += size
+            if (total <= this.#limits.messageBytes) bytes.push(readIo(vm, size))
+        }
+        if (total > this.#limits.messageBytes) {
             const [name, message] = ['RangeError', 'The message to the host is too long'].map(s => new TextEncoder().encode(s))
             const bytes = new Uint8Array([...name, ...message])
             new Uint8Array(vm.memory.buffer, vm.vm_io_buf_alloc(VM, bytes.length), bytes.length).set(bytes)
@@ -477,10 +490,11 @@ export class Session {
             if (status !== VmStatus.Yielded) this.#status = status
             return
         }
-        const message = JSON.parse(readText(vm, length)) as any[]
+        const message = JSON.parse(text) as any[]
         switch (message[0]) {
             case 'call': {
-                const [, name, callId, deferred, args] = message
+                const [, name, callId, deferred, node] = message
+                const args = { node, bytes }
                 if (deferred) {
                     if (this.#isFull()) return
                     this.#reply()
@@ -500,13 +514,13 @@ export class Session {
             case 'settled': {
                 const [, id, ok, value] = message
                 this.#reply()
-                if (this.#results.has(id)) this.#settle(id, ok, ok ? decode(value) : decodeThrown(value))
+                if (this.#results.has(id)) this.#settle(id, ok, (ok ? decode : decodeThrown)({ node: value, bytes }))
                 return
             }
             case 'console': {
                 const [, level, args] = message
                 this.#reply()
-                const values = decode(args) as unknown[]
+                const values = decode({ node: args, bytes }) as unknown[]
                 const print = this.#options.onConsole ?? ((l, v) => console[l](...v))
                 callHandler(() => print(level, values))
                 return
@@ -548,7 +562,7 @@ export class Session {
     #isFull(): boolean {
         const pending = this.#timers.size + this.#imports.size + this.#calls.size
         if (pending < this.#limits.pending) return false
-        this.#reply([false, encode(new RangeError('Too many timers and host calls are pending'))])
+        this.#reply([false, encode(new RangeError('Too many timers and host calls are pending')).node])
         return true
     }
 
@@ -594,7 +608,7 @@ export class Session {
         }, error => {
             if (this.#dead) return
             this.#imports.delete(id)
-            this.#send(['settle', id, false, encode(error instanceof Error ? error : new Error(String(error)))])
+            this.#send(['settle', id, false, encode(error instanceof Error ? error : new Error(String(error))).node])
         })
     }
 
@@ -780,13 +794,13 @@ export class Session {
                     if (error instanceof WebAssembly.RuntimeError) throw error
                     if (job.importId === undefined) return this.#settle(job.id, false, asGuestError(error))
                     this.#imports.delete(job.importId)
-                    return this.#dispatch(vm, job, ['settle', job.importId, false, encode(error)])
+                    return this.#dispatch(vm, job, ['settle', job.importId, false, encode(error).node])
                 }
                 if (job.importId === undefined) return this.#dispatch(vm, job, ['module', id])
                 this.#imports.delete(job.importId)
                 return this.#dispatch(vm, job, ['settle', job.importId, true, id])
             }
-            if (job.kind === 'message') return this.#dispatch(vm, job, job.text)
+            if (job.kind === 'message') return this.#dispatch(vm, job, job)
             if (!job.bindings) return this.#start(vm, job, job.code!)
             this.#stage = 'bindings'
             this.#dispatch(vm, job, job.bindings)
@@ -807,9 +821,9 @@ export class Session {
         this.#current = job
     }
 
-    #dispatch(vm: VmExports, job: Job, message: string | Encoded[]) {
-        const text = typeof message === 'string' ? message : JSON.stringify(message)
-        if (vm.vm_call_dispatcher(VM, writeText(vm, text)) !== 0) throw new Error('The VM is not ready')
+    #dispatch(vm: VmExports, job: Job, message: Message | Encoded[]) {
+        const { text, bytes } = Array.isArray(message) ? { text: JSON.stringify(message), bytes: [] } : message
+        if (vm.vm_call_dispatcher(VM, writeMessage(vm, text, bytes)) !== 0) throw new Error('The VM is not ready')
         this.#current = job
     }
 
@@ -880,14 +894,14 @@ export class Session {
             case 'result': {
                 const node = this.#readMessage(vm)
                 // A promise is reported by a message once it settles
-                if (!(Array.isArray(node) && node[0] === 'p')) this.#settle(job.id, true, node === undefined ? undefined : decode(node))
+                if (!(Array.isArray(node) && node[0] === 'p')) this.#settle(job.id, true, node === undefined ? undefined : decode({ node, bytes: [] }))
                 this.#stage = 'drain'
                 return
             }
             case 'error':
             case 'rejection': {
                 const node = this.#readMessage(vm)
-                return this.#finishError(node === undefined ? new GuestError('Error', 'The error is too long for the host', '') : decodeThrown(node))
+                return this.#finishError(node === undefined ? new GuestError('Error', 'The error is too long for the host', '') : decodeThrown({ node, bytes: [] }))
             }
             case 'drain':
                 if (vm.vm_take_rejection(VM)) {
@@ -974,10 +988,10 @@ export class Session {
             // It is still among the imports, and will be loaded again
             if (job.kind === 'link' && job.importId !== undefined) return []
             if (job.kind !== 'message') throw new Error('The session still has scripts to run')
-            return { id: job.id, text: job.text }
+            return { id: job.id, text: job.text, bytes: job.bytes.map(bytesToText) }
         })
         const state: SavedState = {
-            calls: [...this.#calls],
+            calls: [...this.#calls].map(([id, { args, ...call }]) => [id, { ...call, args: args.node, bytes: args.bytes.map(bytesToText) }]),
             timers: [...this.#timers].map(([id, { due, every }]) => [id, { left: Math.max(0, due - Date.now()), every }]),
             imports: [...this.#imports],
             records: Array.from(this.#modules, modules => [...modules?.records.values() ?? []]),
@@ -1031,8 +1045,10 @@ function callHandler(run: () => void) {
     }
 }
 
-function bindingsOf({ args, privileged = false }: EvaluateOptions): Encoded[] | undefined {
-    return args || privileged ? ['bind', privileged, encode(args ?? [])] : undefined
+function bindingsOf({ args, privileged = false }: EvaluateOptions): Message | undefined {
+    if (!args && !privileged) return undefined
+    const { node, bytes } = encode(args ?? [])
+    return { text: JSON.stringify(['bind', privileged, node]), bytes }
 }
 
 function isPromise<T>(value: T | Promise<T>): value is Promise<T> {
@@ -1059,5 +1075,5 @@ function urlParts(make: () => URL): Encoded {
         return null
     }
     const { href, origin, protocol, username, password, host, hostname, port, pathname, search, hash } = url
-    return encode({ href, origin, protocol, username, password, host, hostname, port, pathname, search, hash })
+    return encode({ href, origin, protocol, username, password, host, hostname, port, pathname, search, hash }).node
 }

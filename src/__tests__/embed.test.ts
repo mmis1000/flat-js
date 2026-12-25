@@ -819,6 +819,89 @@ describe('limits', () => {
     })
 })
 
+describe('bytes', () => {
+    const all = Uint8Array.from({ length: 256 }, (_, i) => i)
+    const values = () => [
+        all.slice(), all.slice().buffer, new Uint16Array([1, 65535]), new Float64Array([-0, NaN, 1.5]), new BigInt64Array([-1n]),
+        new DataView(all.slice().buffer), new Uint8Array(0),
+    ]
+
+    test('cross in every direction', async () => {
+        const session = start({ globals: ['console'], onConsole: (_, args) => seen.push(args) })
+        const seen: unknown[] = []
+        session.injectHostFunction('echo')
+        session.injectHostFunction('later', { deferred: true })
+        session.onHostCall(({ callId, args }) => {
+            expect(session.pendingHostCalls[0].args).toEqual(args)
+            session.resolveHostCall(callId, args[0])
+        })
+        const args = [{ values: values(), text: 'é\u4e2d' }]
+        const expected = { values: values(), text: 'é\u4e2d' }
+        expect(session.evaluateSync('__args__[0]', { args })).toEqual(expected)
+        expect(session.evaluateSync('host__echo(__args__[0])', { args })).toEqual(expected)
+        expect(await session.evaluate('host__later(__args__[0])', { args })).toEqual(expected)
+        expect(await session.evaluate('Promise.resolve(__args__[0])', { args })).toEqual(expected)
+        session.evaluateSync('console.log(__args__[0], Symbol("s"))', { args })
+        expect(seen).toEqual([[expected, 'Symbol(s)']])
+        expect(session.evaluateSync('__args__[0].values.map(v => [v.constructor.name, v.byteLength])', { args }))
+            .toEqual(values().map(v => [v.constructor.name, v.byteLength]))
+    })
+
+    test('are copies of the part that a view shows', () => {
+        const session = start()
+        const part = all.subarray(10, 13)
+        expect(session.evaluateSync('__args__[0].buffer.byteLength', { args: [part] })).toBe(3)
+        expect(session.evaluateSync('new Uint8Array([1, 2, 3, 4]).subarray(1, 3)')).toEqual(new Uint8Array([2, 3]))
+        session.injectHostFunction('change')
+        let kept: unknown
+        session.onHostCall(({ callId, args }) => { kept = args[0]; session.resolveHostCall(callId) })
+        session.evaluateSync('const own = new Uint8Array([1]); host__change([own, { get x() { own[0] = 2; return own } }]); own[0] = 3')
+        expect(kept).toEqual([new Uint8Array([1]), { x: new Uint8Array([2]) }])
+    })
+
+    test('can be in what a script throws, and in errors of the host', async () => {
+        const session = start()
+        expect((await failure(() => session.evaluateSync('throw all = [new Uint8Array([0, 200])]; var all'))).value).toEqual([new Uint8Array([0, 200])])
+        expect((await failure(() => session.evaluate('Promise.reject(new Uint8Array([0, 200]))'))).value).toEqual(new Uint8Array([0, 200]))
+        session.injectHostFunction('fail')
+        session.onHostCall(({ callId }) => session.rejectHostCall(callId, new Error('no', { cause: all })))
+        expect(session.evaluateSync('try { host__fail() } catch (error) { error.cause }')).toEqual(all)
+    })
+
+    test('survive a snapshot in both directions', async () => {
+        const session = start()
+        session.injectHostFunction('ask', { deferred: true })
+        session.onHostCall(() => {})
+        session.evaluate('host__ask(new Uint8Array([0, 128, 255])).then(v => v.length + v[2])').catch(() => {})
+        await until(() => session.pendingHostCalls.length)
+        const waiting = restoreSession(session.snapshot())
+        open.push(waiting)
+        const [{ callId, args }] = waiting.pendingHostCalls
+        expect(args).toEqual([new Uint8Array([0, 128, 255])])
+        waiting.resolveHostCall(callId, new Uint8Array([1, 2, 253]))
+        const answered = restoreSession(waiting.snapshot())
+        open.push(answered)
+        await expect(waiting.unfinished[0]).resolves.toBe(256)
+        await expect(answered.unfinished[0]).resolves.toBe(256)
+    })
+
+    test('count for the length of messages, and user code cannot get in between', () => {
+        const session = start({ limits: { messageBytes: 1000 } })
+        session.injectHostFunction('take')
+        session.onHostCall(({ callId, args }) => session.resolveHostCall(callId, args.length))
+        const run = (size: number) => session.evaluateSync(`try { host__take(new Uint8Array(${size}), new Uint8Array(${size})) } catch (error) { error.message }`)
+        expect([run(400), run(600)]).toEqual([2, 'The message to the host is too long'])
+        const patched = start()
+        patched.evaluateSync(`const bad = () => { throw 'seen' }
+            for (const proto of [Uint8Array.prototype, Object.getPrototypeOf(Uint8Array.prototype), ArrayBuffer.prototype, Array.prototype]) {
+                for (const key of ['constructor', 'slice', 'set', 'length', '0', 'buffer', 'byteLength']) {
+                    try { Object.defineProperty(proto, key, { get: bad, set: bad }) } catch {}
+                }
+            }`)
+        expect(patched.evaluateSync('__args__[0]', { args: [all] })).toEqual(all)
+    })
+})
+
 describe('snapshots', () => {
     test('keep pending calls, timers, modules and evaluations', async () => {
         jest.useFakeTimers()

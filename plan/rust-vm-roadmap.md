@@ -80,7 +80,7 @@ Node and take 60 µs or less for such input.
   up. Copying a prepared memory instead took a quarter of that in a rough test, so expect 1 to 2 ms, not less than one. This also makes lazy
   `Intl` and `Temporal` unnecessary for speed.
 - [x] **Load bytecode in one call (3.1)** instead of one call per word.
-- [ ] **Bytes without JSON (3.1).** Send typed arrays between host and guest as raw bytes. The rest of the message
+- [x] **Bytes without JSON (3.1).** Send typed arrays between host and guest as raw bytes. The rest of the message
   format stays.
 
 ## Phase 4: Embedding features

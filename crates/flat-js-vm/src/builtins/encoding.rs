@@ -1,4 +1,4 @@
-//! UTF-8 and base64 for `TextEncoder`, `TextDecoder`, `atob` and `btoa` of `src/embed/guest/kernel.js`
+//! UTF-8, base64 and access to bytes for `src/embed/guest/kernel.js`
 
 use super::*;
 use crate::heap::{JsString, MAX_STRING_LEN};
@@ -14,6 +14,9 @@ pub fn make_text_tools(heap: &mut Heap, strings: &mut StringPool, realm: &Realm)
     def_method(heap, strings, realm.function_proto, obj, "decode", B_TEXT_DECODE, 3);
     def_method(heap, strings, realm.function_proto, obj, "toBase64", B_TEXT_TO_BASE64, 1);
     def_method(heap, strings, realm.function_proto, obj, "fromBase64", B_TEXT_FROM_BASE64, 1);
+    def_method(heap, strings, realm.function_proto, obj, "copyBytes", B_BYTES_COPY, 3);
+    def_method(heap, strings, realm.function_proto, obj, "bytesToText", B_BYTES_TO_TEXT, 1);
+    def_method(heap, strings, realm.function_proto, obj, "received", B_BYTES_RECEIVED, 1);
     obj
 }
 
@@ -25,12 +28,19 @@ fn utf8(s: &JsString) -> Vec<u8> {
     }
 }
 
-/// The bytes of a `Uint8Array`
-fn bytes_of(v: JsValue, heap: &Heap) -> Option<&[u8]> {
-    let HeapObj::TypedArray(ta) = heap.get(v.as_obj()?) else { return None };
-    let len = ta.effective_length(heap)?;
-    let HeapObj::ArrayBuffer(ab) = heap.get(ta.buffer) else { return None };
-    ab.data.get(ta.byte_offset..ta.byte_offset + len)
+/// The bytes of a typed array, `DataView` or `ArrayBuffer`
+pub(crate) fn bytes_of(v: JsValue, heap: &Heap) -> Option<&[u8]> {
+    let (buffer, view) = match heap.get(v.as_obj()?) {
+        HeapObj::TypedArray(ta) => (ta.buffer, Some((ta.byte_offset, ta.effective_length(heap)? * ta.kind.elem_size()))),
+        HeapObj::DataView(view) => (view.buffer, Some((view.byte_offset, view.effective_byte_length(heap)?))),
+        HeapObj::ArrayBuffer(_) => (v.as_obj()?, None),
+        _ => return None,
+    };
+    let HeapObj::ArrayBuffer(ab) = heap.get(buffer) else { return None };
+    match view {
+        Some((start, len)) => ab.data.get(start..start + len),
+        None => ab.data.get(..),
+    }
 }
 
 fn text_result(text: JsString, strings: &mut StringPool) -> JsValue {
@@ -178,6 +188,30 @@ pub(super) fn call_encoding(
             scan(strings.len_of(s));
             let Some(bytes) = from_base64(strings.get(s)) else { return Ok(JsValue::NULL) };
             text_result(JsString::Latin1(bytes), strings)
+        }
+        // copyBytes(source, start, end): a `Uint8Array`
+        (B_BYTES_COPY, _) => {
+            let bytes = bytes_of(arg(0), heap).unwrap_or_default();
+            let index = |v: JsValue, default: usize| if v.is_number() { (v.to_f64() as usize).min(bytes.len()) } else { default };
+            let end = index(arg(2), bytes.len());
+            let part = &bytes[index(arg(1), 0).min(end)..end];
+            scan(part.len());
+            if !crate::limits::fits(part.len()) {
+                return Ok(JsValue::UNDEFINED);
+            }
+            let data = part.to_vec();
+            new_uint8_array(data, false, heap, realm)
+        }
+        // A character for each byte
+        (B_BYTES_TO_TEXT, _) => {
+            let bytes = bytes_of(arg(0), heap).unwrap_or_default();
+            scan(bytes.len());
+            text_result(JsString::Latin1(bytes.to_vec()), strings)
+        }
+        // received(index): a `Uint8Array` that came with the last message of the host. It can be taken once.
+        (B_BYTES_RECEIVED, _) => {
+            let data = heap.received.get_mut(arg(0).to_f64() as usize).map(core::mem::take).unwrap_or_default();
+            new_uint8_array(data, false, heap, realm)
         }
         _ => JsValue::UNDEFINED,
     })

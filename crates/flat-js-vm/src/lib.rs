@@ -534,6 +534,30 @@ pub extern "C" fn vm_host_return_bits(handle: u32, bits: u64) -> i32 {
     }
 }
 
+/// Copy the bytes of host-call argument `idx`, a typed array, into `io_buf` and return their number.
+#[no_mangle]
+pub extern "C" fn vm_host_call_arg_bytes(handle: u32, idx: u32) -> u32 {
+    unsafe {
+        let Some(slot) = get_slot_mut(handle) else { return 0 };
+        slot.io_buf.clear();
+        let value = slot.vm.pending_host_call().and_then(|hc| hc.args.get(idx as usize).copied());
+        if let Some(bytes) = value.and_then(|v| builtins::bytes_of(v, &slot.vm.heap)) {
+            slot.io_buf.extend_from_slice(bytes);
+        }
+        slot.io_buf.len() as u32
+    }
+}
+
+/// Take the bytes in `io_buf` for the message that the host sends next. The first one has the index 0.
+#[no_mangle]
+pub extern "C" fn vm_attach_bytes(handle: u32, index: u32) {
+    unsafe {
+        let Some(slot) = get_slot_mut(handle) else { return };
+        slot.vm.heap.received.truncate(index as usize);
+        slot.vm.heap.received.push(core::mem::take(&mut slot.io_buf));
+    }
+}
+
 /// Return a UTF-8 string stored in `io_buf[0..len]` as the result of the pending host call.
 #[no_mangle]
 pub extern "C" fn vm_host_return_string(handle: u32, len: u32) -> i32 {

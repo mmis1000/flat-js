@@ -50,9 +50,11 @@
     const mapSize = getter(Map.prototype, 'size'), mapEach = uncurry(Map.prototype.forEach)
     const mapGet = uncurry(Map.prototype.get), mapSet = uncurry(Map.prototype.set), mapHas = uncurry(Map.prototype.has)
     const setSize = getter(Set.prototype, 'size'), setEach = uncurry(Set.prototype.forEach), setAdd = uncurry(Set.prototype.add)
-    const bufferLength = getter(ArrayBuffer.prototype, 'byteLength'), sliceBuffer = uncurry(ArrayBuffer.prototype.slice)
+    const bufferLength = getter(ArrayBuffer.prototype, 'byteLength')
     const viewTag = getter(TypedArrayProto, symTag), viewBuffer = getter(TypedArrayProto, 'buffer')
-    const setBytes = uncurry(TypedArrayProto.set), sliceBytes = uncurry(TypedArrayProto.slice)
+    const setBytes = uncurry(TypedArrayProto.set)
+    const dataViewBuffer = getter(DataView.prototype, 'buffer')
+    const { copyBytes, bytesToText, received } = textTools
     const viewOffset = getter(TypedArrayProto, 'byteOffset'), viewBytes = getter(TypedArrayProto, 'byteLength')
     const regexpSource = getter(RegExp.prototype, 'source'), regexpFlags = getter(RegExp.prototype, 'flags')
     const promiseThen = uncurry(Promise.prototype.then)
@@ -76,7 +78,7 @@
 
     const MAX_DEPTH = 200
 
-    /** 'Map', 'Set', 'Date', 'RegExp', 'ArrayBuffer', the name of a typed array, 'Error', or 'Object' */
+    /** 'Map', 'Set', 'Date', 'RegExp', 'ArrayBuffer', 'DataView', the name of a typed array, 'Error', or 'Object' */
     function kindOf(value) {
         const proto = getPrototypeOf(value)
         if (proto === ObjectProto || proto === null) return 'Object'
@@ -87,25 +89,37 @@
         try { setSize(value); return 'Set' } catch (_) {}
         try { dateValue(value); return 'Date' } catch (_) {}
         try { bufferLength(value); return 'ArrayBuffer' } catch (_) {}
+        try { dataViewBuffer(value); return 'DataView' } catch (_) {}
         try { if (proto !== RegExpCtor.prototype) return 'Object'; regexpFlags(value); return 'RegExp' } catch (_) {}
         return 'Object'
     }
 
-    function bytesToText(bytes) {
-        let text = ''
-        const length = viewBytes(bytes)
-        for (let i = 0; i < length; i++) text += fromCharCode(bytes[i])
-        return text
+    /**
+     * How a value is written. With `describe`, what cannot be passed becomes a description. Otherwise it is an error.
+     * Bytes are collected in `parcels` and sent next to the text, or without `parcels` they are part of it.
+     */
+    const newWriter = (describe, parcels) => ({ __proto__: null, describe, parcels, parents: [] })
+
+    function copyOf(value) {
+        const bytes = copyBytes(value)
+        if (bytes === undefined) throw new RangeErrorCtor('Out of memory')
+        return bytes
     }
 
-    function encodeList(tag, values, describe, parents) {
+    function encodeBytes(kind, value, writer) {
+        if (writer.parcels === undefined) return '["b","' + kind + '",' + stringify(checkLength(bytesToText(value))) + ']'
+        push(writer.parcels, copyOf(value))
+        return '["b","' + kind + '",' + (writer.parcels.length - 1) + ']'
+    }
+
+    function encodeList(tag, values, writer) {
         let out = '["' + tag + '"'
-        for (let i = 0; i < values.length; i++) out += ',' + encode(values[i], describe, parents)
+        for (let i = 0; i < values.length; i++) out += ',' + encode(values[i], writer)
         return out + ']'
     }
 
-    /** With `describe`, what cannot be passed becomes a description. Otherwise it is an error. */
-    function encode(value, describe, parents) {
+    function encode(value, writer) {
+        const describe = writer.describe, parents = writer.parents
         switch (typeof value) {
             case 'undefined': return '["u"]'
             case 'boolean': return value ? 'true' : 'false'
@@ -135,13 +149,13 @@
             throw new RangeErrorCtor('The value is nested too deeply for the host')
         }
         push(parents, value)
-        const out = encodeObject(value, describe, parents)
+        const out = encodeObject(value, writer)
         parents.length--
         return out
     }
 
-    function encodeObject(value, describe, parents) {
-        if (isArray(value)) return encodeList('a', value, describe, parents)
+    function encodeObject(value, writer) {
+        if (isArray(value)) return encodeList('a', value, writer)
         const kind = kindOf(value)
         const parts = []
         switch (kind) {
@@ -155,29 +169,28 @@
                     push(parts, key)
                     push(parts, value[key])
                 }
-                return encodeList('o', parts, describe, parents)
+                return encodeList('o', parts, writer)
             }
             case 'Map':
                 mapEach(value, (item, key) => { push(parts, key); push(parts, item) })
-                return encodeList('m', parts, describe, parents)
+                return encodeList('m', parts, writer)
             case 'Set':
                 setEach(value, (item) => { push(parts, item) })
-                return encodeList('s', parts, describe, parents)
-            case 'Date': return '["d",' + encode(dateValue(value), describe, parents) + ']'
+                return encodeList('s', parts, writer)
+            case 'Date': return '["d",' + encode(dateValue(value), writer) + ']'
             case 'RegExp': return '["r",' + stringify(regexpSource(value)) + ',' + stringify(regexpFlags(value)) + ']'
             case 'Error': {
                 const text = (key) => (typeof value[key] === 'string' ? stringify(value[key]) : '""')
                 const cause = getOwnPropertyDescriptor(value, 'cause')
                 return '["e",' + text('name') + ',' + text('message') + ',' + text('stack')
-                    + (cause === undefined ? '' : ',' + encode(value.cause, describe, parents)) + ']'
+                    + (cause === undefined ? '' : ',' + encode(value.cause, writer)) + ']'
             }
-            case 'ArrayBuffer': return '["b","ArrayBuffer",' + stringify(bytesToText(new Bytes(value))) + ']'
-            default: {
-                const bytes = new Bytes(viewBuffer(value), viewOffset(value), viewBytes(value))
-                return '["b","' + kind + '",' + stringify(bytesToText(bytes)) + ']'
-            }
+            default: return encodeBytes(kind, value, writer)
         }
     }
+
+    const fromBuffer = (kind, buffer) => (
+        kind === 'ArrayBuffer' ? buffer : kind === 'DataView' ? new DataViewCtor(buffer) : new typedArrays[kind](buffer))
 
     function decode(node) {
         if (!isArray(node)) return node
@@ -208,9 +221,8 @@
             case 'r': return new RegExpCtor(node[1], node[2])
             case 'e': return makeError(node[1], node[2], node.length > 4 ? { __proto__: null, cause: decode(node[4]) } : undefined)
             case 'b': {
-                const text = node[2], bytes = new Bytes(text.length)
-                for (let i = 0; i < text.length; i++) bytes[i] = charCodeAt(text, i)
-                return node[1] === 'ArrayBuffer' ? viewBuffer(bytes) : new typedArrays[node[1]](viewBuffer(bytes))
+                const bytes = received(node[2])
+                return node[1] === 'Uint8Array' ? bytes : fromBuffer(node[1], viewBuffer(bytes))
             }
         }
         throw new TypeErrorCtor('Malformed value from the host')
@@ -225,8 +237,10 @@
     }
 
     /** Send a message, and return the decoded answer if there is one. An answer is [ok, value]. */
-    function send(text) {
-        const answer = host(text)
+    function send(text, parcels) {
+        const message = [text]
+        if (parcels !== undefined) for (let i = 0; i < parcels.length; i++) push(message, parcels[i])
+        const answer = apply(host, undefined, message)
         if (answer === undefined) return undefined
         const pair = parse(answer)
         if (pair[0]) return decode(pair[1])
@@ -244,10 +258,11 @@
     function defineHostFunction(name, deferred) {
         const call = { __proto__: null, [name](...args) {
             const id = nextId++
-            const message = '["call",' + stringify(name) + ',' + id + ',' + deferred + ',' + encodeList('a', args, false, []) + ']'
-            if (!deferred) return send(message)
+            const writer = newWriter(false, [])
+            const message = '["call",' + stringify(name) + ',' + id + ',' + deferred + ',' + encodeList('a', args, writer) + ']'
+            if (!deferred) return send(message, writer.parcels)
             const promise = waitForHost(id)
-            send(message)
+            send(message, writer.parcels)
             return promise
         } }[name]
         defineHidden(globalObject, 'host__' + name, call)
@@ -283,15 +298,23 @@
     function report(id, value) {
         try {
             promiseThen(value,
-                (result) => { send('["settled",' + id + ',true,' + encodeResult(result) + ']') },
-                (error) => { send('["settled",' + id + ',false,' + encode(error, true, []) + ']') })
+                (result) => { settle(id, true, result) },
+                (error) => { settle(id, false, error) })
             return '["p"]'
-        } catch (_) {
-            return encodeResult(value)
-        }
+        } catch (_) {}
+        const writer = newWriter(false, [])
+        const text = encodeResult(value, writer)
+        if (writer.parcels.length === 0) return text
+        // The answer of the dispatcher has no room for bytes
+        send('["settled",' + id + ',true,' + text + ']', writer.parcels)
+        return '["p"]'
     }
-    function encodeResult(value) {
-        try { return encode(value, false, []) } catch (_) { return '["u"]' }
+    function settle(id, ok, value) {
+        const writer = newWriter(!ok, [])
+        send('["settled",' + id + ',' + ok + ',' + (ok ? encodeResult(value, writer) : encode(value, writer)) + ']', writer.parcels)
+    }
+    function encodeResult(value, writer) {
+        try { return encode(value, writer) } catch (_) { return '["u"]' }
     }
 
     function dispatch(text, lastResult, lastError) {
@@ -299,15 +322,15 @@
         const id = message[1]
         switch (message[0]) {
             case 'result': return report(id, lastResult)
-            case 'error': return encode(lastError, true, [])
+            case 'error': return encode(lastError, newWriter(true, undefined))
             case 'inject': return defineHostFunction(id, message[2])
             case 'settle': {
                 const entry = pending[id]
                 delete pending[id]
                 if (entry === undefined) return
                 const value = decode(message[3])
-                const settle = message[2] ? entry.resolve : entry.reject
-                settle(value)
+                const finish = message[2] ? entry.resolve : entry.reject
+                finish(value)
                 return
             }
             case 'module': {
@@ -339,18 +362,22 @@
         __proto__: null,
         console() {
             const console = {}
+            const print = (level, values) => {
+                const writer = newWriter(true, [])
+                send('["console","' + level + '",' + encodeList('a', values, writer) + ']', writer.parcels)
+            }
             const levels = ['debug', 'log', 'info', 'warn', 'error', 'trace']
             for (let i = 0; i < levels.length; i++) {
                 const level = levels[i]
                 defineHidden(console, level, { __proto__: null, [level](...args) {
-                    send('["console","' + level + '",' + encodeList('a', args, true, []) + ']')
+                    print(level, args)
                 } }[level])
             }
             defineHidden(console, 'assert', function assert(ok, ...args) {
                 if (ok) return
                 const text = ['Assertion failed']
                 for (let i = 0; i < args.length; i++) push(text, args[i])
-                send('["console","error",' + encodeList('a', text, true, []) + ']')
+                print('error', text)
             })
             defineHidden(globalObject, 'console', console)
         },
@@ -438,11 +465,7 @@
                 if (getOwnPropertyDescriptor(value, 'cause') !== undefined) defineHidden(out, 'cause', each(value.cause))
                 return out
             }
-            case 'ArrayBuffer': return keep(sliceBuffer(value, 0, bufferLength(value)))
-            default: {
-                const start = viewOffset(value)
-                return keep(new typedArrays[kind](sliceBuffer(viewBuffer(value), start, start + viewBytes(value))))
-            }
+            default: return keep(fromBuffer(kind, viewBuffer(copyOf(value))))
         }
     }
 
@@ -508,7 +531,7 @@
                 this.#started = true
                 if (!this.#ignoreBOM && charCodeAt(text, 0) === 0xFEFF) text = slice(text, 1, text.length)
             }
-            if (result[1] > 0) this.#rest = sliceBytes(bytes, viewBytes(bytes) - result[1])
+            if (result[1] > 0) this.#rest = copyBytes(bytes, viewBytes(bytes) - result[1])
             if (!stream) this.#started = false
             return text
         }
@@ -552,7 +575,7 @@
             if (low >= 0) { bytes[count++] = high << 4 | low; i += 2 }
             else bytes[count++] = raw[i] === 43 ? 32 : raw[i]
         }
-        return decodeUtf8(formDecoder, sliceBytes(bytes, 0, count))
+        return decodeUtf8(formDecoder, copyBytes(bytes, 0, count))
     }
 
     let setParams, linkParams

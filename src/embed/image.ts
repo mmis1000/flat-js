@@ -32,6 +32,8 @@ export interface VmExports {
     vm_host_call_argc(vm: number): number
     vm_host_call_arg_bits(vm: number, index: number): bigint
     vm_host_call_arg_string(vm: number, index: number): number
+    vm_host_call_arg_bytes(vm: number, index: number): number
+    vm_attach_bytes(vm: number, index: number): void
     vm_host_return_bits(vm: number, bits: bigint): number
     vm_host_return_string(vm: number, length: number): number
     vm_host_return_f64(vm: number, value: number): number
@@ -116,6 +118,20 @@ export function writeText(vm: VmExports, text: string): number {
 
 export function readText(vm: VmExports, length: number): string {
     return decoder.decode(new Uint8Array(vm.memory.buffer, vm.vm_io_buf_ptr(VM), length))
+}
+
+/** Copy bytes that a call left in the I/O buffer. */
+export function readIo(vm: VmExports, length: number): Uint8Array {
+    return new Uint8Array(vm.memory.buffer, vm.vm_io_buf_ptr(VM), length).slice()
+}
+
+/** Write the text of a message, and the bytes that it refers to. Returns the length of the text in bytes. */
+export function writeMessage(vm: VmExports, text: string, bytes: Uint8Array[]): number {
+    bytes.forEach((part, i) => {
+        writeIo(vm, part)
+        vm.vm_attach_bytes(VM, i)
+    })
+    return writeText(vm, text)
 }
 
 /** Like `readText`, for the result of `vm_compile_source` */

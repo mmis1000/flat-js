@@ -456,6 +456,9 @@ pub const B_TEXT_ENCODE_INTO: u16 = 384;
 pub const B_TEXT_DECODE: u16 = 385;
 pub const B_TEXT_TO_BASE64: u16 = 386;
 pub const B_TEXT_FROM_BASE64: u16 = 387;
+pub const B_BYTES_COPY: u16 = 389;
+pub const B_BYTES_TO_TEXT: u16 = 390;
+pub const B_BYTES_RECEIVED: u16 = 391;
 pub const B_VM_IS_CONSTRUCTOR: u16 = 388;
 // See loops.rs
 /// `jsonText(value, gap)`
