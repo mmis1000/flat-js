@@ -17,6 +17,7 @@ pub fn make_text_tools(heap: &mut Heap, strings: &mut StringPool, realm: &Realm)
     def_method(heap, strings, realm.function_proto, obj, "copyBytes", B_BYTES_COPY, 3);
     def_method(heap, strings, realm.function_proto, obj, "bytesToText", B_BYTES_TO_TEXT, 1);
     def_method(heap, strings, realm.function_proto, obj, "received", B_BYTES_RECEIVED, 1);
+    def_method(heap, strings, realm.function_proto, obj, "keepForModule", B_KEEP_FOR_MODULE, 2);
     obj
 }
 
@@ -212,6 +213,11 @@ pub(super) fn call_encoding(
         (B_BYTES_RECEIVED, _) => {
             let data = heap.received.get_mut(arg(0).to_f64() as usize).map(core::mem::take).unwrap_or_default();
             new_uint8_array(data, false, heap, realm)
+        }
+        // keepForModule(name, value): for `MODULE_VALUE_KEPT`
+        (B_KEEP_FOR_MODULE, Some(s)) => {
+            heap.kept_for_modules.push((strings.get(s).to_rust_string(), arg(1)));
+            JsValue::UNDEFINED
         }
         _ => JsValue::UNDEFINED,
     })

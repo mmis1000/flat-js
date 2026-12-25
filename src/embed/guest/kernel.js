@@ -54,7 +54,7 @@
     const viewTag = getter(TypedArrayProto, symTag), viewBuffer = getter(TypedArrayProto, 'buffer')
     const setBytes = uncurry(TypedArrayProto.set)
     const dataViewBuffer = getter(DataView.prototype, 'buffer')
-    const { copyBytes, bytesToText, received } = textTools
+    const { copyBytes, bytesToText, received, keepForModule } = textTools
     const viewOffset = getter(TypedArrayProto, 'byteOffset'), viewBytes = getter(TypedArrayProto, 'byteLength')
     const regexpSource = getter(RegExp.prototype, 'source'), regexpFlags = getter(RegExp.prototype, 'flags')
     const promiseThen = uncurry(Promise.prototype.then)
@@ -255,8 +255,10 @@
         return new PromiseCtor((resolve, reject) => { pending[id] = { __proto__: null, resolve, reject } })
     }
 
-    function defineHostFunction(name, deferred) {
-        const call = { __proto__: null, [name](...args) {
+    /** Define a global, or with `exported` a function that a module of the host exports under this name. */
+    function defineHostFunction(name, deferred, exported) {
+        const key = exported === undefined ? name : exported
+        const call = { __proto__: null, [key](...args) {
             const id = nextId++
             const writer = newWriter(false, [])
             const message = '["call",' + stringify(name) + ',' + id + ',' + deferred + ',' + encodeList('a', args, writer) + ']'
@@ -264,8 +266,9 @@
             const promise = waitForHost(id)
             send(message, writer.parcels)
             return promise
-        } }[name]
-        defineHidden(globalObject, 'host__' + name, call)
+        } }[key]
+        if (exported === undefined) defineHidden(globalObject, 'host__' + name, call)
+        else keepForModule(name, call)
     }
 
     // --- Modules ---
@@ -323,7 +326,7 @@
         switch (message[0]) {
             case 'result': return report(id, lastResult)
             case 'error': return encode(lastError, newWriter(true, undefined))
-            case 'inject': return defineHostFunction(id, message[2])
+            case 'inject': return defineHostFunction(id, message[2], message[3])
             case 'settle': {
                 const entry = pending[id]
                 delete pending[id]

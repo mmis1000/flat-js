@@ -85,9 +85,9 @@ Node and take 60 µs or less for such input.
 
 ## Phase 4: Embedding features
 
-- [ ] **`AbortSignal` for `evaluate` and `evaluateModule` (2.2).** Before the job starts, it is only removed. While it
+- [x] **`AbortSignal` for `evaluate` and `evaluateModule` (2.2).** Before the job starts, it is only removed. While it
   runs, the session ends, like at a time limit.
-- [ ] **Host functions without a global (2.1).** Let modules import them: `import { fetch } from 'host:net'`.
+- [x] **Host functions without a global (2.1).** Let modules import them: `import { fetch } from 'host:net'`.
 - [ ] **More web globals (4.3)**, each opt-in: `AbortController`, `EventTarget`, `Event`, `DOMException`,
   `performance.now()` on the clock of the session, and `crypto.getRandomValues` and `randomUUID` from the host.
 - [ ] **`structuredClone` with `transfer` and `DataView` (4.3).**

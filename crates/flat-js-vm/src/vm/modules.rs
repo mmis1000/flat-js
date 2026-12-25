@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::builtins::{json_parse, new_uint8_array};
-use crate::bytecode::{MODULE_VALUE_BYTES, MODULE_VALUE_JSON, MODULE_VALUE_TEXT};
+use crate::bytecode::{MODULE_VALUE_BYTES, MODULE_VALUE_JSON, MODULE_VALUE_KEPT, MODULE_VALUE_TEXT};
 
 impl Vm {
     pub fn module_alloc(&mut self, url: &str) -> u32 {
@@ -53,6 +53,10 @@ impl Vm {
                     }
                 }
             }
+            MODULE_VALUE_KEPT => match self.heap.kept_for_modules.iter().find(|(name, _)| name.as_bytes() == data) {
+                Some(&(_, value)) => value,
+                None => return false,
+            },
             _ => return false,
         };
         let Some(module) = self.modules.get(mod_id as usize) else { return false };

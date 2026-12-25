@@ -13,13 +13,26 @@ export interface ModuleRecord {
 }
 
 /** How the VM reads the data of a `ValueModule`: `MODULE_VALUE_*` in `bytecode.rs` */
-const VALUE_KINDS = { bytes: 0, text: 1, json: 2 }
+const VALUE_KINDS = { bytes: 0, text: 1, json: 2, host: 3 }
 
 /** A module whose default export is data. The VM makes the value itself, so no source has to be compiled. */
 export interface ValueModule {
     url: string
     type: keyof typeof VALUE_KINDS
     data: Uint8Array
+    /** For a module that exports the values of others instead */
+    link?: ModuleLink
+}
+
+/** A module whose exports are the default exports of `members`, by name. It needs no compiler either. */
+export function facade(url: string, members: Map<string, string>): ValueModule {
+    const names = [...members.keys()]
+    const link: ModuleLink = {
+        ...valueModule.module!,
+        requests: names.map(name => ({ specifier: members.get(name)!, type: 'host', deferred: false })),
+        exports: names.map((name, i) => [name, [i, 'default']]),
+    }
+    return { url, type: 'text', data: new Uint8Array(0), link }
 }
 
 interface LoadedModule extends Omit<ModuleRecord, 'id'> {
@@ -77,7 +90,7 @@ export class ModuleRegistry {
         const loaded = (async () => {
             const loaded = given ?? await this.hooks.load(url, type)
             const value = 'data' in loaded ? loaded : undefined
-            const code = 'data' in loaded ? { ...valueModule, name: url } : loaded
+            const code = 'data' in loaded ? { ...valueModule, name: url, module: loaded.link ?? valueModule.module } : loaded
             const link = code.module
             if (!link) throw new TypeError(`${url} is not a module`)
             const deps = link.requests.map(r => moduleKey(this.hooks.resolve(r.specifier, url), r.type))

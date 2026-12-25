@@ -5,7 +5,7 @@ import {
     instantiate, instantiateFrom, loadImage, prepare, Program, readIo, readSource, readText, saveImage, VM, VmStatus, writeMessage, writeText, writeWords,
     type Prepared, type VmExports,
 } from './image'
-import { ModuleRegistry, type Graph, type ModuleHooks, type ModuleRecord, type ValueModule } from './modules'
+import { facade, ModuleRegistry, type Graph, type ModuleHooks, type ModuleRecord, type ValueModule } from './modules'
 import { prelude } from './prelude'
 
 export type GlobalName = 'console' | 'timers' | 'queueMicrotask' | 'structuredClone' | 'encoding' | 'url'
@@ -78,21 +78,36 @@ export interface EvaluateOptions {
     privileged?: boolean
 }
 
+/** For code that the caller waits for */
+export interface AsyncOptions {
+    /**
+     * Cancels the evaluation. If its code did not start yet, it fails with the reason of the signal. Afterwards the
+     * session ends, because the script may have done half of something.
+     */
+    signal?: AbortSignal
+}
+
+export interface HostFunctionOptions {
+    /** Return a promise to the guest at once instead of pausing it. Default: false */
+    deferred?: boolean
+}
+
 export interface HostCall {
     callId: number
+    /** For a function of a host module, the name of the module, a slash, and the name of the function */
     name: string
     args: unknown[]
     /** Whether the guest has a promise and goes on, instead of waiting for the answer */
     deferred: boolean
 }
 
-export type SessionErrorCode = 'time' | 'memory' | 'work' | 'crash' | 'closed'
+export type SessionErrorCode = 'time' | 'memory' | 'work' | 'crash' | 'closed' | 'aborted'
 
 /** The session is over and cannot run anything any more. Other sessions are not affected. */
 export class SessionError extends Error {
     readonly code: SessionErrorCode
-    constructor(code: SessionErrorCode, message: string) {
-        super(message)
+    constructor(code: SessionErrorCode, message: string, options?: ErrorOptions) {
+        super(message, options)
         this.name = 'SessionError'
         this.code = code
     }
@@ -123,6 +138,7 @@ type SavedState = {
     timers: [number, { left: number; every?: number }][]
     imports: [number, [string, string, string, number]][]
     records: ModuleRecord[][]
+    hostModules: [string, [string, string][]][]
     results: number[]
     nextId: number
     messages: { id?: number; text: string; bytes: string[] }[]
@@ -153,7 +169,8 @@ export class Session {
     readonly #limits: Required<Limits>
     /** The modules of each realm: the main one, and one for every `ShadowRealm` that imported something */
     readonly #modules: ModuleRegistry[] = []
-    readonly #hooks: ModuleHooks
+    /** The members of each host module: exported name, and the name of the host function */
+    readonly #hostModules = new Map<string, Map<string, string>>()
     #onHostCall: ((call: HostCall) => void) | undefined
 
     #queue: Job[] = []
@@ -194,15 +211,12 @@ export class Session {
             pending: 10_000,
             ...options.limits,
         }
-        this.#hooks = {
-            resolve: (specifier: string, referrer: string) => (options.modules?.resolve ?? resolveUrl)(specifier, referrer),
-            load: (url: string, type: string) => this.#loadModule(url, type),
-        }
         if (image) {
             const { vm, extra } = loadImage(options.wasm, image)
             const state = JSON.parse(extra) as SavedState
             this.#vm = vm
-            state.records.forEach((records, realm) => { if (records) this.#modules[realm] = new ModuleRegistry(this.#hooks, records) })
+            for (const [url, members] of state.hostModules) this.#hostModules.set(url, new Map(members))
+            state.records.forEach((records, realm) => { if (records) this.#modules[realm] = new ModuleRegistry(this.#hooksOf(realm), records) })
             this.#applyLimits(vm)
             if (options.randomSeed !== undefined) vm.vm_seed_random(VM, options.randomSeed)
             this.#resume(state)
@@ -254,9 +268,10 @@ export class Session {
      * Run a script and return its completion value. If that is a promise, wait for it. A value that cannot be
      * passed to the host, such as a function, becomes `undefined`.
      */
-    evaluate(source: string | Bytecode, options: EvaluateOptions = {}): Promise<unknown> {
+    evaluate(source: string | Bytecode, options: EvaluateOptions & AsyncOptions = {}): Promise<unknown> {
         return this.#attempt(() => {
             this.#assertAlive()
+            options.signal?.throwIfAborted()
             const job: Job = { kind: 'script', id: this.#nextId++, spent: 0, bindings: bindingsOf(options) }
             const result = this.#outcome(job.id!)
             const fail = (error: unknown) => {
@@ -273,8 +288,27 @@ export class Session {
                 fail(error)
             }
             this.#schedule()
+            this.#watchSignal(options.signal, job, result)
             return result
         })
+    }
+
+    /** Cancel a job while its result is not known. */
+    #watchSignal(signal: AbortSignal | undefined, job: Job, result: Promise<unknown>) {
+        if (!signal) return
+        const abort = () => {
+            if (!this.#results.has(job.id!)) return
+            if (this.#queue.includes(job)) {
+                this.#queue = this.#queue.filter(other => other !== job)
+                this.#settle(job.id, false, signal.reason)
+                this.#schedule()
+            } else {
+                this.#stop(new SessionError('aborted', 'The evaluation was aborted', { cause: signal.reason }))
+            }
+        }
+        const done = () => signal.removeEventListener('abort', abort)
+        signal.addEventListener('abort', abort)
+        result.then(done, done)
     }
 
     /**
@@ -329,19 +363,26 @@ export class Session {
     }
 
     /** Run a module, and what it imports through `options.modules`. Resolves once it and its imports ran. */
-    evaluateModule(source: string | Bytecode, options: { url?: string } = {}): Promise<void> {
+    evaluateModule(source: string | Bytecode, options: { url?: string } & AsyncOptions = {}): Promise<void> {
+        const { signal } = options
         return this.#attempt(async () => {
             this.#assertAlive()
+            signal?.throwIfAborted()
             const url = options.url ?? (typeof source === 'string' ? `flat-js:main/${this.#nextId++}` : source.name)
+            if (this.#hostModules.has(url)) throw new Error(`${url} is a module of the host`)
             try {
-                const { root, graph } = await this.#modulesOf(0).load(url, '', await this.#compileModule(source, url))
+                const load = async () => this.#modulesOf(0).load(url, '', await this.#compileModule(source, url))
+                const { root, graph } = await untilAborted(load(), signal)
                 this.#assertAlive()
                 const id = this.#nextId++
                 const result = this.#outcome(id)
-                this.#queue.push({ kind: 'link', id, spent: 0, root, graph })
+                const job: Job = { kind: 'link', id, spent: 0, root, graph }
+                this.#queue.push(job)
                 this.#schedule()
+                this.#watchSignal(signal, job, result)
                 await result
             } catch (error) {
+                if (signal?.aborted && error === signal.reason) throw error
                 throw error instanceof SessionError ? error : asGuestError(error)
             }
         })
@@ -361,6 +402,26 @@ export class Session {
         if (!this.#options.compiler) throw new Error('The session has no compiler and only runs bytecode')
         if (source.length > this.#limits.sourceLength) throw new RangeError('The source is too long')
         return this.#options.compiler
+    }
+
+    #hooksOf(realm: number): ModuleHooks {
+        const { modules } = this.#options
+        return {
+            resolve: (specifier, referrer) => {
+                if (this.#hostModules.has(specifier) || this.#hostModules.has(referrer)) return specifier
+                return (modules?.resolve ?? resolveUrl)(specifier, referrer)
+            },
+            load: async (url, type) => {
+                const members = this.#hostModules.get(url)
+                const isMember = type === 'host' && [...this.#hostModules.values()].some(names => [...names.values()].includes(url))
+                if (!members && !isMember) return this.#loadModule(url, type)
+                // Its functions belong to the main realm, which a ShadowRealm must not reach
+                if (realm !== 0) throw new TypeError(`${url} cannot be imported in a ShadowRealm`)
+                if (isMember) return { url, type: 'host', data: new TextEncoder().encode(url) }
+                if (type !== '') throw new TypeError(`${url} is a module of the host, and not of the type '${type}'`)
+                return facade(url, members!)
+            },
+        }
     }
 
     async #loadModule(url: string, type: string): Promise<Bytecode | ValueModule> {
@@ -415,9 +476,20 @@ export class Session {
      *
      * Setup code should take the function and delete the global before untrusted code runs.
      */
-    injectHostFunction(name: string, options: { deferred?: boolean } = {}): void {
+    injectHostFunction(name: string, options: HostFunctionOptions = {}): void {
         this.#assertAlive()
         this.#send(['inject', name, options.deferred ?? false])
+    }
+
+    /**
+     * Let modules import host functions, as in `import { fetch } from 'host:net'`. Nothing becomes global, but every
+     * module of the session can import them. The calls of `fetch` arrive with the name `host:net/fetch`.
+     */
+    injectHostModule(url: string, functions: Record<string, HostFunctionOptions>): void {
+        this.#assertAlive()
+        if (this.#hostModules.has(url) || this.#modulesOf(0).records.has(url)) throw new Error(`There is already a module ${url}`)
+        this.#hostModules.set(url, new Map(Object.keys(functions).map(name => [name, `${url}/${name}`])))
+        for (const [name, { deferred = false }] of Object.entries(functions)) this.#send(['inject', `${url}/${name}`, deferred, name])
     }
 
     onHostCall(handler: (call: HostCall) => void): void {
@@ -592,14 +664,14 @@ export class Session {
     }
 
     #modulesOf(realm: number): ModuleRegistry {
-        return this.#modules[realm] ??= new ModuleRegistry(this.#hooks)
+        return this.#modules[realm] ??= new ModuleRegistry(this.#hooksOf(realm))
     }
 
     #import(id: number, specifier: string, type: string, referrer: string, realm: number) {
         this.#imports.set(id, [specifier, type, referrer, realm])
         const load = async () => {
-            const url = this.#hooks.resolve(specifier, referrer)
-            return this.#modulesOf(realm).load(url, type)
+            const modules = this.#modulesOf(realm)
+            return modules.load(modules.hooks.resolve(specifier, referrer), type)
         }
         load().then(({ root, graph }) => {
             if (this.#dead) return
@@ -995,6 +1067,7 @@ export class Session {
             timers: [...this.#timers].map(([id, { due, every }]) => [id, { left: Math.max(0, due - Date.now()), every }]),
             imports: [...this.#imports],
             records: Array.from(this.#modules, modules => [...modules?.records.values() ?? []]),
+            hostModules: [...this.#hostModules].map(([url, members]) => [url, [...members]]),
             results: [...this.#results.keys()],
             nextId: this.#nextId,
             messages,
@@ -1053,6 +1126,18 @@ function bindingsOf({ args, privileged = false }: EvaluateOptions): Message | un
 
 function isPromise<T>(value: T | Promise<T>): value is Promise<T> {
     return value instanceof Promise
+}
+
+async function untilAborted<T>(work: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+    if (!signal) return work
+    let abort!: () => void
+    const aborted = new Promise<never>((_, reject) => { abort = () => reject(signal.reason) })
+    signal.addEventListener('abort', abort)
+    try {
+        return await Promise.race([work, aborted])
+    } finally {
+        signal.removeEventListener('abort', abort)
+    }
 }
 
 /** Compile and link errors of the host reach the caller like errors that the guest threw. */

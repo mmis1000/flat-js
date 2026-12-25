@@ -424,6 +424,8 @@ pub mod eval_flag {
 pub const MODULE_VALUE_BYTES: u32 = 0;
 pub const MODULE_VALUE_TEXT: u32 = 1;
 pub const MODULE_VALUE_JSON: u32 = 2;
+/// The value that the host's code in the VM kept under the name in the data
+pub const MODULE_VALUE_KEPT: u32 = 3;
 
 /// Which program `vm_put_words` gives words to: the first one, the next script or module, or a running `eval`
 pub const PROGRAM_MAIN: u32 = 0;

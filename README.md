@@ -151,7 +151,17 @@ session.evaluateSync(`(() => {
 })()`)
 ```
 
-A sync call may also be answered later: the script stays paused until then, and what `evaluate` starts waits behind it. `rejectHostCall(callId, error)` throws the error in the script. `session.pendingHostCalls` lists the calls without an answer, and `await session.idle()` waits until nothing is pending. Arguments come from the script, so check them. Setup code should also keep the built-ins it uses in local constants, because later scripts can replace them. `fetch`, `crypto` and files are left to you.
+A sync call may also be answered later: the script stays paused until then, and what `evaluate` starts waits behind it. `rejectHostCall(callId, error)` throws the error in the script. `session.pendingHostCalls` lists the calls without an answer, and `await session.idle()` waits until nothing is pending. Arguments come from the script, so check them. Setup code should also keep the built-ins it uses in local constants, because later scripts can replace them. `fetch` and files are left to you.
+
+Modules can import host functions instead, so nothing is global:
+
+```js
+session.injectHostModule('host:net', { fetch: { deferred: true }, now: {} })
+session.onHostCall(({ name, args, callId }) => { /* name is 'host:net/fetch' or 'host:net/now' */ })
+await session.evaluateModule(`import { fetch } from 'host:net'; globalThis.page = await fetch('/')`)
+```
+
+Every module and `import()` in the session can use them, but no `ShadowRealm`.
 
 ### Private state and arguments
 
@@ -246,7 +256,9 @@ session.evaluateSync('[settings.size, Object.isFrozen(settings)]') // [12, true]
 | `callDepth` | 10,000 | `RangeError` in the script |
 | `sourceLength`, `messageBytes`, `pending` | 5,000,000, 16 MB, 10,000 | an error |
 
-Set `timeMs` for untrusted code, and `totalMs` if it has timers, because a script can start one after the other. Neither counts the time that the script waits; `session.timeUsed` tells how much of `totalMs` is gone. `evaluate` gives the host's event loop a turn about every 10 ms, while `evaluateSync` blocks. A session that ended fails with a `SessionError`, whose `code` is `time`, `memory`, `work`, `crash` or `closed`. Other sessions are not affected.
+Set `timeMs` for untrusted code, and `totalMs` if it has timers, because a script can start one after the other. Neither counts the time that the script waits; `session.timeUsed` tells how much of `totalMs` is gone. `evaluate` gives the host's event loop a turn about every 10 ms, while `evaluateSync` blocks. A session that ended fails with a `SessionError`, whose `code` is `time`, `memory`, `work`, `crash`, `closed` or `aborted`. Other sessions are not affected.
+
+`evaluate` and `evaluateModule` take an `AbortSignal` as `signal`. While the code waits for its turn, its compiler or its modules, aborting only removes it, and the promise fails with the reason of the signal. Once the code started, aborting ends the session.
 
 A script is removed from memory once nothing it created is in use. Modules stay until the session closes, because later code can import them.
 

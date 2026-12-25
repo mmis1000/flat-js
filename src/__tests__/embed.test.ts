@@ -902,6 +902,106 @@ describe('bytes', () => {
     })
 })
 
+describe('AbortSignal', () => {
+    const reason = new Error('changed my mind')
+    const loop = 'globalThis.ran = true; while (true);'
+
+    test('what did not start is only removed', async () => {
+        const session = start({ modules: { load: () => new Promise<string>(() => {}) } })
+        session.injectHostFunction('wait')
+        session.onHostCall(() => {})
+        const first = session.evaluate('host__wait() + 1')
+        await until(() => session.pendingHostCalls.length)
+        const controller = new AbortController()
+        const { signal } = controller
+        const waiting = [
+            session.evaluate(loop, { signal }), session.evaluateModule(loop, { signal }),
+            session.evaluateModule('import "app:/never.js"', { signal }),
+        ].map(result => failure(() => result))
+        await sleep(5)
+        controller.abort(reason)
+        expect(await Promise.all(waiting)).toEqual([reason, reason, reason])
+        for (const late of [session.evaluate(loop, { signal }), session.evaluateModule(loop, { signal })]) {
+            expect(await failure(() => late)).toBe(reason)
+        }
+        session.resolveHostCall(session.pendingHostCalls[0].callId, 1)
+        expect(await first).toBe(2)
+        expect(await session.evaluate('typeof ran')).toBe('undefined')
+    })
+
+    test.each([
+        ['a loop', loop], ['a host call', 'host__wait()'], ['a promise', 'new Promise(() => {})'],
+    ])('during %s the session ends', async (_, source) => {
+        for (const run of ['evaluate', 'evaluateModule'] as const) {
+            const session = start()
+            session.injectHostFunction('wait')
+            session.onHostCall(() => {})
+            const controller = new AbortController()
+            const code = run === 'evaluate' ? source : source.replace('new', 'await new')
+            const result = failure(() => session[run](code, { signal: controller.signal }))
+            await sleep(30)
+            controller.abort(reason)
+            expect(await result).toMatchObject({ name: 'SessionError', code: 'aborted', cause: reason })
+            expect(session.closed).toBe(true)
+        }
+    })
+
+    test('nothing happens after the result is known', async () => {
+        const session = start()
+        const controller = new AbortController()
+        expect(await session.evaluate('6 * 7', { signal: controller.signal })).toBe(42)
+        await session.evaluateModule('globalThis.x = 1', { signal: controller.signal })
+        controller.abort()
+        expect(await session.evaluate('x')).toBe(1)
+    })
+})
+
+describe('host modules', () => {
+    const open = (options?: NodeOptions) => {
+        const session = start(options)
+        session.injectHostModule('host:net', { fetch: { deferred: true }, now: {} })
+        return session
+    }
+    const answer = (session: Session) => session.onHostCall(({ callId, name, args }) => session.resolveHostCall(callId, [name, ...args]))
+
+    test('export functions, and nothing is global', async () => {
+        const session = open()
+        answer(session)
+        await session.evaluateModule(`
+            import { fetch, now as time } from 'host:net'
+            import * as net from 'host:net'
+            globalThis.seen = [await fetch('a'), time(1), Object.keys(net), fetch.name, fetch === net.fetch]
+            globalThis.names = Object.getOwnPropertyNames(globalThis).filter(name => name.includes('host'))`)
+        expect(await session.evaluate('seen')).toEqual([['host:net/fetch', 'a'], ['host:net/now', 1], ['fetch', 'now'], 'fetch', true])
+        expect(await session.evaluate('names')).toEqual([])
+        expect(await session.evaluate('import("host:net").then(net => net.now(2))')).toEqual(['host:net/now', 2])
+    })
+
+    test('do not ask the loader, need no compiler, and are part of snapshots', async () => {
+        const modules = {
+            resolve: (specifier: string) => { asked.push(specifier); return specifier },
+            load: () => { throw new Error('not found') },
+        }
+        const asked: string[] = []
+        const code = compiler.module('import { now } from "host:net"; globalThis.now = now', 'app:/main.js')
+        const copy = restoreSession(open({ modules }).snapshot(), { compiler: null, modules })
+        answer(copy)
+        await copy.evaluateModule(code)
+        expect(copy.evaluateSync(compiler.script('now(3)', 's'))).toEqual(['host:net/now', 3])
+        expect(asked).toEqual([])
+        expect(() => copy.injectHostModule('host:net', {})).toThrow('already')
+        copy.close()
+    })
+
+    test('errors, and ShadowRealms', async () => {
+        const session = open({ modules: { load: url => { throw new Error(`no ${url}`) } } })
+        expect((await failure(() => session.evaluateModule('import { other } from "host:net"'))).message).toContain("does not export 'other'")
+        expect((await failure(() => session.evaluateModule('import "host:net/now"'))).message).toBe('no host:net/now')
+        expect((await failure(() => session.evaluate('new ShadowRealm().importValue("host:net", "now")'))).name).toBe('TypeError')
+        expect((await failure(() => session.evaluateModule('', { url: 'host:net' }))).message).toContain('module of the host')
+    })
+})
+
 describe('snapshots', () => {
     test('keep pending calls, timers, modules and evaluations', async () => {
         jest.useFakeTimers()

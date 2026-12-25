@@ -2142,6 +2142,8 @@ impl HeapSlot {
 pub struct Heap {
     /// Bytes that came with the last message of the host: see `vm_attach_bytes`
     pub(crate) received: Vec<Vec<u8>>,
+    /// Values that a module of the host exports, with their names
+    pub(crate) kept_for_modules: Vec<(String, JsValue)>,
     /// Time zones that were used last
     pub(crate) zones: crate::temporal::ZoneCache,
     pub(crate) slots: Vec<HeapSlot>,
@@ -2181,6 +2183,7 @@ impl Heap {
     pub fn new() -> Self {
         Self {
             received: Vec::new(),
+            kept_for_modules: Vec::new(),
             slots: Vec::with_capacity(256),
             free_list: Vec::new(),
             live_count: 0,

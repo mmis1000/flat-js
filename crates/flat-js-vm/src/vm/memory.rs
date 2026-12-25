@@ -102,6 +102,9 @@ impl Vm {
             t.val(nt);
         }
         t.opt(self.pending_instance_proto);
+        for &(_, value) in &self.heap.kept_for_modules {
+            t.val(value);
+        }
         for &(_, resolve) in &self.heap.wait_resolvers {
             t.val(resolve);
         }
