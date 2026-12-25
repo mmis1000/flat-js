@@ -3140,6 +3140,11 @@
                 if (P === O) return true;
             }
         }, "[Symbol.hasInstance]", 1, false);
+        // For `V instanceof this` if `this` has no such method
+        __vm__.defineRootHook("[ordinaryHasInstance]", function (V) {
+            if (!isCallable(this)) throw new TypeErrorCtor("Right-hand side of 'instanceof' is not callable");
+            return vmCall(hasInstFn, this, V);
+        });
         defineProperty(Function.prototype, Symbol.hasInstance, {
             value: hasInstFn,
             writable: false,
@@ -5203,6 +5208,7 @@
         const constructWith = __vm__.constructWith;
         __vm__.defineRootHook("[constructScript]", (F, args, newTarget) =>
             constructWith(F, args, newTarget, protoFor(newTarget, ObjectCtor.prototype)));
+        __vm__.defineRootHook("[construct]", (F, args, newTarget) => rConstruct(F, args, newTarget));
         __vm__.defineRootHook("[constructExotic]", (Ctor, args, newTarget) => {
             if (Ctor === PromiseCtor && (args.length === 0 || !isCallable(args[0]))) throw new TypeErrorCtor("Promise resolver is not a function");
             const defaultProto = Ctor.prototype;

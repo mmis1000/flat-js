@@ -38,6 +38,8 @@ pub struct WellKnownStrings {
     pub special_new_target: StrRef,
     pub special_super: StrRef,
     pub special_super_home: StrRef,
+    /// The derived class whose constructor runs, also for arrow functions and `eval` in it
+    pub special_derived_ctor: StrRef,
     pub typeof_undefined: StrRef,
     pub typeof_object: StrRef,
     pub typeof_boolean: StrRef,
@@ -84,6 +86,7 @@ impl WellKnownStrings {
             special_new_target: strings.intern_str("[newTarget]"),
             special_super: strings.intern_str("[super]"),
             special_super_home: strings.intern_str("[superHome]"),
+            special_derived_ctor: strings.intern_str("[derivedConstructor]"),
             typeof_undefined: strings.intern_str("undefined"),
             typeof_object: strings.intern_str("object"),
             typeof_boolean: strings.intern_str("boolean"),

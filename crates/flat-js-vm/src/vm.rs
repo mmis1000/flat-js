@@ -6649,54 +6649,6 @@ impl Vm {
         Some(sc)
     }
 
-    fn ordinary_has_instance(&mut self, left: JsValue, rr: GcRef) -> Result<bool, JsValue> {
-        let is_callable = matches!(
-            self.heap.get(rr),
-            HeapObj::Fn(_) | HeapObj::NativeFn(_) | HeapObj::BoundFn(_) | HeapObj::Proxy(_)
-        );
-        if !is_callable {
-            return Err(make_error_obj(
-                &mut self.heap,
-                &mut self.strings,
-                &self.wk,
-                self.realm.type_error_proto,
-                "TypeError",
-                "Right-hand side of 'instanceof' is not callable",
-            ));
-        }
-        let target_proto = self
-            .lookup_proto_prop(Some(rr), PropKey::Str(self.wk.prototype))
-            .and_then(|d| match d.kind {
-                PropKind::Data { value, .. } => value.as_obj(),
-                _ => None,
-            });
-        let Some(tp) = target_proto else {
-            return Err(make_error_obj(
-                &mut self.heap,
-                &mut self.strings,
-                &self.wk,
-                self.realm.type_error_proto,
-                "TypeError",
-                "Function has non-object prototype in instanceof check",
-            ));
-        };
-        let mut found = false;
-        if let Some(lr) = left.as_obj() {
-            let mut cur = self.heap.proto_of(lr);
-            let mut guard = 0;
-            while let Some(p) = cur {
-                if guard > 64 { break; }
-                guard += 1;
-                if p == tp {
-                    found = true;
-                    break;
-                }
-                cur = self.heap.proto_of(p);
-            }
-        }
-        Ok(found)
-    }
-
     fn restore_instanceof_caller(&mut self, ic: &InstanceOfCont) {
         self.restore_caller(ic.caller);
         self.pc = ic.next_pc;
@@ -6710,22 +6662,14 @@ impl Vm {
         self.sp += 1;
     }
 
-    fn advance_instanceof(&mut self, mut ic: InstanceOfCont, ret: JsValue) {
+    fn advance_instanceof(&mut self, mut ic: InstanceOfCont, mut ret: JsValue) {
         if ic.calling_method {
             let b = self.is_truthy(ret);
             self.finish_instanceof_bool(&ic, b);
             return;
         }
         if ret.is_nullish() {
-            let rr = ic.right.as_obj().unwrap();
-            match self.ordinary_has_instance(ic.left, rr) {
-                Ok(b) => self.finish_instanceof_bool(&ic, b),
-                Err(err) => {
-                    self.restore_instanceof_caller(&ic);
-                    if !self.throw_value(err) { self.last_error = err; }
-                }
-            }
-            return;
+            ret = self.root_hook("[ordinaryHasInstance]").map_or(JsValue::UNDEFINED, JsValue::from_obj);
         }
         ic.calling_method = true;
         let slot = ic.ret_slot;
@@ -6964,8 +6908,74 @@ impl Vm {
         core::mem::take(&mut self.heap.class_ext_mut(ctor).static_inits)
     }
 
+    /// `ctor` is a class, or an array of classes as made by `with_field_inits`.
     fn clone_class_instance_inits(&self, ctor: GcRef) -> Vec<ClassInitItem> {
+        if let HeapObj::Array(list) = self.heap.get(ctor) {
+            return list.elements.iter().filter_map(|v| v.as_obj()).flat_map(|c| self.clone_class_instance_inits(c)).collect();
+        }
         self.heap.class_ext(ctor).map_or_else(Vec::new, |c| c.instance_inits.clone())
+    }
+
+    /// The classes of `ctors` that have fields, for `clone_class_instance_inits`
+    fn with_field_inits(&mut self, mut ctors: Vec<GcRef>) -> Option<GcRef> {
+        ctors.retain(|&c| self.heap.class_ext(c).is_some_and(|x| !x.instance_inits.is_empty()));
+        if ctors.len() < 2 {
+            return ctors.first().copied();
+        }
+        let list = ctors.into_iter().map(JsValue::from_obj).collect();
+        Some(self.heap.alloc(HeapObj::Array(JsArray::from_vec(list, None))))
+    }
+
+    /// Classes without a constructor only pass their arguments on. Follows them from `ctor` upwards, puts them into
+    /// `passed`, the topmost first, and returns the constructor that makes the object, if there is one.
+    fn effective_constructor(&self, ctor: GcRef, passed: &mut Vec<GcRef>) -> Option<GcRef> {
+        let mut cur = Some(ctor);
+        while let Some(c) = cur {
+            if !matches!(self.heap.get(c), HeapObj::NativeFn(nf) if nf.id == B_DEFAULT_CLASS_CTOR) {
+                break;
+            }
+            passed.insert(0, c);
+            cur = self.heap.proto_of(c).filter(|&p| !self.realms.iter().any(|r| r.function_proto == p));
+        }
+        cur
+    }
+
+    /// The object that `new` makes for a class without a superclass
+    fn alloc_class_instance(&mut self, new_target: GcRef) -> GcRef {
+        let proto = self.class_instance_proto(new_target);
+        self.heap.alloc(HeapObj::Object(JsObject::new(Some(proto))))
+    }
+
+    fn class_instance_proto(&mut self, new_target: GcRef) -> GcRef {
+        let proto_src = self.forwarded_target(new_target);
+        let own = self.lookup_proto_prop(Some(proto_src), PropKey::Str(self.wk.prototype)).and_then(|d| match d.kind {
+            PropKind::Data { value, .. } => value.as_obj(),
+            _ => None,
+        });
+        if let Some(proto) = own {
+            return proto;
+        }
+        let mut cur = new_target;
+        for _ in 0..16 {
+            let realm_id = match self.heap.get(cur) {
+                HeapObj::Fn(f) => f.realm_id,
+                HeapObj::NativeFn(nf) => nf.realm_id,
+                HeapObj::BoundFn(bf) => { cur = bf.target; continue }
+                HeapObj::Proxy(px) => { cur = px.target; continue }
+                _ => break,
+            };
+            return self.realms.get(realm_id as usize).map_or(self.realm.object_proto, |r| r.object_proto);
+        }
+        self.realm.object_proto
+    }
+
+    /// Whether `super(...)` has to go through `stage_super_hook`: the call may continue in a way of its own
+    fn needs_super_hook(&self, ctor: GcRef) -> bool {
+        match self.heap.get(ctor) {
+            HeapObj::Proxy(_) | HeapObj::BoundFn(_) => true,
+            HeapObj::NativeFn(nf) => nf.id == B_PROMISE_CTOR,
+            _ => false,
+        }
     }
 
     fn finalize_class_init_item(&mut self, receiver: GcRef, item: &ClassInitItem, val: JsValue) -> Result<(), JsValue> {
@@ -7136,6 +7146,22 @@ impl Vm {
             CallOutcome::Throw(err) => self.throw_from_class_init(&caller, err),
             _ => {}
         }
+    }
+
+    /// Run the field initializers of a new object, then put it at `ret_dst`.
+    fn init_class_fields(&mut self, receiver: GcRef, ctor: GcRef, ret_dst: usize) -> CallOutcome {
+        let cif = ClassInitFrame {
+            receiver,
+            items: self.clone_class_instance_inits(ctor),
+            index: 0,
+            skip_finalize: false,
+            ret_dst,
+            restore_sp: ret_dst + 1,
+            push_receiver: true,
+            caller_pc: self.pc,
+            caller: self.save_caller(),
+        };
+        self.drive_class_init_frame(cif)
     }
 
     fn drive_class_init_frame(&mut self, mut cif: ClassInitFrame) -> CallOutcome {
@@ -8560,112 +8586,52 @@ impl Vm {
                         ));
                     }
                     let nt_ref = eff_new_target.as_obj().unwrap_or(cr);
-                    let nt_realm_proto = {
-                        let mut cur = nt_ref;
-                        let mut rid: Option<u16> = None;
-                        for _ in 0..16 {
-                            match self.heap.get(cur) {
-                                HeapObj::Fn(f) => { rid = Some(f.realm_id); break; }
-                                HeapObj::NativeFn(nf) => { rid = Some(nf.realm_id); break; }
-                                HeapObj::BoundFn(bf) => cur = bf.target,
-                                HeapObj::Proxy(px) => cur = px.target,
-                                _ => break,
-                            }
-                        }
-                        rid.and_then(|id| self.realms.get(id as usize))
-                            .map(|r| r.object_proto)
-                            .unwrap_or(self.realm.object_proto)
-                    };
-                    let proto_src = self.forwarded_target(nt_ref);
-                    let proto = self
-                        .lookup_proto_prop(Some(proto_src), PropKey::Str(self.wk.prototype))
-                        .and_then(|d| match d.kind {
-                            PropKind::Data { value, .. } => value.as_obj(),
-                            _ => None,
-                        })
-                        .or(Some(nt_realm_proto));
-                    if let Some(super_ctor) = self.heap.proto_of(cr) {
-                        if super_ctor != self.realm.function_proto {
-                            let before_frames = self.frames.len();
+                    let mut passed = Vec::new();
+                    let ctor = self.effective_constructor(cr, &mut passed);
+                    let inits = self.with_field_inits(passed);
+                    if let Some(ctor) = ctor {
+                        let before_frames = self.frames.len();
+                        let is_hooked = self.needs_super_hook(ctor);
+                        // Native constructors do not always look at `new.target`. Others may return any object.
+                        let is_native = !is_hooked && matches!(self.heap.get(ctor), HeapObj::NativeFn(_));
+                        let proto = if is_native { Some(self.class_instance_proto(nt_ref)) } else { None };
+                        let outcome = if is_hooked {
+                            let (hook, start) = self.stage_super_hook(ctor, arg_start, arg_count, eff_new_target);
+                            self.invoke_callable(hook, JsValue::UNDEFINED, start, 3, ret_dst, INVOKE_APPLY, false)
+                        } else {
                             self.pending_new_target = Some(eff_new_target);
-                            let outcome = self.invoke_callable(
-                                JsValue::from_obj(super_ctor),
-                                JsValue::UNDEFINED,
-                                arg_start,
-                                arg_count,
-                                ret_dst,
-                                INVOKE_CONSTRUCT,
-                                false,
-                            );
-                            match outcome {
-                                CallOutcome::Returned => {
-                                    if let Some(inst) = self.stack[ret_dst].as_obj() {
-                                        if let Some(p) = proto {
-                                            self.heap.set_proto(inst, Some(p));
-                                        }
-                                        let inst_inits = self.clone_class_instance_inits(cr);
-                                        if !inst_inits.is_empty() {
-                                            let cif = ClassInitFrame {
-                                                receiver: inst,
-                                                items: inst_inits,
-                                                index: 0,
-                                                skip_finalize: false,
-                                                ret_dst,
-                                                restore_sp: ret_dst + 1,
-                                                push_receiver: true,
-                                                caller_pc: self.pc,
-                                                caller: self.save_caller(),
-                                            };
-                                            return self.drive_class_init_frame(cif);
-                                        }
-                                    }
-                                }
-                                CallOutcome::CompileRequest => {
-                                    if let Some(p) = proto {
-                                        if let Some(pc) = self.pending_compile.as_mut() {
-                                            if pc.override_proto.is_none() {
-                                                pc.override_proto = Some(p);
-                                            }
-                                        }
-                                    }
-                                }
-                                CallOutcome::EnteredFrame => {
-                                    let existing_kind = self.frames.get(before_frames).map(|f| f.kind);
-                                    match existing_kind {
-                                        Some(FrameType::Normal) => {
-                                            self.frames[before_frames].kind = FrameType::DerivedClassInit { proto, ctor: Some(cr), bind_this: false };
-                                        }
-                                        Some(FrameType::NativeContinuation(cidx)) => {
-                                            let extra_inits = self.clone_class_instance_inits(cr);
-                                            if !extra_inits.is_empty() {
-                                                if let Some(NativeContinuation::ClassInit(cif)) = self.continuations.get_mut(cidx) {
-                                                    cif.items.extend(extra_inits);
-                                                }
-                                            }
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                                _ => {}
-                            }
-                            return outcome;
-                        }
-                    }
-                    let inst = self.heap.alloc(HeapObj::Object(JsObject::new(proto)));
-                    let inst_inits = self.clone_class_instance_inits(cr);
-                    if !inst_inits.is_empty() {
-                        let cif = ClassInitFrame {
-                            receiver: inst,
-                            items: inst_inits,
-                            index: 0,
-                            skip_finalize: false,
-                            ret_dst,
-                            restore_sp: ret_dst + 1,
-                            push_receiver: true,
-                            caller_pc: self.pc,
-                            caller: self.save_caller(),
+                            self.invoke_callable(JsValue::from_obj(ctor), JsValue::UNDEFINED, arg_start, arg_count, ret_dst, INVOKE_CONSTRUCT, false)
                         };
-                        return self.drive_class_init_frame(cif);
+                        match outcome {
+                            CallOutcome::Returned => {
+                                if let Some(inst) = self.stack[ret_dst].as_obj() {
+                                    if proto.is_some() {
+                                        self.heap.set_proto(inst, proto);
+                                    }
+                                    if let Some(inits) = inits {
+                                        return self.init_class_fields(inst, inits, ret_dst);
+                                    }
+                                }
+                            }
+                            CallOutcome::CompileRequest => {
+                                if let Some(pc) = self.pending_compile.as_mut() {
+                                    if pc.override_proto.is_none() {
+                                        pc.override_proto = proto;
+                                    }
+                                }
+                            }
+                            CallOutcome::EnteredFrame => {
+                                if let Some(f) = self.frames.get_mut(before_frames).filter(|f| f.kind == FrameType::Normal) {
+                                    f.kind = FrameType::DerivedClassInit { proto, ctor: inits, bind_this: false };
+                                }
+                            }
+                            _ => {}
+                        }
+                        return outcome;
+                    }
+                    let inst = self.alloc_class_instance(nt_ref);
+                    if let Some(inits) = inits {
+                        return self.init_class_fields(inst, inits, ret_dst);
                     }
                     self.sp = ret_dst;
                     self.ensure_stack(self.sp + 1);
@@ -10594,6 +10560,20 @@ impl Vm {
         )
     }
 
+    /// Prepare `super(...)` as a call of a built-in function that does it. Its result can then be handled like that of
+    /// an ordinary constructor, whatever happens inside. Returns the function and where its 3 arguments are.
+    fn stage_super_hook(&mut self, ctor: GcRef, arg_start: usize, arg_count: usize, new_target: JsValue) -> (JsValue, usize) {
+        let args = self.stack[arg_start..arg_start + arg_count].to_vec();
+        let args = self.heap.alloc(HeapObj::Array(JsArray::from_vec(args, Some(self.realm.array_proto))));
+        let start = self.sp.max(arg_start + arg_count);
+        self.ensure_stack(start + 4);
+        self.stack[start] = JsValue::from_obj(ctor);
+        self.stack[start + 1] = JsValue::from_obj(args);
+        self.stack[start + 2] = new_target;
+        self.sp = start + 3;
+        (self.root_hook("[construct]").map_or(JsValue::UNDEFINED, JsValue::from_obj), start)
+    }
+
     fn resume_proxy_call_trap(&mut self, pc: ProxyCallTrapCont, tv: JsValue) {
         self.restore_caller(pc.caller);
         self.pc = pc.caller_pc;
@@ -11980,6 +11960,7 @@ impl Vm {
             });
             let k_ici = self.wk.special_in_class_init;
             let super_home_key = self.wk.special_super_home;
+            let derived_ctor_key = self.wk.special_derived_ctor;
             let inherit_eval_this = self.is_eval && self.heap.env_resolve_opt(scope, this_key).is_some();
             let env = self.heap.get_env_mut(activation_scope);
             if !inherit_eval_this {
@@ -12000,6 +11981,9 @@ impl Vm {
             }
             if let Some(sh) = super_home_val {
                 env.push_binding(super_home_key, JsValue::from_obj(sh), 0);
+            }
+            if fn_type == FN_TYPE_DERIVED_CTOR {
+                env.push_binding(derived_ctor_key, self.callee, 0);
             }
         }
         self.sp = sp;
@@ -14116,7 +14100,7 @@ impl Vm {
                     sp -= 1;
                     let right = self.stack[sp];
                     let left = self.stack[sp - 1];
-                    let Some(rr) = right.as_obj() else {
+                    if !right.is_obj() {
                         let err = make_error_obj(
                             &mut self.heap,
                             &mut self.strings,
@@ -14126,7 +14110,7 @@ impl Vm {
                             "Right-hand side of 'instanceof' is not an object",
                         );
                         handle_throw!(err);
-                    };
+                    }
                     let ic = InstanceOfCont {
                         left,
                         right,
@@ -14135,45 +14119,44 @@ impl Vm {
                         next_pc: pc,
                         caller: Caller { scope, ..self.save_caller() },
                     };
-                    match self.get_property_or_env(right, JsValue::from_sym(SYM_HAS_INSTANCE)) {
+                    let slot = sp - 1;
+                    let (getter, recv, argc) = match self.get_property_or_env(right, JsValue::from_sym(SYM_HAS_INSTANCE)) {
                         Err(err) => handle_throw!(err),
-                        Ok(PropGet::Getter(getter, recv)) => {
-                            sync_to_self!();
-                            let slot = sp - 1;
-                            self.sp = slot;
-                            let saved_flen = self.frames.len();
-                            let saved_glen = self.gen_callers.len();
-                            match self.invoke_callable(JsValue::from_obj(getter), recv, slot, 0, slot, INVOKE_APPLY, false) {
-                                CallOutcome::EnteredFrame => {
-                                    let cidx = self.continuations.len();
-                                    self.continuations.push(NativeContinuation::InstanceOfCheck(ic));
-                                    self.attach_continuation(saved_flen, saved_glen, cidx);
-                                    sync_from_self!();
-                                    continue;
-                                }
-                                CallOutcome::Returned => {
-                                    let handler = self.stack[slot];
-                                    self.advance_instanceof(ic, handler);
-                                    sync_from_self!();
-                                    continue;
-                                }
-                                CallOutcome::Throw(err) => handle_throw!(err),
-                                CallOutcome::HostCall(id) => return StepResult::HostCall(id),
-                                CallOutcome::CompileRequest => return StepResult::CompileRequest,
-                            }
+                        Ok(PropGet::Getter(getter, recv)) => (getter, recv, 0),
+                        Ok(PropGet::ProxyTrap { trap, handler, target, key, receiver }) => {
+                            self.ensure_stack(slot + 4);
+                            self.stack[slot] = JsValue::from_obj(target);
+                            self.stack[slot + 1] = key;
+                            self.stack[slot + 2] = receiver;
+                            (trap, JsValue::from_obj(handler), 3)
                         }
-                        Ok(PropGet::Value(handler)) if !handler.is_nullish() => {
+                        other => {
+                            let method = if let Ok(PropGet::Value(v)) = other { v } else { JsValue::UNDEFINED };
                             sync_to_self!();
-                            self.advance_instanceof(ic, handler);
+                            self.advance_instanceof(ic, method);
                             sync_from_self!();
                             continue;
                         }
-                        _ => {
-                            match self.ordinary_has_instance(left, rr) {
-                                Ok(found) => self.stack[sp - 1] = JsValue::from_bool(found),
-                                Err(err) => handle_throw!(err),
-                            }
+                    };
+                    sync_to_self!();
+                    self.sp = slot + argc;
+                    let saved_flen = self.frames.len();
+                    let saved_glen = self.gen_callers.len();
+                    match self.invoke_callable(JsValue::from_obj(getter), recv, slot, argc, slot, INVOKE_APPLY, false) {
+                        CallOutcome::EnteredFrame => {
+                            let cidx = self.continuations.len();
+                            self.continuations.push(NativeContinuation::InstanceOfCheck(ic));
+                            self.attach_continuation(saved_flen, saved_glen, cidx);
+                            sync_from_self!();
                         }
+                        CallOutcome::Returned => {
+                            let method = self.stack[slot];
+                            self.advance_instanceof(ic, method);
+                            sync_from_self!();
+                        }
+                        CallOutcome::Throw(err) => handle_throw!(err),
+                        CallOutcome::HostCall(id) => return StepResult::HostCall(id),
+                        CallOutcome::CompileRequest => return StepResult::CompileRequest,
                     }
                 }
                 // 64: GetPropertyIterator (for..in)
@@ -17047,9 +17030,9 @@ impl Vm {
                 // 141: SuperCall
                 141 => {
                     sp -= 1;
-                    let count = self.stack[sp].to_i32_fast() as usize;
-                    let arg_start = sp - count;
-                    let super_fn = self.stack[arg_start - 1];
+                    let mut count = self.stack[sp].to_i32_fast() as usize;
+                    let mut arg_start = sp - count;
+                    let mut super_fn = self.stack[arg_start - 1];
                     let ret_dst = arg_start - 2;
                     if !self.is_constructor_val(super_fn) {
                         let err = make_error_obj(
@@ -17062,96 +17045,80 @@ impl Vm {
                         );
                         handle_throw!(err);
                     }
-                    let cur_this = self.this_val;
-                    let cur_ctor = self.callee.as_obj();
                     let cur_nt = self.heap
                         .env_resolve_opt(scope, self.wk.special_new_target)
                         .map(|(er, slot)| self.heap.get_env(er).get_slot(slot))
                         .unwrap_or(JsValue::UNDEFINED);
-                    if cur_nt.is_obj() {
-                        self.pending_new_target = Some(cur_nt);
+                    let mut inits = Vec::new();
+                    let ctor = self.effective_constructor(super_fn.as_obj().unwrap(), &mut inits);
+                    inits.extend(self.heap
+                        .env_resolve_opt(scope, self.wk.special_derived_ctor)
+                        .and_then(|(er, slot)| self.heap.get_env(er).get_slot(slot).as_obj()));
+                    let inits = self.with_field_inits(inits);
+                    self.sp = sp;
+                    let is_hooked = ctor.is_some_and(|c| self.needs_super_hook(c));
+                    if let Some(ctor) = ctor {
+                        super_fn = JsValue::from_obj(ctor);
+                        if is_hooked {
+                            (super_fn, arg_start) = self.stage_super_hook(ctor, arg_start, count, cur_nt);
+                            count = 3;
+                        } else if cur_nt.is_obj() {
+                            self.pending_new_target = Some(cur_nt);
+                        }
                     }
+                    sp = self.sp;
                     sync_to_self!();
                     let before_frames = self.frames.len();
-                    // Call super constructor on the derived instance
-                    let super_invoke_type = match super_fn.as_obj().map(|r| self.heap.get(r)) {
-                        Some(HeapObj::NativeFn(_)) | Some(HeapObj::Proxy(_)) | Some(HeapObj::BoundFn(_)) => INVOKE_CONSTRUCT,
-                        Some(HeapObj::Fn(f)) if f.is_builtin => INVOKE_CONSTRUCT,
-                        _ => INVOKE_APPLY,
+                    let outcome = if ctor.is_some() {
+                        let how = if is_hooked { INVOKE_APPLY } else { INVOKE_CONSTRUCT };
+                        self.invoke_callable(super_fn, JsValue::UNDEFINED, arg_start, count, ret_dst, how, false)
+                    } else {
+                        let new_target = cur_nt.as_obj().unwrap_or(super_fn.as_obj().unwrap());
+                        self.stack[ret_dst] = JsValue::from_obj(self.alloc_class_instance(new_target));
+                        self.sp = ret_dst + 1;
+                        CallOutcome::Returned
                     };
-                    match self.invoke_callable(super_fn, cur_this, arg_start, count, ret_dst, super_invoke_type, false) {
-                        CallOutcome::EnteredFrame | CallOutcome::Returned => {
-                            if self.pc == pc {
-                                // Native returned immediately; return cur_this if not object
-                                if !self.stack[ret_dst].is_obj() {
-                                    self.stack[ret_dst] = cur_this;
-                                } else if let Some(inst) = self.stack[ret_dst].as_obj() {
-                                    // Builtin super() returned a new exotic/builtin instance (e.g. Temporal, Promise, Array, Map):
-                                    // bind `self.this_val = inst` and set `inst`'s [[Prototype]] to `new.target.prototype`!
-                                    if let Some(nt_proto) = self.heap
-                                        .env_resolve_opt(scope, self.wk.special_new_target)
-                                        .and_then(|(er, slot)| self.heap.get_env(er).get_slot(slot).as_obj())
-                                        .and_then(|nt| {
-                                            self.lookup_proto_prop(Some(nt), PropKey::Str(self.wk.prototype))
-                                                .and_then(|d| match d.kind {
-                                                    PropKind::Data { value, .. } => value.as_obj(),
-                                                    _ => None,
-                                                })
-                                        })
-                                    {
-                                        self.heap.set_proto(inst, Some(nt_proto));
-                                    }
-                                    self.this_val = JsValue::from_obj(inst);
+                    match outcome {
+                        CallOutcome::Returned => {
+                            let inst = self.stack[ret_dst].as_obj().expect("a constructor gives an object");
+                            // Native constructors do not always look at `new.target`
+                            if let (false, Some(_), Some(nt)) = (is_hooked, ctor, cur_nt.as_obj()) {
+                                let proto = self.lookup_proto_prop(Some(nt), PropKey::Str(self.wk.prototype)).and_then(|d| match d.kind {
+                                    PropKind::Data { value, .. } => value.as_obj(),
+                                    _ => None,
+                                });
+                                if proto.is_some() {
+                                    self.heap.set_proto(inst, proto);
                                 }
-                                let bound_val = self.stack[ret_dst];
-                                if let Some((er, slot)) = self.heap.env_resolve_opt(scope, self.wk.special_this) {
-                                    if !self.heap.get_env(er).get_slot(slot).is_empty() {
-                                        let err = make_error_obj(
-                                            &mut self.heap,
-                                            &mut self.strings,
-                                            &self.wk,
-                                            self.realm.reference_error_proto,
-                                            "ReferenceError",
-                                            "Super constructor may only be called once",
-                                        );
-                                        handle_throw!(err);
-                                    }
-                                    self.heap.get_env_mut(er).set_slot(slot, bound_val);
+                            }
+                            if let Some((er, slot)) = self.heap.env_resolve_opt(scope, self.wk.special_this) {
+                                if !self.heap.get_env(er).get_slot(slot).is_empty() {
+                                    let err = make_error_obj(
+                                        &mut self.heap,
+                                        &mut self.strings,
+                                        &self.wk,
+                                        self.realm.reference_error_proto,
+                                        "ReferenceError",
+                                        "Super constructor may only be called once",
+                                    );
+                                    handle_throw!(err);
                                 }
-                                if let (Some(inst), Some(ctor_ref)) = (self.stack[ret_dst].as_obj(), cur_ctor) {
-                                    let inst_inits = self.clone_class_instance_inits(ctor_ref);
-                                    if !inst_inits.is_empty() {
-                                        let cif = ClassInitFrame {
-                                            receiver: inst,
-                                            items: inst_inits,
-                                            index: 0,
-                                            skip_finalize: false,
-                                            ret_dst,
-                                            restore_sp: ret_dst + 1,
-                                            push_receiver: true,
-                                            caller_pc: self.pc,
-                                            caller: self.save_caller(),
-                                        };
-                                        match self.drive_class_init_frame(cif) {
-                                            CallOutcome::Throw(err) => handle_throw!(err),
-                                            CallOutcome::HostCall(id) => return StepResult::HostCall(id),
-                                            CallOutcome::CompileRequest => return StepResult::CompileRequest,
-                                            _ => {}
-                                        }
-                                    }
+                                self.heap.get_env_mut(er).set_slot(slot, JsValue::from_obj(inst));
+                            }
+                            self.this_val = JsValue::from_obj(inst);
+                            if let Some(inits) = inits {
+                                match self.init_class_fields(inst, inits, ret_dst) {
+                                    CallOutcome::Throw(err) => handle_throw!(err),
+                                    CallOutcome::HostCall(id) => return StepResult::HostCall(id),
+                                    CallOutcome::CompileRequest => return StepResult::CompileRequest,
+                                    _ => {}
                                 }
-                            } else {
-                                // Ensure derived constructor receives `cur_this` on return
-                                self.invoke_type = INVOKE_CONSTRUCT;
-                                self.this_val = cur_this;
-                                if cur_nt.is_obj() {
-                                    self.new_target = cur_nt;
-                                }
-                                if let Some(f) = self.frames.get_mut(before_frames) {
-                                    if f.kind == FrameType::Normal {
-                                        f.kind = FrameType::DerivedClassInit { proto: None, ctor: cur_ctor, bind_this: true };
-                                    }
-                                }
+                            }
+                            sync_from_self!();
+                        }
+                        CallOutcome::EnteredFrame => {
+                            if let Some(f) = self.frames.get_mut(before_frames).filter(|f| f.kind == FrameType::Normal) {
+                                f.kind = FrameType::DerivedClassInit { proto: None, ctor: inits, bind_this: true };
                             }
                             sync_from_self!();
                         }

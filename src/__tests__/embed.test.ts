@@ -854,6 +854,73 @@ describe('Atomics.waitAsync', () => {
     })
 })
 
+describe('fields of classes', () => {
+    // One of them per level, with the superclass of the first one on top. Node says what is right.
+    const tops = ['', 'extends Array', 'extends Promise1', 'extends (class { top = 1; constructor() { this.seen = this.top } })',
+        'extends new Proxy(class { top = 1 }, {})', 'extends new Proxy(class { top = 1 }, { construct: (c, a, n) => Reflect.construct(c, a, n) })']
+    const levels: ((n: number, call: string) => string)[] = [
+        n => `f${n} = 1; #p${n} = 5; get g${n}() { return this.#p${n} }`,
+        () => '',
+        (n, call) => `f${n} = 2; constructor(...a) { ${call}; this.t${n} = Object.keys(this).join() }`,
+        (n, call) => `f${n} = 3; constructor(...a) { const go = () => { ${call} }; go() }`,
+        (n, call) => `f${n} = 4; constructor(...a) { ${call}; return { other: ${n} } }`,
+    ]
+    test.each(tops)('of 1 to 3 levels, class %s', top => {
+        const session = start()
+        for (let length = 1; length <= 3; length++) {
+            for (let i = 0; i < levels.length ** length; i++) {
+                const classes = Array.from({ length }, (_, n) => {
+                    const parent = n > 0 ? `extends C${n - 1}` : top
+                    const level = levels[Math.floor(i / levels.length ** n) % levels.length]
+                    return `class C${n} ${parent} { ${level(n, parent ? 'super(...a)' : '')} }`
+                }).join('\n')
+                const source = `(() => {
+                    class Promise1 extends Promise { w = 3; constructor() { super(r => { r() }) } }
+                    ${classes}
+                    const o = new C${length - 1}(3)
+                    const hidden = ['g0', 'g1', 'g2'].map(k => { try { return o[k] } catch (e) { return e.name } })
+                    return JSON.stringify([Object.entries(o), o instanceof C0, o instanceof C${length - 1}, hidden])
+                })()`
+                expect([classes, session.evaluateSync(source)]).toEqual([classes, (0, eval)(source)])
+            }
+        }
+    })
+
+    test.each([
+        ['a superclass that is a proxy may give any object', `
+            const o = new Proxy({}, {})
+            class C extends new Proxy(function () {}, { construct: () => o }) { #a = 1; static read(c) { return c.#a } }
+            [new C() === o, C.read(o)]`, [true, 1]],
+        ['super() twice', `
+            class C extends new Proxy(class {}, {}) { constructor() { super(); try { super() } catch (e) { this.error = e.name } } }
+            new C().error`, 'ReferenceError'],
+        ['a trap that gives no object', `
+            class C extends new Proxy(class {}, { construct: () => 1 }) {}
+            try { new C() } catch (e) { e.name }`, 'TypeError'],
+    ])('%s', (_, source, expected) => {
+        expect(start().evaluateSync(source)).toEqual(expected)
+    })
+})
+
+describe('instanceof', () => {
+    test.each([
+        ['asks a proxy on the right', `
+            class A {}
+            const log = []
+            const P = new Proxy(() => {}, { get: (_, key) => { log.push(String(key)); return A[key] } })
+            ;[new A() instanceof P, ({}) instanceof P, log.join()]`,
+            [true, false, 'Symbol(Symbol.hasInstance),prototype,Symbol(Symbol.hasInstance),prototype']],
+        ['asks a proxy on the left', 'function F() {} new Proxy({}, { getPrototypeOf: () => F.prototype }) instanceof F', true],
+        ['a function without the method', `
+            const f = Object.setPrototypeOf(function () {}, null)
+            const o = new Proxy({}, { getPrototypeOf: () => f.prototype })
+            ;[new f() instanceof f, o instanceof f, ({}) instanceof f]`, [true, true, false]],
+        ['something that cannot be called', 'try { ({}) instanceof Object.create(null) } catch (e) { e.name }', 'TypeError'],
+    ])('%s', (_, source, expected) => {
+        expect(start().evaluateSync(source)).toEqual(expected)
+    })
+})
+
 describe('object rest', () => {
     // The host is the reference
     const cases: Record<string, string> = {
