@@ -134,6 +134,19 @@ test.each([
     expect(JSON.stringify(start().evaluateSync(source))).toBe(JSON.stringify(runInNewContext(source)))
 })
 
+test.each([
+    String.raw`['$2:$1','$$','$&$&',"$'",'$`+'\x60'+String.raw`','$0','$00','$01','$3','$12','$','x$','$<n>','é$1','一$2'].map(r=>'a=1; é=2; bc=34'.replace(/(\w+)=(\d+)/g,r))`,
+    String.raw`['$<k>','$<z>','$<>','$<k','$<k>$<'].map(r=>'xaby'.replace(/(?:(?<k>a)|(?<k>b))/g,r))`,
+    String.raw`['$1$2','$10','$11','$011'].map(r=>'abcdefghijk'.replace(/(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)/,r))`,
+    String.raw`['[$1]','[$&]'].map(r=>['ac'.replace(/(b)?/g,r),'\u{1f600}'.replace(/(?:)/gu,r),'aab'.replace(/(a)/gy,r),'aab'.replaceAll(/(a)/g,r)])`,
+    String.raw`(()=>{'xay'.replace(/(a)/g,'$1$1');return [RegExp.$1,RegExp.leftContext]})()`,
+    String.raw`(()=>{const r=/(a)/g;r.exec=()=>null;return 'a'.replace(r,'$1$1')})()`,
+    String.raw`(()=>{Object.defineProperty(Object.prototype,'z',{get(){return 'hit'},configurable:true});return 'a'.replace(/(?<k>a)/,'$<z>')})()`,
+    '(()=>{try{return "x".repeat(1e3).replace(/x/g,"$&"+"y".repeat(1e6)).length}catch(e){return e.name}})()',
+])('replacements with $: %s', (source) => {
+    expect(JSON.stringify(start().evaluateSync(source))).toBe(JSON.stringify(runInNewContext(source)))
+})
+
 test('getters and setters on Object.prototype do not reach what Node lacks', () => {
     expect(start().evaluateSync(`
         let log = ''

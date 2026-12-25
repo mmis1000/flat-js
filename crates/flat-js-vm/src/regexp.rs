@@ -6,8 +6,9 @@
 use crate::builtins::{make_error_obj, Realm, WellKnownStrings};
 use crate::heap::{
     prop_list_define, Heap, HeapObj, JsArray, JsObject, JsString, PropDesc, PropKey, PropKind, PropList,
-    StringPool,
+    StringPool, MAX_STRING_LEN,
 };
+use crate::limits;
 use crate::value::{GcRef, JsValue, StrRef};
 
 use core::ops::Range;
@@ -575,6 +576,12 @@ pub fn regexp_scan(args: &[JsValue], heap: &mut Heap, strings: &mut StringPool, 
         let parts = parts.into_iter().map(|g| g.map_or(JsValue::UNDEFINED, |g| slice(strings, s, g))).collect();
         return array(heap, parts);
     }
+    let replacement = args.get(3).and_then(|v| v.as_str()).map_or(&NO_TEXT, |r| strings.get(r));
+    let mut template: Vec<Part> = Vec::new();
+    let mut uses_groups = false;
+    // The groups of all matches, one match after the other
+    let mut groups: Vec<Option<Range<usize>>> = Vec::new();
+    let mut group_count = 0;
     let mut ranges: Vec<Range<usize>> = Vec::new();
     let mut end = 0;
     re.each_match(text, 0, |m| {
@@ -584,7 +591,15 @@ pub fn regexp_scan(args: &[JsValue], heap: &mut Heap, strings: &mut StringPool, 
         }
         end = m.end();
         last = Some(LastSpans::new(&m.range(), &m.captures));
+        if mode == 1 && ranges.is_empty() {
+            group_count = m.captures.len();
+            template = parse_template(replacement, &re.names, group_count);
+            uses_groups = template.iter().any(|p| matches!(p, Part::Group(_)));
+        }
         ranges.push(m.range());
+        if uses_groups {
+            groups.extend_from_slice(&m.captures);
+        }
         re.global
     });
     if let Some(spans) = last {
@@ -601,33 +616,125 @@ pub fn regexp_scan(args: &[JsValue], heap: &mut Heap, strings: &mut StringPool, 
     if ranges.is_empty() {
         return JsValue::from_str(s);
     }
-    let replacement = args.get(3).and_then(|v| v.as_str()).map(|r| strings.get(r));
-    let out = match (text, replacement) {
-        (JsString::Latin1(t), Some(JsString::Latin1(r))) => {
-            let mut out: Vec<u8> = Vec::with_capacity(len);
-            let mut from = 0;
-            for g in ranges {
-                out.extend_from_slice(&t[from..g.start]);
-                out.extend_from_slice(r);
-                from = g.end;
+    let replacement = args.get(3).and_then(|v| v.as_str()).map_or(&NO_TEXT, |r| strings.get(r));
+    if !limits::spend(ranges.len() as u64 * template.len() as u64) {
+        return JsValue::UNDEFINED;
+    }
+    // Calls `emit` with each piece of the result: whether it is from the text or the replacement, and where it is
+    let pieces = |emit: &mut dyn FnMut(bool, Range<usize>)| {
+        let mut from = 0;
+        for (i, g) in ranges.iter().enumerate() {
+            emit(true, from..g.start);
+            for part in &template {
+                match part {
+                    Part::Literal(r) => emit(false, r.clone()),
+                    Part::Match => emit(true, g.clone()),
+                    Part::Before => emit(true, 0..g.start),
+                    Part::After => emit(true, g.end..len),
+                    Part::Group(indexes) => {
+                        let captures = &groups[i * group_count..][..group_count];
+                        if let Some(c) = indexes.iter().find_map(|&n| captures[n - 1].clone()) {
+                            emit(true, c);
+                        }
+                    }
+                }
             }
-            out.extend_from_slice(&t[from..]);
+            from = g.end;
+        }
+        emit(true, from..len);
+    };
+    let mut size = 0usize;
+    pieces(&mut |_, r| size = size.saturating_add(r.len()));
+    // Ropes share the text, so the JS version may succeed; if not, it throws the right error
+    if size > MAX_STRING_LEN || !limits::fits(size.saturating_mul(4)) || !limits::spend(size as u64 / 8) {
+        return JsValue::UNDEFINED;
+    }
+    let out = match (text, replacement) {
+        (JsString::Latin1(t), JsString::Latin1(r)) => {
+            let mut out: Vec<u8> = Vec::with_capacity(size);
+            pieces(&mut |in_text, range| out.extend_from_slice(&(if in_text { t } else { r })[range]));
             JsString::Latin1(out)
         }
         _ => {
-            let (t, r) = (text.to_utf16(), replacement.map_or(Vec::new(), |r| r.to_utf16()));
-            let mut out: Vec<u16> = Vec::with_capacity(len);
-            let mut from = 0;
-            for g in ranges {
-                out.extend_from_slice(&t[from..g.start]);
-                out.extend_from_slice(&r);
-                from = g.end;
-            }
-            out.extend_from_slice(&t[from..]);
+            let (t, r) = (text.to_utf16(), replacement.to_utf16());
+            let mut out: Vec<u16> = Vec::with_capacity(size);
+            pieces(&mut |in_text, range| out.extend_from_slice(&(if in_text { &t } else { &r })[range]));
             JsString::from_utf16(&out)
         }
     };
     JsValue::from_str(strings.intern_js(out))
+}
+
+static NO_TEXT: JsString = JsString::Latin1(Vec::new());
+
+/// A piece of the replacement in `replace`
+#[derive(Debug, PartialEq)]
+enum Part {
+    /// This range of the replacement
+    Literal(Range<usize>),
+    /// `$&`
+    Match,
+    /// `$\``
+    Before,
+    /// `$'`
+    After,
+    /// `$1`, or `$<name>` with all groups of that name, of which at most one took part
+    Group(Vec<usize>),
+}
+
+/// GetSubstitution, up to what depends on the match
+fn parse_template(template: &JsString, names: &[(String, Vec<usize>)], group_count: usize) -> Vec<Part> {
+    let len = template.len();
+    limits::scan(len);
+    let at = |i: usize| template.code_unit_at(i).filter(|&u| u < 0x80).map_or(0, |u| u as u8);
+    let digit = |i: usize| at(i).is_ascii_digit().then(|| (at(i) - b'0') as usize);
+    let find = |c: u8, from: usize| (from..len).find(|&i| at(i) == c);
+    let last_close = (0..len).rev().find(|&i| at(i) == b'>').unwrap_or(0);
+    let mut parts = Vec::new();
+    // Where the text that was not added yet starts
+    let mut from = 0;
+    let mut i = 0;
+    while let Some(dollar) = find(b'$', i) {
+        let next = dollar + 2;
+        let (part, end) = match at(dollar + 1) {
+            b'$' => (Part::Literal(dollar..dollar + 1), next),
+            b'&' => (Part::Match, next),
+            b'`' => (Part::Before, next),
+            b'\'' => (Part::After, next),
+            b'0'..=b'9' => {
+                let one = digit(dollar + 1).unwrap_or(0);
+                let two = digit(next).map(|d| one * 10 + d).filter(|n| (1..=group_count).contains(n));
+                match two {
+                    Some(n) => (Part::Group(vec![n]), next + 1),
+                    None if (1..=group_count).contains(&one) => (Part::Group(vec![one]), next),
+                    None => {
+                        i = next;
+                        continue;
+                    }
+                }
+            }
+            b'<' if !names.is_empty() && next <= last_close => {
+                let end = find(b'>', next).unwrap_or(last_close);
+                let name = String::from_utf16(&(next..end).filter_map(|i| template.code_unit_at(i)).collect::<Vec<_>>());
+                let indexes = names.iter().find(|n| name.as_ref().ok() == Some(&n.0)).map_or(Vec::new(), |n| n.1.clone());
+                (Part::Group(indexes), end + 1)
+            }
+            _ => {
+                i = dollar + 1;
+                continue;
+            }
+        };
+        if from < dollar {
+            parts.push(Part::Literal(from..dollar));
+        }
+        parts.push(part);
+        from = end;
+        i = end;
+    }
+    if from < len {
+        parts.push(Part::Literal(from..len));
+    }
+    parts
 }
 
 fn next_char(text: &JsString, i: usize, re: &JsRegExp) -> usize {
@@ -635,4 +742,20 @@ fn next_char(text: &JsString, i: usize, re: &JsRegExp) -> usize {
         && text.code_unit_at(i).map_or(false, is_lead)
         && text.code_unit_at(i + 1).map_or(false, is_trail);
     i + if pair { 2 } else { 1 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn templates() {
+        let names = [("a".to_string(), vec![1, 3])];
+        let parse = |t: &str| parse_template(&JsString::from_str_slice(t), &names, 11);
+        assert_eq!(parse("x$$y"), [Part::Literal(0..1), Part::Literal(1..2), Part::Literal(3..4)]);
+        assert_eq!(parse("$11$12$0"), [Part::Group(vec![11]), Part::Group(vec![1]), Part::Literal(5..8)]);
+        assert_eq!(parse("$<a>$<b>$<a"), [Part::Group(vec![1, 3]), Part::Group(vec![]), Part::Literal(8..11)]);
+        assert_eq!(parse("$<>"), [Part::Group(vec![])]);
+        assert_eq!(parse("$&$"), [Part::Match, Part::Literal(2..3)]);
+    }
 }

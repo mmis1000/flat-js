@@ -39,7 +39,7 @@
     const nativeSplit = strProto.split;
 
     const SCAN_STRINGS = 0; // every matched string, or null
-    const SCAN_REPLACE = 1; // replace the matches with the literal string `arg`
+    const SCAN_REPLACE = 1; // replace the matches with `arg`, which may contain `$1` and so on; undefined if the result is too large
     const SCAN_SPLIT = 2; // split into at most `arg` parts
 
     function def(obj, name, fn, len) {
@@ -277,9 +277,9 @@
         const global = has(flags, "g");
         const unicode = has(flags, "u") || has(flags, "v");
         if (global) this.lastIndex = 0;
-        if (!functional && (global || !has(flags, "y")) && vmCall(strIndexOf, repl, "$") < 0 && isPlain(this, flags) &&
-            (global || typeof this.lastIndex === "number")) {
-            return rxScan(this, S, SCAN_REPLACE, repl);
+        if (!functional && (global || !has(flags, "y")) && isPlain(this, flags) && (global || typeof this.lastIndex === "number")) {
+            const replaced = rxScan(this, S, SCAN_REPLACE, repl);
+            if (replaced !== undefined) return replaced;
         }
         const results = [];
         let count = 0;
