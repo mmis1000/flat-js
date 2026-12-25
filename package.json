@@ -52,6 +52,7 @@
     "test262:language": "npm run build && node scripts/test262-language.js",
     "test262:class-elements": "npm run build && node scripts/test262-modules.js --class-elements",
     "test262:modules": "npm run build && node scripts/test262-modules.js",
+    "test262:rust": "npm run build && node scripts/test262-rust.cjs",
     "test262:smoke": "npm run build && test262-harness --preprocessor ./scripts/test262-preprocessor.js --test262-dir ./node_modules/test262 \"./node_modules/test262/test/language/literals/numeric/S7.8.3_A1.1_T1.js\"",
     "dev-web": "webpack serve --config webpack.config-dev.js",
     "typecheck:web": "vue-tsc --project ./web/tsconfig.json --noEmit",

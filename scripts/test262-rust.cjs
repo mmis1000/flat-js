@@ -6,18 +6,18 @@ const os = require('node:os')
 const { Worker, parentPort, workerData } = require('node:worker_threads')
 const TestStream = require('test262-stream')
 
-const TEST262_DIR = path.resolve(__dirname, '../../node_modules/test262')
-const WASM_PATH = path.resolve(__dirname, '../../lib/wasm-lab/core-rust-linear.wasm')
+const TEST262_DIR = path.resolve(__dirname, '../node_modules/test262')
+const WASM_PATH = path.resolve(__dirname, '../lib/wasm-lab/core-rust-linear.wasm')
 
 if (parentPort) {
-    const { compile } = require('../../lib/compiler')
-    const { getProgramFunctionSpans, getProgramSource } = require('../../lib/compiler/shared')
-    const { compileModule } = require('../../lib/modules')
+    const { compile } = require('../lib/compiler')
+    const { getProgramFunctionSpans, getProgramSource } = require('../lib/compiler/shared')
+    const { compileModule } = require('../lib/modules')
     const wasmBytes = fs.readFileSync(WASM_PATH)
     const mod = new WebAssembly.Module(wasmBytes)
     const exp = new WebAssembly.Instance(mod).exports
     const dec = new TextDecoder('utf-8', { ignoreBOM: true })
-    const { decodeSource } = require('../../lib/embed/image.js')
+    const { decodeSource } = require('../lib/embed/image.js')
     const enc = new TextEncoder()
 
     function attachProgramSource(h, words, progId = exp.vm_current_prog_id(h)) {

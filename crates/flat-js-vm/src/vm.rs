@@ -2077,31 +2077,6 @@ impl Vm {
         self.new_target = JsValue::UNDEFINED;
     }
 
-    pub fn run_once(&mut self) -> Result<JsValue, VmError> {
-        self.reset_execution();
-        loop {
-            crate::limits::start_slice();
-            match self.step(u32::MAX) {
-                StepResult::Done(v) => return Ok(v),
-                StepResult::Yielded => continue,
-                StepResult::HostCall(_) => return Err(VmError::TypeError),
-                StepResult::CompileRequest => return Err(VmError::TypeError),
-                StepResult::DebuggerPause => continue,
-                StepResult::Thrown(_) => return Err(VmError::TypeError),
-                StepResult::Error(e) => return Err(e),
-            }
-        }
-    }
-
-    pub fn run_bench(&mut self, count: i32) -> f64 {
-        let mut sum = 0.0f64;
-        for iter in 0..count {
-            let v = self.run_once().expect("vm execution failed").to_f64();
-            sum = if iter == 0 { v } else { sum + v };
-        }
-        sum
-    }
-
     #[inline(always)]
     pub(crate) fn ensure_stack(&mut self, needed: usize) {
         if needed >= self.stack.len() {

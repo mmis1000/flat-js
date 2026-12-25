@@ -38,42 +38,6 @@ pub const STATUS_TIME_REQUEST: i32 = 6;
 pub const STATUS_WAITING: i32 = 7;
 pub const STATUS_ERROR: i32 = -1;
 
-// --- Single-instance Benchmark ABI (matches `scripts/wasm-prototype/bench-core.mjs`) ---
-
-struct GlobalVm(UnsafeCell<Option<Vm>>);
-
-// SAFETY: wasm32-unknown-unknown without atomics is single-threaded.
-unsafe impl Sync for GlobalVm {}
-
-static GLOBAL_VM: GlobalVm = GlobalVm(UnsafeCell::new(None));
-
-#[inline(always)]
-unsafe fn global_vm_mut() -> &'static mut Vm {
-    let slot = &mut *GLOBAL_VM.0.get();
-    slot.get_or_insert_with(Vm::new)
-}
-
-#[no_mangle]
-pub extern "C" fn put(i: i32, word: f64) {
-    unsafe {
-        global_vm_mut().put_word(i as usize, word);
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn prepare(end: i32) {
-    unsafe {
-        global_vm_mut()
-            .prepare(end as usize)
-            .expect("prepare failed");
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn run(count: i32) -> f64 {
-    unsafe { global_vm_mut().run_bench(count) }
-}
-
 // --- Multi-VM Session, Host Trampoline, & Snapshot ABI ---
 
 struct VmSlot {

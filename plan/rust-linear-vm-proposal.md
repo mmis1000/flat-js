@@ -203,7 +203,7 @@ This creates sentinel collisions (e.g. `usize::MAX` shared between nested `step(
 The following semantics existed in the original JS runtime (`src/runtime/`, `src/modules.ts`) and were simplified or omitted during the initial Rust VM port. All items must be restored to full parity for complete ES262 / `test262` conformance:
 
 1. **`eval` var bindings (`runtimeEval` / `EvalSourceFileInPlace`)**:
-   - Compile `eval` sources with `runtimeEval: true` (not just `{ evalMode: true }`) in all host compile trampolines (`src/rust-vm.ts`, `scripts/wasm-prototype/test262-rust-full.cjs`).
+   - Compile `eval` sources with `runtimeEval: true` (not just `{ evalMode: true }`) in all host compile trampolines (`src/rust-vm.ts`, `scripts/test262-rust.cjs`).
    - Handle `FunctionTypes.EvalSourceFileInPlace` in `vm.rs` `EnterFunction` (`op 11`) matching `src/runtime/opcodes/function.ts`: place `var`/`function` bindings directly on `var_env` (and `global_obj` when global), place only lexical (`let`/`const`/`class`) bindings on `eval`'s own `JsEnv`, and eliminate duplicate-slot mirroring in `SetStatic`.
 2. **Direct `eval` compiler context flags**:
    - Pass `withStrict`, `allowDirectEvalNewTarget`, `allowDirectEvalSuperProperty`, `hasPrivateName`, and `inClassInitializer` through the compile trampoline (`vm_compile_flags` + private-name query if needed), matching `src/runtime/execution.ts:1514-1526`.
@@ -212,7 +212,7 @@ The following semantics existed in the original JS runtime (`src/runtime/`, `src
 4. **Sloppy-mode mapped `arguments` object**:
    - Match `src/runtime/opcodes/function.ts:215-295`: live-link `arguments[i]` to simple parameters in sloppy mode (reading/writing parameter slots on mutation) and attach `%ThrowTypeError%` for strict `arguments.callee`.
 5. **ES Modules (`ModuleRecord` + live namespaces)**:
-   - Match `src/modules.ts:36-140`: execute compiled module bytecode with real live module bindings (TDZ on uninitialized exports, circular dependency graphs, `import.defer`, top-level `await`) and exotic Module Namespace objects instead of regex IIFE rewrites + `globalThis` getters in `test262-rust-full.cjs`.
+   - Match `src/modules.ts:36-140`: execute compiled module bytecode with real live module bindings (TDZ on uninitialized exports, circular dependency graphs, `import.defer`, top-level `await`) and exotic Module Namespace objects instead of regex IIFE rewrites + `globalThis` getters in `test262-rust.cjs`.
 6. **`Function.prototype.toString()` source text**:
    - Preserve program source / span metadata for compiled user JS functions so `Function.prototype.toString()` returns exact source text instead of `"function <name>() { [bytecode] }"`.
 7. **`with` statement (`[Symbol.unscopables]` getters & `Proxy` traps) & multi-Realm support**:
