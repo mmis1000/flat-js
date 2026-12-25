@@ -223,6 +223,7 @@ export class Session {
         vm.vm_define_host_global(VM, writeText(vm, '__flatjs_host'), HOST_FUNCTION)
         vm.vm_define_htmldda_marker(VM, writeText(vm, '__flatjs_mark_htmldda'))
         vm.vm_define_unchecked_proxy(VM, writeText(vm, '__flatjs_unchecked_proxy'))
+        vm.vm_define_text_tools(VM, writeText(vm, '__flatjs_text'))
         prelude.words.forEach((word, i) => vm.vm_put_extra_word(VM, i, word))
         for (const i of prelude.negativeZeros) vm.vm_put_extra_word(VM, i, -0)
         let status: number = vm.vm_prepare_extra(VM, prelude.words.length)

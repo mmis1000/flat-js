@@ -306,6 +306,12 @@ impl Vm {
         self.define_global(name, JsValue::from_obj(create));
     }
 
+    /// Define the functions for text encoding, only for code of the host.
+    pub fn define_text_tools(&mut self, name: &str) {
+        let tools = crate::builtins::make_text_tools(&mut self.heap, &mut self.strings, &self.realm);
+        self.define_global(name, JsValue::from_obj(tools));
+    }
+
     pub fn set_program_source(&mut self, prog_id: usize, source_utf16: Vec<u16>, fn_spans: Vec<(usize, u32, u32)>) {
         if prog_id == 0 {
             self.main_source_utf16 = source_utf16;

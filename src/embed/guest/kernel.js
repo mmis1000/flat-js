@@ -12,6 +12,8 @@
     delete globalThis.__flatjs_mark_htmldda
     const createUncheckedProxy = globalThis.__flatjs_unchecked_proxy
     delete globalThis.__flatjs_unchecked_proxy
+    const textTools = globalThis.__flatjs_text
+    delete globalThis.__flatjs_text
 
     const { apply, ownKeys, getOwnPropertyDescriptor, getPrototypeOf } = Reflect
     const { create, defineProperty } = Object
@@ -50,6 +52,7 @@
     const setSize = getter(Set.prototype, 'size'), setEach = uncurry(Set.prototype.forEach), setAdd = uncurry(Set.prototype.add)
     const bufferLength = getter(ArrayBuffer.prototype, 'byteLength'), sliceBuffer = uncurry(ArrayBuffer.prototype.slice)
     const viewTag = getter(TypedArrayProto, symTag), viewBuffer = getter(TypedArrayProto, 'buffer')
+    const setBytes = uncurry(TypedArrayProto.set), sliceBytes = uncurry(TypedArrayProto.slice)
     const viewOffset = getter(TypedArrayProto, 'byteOffset'), viewBytes = getter(TypedArrayProto, 'byteLength')
     const regexpSource = getter(RegExp.prototype, 'source'), regexpFlags = getter(RegExp.prototype, 'flags')
     const promiseThen = uncurry(Promise.prototype.then)
@@ -445,61 +448,31 @@
 
     // --- Text encoding ---
 
-    /** UTF-8 bytes of a string. A lone surrogate becomes U+FFFD. */
-    function utf8(text) {
-        const out = []
-        for (let i = 0; i < text.length; i++) {
-            let c = charCodeAt(text, i)
-            if (c >= 0xD800 && c < 0xE000) {
-                const next = c < 0xDC00 && i + 1 < text.length ? charCodeAt(text, i + 1) : 0
-                if (next >= 0xDC00 && next < 0xE000) {
-                    c = 0x10000 + ((c - 0xD800) << 10) + (next - 0xDC00)
-                    i++
-                } else c = 0xFFFD
-            }
-            if (c < 0x80) push(out, c)
-            else if (c < 0x800) { push(out, 0xC0 | c >> 6); push(out, 0x80 | c & 63) }
-            else if (c < 0x10000) { push(out, 0xE0 | c >> 12); push(out, 0x80 | c >> 6 & 63); push(out, 0x80 | c & 63) }
-            else { push(out, 0xF0 | c >> 18); push(out, 0x80 | c >> 12 & 63); push(out, 0x80 | c >> 6 & 63); push(out, 0x80 | c & 63) }
-        }
-        return out
+    const utf8 = textTools.encode, utf8Into = textTools.encodeInto, fromUtf8 = textTools.decode
+    const toBase64 = textTools.toBase64, fromBase64 = textTools.fromBase64
+    /** A native function returns undefined for a result that is too long. */
+    const checkLength = (text) => {
+        if (text === undefined) throw new RangeErrorCtor('Invalid string length')
+        return text
     }
 
     class TextEncoder {
         get encoding() { return 'utf-8' }
-        encode(text = '') {
-            const list = utf8(StringCtor(text)), bytes = new Bytes(list.length)
-            for (let i = 0; i < list.length; i++) bytes[i] = list[i]
-            return bytes
-        }
+        encode(text = '') { return utf8(StringCtor(text)) }
         encodeInto(source, target) {
-            const text = StringCtor(source), room = viewBytes(target)
-            let read = 0, written = 0
-            while (read < text.length) {
-                const c = charCodeAt(text, read)
-                const units = c >= 0xD800 && c < 0xDC00 && read + 1 < text.length ? 2 : 1
-                let bytes = utf8(slice(text, read, read + units))
-                // A lead surrogate without its trail is a character of its own
-                const used = units === 2 && bytes.length !== 4 ? 1 : units
-                if (used < units) bytes = utf8(slice(text, read, read + 1))
-                if (written + bytes.length > room) break
-                for (let i = 0; i < bytes.length; i++) target[written++] = bytes[i]
-                read += used
-            }
-            return { read, written }
+            const text = StringCtor(source)
+            if (viewTag(target) !== 'Uint8Array') throw new TypeErrorCtor('The target must be a Uint8Array')
+            const pair = utf8Into(text, target)
+            return { read: pair[0], written: pair[1] }
         }
     }
 
     class TextDecoder {
         #fatal
         #ignoreBOM
-        #reset() { this.#needed = 0; this.#seen = 0; this.#point = 0; this.#lower = 0x80; this.#upper = 0xBF; this.#started = false }
-        #needed = 0
-        #seen = 0
-        #point = 0
-        #lower = 0x80
-        #upper = 0xBF
         #started = false
+        /** Bytes of a character that is not complete yet */
+        #rest = undefined
         constructor(label = 'utf-8', options = undefined) {
             const name = lower(StringCtor(label))
             if (name !== 'utf-8' && name !== 'utf8' && name !== 'unicode-1-1-utf-8') {
@@ -518,106 +491,47 @@
             else if (viewTag(input) !== undefined) bytes = new Bytes(viewBuffer(input), viewOffset(input), viewBytes(input))
             else if (isPrototypeOf(DataViewCtor.prototype, input)) bytes = new Bytes(input.buffer, input.byteOffset, input.byteLength)
             else bytes = new Bytes(input, 0, bufferLength(input))
-            const length = viewBytes(bytes)
-            let out = ''
-            const emit = (point) => {
-                if (!this.#started) {
-                    this.#started = true
-                    if (point === 0xFEFF && !this.#ignoreBOM) return
-                }
-                out += point < 0x10000 ? fromCharCode(point)
-                    : fromCharCode(0xD800 + (point - 0x10000 >> 10), 0xDC00 + (point - 0x10000 & 1023))
+            if (this.#rest !== undefined) {
+                const restLength = viewBytes(this.#rest), joined = new Bytes(restLength + viewBytes(bytes))
+                setBytes(joined, this.#rest)
+                setBytes(joined, bytes, restLength)
+                bytes = joined
+                this.#rest = undefined
             }
-            const bad = () => {
-                if (this.#fatal) { this.#reset(); throw new TypeErrorCtor('The encoded data is not valid UTF-8') }
-                emit(0xFFFD)
+            const result = fromUtf8(bytes, this.#fatal, stream)
+            if (result === null) {
+                this.#started = false
+                throw new TypeErrorCtor('The encoded data is not valid UTF-8')
             }
-            for (let i = 0; i < length; i++) {
-                const b = bytes[i]
-                if (this.#needed === 0) {
-                    if (b < 0x80) emit(b)
-                    else if (b >= 0xC2 && b <= 0xDF) { this.#needed = 1; this.#point = b & 31 }
-                    else if (b >= 0xE0 && b <= 0xEF) {
-                        if (b === 0xE0) this.#lower = 0xA0
-                        if (b === 0xED) this.#upper = 0x9F
-                        this.#needed = 2; this.#point = b & 15
-                    } else if (b >= 0xF0 && b <= 0xF4) {
-                        if (b === 0xF0) this.#lower = 0x90
-                        if (b === 0xF4) this.#upper = 0x8F
-                        this.#needed = 3; this.#point = b & 7
-                    } else bad()
-                    continue
-                }
-                const fits = b >= this.#lower && b <= this.#upper
-                this.#lower = 0x80
-                this.#upper = 0xBF
-                if (!fits) {
-                    this.#needed = this.#seen = 0
-                    bad()
-                    i--
-                    continue
-                }
-                this.#point = this.#point << 6 | b & 63
-                if (++this.#seen === this.#needed) {
-                    this.#needed = this.#seen = 0
-                    emit(this.#point)
-                }
+            let text = checkLength(result[0])
+            if (text !== '' && !this.#started) {
+                this.#started = true
+                if (!this.#ignoreBOM && charCodeAt(text, 0) === 0xFEFF) text = slice(text, 1, text.length)
             }
-            if (!stream) {
-                if (this.#needed !== 0) { this.#needed = 0; bad() }
-                this.#reset()
-            }
-            return out
+            if (result[1] > 0) this.#rest = sliceBytes(bytes, viewBytes(bytes) - result[1])
+            if (!stream) this.#started = false
+            return text
         }
     }
 
-    const BASE64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
     function btoa(value) {
-        const text = StringCtor(value)
-        let out = ''
-        for (let i = 0; i < text.length; i += 3) {
-            const a = charCodeAt(text, i), b = i + 1 < text.length ? charCodeAt(text, i + 1) : 0
-            const c = i + 2 < text.length ? charCodeAt(text, i + 2) : 0
-            if (a > 255 || b > 255 || c > 255) throw makeError('InvalidCharacterError', 'The string contains characters outside of the Latin1 range')
-            out += BASE64[a >> 2] + BASE64[(a & 3) << 4 | b >> 4]
-                + (i + 1 < text.length ? BASE64[(b & 15) << 2 | c >> 6] : '=') + (i + 2 < text.length ? BASE64[c & 63] : '=')
-        }
-        return out
+        const text = toBase64(StringCtor(value))
+        if (text === null) throw makeError('InvalidCharacterError', 'The string contains characters outside of the Latin1 range')
+        return checkLength(text)
     }
     function atob(value) {
-        const input = StringCtor(value)
-        const invalid = () => makeError('InvalidCharacterError', 'The string is not correctly encoded')
-        let text = ''
-        for (let i = 0; i < input.length; i++) {
-            const c = charCodeAt(input, i)
-            if (c !== 32 && c !== 9 && c !== 10 && c !== 12 && c !== 13) text += input[i]
-        }
-        if (text.length % 4 === 0) {
-            if (slice(text, -2) === '==') text = slice(text, 0, -2)
-            else if (slice(text, -1) === '=') text = slice(text, 0, -1)
-        }
-        if (text.length % 4 === 1) throw invalid()
-        let out = '', bits = 0, count = 0
-        for (let i = 0; i < text.length; i++) {
-            const digit = indexOf(BASE64, text[i])
-            if (digit < 0) throw invalid()
-            bits = (bits << 6 | digit) & 0xFFFF
-            count += 6
-            if (count >= 8) {
-                count -= 8
-                out += fromCharCode(bits >> count & 255)
-            }
-        }
-        return out
+        const text = fromBase64(StringCtor(value))
+        if (text === null) throw makeError('InvalidCharacterError', 'The string is not correctly encoded')
+        return text
     }
 
     // --- URLs. The host parses them; the parameters are kept here. ---
 
     const HEX = '0123456789ABCDEF'
     function encodeForm(text) {
-        const bytes = utf8(text)
+        const bytes = utf8(text), length = viewBytes(bytes)
         let out = ''
-        for (let i = 0; i < bytes.length; i++) {
+        for (let i = 0; i < length; i++) {
             const b = bytes[i]
             if (b === 32) out += '+'
             else if (b >= 48 && b <= 57 || b >= 65 && b <= 90 || b >= 97 && b <= 122 || b === 42 || b === 45 || b === 46 || b === 95) out += fromCharCode(b)
@@ -629,16 +543,16 @@
     const decodeUtf8 = uncurry(TextDecoder.prototype.decode)
     const hexDigit = (text, i) => (i < text.length ? indexOf(HEX, fromCharCode(charCodeAt(text, i) & (charCodeAt(text, i) > 96 ? 223 : 255))) : -1)
     function decodeForm(text) {
-        const raw = utf8(text), list = []
-        const ascii = (i) => (i < raw.length ? fromCharCode(raw[i]) : '')
-        for (let i = 0; i < raw.length; i++) {
+        const raw = utf8(text), length = viewBytes(raw), bytes = new Bytes(length)
+        if (indexOf(text, '%') < 0 && indexOf(text, '+') < 0) return decodeUtf8(formDecoder, raw)
+        const ascii = (i) => (i < length ? fromCharCode(raw[i]) : '')
+        let count = 0
+        for (let i = 0; i < length; i++) {
             const high = raw[i] === 37 ? hexDigit(ascii(i + 1), 0) : -1, low = high < 0 ? -1 : hexDigit(ascii(i + 2), 0)
-            if (low >= 0) { push(list, high << 4 | low); i += 2 }
-            else push(list, raw[i] === 43 ? 32 : raw[i])
+            if (low >= 0) { bytes[count++] = high << 4 | low; i += 2 }
+            else bytes[count++] = raw[i] === 43 ? 32 : raw[i]
         }
-        const bytes = new Bytes(list.length)
-        for (let i = 0; i < list.length; i++) bytes[i] = list[i]
-        return decodeUtf8(formDecoder, bytes)
+        return decodeUtf8(formDecoder, sliceBytes(bytes, 0, count))
     }
 
     let setParams, linkParams

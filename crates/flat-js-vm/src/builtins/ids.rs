@@ -450,6 +450,12 @@ pub const B_SET_ITER_NEXT: u16 = 463;
 pub const B_STRING_ITER_NEXT: u16 = 464;
 pub const B_SET_ENTRIES: u16 = 465;
 pub const B_VM_BUILTIN_TAG: u16 = 466;
+// The object that `vm_define_text_tools` gives to the host's own code
+pub const B_TEXT_ENCODE: u16 = 383;
+pub const B_TEXT_ENCODE_INTO: u16 = 384;
+pub const B_TEXT_DECODE: u16 = 385;
+pub const B_TEXT_TO_BASE64: u16 = 386;
+pub const B_TEXT_FROM_BASE64: u16 = 387;
 pub const B_VM_IS_CONSTRUCTOR: u16 = 388;
 pub const B_VM_SLOT_OF: u16 = 467;
 pub const B_SAB_GROWABLE_GET: u16 = 468;

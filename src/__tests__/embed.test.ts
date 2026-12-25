@@ -612,6 +612,33 @@ describe('globals', () => {
         expect(() => session.evaluateSync('atob("a")')).toThrow(/not correctly encoded/)
     })
 
+    test('decoding in parts and encodeInto agree with the host', () => {
+        const session = start({ globals: true })
+        const source = `((bytes, text) => {
+            const out = []
+            for (const fatal of [false, true]) for (const ignoreBOM of [false, true]) {
+                for (let size = 1; size < 5; size++) {
+                    const decoder = new TextDecoder('utf-8', { fatal, ignoreBOM })
+                    try {
+                        for (let i = 0; i < bytes.length; i += size) out.push(decoder.decode(bytes.subarray(i, i + size), { stream: true }))
+                    } catch (e) { out.push(e.name) }
+                    try { out.push(decoder.decode()) } catch (e) { out.push(e.name) }
+                }
+            }
+            for (let room = 0; room < 12; room++) {
+                const target = new Uint8Array(room + 2)
+                const { read, written } = new TextEncoder().encodeInto(text, target.subarray(1, room + 1))
+                out.push([read, written, ...target])
+            }
+            return out
+        })`
+        const text = 'a\u00e9\u20ac\ud83d\ude00\ud800z\ude00'
+        for (const bytes of [[0xef, 0xbb, 0xbf, 0x41, 0xf0, 0x9f, 0x98, 0x80], [0x41, 0xf0, 0x9f, 0x41, 0xe2, 0x82], [0xc0, 0x80, 0xed, 0xa0, 0x80, 0xff, 0x7a]]) {
+            const input = new Uint8Array(bytes)
+            expect(session.evaluateSync(`${source}(...__args__)`, { args: [input, text] })).toEqual((0, eval)(source)(input, text))
+        }
+    })
+
     test('URL and URLSearchParams', () => {
         const session = start({ globals: true })
         expect(session.evaluateSync(`

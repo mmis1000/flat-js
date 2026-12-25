@@ -479,6 +479,18 @@ pub extern "C" fn vm_define_unchecked_proxy(handle: u32, name_len: u32) {
     }
 }
 
+/// Define the global object `io_buf[0..name_len]` with the functions for text encoding; see `make_text_tools`.
+#[no_mangle]
+pub extern "C" fn vm_define_text_tools(handle: u32, name_len: u32) {
+    unsafe {
+        if let Some(slot) = get_slot_mut(handle) {
+            let n = (name_len as usize).min(slot.io_buf.len());
+            let name = String::from_utf8_lossy(&slot.io_buf[..n]).into_owned();
+            slot.vm.define_text_tools(&name);
+        }
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn vm_host_call_id(handle: u32) -> u32 {
     unsafe {

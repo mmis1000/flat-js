@@ -1,10 +1,8 @@
 //! ECMAScript modules
 
 use super::*;
-use crate::agents::Bytes;
-use crate::builtins::json_parse;
+use crate::builtins::{json_parse, new_uint8_array};
 use crate::bytecode::{MODULE_VALUE_BYTES, MODULE_VALUE_JSON, MODULE_VALUE_TEXT};
-use crate::heap::{JsArrayBuffer, JsTypedArray};
 
 impl Vm {
     pub fn module_alloc(&mut self, url: &str) -> u32 {
@@ -42,23 +40,7 @@ impl Vm {
     pub fn module_set_value(&mut self, mod_id: u32, kind: u32, data: &[u8]) -> bool {
         let value = match kind {
             MODULE_VALUE_BYTES => {
-                let buffer = self.heap.alloc(HeapObj::ArrayBuffer(JsArrayBuffer {
-                    data: Bytes::new(data.to_vec(), false),
-                    max_byte_length: None,
-                    shared: false,
-                    detached: false,
-                    immutable: true,
-                    proto: Some(self.realm.array_buffer_proto),
-                }));
-                JsValue::from_obj(self.heap.alloc(HeapObj::TypedArray(JsTypedArray {
-                    buffer,
-                    kind: TypedArrayKind::Uint8,
-                    byte_offset: 0,
-                    length: data.len(),
-                    length_tracking: false,
-                    proto: Some(self.realm.typed_array_protos[TypedArrayKind::Uint8 as usize]),
-                    props: None,
-                })))
+                new_uint8_array(data.to_vec(), true, &mut self.heap, &self.realm)
             }
             MODULE_VALUE_TEXT | MODULE_VALUE_JSON => {
                 let text = JsValue::from_str(self.strings.intern_str(&String::from_utf8_lossy(data)));

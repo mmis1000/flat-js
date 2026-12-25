@@ -24,6 +24,7 @@ mod buffers;
 mod collections;
 mod convert;
 mod date;
+mod encoding;
 mod functions;
 mod ids;
 mod internals;
@@ -44,6 +45,7 @@ pub use buffers::*;
 use collections::*;
 pub use convert::*;
 pub(crate) use date::*;
+pub use encoding::*;
 use functions::*;
 pub use ids::*;
 pub use internals::*;
@@ -84,6 +86,9 @@ pub fn call_leaf_builtin(
         | B_OBJECT_FROM_ENTRIES | B_OBJECT_PROTO_IS_PROTO_OF | B_OBJECT_PROTO_PROP_IS_ENUM
         | B_OBJECT_PROTO_TO_STRING => {
             call_object(id, this_val, args, heap, strings, symbols, wk, realm)
+        }
+        B_TEXT_ENCODE | B_TEXT_ENCODE_INTO | B_TEXT_DECODE | B_TEXT_TO_BASE64 | B_TEXT_FROM_BASE64 => {
+            call_encoding(id, this_val, args, heap, strings, symbols, wk, realm)
         }
         B_REFLECT_GET_PROTO | B_REFLECT_SET_PROTO | B_REFLECT_PREVENT_EXT | B_REFLECT_DEFINE_PROP
         | B_REFLECT_HAS | B_REFLECT_DELETE | B_REFLECT_OWN_KEYS => {

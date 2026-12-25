@@ -29,6 +29,7 @@ export interface VmExports {
     vm_define_host_global(vm: number, nameLength: number, hostId: number): void
     vm_define_htmldda_marker(vm: number, nameLength: number): void
     vm_define_unchecked_proxy(vm: number, nameLength: number): void
+    vm_define_text_tools(vm: number, nameLength: number): void
     vm_host_call_id(vm: number): number
     vm_host_call_argc(vm: number): number
     vm_host_call_arg_bits(vm: number, index: number): bigint
