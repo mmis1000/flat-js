@@ -12,7 +12,6 @@ pub mod intl_data;
 pub mod locale;
 pub mod locale_data;
 mod nested;
-pub mod precompiled_builtins;
 pub mod regexp;
 mod sort;
 pub mod temporal;

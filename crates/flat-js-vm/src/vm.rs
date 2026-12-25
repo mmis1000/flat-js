@@ -1121,11 +1121,10 @@ impl Vm {
     }
 
     fn boot_precompiled_builtins(&mut self) {
-        let words = crate::precompiled_builtins::STDLIB_WORDS;
-        let end = words.len();
-        if end < 8 { return; }
-        let code = words.to_vec();
-        let negative_zero = vec![false; end];
+        // Written by `scripts/build-vm-builtins.cjs`
+        let (words, _) = include_bytes!("precompiled_builtins.bin").as_chunks::<4>();
+        let code: Vec<i32> = words.iter().map(|w| i32::from_le_bytes(*w)).collect();
+        let negative_zero = vec![false; code.len()];
         let internals = crate::builtins::make_stdlib_internals(
             &mut self.heap,
             &mut self.strings,

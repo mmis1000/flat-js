@@ -1,5 +1,5 @@
 // Build-time precompiled JS builtins (Section 5.2 / Section 11.4 of rust-linear-vm-proposal.md).
-// Compiled by `scripts/build-vm-builtins.cjs` into `crates/flat-js-vm/src/precompiled_builtins.rs`
+// Compiled by `scripts/build-vm-builtins.cjs` into `crates/flat-js-vm/src/precompiled_builtins.bin`
 // and executed once at realm initialization in `Vm::new()`.
 (function () {
     "use strict";
