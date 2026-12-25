@@ -1,0 +1,152 @@
+//! Garbage collection and limits
+
+use super::*;
+
+impl Vm {
+    #[inline(always)]
+    pub(super) fn gc_due(&mut self) -> bool {
+        #[cfg(feature = "gc-stress")]
+        {
+            self.gc_stress_tick = self.gc_stress_tick.wrapping_add(1);
+            if self.gc_stress_tick % 32 == 0 {
+                return !self.heap.gc_suspended;
+            }
+        }
+        (self.heap.should_collect() || self.strings.should_collect() || crate::limits::collection_is_due()) && !self.heap.gc_suspended
+    }
+
+    /// Trigger a precise mark-and-sweep GC from all explicit VM roots.
+    pub fn collect_garbage(&mut self) {
+        let mut refs = core::mem::take(&mut self.root_refs_scratch);
+        refs.clear();
+        let mut marks = ProgramMarks::new(self.extra_programs.len());
+        let mut t = Tracer { refs: &mut refs, strings: &mut self.strings, programs: &mut marks };
+        for prog_id in 1..=self.stdlib_prog_count {
+            t.program(prog_id);
+        }
+        t.program(self.prog_id);
+        self.realm.push_roots(t.refs);
+        for r in &self.realms {
+            r.push_roots(t.refs);
+            t.obj(r.root_env);
+        }
+        t.obj(self.root_env);
+        t.obj(self.scope);
+        if let Some(pc) = &self.pending_compile {
+            t.opt(pc.override_proto);
+        }
+        trace_suspended_state(
+            &mut t,
+            &self.frames,
+            &self.try_frames,
+            &self.continuations,
+            &self.gen_callers,
+            &self.microtasks,
+            self.pending_host_call.as_ref(),
+        );
+        if let Some(s) = &self.debug_saved_state {
+            s.trace_roots(&mut t);
+        }
+        for outer in &self.outer_calls {
+            outer.trace_roots(&mut t);
+        }
+        for &desc in self.symbols.descriptions.iter().flatten() {
+            t.str(desc);
+        }
+        for &name in self.global_lex_names.iter().chain(&self.global_var_names).chain(self.other_global_names.iter().flatten().flatten()) {
+            t.str(name);
+        }
+        for m in &self.modules {
+            t.program(m.prog_id);
+            t.obj(m.module_env);
+            t.opt(m.module_scope);
+            t.opt(m.namespace);
+            t.opt(m.deferred_namespace);
+            t.val(m.eval_error);
+            t.obj(m.meta);
+        }
+        t.opt(self.active_microtask_target);
+        t.opt(self.active_thenable_reject);
+        for (ctor, ds) in &self.decorations {
+            t.obj(*ctor);
+            t.obj(ds.metadata);
+            t.obj(ds.result_ctor);
+            for &(recv, f) in ds.class_decorators.iter().chain(ds.pending.iter()) {
+                t.val(recv);
+                t.obj(f);
+            }
+            for el in &ds.elements {
+                t.val(el.name);
+                t.obj(el.fn_ref);
+                for &(recv, f) in &el.decorators {
+                    t.val(recv);
+                    t.obj(f);
+                }
+            }
+        }
+        for (_, list) in &self.disposables {
+            for &(v, m, _, _) in list {
+                t.val(v);
+                t.opt(m);
+            }
+        }
+        for v in [self.eval_result, self.this_val, self.callee, self.last_result, self.last_error, self.new_target, self.dispatcher] {
+            t.val(v);
+        }
+        t.obj(self.internals);
+        t.opt(self.private_scope);
+        for &r in &self.rejections {
+            t.obj(r);
+        }
+        if let Some(nt) = self.pending_new_target {
+            t.val(nt);
+        }
+        t.opt(self.pending_instance_proto);
+        for &(_, resolve) in &self.heap.wait_resolvers {
+            t.val(resolve);
+        }
+        for m in &self.heap.last_matches {
+            t.str(m.input);
+            t.str(m.subject);
+        }
+        for &(_, _, template) in &self.templates {
+            t.obj(template);
+        }
+        for &v in &self.temp_roots {
+            t.val(v);
+        }
+        t.vals(&self.pool_refs);
+        t.vals(&self.stack[..self.sp]);
+        self.heap.collect(&mut self.strings, &mut marks, &self.extra_programs, &refs);
+        self.root_refs_scratch = refs;
+        for (i, program) in self.extra_programs.iter_mut().enumerate() {
+            if !marks.is_marked(i + 1) && !program.code.is_empty() {
+                *program = CompiledProgram::new(Vec::new(), Vec::new());
+                self.free_programs.push(i + 1);
+            }
+        }
+        // A freed `StrRef` may come to mean another name.
+        self.global_cache = [GlobalHint::default(); GLOBAL_CACHE_LEN];
+        crate::limits::collection_done();
+    }
+
+    /// End the slice after a lot of native work, or the run after exceeding a limit.
+    #[cold]
+    pub(super) fn end_slice(&mut self) -> StepResult {
+        match crate::limits::take_exceeded() {
+            Some(what) => {
+                let err = VmError::LimitExceeded(what);
+                self.last_vm_error = Some(err);
+                StepResult::Error(err)
+            }
+            None => StepResult::Yielded,
+        }
+    }
+
+    /// Bytes and nested calls a script may use
+    pub fn set_limits(&mut self, max_depth: usize, memory_bytes: usize, operation_units: u64) {
+        self.max_depth = max_depth;
+        crate::limits::set_memory_limit(memory_bytes);
+        crate::limits::set_operation_limit(operation_units);
+    }
+}
