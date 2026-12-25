@@ -1,6 +1,7 @@
 // Finds code in the JS built-ins that user code could interfere with. The built-ins share their realm with
 // the program, so after boot they must not read globals (`Math.min`) or call methods through a prototype
 // (`str.indexOf(x)`): both can be replaced. Capture the function at boot and use `rApply` instead.
+// `==` and `typeof` treat an object like `document.all` as undefined, so `===`, `isObj` and `isCallable` are used.
 // Where the spec itself does the lookup (`Invoke`, `GetMethod`), end the line with `// observable`.
 const ts = require('typescript')
 
@@ -82,7 +83,13 @@ function checkBuiltins(fileName, source) {
         while (ts.isParenthesizedExpression(p)) p = p.parent
         return ts.isCallExpression(p) && !p.arguments.includes(n)
     }
+    const TYPES = new Set(['function', 'object', 'undefined'])
+    const isTypeTest = (n) => ts.isTypeOfExpression(n.left) && ts.isStringLiteral(n.right) && TYPES.has(n.right.text)
     const visit = (n, late) => {
+        if (ts.isBinaryExpression(n)) {
+            const op = n.operatorToken.kind
+            if (op === ts.SyntaxKind.EqualsEqualsToken || op === ts.SyntaxKind.ExclamationEqualsToken) report(n, 'loose comparison')
+        }
         if (ts.isFunctionLike(n) && !(isIife(n) && !late)) late = true
         if (late) {
             if (ts.isIdentifier(n) && isReference(n) && !declared.has(n.text) && !CONSTANTS.has(n.text)) report(n.parent, 'global')
@@ -93,6 +100,7 @@ function checkBuiltins(fileName, source) {
             if (ts.isObjectLiteralExpression(n) && !isNullProtoLiteral(n) && isDescriptor(n)) report(n, 'descriptor')
             if (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isElementAccessExpression(n.left)
                 && ts.isIdentifier(n.left.expression) && isUnsafeTarget(declOf(n.left.expression)?.init)) report(n, 'array write')
+            if (ts.isBinaryExpression(n) && isTypeTest(n)) report(n, 'typeof test')
             if (ts.isForOfStatement(n) || ts.isSpreadElement(n) || ts.isArrayBindingPattern(n)) report(n, 'iterator')
         }
         ts.forEachChild(n, (c) => visit(c, late))

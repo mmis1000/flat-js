@@ -1072,6 +1072,12 @@ export const enum OpCode {
      * Result: a reference for `Set`, or undefined if the function was not hoisted
      */
     ResolveFunctionVar,
+    /**
+     * Tests for exactly `null` or `undefined`, as `??` and `?.` do. `== null` also accepts an object like `document.all`.
+     * Stack (bottom to top): value
+     * Result: boolean
+     */
+    IsNullish,
 }
 
 export const enum ResolveType {

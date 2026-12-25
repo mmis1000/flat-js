@@ -8,6 +8,8 @@
 
     const host = globalThis.__flatjs_host
     delete globalThis.__flatjs_host
+    const markHTMLDDA = globalThis.__flatjs_mark_htmldda
+    delete globalThis.__flatjs_mark_htmldda
 
     const { apply, ownKeys, getOwnPropertyDescriptor, getPrototypeOf } = Reflect
     const { create, defineProperty } = Object
@@ -258,6 +260,8 @@
 
     /** `__host__` of privileged scripts. It inherits nothing, so user code cannot intercept what they store. */
     const privateState = create(null)
+    /** Makes an object behave like `document.all`: `typeof` says 'undefined', it is falsy, and `== null` is true. */
+    defineHidden(privateState, 'markHTMLDDA', markHTMLDDA)
 
     /** The result of a run for the host. A promise is reported once it settles. */
     function report(id, value) {

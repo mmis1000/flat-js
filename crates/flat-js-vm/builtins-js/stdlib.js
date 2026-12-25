@@ -84,10 +84,6 @@
     const vmNextPresentIndex = __vm__.nextPresentIndex;
     const vmPrevPresentIndex = __vm__.prevPresentIndex;
 
-    function isObjVal(v) {
-        return v !== null && (typeof v === "object" || typeof v === "function");
-    }
-
     function def(obj, name, fn, len) {
         vmDefineBuiltin(obj, name, fn, len, false);
     }
@@ -112,23 +108,23 @@
     }
     const realmProto = __vm__.realmProto;
     const isConstructor = __vm__.isConstructor;
+    // Not `typeof`, which says "undefined" for an object like `document.all` (see `Heap::mark_htmldda`)
+    const isObj = __vm__.isObj;
+    const isCallable = __vm__.isCallable;
     const symToPrimitive = Symbol.toPrimitive;
     // Proxy-aware versions of the Object functions, filled in once they are defined
     const full = { __proto__: null, defineProperty, keys: Object.keys, proxyInfo: __vm__.proxyInfo };
-    function isObj(v) {
-        return v !== null && (typeof v === "object" || typeof v === "function");
-    }
     function toPrim(v, hint) {
         if (!isObj(v)) return v;
         const exotic = v[symToPrimitive];
         if (exotic !== undefined && exotic !== null) {
-            if (typeof exotic !== "function") throw new TypeErrorCtor("Symbol.toPrimitive is not a function");
+            if (!isCallable(exotic)) throw new TypeErrorCtor("Symbol.toPrimitive is not a function");
             const res = rApply(exotic, v, [hint]);
             if (!isObj(res)) return res;
         } else {
             for (let i = 0; i < 2; i++) {
                 const m = (hint === "string") === (i === 0) ? v.toString : v.valueOf;
-                if (typeof m === "function") {
+                if (isCallable(m)) {
                     const res = rApply(m, v, []);
                     if (!isObj(res)) return res;
                 }
@@ -192,7 +188,7 @@
     // GetIterator for a method that is already looked up; `stepValue` returns DONE at the end
     const DONE = { __proto__: null };
     function openIterator(obj, method) {
-        if (typeof method !== "function") throw new TypeErrorCtor("Object is not iterable");
+        if (!isCallable(method)) throw new TypeErrorCtor("Object is not iterable");
         const iter = rApply(method, obj, []);
         if (!isObj(iter)) throw new TypeErrorCtor("Iterator is not an object");
         return { __proto__: null, iter, next: iter.next };
@@ -217,7 +213,7 @@
             }
         }
     }
-    __vm__.lib = { __proto__: null, isObj, toPrim, toStr, toObj, createData, protoFor, iterate, speciesConstructor };
+    __vm__.lib = { __proto__: null, isObj, isCallable, toPrim, toStr, toObj, createData, protoFor, iterate, speciesConstructor };
 
     // Lists without a prototype, so that holes and accessors on Array.prototype can't interfere
     const rawSetProto = Object.setPrototypeOf;
@@ -274,7 +270,7 @@
 
     // --- Array.prototype.sort & toSorted ---
     def(arrProto, "sort", function sort(comparefn) {
-        if (comparefn !== undefined && typeof comparefn !== "function") {
+        if (comparefn !== undefined && !isCallable(comparefn)) {
             throw new TypeErrorCtor("The comparison function must be either a function or undefined");
         }
         const obj = toObj(this);
@@ -287,7 +283,7 @@
     });
 
     def(arrProto, "toSorted", function toSorted(comparefn) {
-        if (comparefn !== undefined && typeof comparefn !== "function") {
+        if (comparefn !== undefined && !isCallable(comparefn)) {
             throw new TypeErrorCtor("The comparison function must be either a function or undefined");
         }
         const obj = toObj(this);
@@ -300,10 +296,10 @@
 
     // --- Array.prototype.reduceRight ---
     def(arrProto, "reduceRight", function reduceRight(callbackfn) {
-        if (this == null) throw new TypeErrorCtor("Cannot convert undefined or null to object");
+        if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
         const obj = ObjectCtor(this);
         const len = toLength(obj.length);
-        if (typeof callbackfn !== "function") throw new TypeErrorCtor("Callback is not a function");
+        if (!isCallable(callbackfn)) throw new TypeErrorCtor("Callback is not a function");
         let k = len - 1;
         let acc;
         if (arguments.length >= 2) {
@@ -348,7 +344,7 @@
     def(arrProto, "flatMap", function flatMap(mapperFunction, thisArg) {
         const O = toObj(this);
         const len = toLength(O.length);
-        if (typeof mapperFunction !== "function") throw new TypeErrorCtor("Callback is not a function");
+        if (!isCallable(mapperFunction)) throw new TypeErrorCtor("Callback is not a function");
         const A = arraySpeciesCreate(O, 0);
         flattenInto(A, 0, O, len, 1, mapperFunction, thisArg);
         return A;
@@ -356,10 +352,10 @@
 
     // --- Array.prototype.findLast & findLastIndex ---
     def(arrProto, "findLast", function findLast(predicate) {
-        if (this == null) throw new TypeErrorCtor("Cannot convert undefined or null to object");
+        if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
         const obj = ObjectCtor(this);
         const len = toLength(obj.length);
-        if (typeof predicate !== "function") throw new TypeErrorCtor("Predicate is not a function");
+        if (!isCallable(predicate)) throw new TypeErrorCtor("Predicate is not a function");
         const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
         for (let k = len - 1; k >= 0; k--) {
             const v = obj[k];
@@ -369,10 +365,10 @@
     });
 
     def(arrProto, "findLastIndex", function findLastIndex(predicate) {
-        if (this == null) throw new TypeErrorCtor("Cannot convert undefined or null to object");
+        if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
         const obj = ObjectCtor(this);
         const len = toLength(obj.length);
-        if (typeof predicate !== "function") throw new TypeErrorCtor("Predicate is not a function");
+        if (!isCallable(predicate)) throw new TypeErrorCtor("Predicate is not a function");
         const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
         for (let k = len - 1; k >= 0; k--) {
             const v = obj[k];
@@ -387,12 +383,12 @@
     }, 1);
     async function fromAsyncImpl(C, asyncItems, mapfn, thisArg) {
         const mapping = mapfn !== undefined;
-        if (mapping && typeof mapfn !== "function") throw new TypeErrorCtor("mapfn is not a function");
+        if (mapping && !isCallable(mapfn)) throw new TypeErrorCtor("mapfn is not a function");
         const asyncMethod = asyncItems[symAsyncIterator];
         const isAsync = asyncMethod !== undefined && asyncMethod !== null;
         const method = isAsync ? asyncMethod : asyncItems[symIterator];
         if (method !== undefined && method !== null) {
-            if (typeof method !== "function") throw new TypeErrorCtor("Object is not iterable");
+            if (!isCallable(method)) throw new TypeErrorCtor("Object is not iterable");
             const A = isConstructor(C) ? new C() : [];
             const rec = openIterator(asyncItems, method);
             for (let k = 0; ; k++) {
@@ -441,7 +437,7 @@
     // --- Object.groupBy & Map.groupBy ---
     function groupInto(items, callbackfn, addTo) {
         if (items === undefined || items === null) throw new TypeErrorCtor("Cannot convert undefined or null to object");
-        if (typeof callbackfn !== "function") throw new TypeErrorCtor("callbackfn is not a function");
+        if (!isCallable(callbackfn)) throw new TypeErrorCtor("callbackfn is not a function");
         let k = 0;
         iterate(items, function (item) {
             const list = addTo(callbackfn(item, k++));
@@ -482,7 +478,7 @@
     // --- Map.prototype.forEach & Set.prototype.forEach (entries added meanwhile are visited too) ---
     def(mapProto, "forEach", function forEach(callbackfn, thisArg) {
         const it = rApply(mapEntries, this, []);
-        if (typeof callbackfn !== "function") throw new TypeErrorCtor("callbackfn is not a function");
+        if (!isCallable(callbackfn)) throw new TypeErrorCtor("callbackfn is not a function");
         while (true) {
             const step = rApply(mapIterNext, it, []);
             if (step.done) return;
@@ -491,7 +487,7 @@
         }
     }, 1);
     def(setProto, "forEach", function forEach(callbackfn, thisArg) {
-        if (typeof callbackfn !== "function") {
+        if (!isCallable(callbackfn)) {
             rApply(setSize, this, []);
             throw new TypeErrorCtor("callbackfn is not a function");
         }
@@ -754,7 +750,7 @@
                 const item = arguments[i];
                 if (!isObj(item)) throw new TypeErrorCtor("Iterator.concat requires objects");
                 const method = item[symIterator];
-                if (typeof method !== "function") throw new TypeErrorCtor("Iterator.concat argument is not iterable");
+                if (!isCallable(method)) throw new TypeErrorCtor("Iterator.concat argument is not iterable");
                 createData(items, i, [item, method]);
             }
             let at = 0;
@@ -795,7 +791,7 @@
         });
         const helperState = new WeakMap();
         def(iterHelperProto, "next", function next() {
-            const st = isObjVal(this) ? vmCall(weakGet, helperState, this) : undefined;
+            const st = isObj(this) ? vmCall(weakGet, helperState, this) : undefined;
             if (!st) throw new TypeErrorCtor("Iterator Helper.prototype.next called on incompatible receiver");
             if (st.executing) throw new TypeErrorCtor("Iterator helper is already executing");
             if (st.done) return { value: undefined, done: true };
@@ -811,7 +807,7 @@
             }
         }, 0);
         def(iterHelperProto, "return", function returnMethod() {
-            const st = isObjVal(this) ? vmCall(weakGet, helperState, this) : undefined;
+            const st = isObj(this) ? vmCall(weakGet, helperState, this) : undefined;
             if (!st) throw new TypeErrorCtor("Iterator Helper.prototype.return called on incompatible receiver");
             if (st.executing) throw new TypeErrorCtor("Iterator helper is already executing");
             if (st.done) return { value: undefined, done: true };
@@ -835,7 +831,7 @@
         def(iterProto, "map", function map(mapper) {
             if (!isObj(this)) throw new TypeErrorCtor("Iterator.prototype.map requires an object receiver");
             const iter = this;
-            if (typeof mapper !== "function") {
+            if (!isCallable(mapper)) {
                 closeQuietly(iter);
                 throw new TypeErrorCtor("mapper is not a function");
             }
@@ -859,7 +855,7 @@
         def(iterProto, "filter", function filter(predicate) {
             if (!isObj(this)) throw new TypeErrorCtor("Iterator.prototype.filter requires an object receiver");
             const iter = this;
-            if (typeof predicate !== "function") {
+            if (!isCallable(predicate)) {
                 closeQuietly(iter);
                 throw new TypeErrorCtor("predicate is not a function");
             }
@@ -940,7 +936,7 @@
         def(iterProto, "flatMap", function flatMap(mapper) {
             if (!isObj(this)) throw new TypeErrorCtor("Iterator.prototype.flatMap requires an object receiver");
             const iter = this;
-            if (typeof mapper !== "function") {
+            if (!isCallable(mapper)) {
                 closeQuietly(iter);
                 throw new TypeErrorCtor("mapper is not a function");
             }
@@ -966,7 +962,7 @@
                     const v = step.value;
                     try {
                         const mapped = mapper(v, i++);
-                        if (!isObjVal(mapped)) {
+                        if (!isObj(mapped)) {
                             throw new TypeErrorCtor("Iterator.prototype.flatMap mapper must return an iterable");
                         }
                         const symIt = mapped[symIterator];
@@ -995,7 +991,7 @@
 
         def(iterProto, "reduce", function reduce(reducer) {
             if (!isObj(this)) throw new TypeErrorCtor("Iterator.prototype.reduce requires an object receiver");
-            if (typeof reducer !== "function") {
+            if (!isCallable(reducer)) {
                 closeQuietly(this);
                 throw new TypeErrorCtor("reducer is not a function");
             }
@@ -1025,7 +1021,7 @@
 
         def(iterProto, "forEach", function forEach(fn) {
             if (!isObj(this)) throw new TypeErrorCtor("Iterator.prototype.forEach requires an object receiver");
-            if (typeof fn !== "function") {
+            if (!isCallable(fn)) {
                 closeQuietly(this);
                 throw new TypeErrorCtor("fn is not a function");
             }
@@ -1046,7 +1042,7 @@
 
         def(iterProto, "some", function some(predicate) {
             if (!isObj(this)) throw new TypeErrorCtor("Iterator.prototype.some requires an object receiver");
-            if (typeof predicate !== "function") {
+            if (!isCallable(predicate)) {
                 closeQuietly(this);
                 throw new TypeErrorCtor("predicate is not a function");
             }
@@ -1072,7 +1068,7 @@
 
         def(iterProto, "every", function every(predicate) {
             if (!isObj(this)) throw new TypeErrorCtor("Iterator.prototype.every requires an object receiver");
-            if (typeof predicate !== "function") {
+            if (!isCallable(predicate)) {
                 closeQuietly(this);
                 throw new TypeErrorCtor("predicate is not a function");
             }
@@ -1098,7 +1094,7 @@
 
         def(iterProto, "find", function find(predicate) {
             if (!isObj(this)) throw new TypeErrorCtor("Iterator.prototype.find requires an object receiver");
-            if (typeof predicate !== "function") {
+            if (!isCallable(predicate)) {
                 closeQuietly(this);
                 throw new TypeErrorCtor("predicate is not a function");
             }
@@ -1189,7 +1185,7 @@
             if (C === undefined) {
                 ctor = defaultCtor;
             } else {
-                if (C === null || (typeof C !== "object" && typeof C !== "function")) {
+                if (!isObj(C)) {
                     throw new TypeErrorCtor("TypedArray constructor is not an object");
                 }
                 const S = C[symSpecies];
@@ -1209,13 +1205,13 @@
         }
         def(taProto, "forEach", function forEach(cb) {
             const len = validateTypedArray(this);
-            if (typeof cb !== "function") throw new TypeErrorCtor("Callback is not a function");
+            if (!isCallable(cb)) throw new TypeErrorCtor("Callback is not a function");
             const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
             for (let i = 0; i < len; i++) vmCall(cb, thisArg, this[i], i, this);
         }, 1);
         def(taProto, "map", function map(cb) {
             const len = validateTypedArray(this);
-            if (typeof cb !== "function") throw new TypeErrorCtor("Callback is not a function");
+            if (!isCallable(cb)) throw new TypeErrorCtor("Callback is not a function");
             const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
             const out = taSpeciesCreate(this, len);
             for (let i = 0; i < len; i++) out[i] = vmCall(cb, thisArg, this[i], i, this);
@@ -1223,7 +1219,7 @@
         }, 1);
         def(taProto, "filter", function filter(cb) {
             const len = validateTypedArray(this);
-            if (typeof cb !== "function") throw new TypeErrorCtor("Callback is not a function");
+            if (!isCallable(cb)) throw new TypeErrorCtor("Callback is not a function");
             const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
             const kept = [];
             for (let i = 0; i < len; i++) {
@@ -1236,7 +1232,7 @@
         }, 1);
         def(taProto, "reduce", function reduce(cb) {
             const len = validateTypedArray(this);
-            if (typeof cb !== "function") throw new TypeErrorCtor("Callback is not a function");
+            if (!isCallable(cb)) throw new TypeErrorCtor("Callback is not a function");
             let i = 0;
             let acc;
             if (arguments.length >= 2) {
@@ -1251,7 +1247,7 @@
         }, 1);
         def(taProto, "reduceRight", function reduceRight(cb) {
             const len = validateTypedArray(this);
-            if (typeof cb !== "function") throw new TypeErrorCtor("Callback is not a function");
+            if (!isCallable(cb)) throw new TypeErrorCtor("Callback is not a function");
             let i = len - 1;
             let acc;
             if (arguments.length >= 2) {
@@ -1265,21 +1261,21 @@
         }, 1);
         def(taProto, "some", function some(cb) {
             const len = validateTypedArray(this);
-            if (typeof cb !== "function") throw new TypeErrorCtor("Callback is not a function");
+            if (!isCallable(cb)) throw new TypeErrorCtor("Callback is not a function");
             const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
             for (let i = 0; i < len; i++) if (vmCall(cb, thisArg, this[i], i, this)) return true;
             return false;
         }, 1);
         def(taProto, "every", function every(cb) {
             const len = validateTypedArray(this);
-            if (typeof cb !== "function") throw new TypeErrorCtor("Callback is not a function");
+            if (!isCallable(cb)) throw new TypeErrorCtor("Callback is not a function");
             const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
             for (let i = 0; i < len; i++) if (!vmCall(cb, thisArg, this[i], i, this)) return false;
             return true;
         }, 1);
         def(taProto, "find", function find(cb) {
             const len = validateTypedArray(this);
-            if (typeof cb !== "function") throw new TypeErrorCtor("Callback is not a function");
+            if (!isCallable(cb)) throw new TypeErrorCtor("Callback is not a function");
             const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
             for (let i = 0; i < len; i++) {
                 const v = this[i];
@@ -1289,14 +1285,14 @@
         }, 1);
         def(taProto, "findIndex", function findIndex(cb) {
             const len = validateTypedArray(this);
-            if (typeof cb !== "function") throw new TypeErrorCtor("Callback is not a function");
+            if (!isCallable(cb)) throw new TypeErrorCtor("Callback is not a function");
             const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
             for (let i = 0; i < len; i++) if (vmCall(cb, thisArg, this[i], i, this)) return i;
             return -1;
         }, 1);
         def(taProto, "findLast", function findLast(cb) {
             const len = validateTypedArray(this);
-            if (typeof cb !== "function") throw new TypeErrorCtor("Callback is not a function");
+            if (!isCallable(cb)) throw new TypeErrorCtor("Callback is not a function");
             const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
             for (let i = len - 1; i >= 0; i--) {
                 const v = this[i];
@@ -1306,13 +1302,13 @@
         }, 1);
         def(taProto, "findLastIndex", function findLastIndex(cb) {
             const len = validateTypedArray(this);
-            if (typeof cb !== "function") throw new TypeErrorCtor("Callback is not a function");
+            if (!isCallable(cb)) throw new TypeErrorCtor("Callback is not a function");
             const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
             for (let i = len - 1; i >= 0; i--) if (vmCall(cb, thisArg, this[i], i, this)) return i;
             return -1;
         }, 1);
         def(taProto, "sort", function sort(comparefn) {
-            if (comparefn !== undefined && typeof comparefn !== "function") {
+            if (comparefn !== undefined && !isCallable(comparefn)) {
                 throw new TypeErrorCtor("The comparison function must be either a function or undefined");
             }
             const len = validateTypedArray(this, true);
@@ -1342,7 +1338,7 @@
             return taCtorByTag[taKind(exemplar)];
         }
         def(taProto, "toSorted", function toSorted(comparefn) {
-            if (comparefn !== undefined && typeof comparefn !== "function") {
+            if (comparefn !== undefined && !isCallable(comparefn)) {
                 throw new TypeErrorCtor("The comparison function must be either a function or undefined");
             }
             const len = validateTypedArray(this);
@@ -1553,7 +1549,7 @@
             }, 0);
             def(taCtor, "from", function from(source, mapfn, thisArg) {
                 if (!isConstructor(this)) throw new TypeErrorCtor("TypedArray.from requires a constructor");
-                if (mapfn !== undefined && typeof mapfn !== "function") throw new TypeErrorCtor("mapfn must be a function");
+                if (mapfn !== undefined && !isCallable(mapfn)) throw new TypeErrorCtor("mapfn must be a function");
                 const method = source[symIterator];
                 const items = method !== undefined && method !== null ? valuesOf(source, method) : toObj(source);
                 const len = toLength(items.length);
@@ -1584,7 +1580,7 @@
                 const concreteProto = NativeTA.prototype;
                 const bpe = NativeTA.BYTES_PER_ELEMENT;
                 const WrappedTA = function (arg0, arg1, arg2) {
-                    if (!new.target) throw new TypeErrorCtor("Constructor " + taName + " requires 'new'");
+                    if (new.target === undefined) throw new TypeErrorCtor("Constructor " + taName + " requires 'new'");
                     if (!isObj(arg0)) {
                         const len = toIndex(arg0);
                         return withProto(new NativeTA(len), new.target);
@@ -1777,13 +1773,13 @@
             }
             let attrType = undefined;
             if (options !== undefined) {
-                if (options == null || (typeof options !== "object" && typeof options !== "function")) {
+                if (!isObj(options)) {
                     reject(new TypeErrorCtor("Import options must be an object"));
                     return;
                 }
                 const attrs = options.with;
                 if (attrs !== undefined) {
-                    if (attrs == null || (typeof attrs !== "object" && typeof attrs !== "function")) {
+                    if (!isObj(attrs)) {
                         reject(new TypeErrorCtor("Import attributes must be an object"));
                         return;
                     }
@@ -1813,7 +1809,7 @@
                 promiseThen(load(spec, attrType, referrer, __vm__.realmId), (mid) => importNamespace(kind, mid, resolve, reject), reject);
                 return;
             }
-            if (typeof testLoader === "function") {
+            if (isCallable(testLoader)) {
                 promiseThen(vmCall(resolvePromise, PromiseCtor, undefined), () => {
                     let mid;
                     try {
@@ -1918,7 +1914,7 @@
 
     // --- Promise.try, Promise.resolve/reject, Promise.prototype.catch/finally, Promise.all/race/allSettled/any ---
     function newPromiseCapability(C) {
-        if (typeof C !== "function") {
+        if (!isCallable(C)) {
             throw new TypeErrorCtor("Promise constructor must be a function");
         }
         let resFn, rejFn;
@@ -1931,14 +1927,14 @@
         };
         __vm__.setMeta(execFn, "", 2, false);
         const promise = new C(execFn);
-        if (typeof resFn !== "function" || typeof rejFn !== "function") {
+        if (!isCallable(resFn) || !isCallable(rejFn)) {
             throw new TypeErrorCtor("Promise resolve or reject function is not callable");
         }
         return { promise: promise, resolve: resFn, reject: rejFn };
     }
 
     def(PromiseCtor, "try", function tryFn(callbackfn) {
-        if (this == null || typeof this !== "object" && typeof this !== "function") {
+        if (!isObj(this)) {
             throw new TypeErrorCtor("Promise.try requires a constructor receiver");
         }
         const cap = newPromiseCapability(this);
@@ -1954,7 +1950,7 @@
     });
 
     def(PromiseCtor, "resolve", function resolve(x) {
-        if (this == null || (typeof this !== "object" && typeof this !== "function")) {
+        if (!isObj(this)) {
             throw new TypeErrorCtor("Promise.resolve requires an object receiver");
         }
         if (slotOf(x) === "Promise" && x.constructor === this) {
@@ -2045,7 +2041,7 @@
         if (this === undefined || this === null) throw new TypeErrorCtor("Value is not async iterable");
         const method = this[symAsyncIterator];
         if (method === undefined || method === null) return asyncFromSync(openIterator(this, this[symIterator]));
-        if (typeof method !== "function") throw new TypeErrorCtor("Value is not async iterable");
+        if (!isCallable(method)) throw new TypeErrorCtor("Value is not async iterable");
         const iter = rApply(method, this, []);
         if (!isObj(iter)) throw new TypeErrorCtor("Async iterator is not an object");
         return iter;
@@ -2067,7 +2063,7 @@
         const { resolve, reject } = cap;
         const reaction = (handler, settle) => (value) => {
             let result = value;
-            if (typeof handler === "function") {
+            if (isCallable(handler)) {
                 try {
                     result = rApply(handler, undefined, [value]);
                 } catch (e) {
@@ -2083,7 +2079,7 @@
     }, FB_SPECIES);
 
     def(PromiseCtor, "reject", function reject(r) {
-        if (this == null || (typeof this !== "object" && typeof this !== "function")) {
+        if (!isObj(this)) {
             throw new TypeErrorCtor("Promise.reject requires an object receiver");
         }
         const cap = newPromiseCapability(this);
@@ -2097,11 +2093,11 @@
 
     def(PromiseCtor.prototype, "finally", function finallyFn(onFinally) {
         const promise = this;
-        if (promise == null || (typeof promise !== "object" && typeof promise !== "function")) {
+        if (!isObj(promise)) {
             throw new TypeErrorCtor("Promise.prototype.finally requires an object receiver");
         }
         const C = speciesConstructor(promise, PromiseCtor);
-        if (typeof onFinally !== "function") {
+        if (!isCallable(onFinally)) {
             return promise.then(onFinally, onFinally); // observable
         }
         const thenFinally = (value) => {
@@ -2125,7 +2121,7 @@
         let promiseResolve;
         try {
             promiseResolve = C.resolve;
-            if (typeof promiseResolve !== "function") {
+            if (!isCallable(promiseResolve)) {
                 throw new TypeErrorCtor("Promise.resolve is not a function");
             }
             const values = [];
@@ -2160,7 +2156,7 @@
         const cap = newPromiseCapability(C);
         try {
             const promiseResolve = C.resolve;
-            if (typeof promiseResolve !== "function") {
+            if (!isCallable(promiseResolve)) {
                 throw new TypeErrorCtor("Promise.resolve is not a function");
             }
             iterate(iterable, function (nextValue) {
@@ -2178,7 +2174,7 @@
         const cap = newPromiseCapability(C);
         try {
             const promiseResolve = C.resolve;
-            if (typeof promiseResolve !== "function") {
+            if (!isCallable(promiseResolve)) {
                 throw new TypeErrorCtor("Promise.resolve is not a function");
             }
             const values = [];
@@ -2221,7 +2217,7 @@
         const cap = newPromiseCapability(C);
         try {
             const promiseResolve = C.resolve;
-            if (typeof promiseResolve !== "function") {
+            if (!isCallable(promiseResolve)) {
                 throw new TypeErrorCtor("Promise.resolve is not a function");
             }
             const errors = [];
@@ -2275,7 +2271,7 @@
     });
 
     def(JSON, "isRawJSON", function isRawJSON(O) {
-        return O !== null && typeof O === "object" && vmCall(weakHas, rawJsonSet, O);
+        return isObj(O) && vmCall(weakHas, rawJsonSet, O);
     });
 
     // `node` is [value, source text or child nodes] from the parser, or undefined
@@ -2302,7 +2298,7 @@
     }
     def(JSON, "parse", function parse(text, reviver) {
         const source = toStr(text);
-        if (typeof reviver !== "function") return nativeJsonParse(source);
+        if (!isCallable(reviver)) return nativeJsonParse(source);
         const node = nativeJsonParse(source, true);
         return internalize({ "": node[0] }, "", reviver, node);
     }, 2);
@@ -2310,11 +2306,11 @@
     const booleanValueOf = Boolean.prototype.valueOf;
     const bigintValueOf = BigInt.prototype.valueOf;
     def(JSON, "stringify", function stringify(value, replacer, space) {
-        if (replacer === undefined && space === undefined && !(value !== null && typeof value === "object" && vmCall(weakHas, rawJsonSet, value))) {
+        if (replacer === undefined && space === undefined && !(isObj(value) && vmCall(weakHas, rawJsonSet, value))) {
             // Fast path when no replacer/space and no toJSON/rawJSON on top-level
             if (value === null || (!isObj(value) && typeof value !== "bigint")) return nativeJsonStringify(value);
         }
-        const replacerFn = typeof replacer === "function" ? replacer : null;
+        const replacerFn = isCallable(replacer) ? replacer : null;
         let propList = null;
         if (isArrayFn(replacer)) {
             propList = [];
@@ -2340,10 +2336,10 @@
             let val = holder[key];
             if (isObj(val) || typeof val === "bigint") {
                 const toJSON = val.toJSON;
-                if (typeof toJSON === "function") val = vmCall(toJSON, val, key);
+                if (isCallable(toJSON)) val = vmCall(toJSON, val, key);
             }
             if (replacerFn !== null) val = vmCall(replacerFn, holder, key, val);
-            if (val !== null && typeof val === "object") {
+            if (isObj(val)) {
                 if (vmCall(weakHas, rawJsonSet, val)) return val.rawJSON;
                 const slot = slotOf(val);
                 if (slot === "Number") val = +val;
@@ -2357,7 +2353,7 @@
             if (typeof val === "string") return nativeJsonStringify(val);
             if (typeof val === "number") return isFiniteFn(val) ? StringCtor(val) : "null";
             if (typeof val === "bigint") throw new TypeErrorCtor("Do not know how to serialize a BigInt");
-            if (typeof val !== "object") return undefined;
+            if (!isObj(val) || isCallable(val)) return undefined;
             for (let i = 0; i < stack.length; i++) {
                 if (stack[i] === val) throw new TypeErrorCtor("Converting circular structure to JSON");
             }
@@ -2399,13 +2395,13 @@
 
     def(Object.prototype, "__defineGetter__", function __defineGetter__(P, getter) {
         if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
-        if (typeof getter !== "function") throw new TypeErrorCtor("Getter must be a function");
+        if (!isCallable(getter)) throw new TypeErrorCtor("Getter must be a function");
         full.defineProperty(ObjectCtor(this), toKey(P), { __proto__: null, get: getter, enumerable: true, configurable: true });
     });
 
     def(Object.prototype, "__defineSetter__", function __defineSetter__(P, setter) {
         if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
-        if (typeof setter !== "function") throw new TypeErrorCtor("Setter must be a function");
+        if (!isCallable(setter)) throw new TypeErrorCtor("Setter must be a function");
         full.defineProperty(ObjectCtor(this), toKey(P), { __proto__: null, set: setter, enumerable: true, configurable: true });
     });
 
@@ -2506,7 +2502,7 @@
 
     // --- ES2025 Set.prototype set-algebra methods (GetSetRecord for any Set-like) ---
     function getSetRecord(obj) {
-        if (obj === null || (typeof obj !== "object" && typeof obj !== "function")) {
+        if (!isObj(obj)) {
             throw new TypeErrorCtor("Set method argument must be an object");
         }
         const rawSize = obj.size;
@@ -2515,9 +2511,9 @@
         const intSize = numSize === Infinity ? Infinity : numSize === -Infinity ? -Infinity : numSize - (numSize % 1);
         if (intSize < 0) throw new RangeErrorCtor("Set-like size must be non-negative");
         const has = obj.has;
-        if (typeof has !== "function") throw new TypeErrorCtor("Set-like object must have a callable has method");
+        if (!isCallable(has)) throw new TypeErrorCtor("Set-like object must have a callable has method");
         const keys = obj.keys;
-        if (typeof keys !== "function") throw new TypeErrorCtor("Set-like object must have a callable keys method");
+        if (!isCallable(keys)) throw new TypeErrorCtor("Set-like object must have a callable keys method");
         return { set: obj, size: intSize, has, keys };
     }
 
@@ -2787,7 +2783,7 @@
         if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
         const O = ObjectCtor(this);
         const len = toLength(O.length);
-        if (typeof callbackfn !== "function") throw new TypeErrorCtor("Callback is not a function");
+        if (!isCallable(callbackfn)) throw new TypeErrorCtor("Callback is not a function");
         const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
         for (let k = 0; k < len; k++) {
             k = vmNextPresentIndex(O, k, len);
@@ -2823,7 +2819,7 @@
         if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
         const O = ObjectCtor(this);
         const len = toLength(O.length);
-        if (typeof callbackfn !== "function") throw new TypeErrorCtor("Callback is not a function");
+        if (!isCallable(callbackfn)) throw new TypeErrorCtor("Callback is not a function");
         const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
         const A = arraySpeciesCreate(O, len);
         for (let k = 0; k < len; k++) {
@@ -2841,7 +2837,7 @@
         if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
         const O = ObjectCtor(this);
         const len = toLength(O.length);
-        if (typeof callbackfn !== "function") throw new TypeErrorCtor("Callback is not a function");
+        if (!isCallable(callbackfn)) throw new TypeErrorCtor("Callback is not a function");
         const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
         const A = arraySpeciesCreate(O, 0);
         let to = 0;
@@ -2863,7 +2859,7 @@
         if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
         const O = ObjectCtor(this);
         const len = toLength(O.length);
-        if (typeof callbackfn !== "function") throw new TypeErrorCtor("Callback is not a function");
+        if (!isCallable(callbackfn)) throw new TypeErrorCtor("Callback is not a function");
         const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
         for (let k = 0; k < len; k++) {
             k = vmNextPresentIndex(O, k, len);
@@ -2877,7 +2873,7 @@
         if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
         const O = ObjectCtor(this);
         const len = toLength(O.length);
-        if (typeof callbackfn !== "function") throw new TypeErrorCtor("Callback is not a function");
+        if (!isCallable(callbackfn)) throw new TypeErrorCtor("Callback is not a function");
         const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
         for (let k = 0; k < len; k++) {
             k = vmNextPresentIndex(O, k, len);
@@ -2891,7 +2887,7 @@
         if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
         const O = ObjectCtor(this);
         const len = toLength(O.length);
-        if (typeof predicate !== "function") throw new TypeErrorCtor("Predicate is not a function");
+        if (!isCallable(predicate)) throw new TypeErrorCtor("Predicate is not a function");
         const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
         for (let k = 0; k < len; k++) {
             const v = O[k];
@@ -2904,7 +2900,7 @@
         if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
         const O = ObjectCtor(this);
         const len = toLength(O.length);
-        if (typeof predicate !== "function") throw new TypeErrorCtor("Predicate is not a function");
+        if (!isCallable(predicate)) throw new TypeErrorCtor("Predicate is not a function");
         const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
         for (let k = 0; k < len; k++) {
             if (vmCall(predicate, thisArg, O[k], k, O)) return k;
@@ -2916,7 +2912,7 @@
         if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
         const O = ObjectCtor(this);
         const len = toLength(O.length);
-        if (typeof callbackfn !== "function") throw new TypeErrorCtor("Callback is not a function");
+        if (!isCallable(callbackfn)) throw new TypeErrorCtor("Callback is not a function");
         let k = 0;
         let acc;
         if (arguments.length >= 2) {
@@ -3048,7 +3044,7 @@
 
     const symIsConcatSpreadable = Symbol.isConcatSpreadable;
     function isConcatSpreadable(O) {
-        if (!isObjVal(O)) return false;
+        if (!isObj(O)) return false;
         const spreadable = O[symIsConcatSpreadable];
         if (spreadable !== undefined) return !!spreadable;
         return isArrayFn(O);
@@ -3092,11 +3088,11 @@
     def(ArrayCtor, "from", function from(items, mapfn, thisArg) {
         const C = this;
         const mapping = mapfn !== undefined;
-        if (mapping && typeof mapfn !== "function") throw new TypeErrorCtor("mapfn must be a function");
+        if (mapping && !isCallable(mapfn)) throw new TypeErrorCtor("mapfn must be a function");
         if (items === null || items === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
         const usingIterator = items[symIterator];
         if (usingIterator !== undefined && usingIterator !== null) {
-            if (typeof usingIterator !== "function") throw new TypeErrorCtor("Symbol.iterator is not a function");
+            if (!isCallable(usingIterator)) throw new TypeErrorCtor("Symbol.iterator is not a function");
             const A = isConstructor(C) ? new C() : [];
             const rec = openIterator(items, usingIterator);
             for (let k = 0; ; k++) {
@@ -3129,12 +3125,12 @@
         const vmBoundTarget = __vm__.boundTarget;
         const hasInstFn = __vm__.setMeta(function (V) {
             const F = this;
-            if (typeof F !== "function") return false;
+            if (!isCallable(F)) return false;
             const bound = vmBoundTarget(F);
             if (bound !== undefined) return V instanceof bound;
-            if (!isObjVal(V)) return false;
+            if (!isObj(V)) return false;
             const P = F.prototype;
-            if (!isObjVal(P)) {
+            if (!isObj(P)) {
                 throw new TypeErrorCtor("Function has non-object prototype in instanceof check");
             }
             let O = V;
@@ -3157,7 +3153,7 @@
         def(Iterator.prototype, Symbol.dispose, function dispose() {
             const ret = this.return;
             if (ret !== undefined && ret !== null) {
-                if (typeof ret !== "function") throw new TypeErrorCtor("return is not a function");
+                if (!isCallable(ret)) throw new TypeErrorCtor("return is not a function");
                 vmCall(ret, this);
             }
         }, 0);
@@ -3180,7 +3176,7 @@
                         resolve(undefined);
                         return;
                     }
-                    if (typeof ret !== "function") {
+                    if (!isCallable(ret)) {
                         reject(new TypeErrorCtor("return is not a function"));
                         return;
                     }
@@ -3213,7 +3209,7 @@
     const dateProto = Date.prototype;
 
     function dateToPrimitive(hint) {
-        if (this === null || (typeof this !== "object" && typeof this !== "function")) {
+        if (!isObj(this)) {
             throw new TypeErrorCtor("Date.prototype[Symbol.toPrimitive] called on non-object");
         }
         let tryFirst;
@@ -3223,9 +3219,9 @@
         const order = tryFirst === "string" ? ["toString", "valueOf"] : ["valueOf", "toString"];
         for (let i = 0; i < 2; i++) {
             const m = this[order[i]];
-            if (typeof m === "function") {
+            if (isCallable(m)) {
                 const res = vmCall(m, this);
-                if (res === null || (typeof res !== "object" && typeof res !== "function")) return res;
+                if (!isObj(res)) return res;
             }
         }
         throw new TypeErrorCtor("Cannot convert object to primitive value");
@@ -3253,7 +3249,7 @@
     // GetWrappedValue. The wrapped function belongs to this realm.
     function wrapValue(v) {
         if (!isObj(v)) return v;
-        if (typeof v !== "function") throw new TypeErrorCtor("Only primitive values and functions can leave their ShadowRealm");
+        if (!isCallable(v)) throw new TypeErrorCtor("Only primitive values and functions can leave their ShadowRealm");
         const wrapped = {
             call(...args) {
                 let result;
@@ -3390,7 +3386,7 @@
         const nativeABResize = abProto.resize;
 
         const WrappedAB = function ArrayBuffer(length, options) {
-            if (!new.target) {
+            if (new.target === undefined) {
                 throw new TypeErrorCtor("Constructor ArrayBuffer requires 'new'");
             }
             const byteLength = toIndex(length);
@@ -3454,7 +3450,7 @@
         const nativeSABGrow = sabProto.grow;
 
         const WrappedSAB = function SharedArrayBuffer(length, options) {
-            if (!new.target) {
+            if (new.target === undefined) {
                 throw new TypeErrorCtor("Constructor SharedArrayBuffer requires 'new'");
             }
             const byteLength = toIndex(length);
@@ -3494,7 +3490,7 @@
     // --- Atomics ES262 ValidateIntegerTypedArray + ValidateAtomicAccess + waitAsync ---
     if (typeof Atomics === "object" && Atomics !== null) {
         const isValidAtomicTA = function (ta, waitableOnly) {
-            if (ta === null || typeof ta !== "object") return false;
+            if (!isObj(ta)) return false;
             const name = taKind(ta);
             if (waitableOnly) return name === "Int32Array" || name === "BigInt64Array";
             return name !== undefined && name !== "Uint8ClampedArray" && name !== "Float16Array"
@@ -3650,11 +3646,11 @@
         const C = this;
         const cap = newPromiseCapability(C);
         try {
-            if (promises === null || (typeof promises !== "object" && typeof promises !== "function")) {
+            if (!isObj(promises)) {
                 throw new TypeErrorCtor("Promise.allKeyed requires an object");
             }
             const resolveMethod = C.resolve;
-            if (typeof resolveMethod !== "function") throw new TypeErrorCtor("Promise.resolve is not a function");
+            if (!isCallable(resolveMethod)) throw new TypeErrorCtor("Promise.resolve is not a function");
             const ownKeys = reflectOwnKeys(promises);
             const entries = [];
             for (let i = 0; i < ownKeys.length; i++) {
@@ -3699,11 +3695,11 @@
         const C = this;
         const cap = newPromiseCapability(C);
         try {
-            if (promises === null || (typeof promises !== "object" && typeof promises !== "function")) {
+            if (!isObj(promises)) {
                 throw new TypeErrorCtor("Promise.allSettledKeyed requires an object");
             }
             const resolveMethod = C.resolve;
-            if (typeof resolveMethod !== "function") throw new TypeErrorCtor("Promise.resolve is not a function");
+            if (!isCallable(resolveMethod)) throw new TypeErrorCtor("Promise.resolve is not a function");
             const ownKeys = reflectOwnKeys(promises);
             const entries = [];
             for (let i = 0; i < ownKeys.length; i++) {
@@ -3760,14 +3756,14 @@
     }, 2);
     def(mapProto, "getOrInsertComputed", function getOrInsertComputed(key, callbackfn) {
         const found = rApply(mapHas, this, [key]);
-        if (typeof callbackfn !== "function") throw new TypeErrorCtor("callbackfn is not a function");
+        if (!isCallable(callbackfn)) throw new TypeErrorCtor("callbackfn is not a function");
         if (found) return rApply(mapGet, this, [key]);
         const value = callbackfn(key === 0 ? 0 : key);
         rApply(mapSet, this, [key, value]);
         return value;
     }, 2);
     function canBeHeldWeakly(key) {
-        if (key !== null && (typeof key === "object" || typeof key === "function")) return true;
+        if (isObj(key)) return true;
         if (typeof key === "symbol" && symbolKeyFor(key) === undefined) return true;
         return false;
     }
@@ -3776,12 +3772,12 @@
         const NativeWeakMap = WeakMap;
         const weakMapProto = NativeWeakMap.prototype;
         const WeakMapWrapper = function WeakMap(iterable) {
-            if (!new.target) throw new TypeErrorCtor("Constructor WeakMap requires 'new'");
+            if (new.target === undefined) throw new TypeErrorCtor("Constructor WeakMap requires 'new'");
             const obj = new NativeWeakMap();
             if (new.target !== WeakMapWrapper) objectSetPrototypeOf(obj, protoFor(new.target, weakMapProto));
             if (iterable === undefined || iterable === null) return obj;
             const adder = obj.set;
-            if (typeof adder !== "function") throw new TypeErrorCtor("WeakMap.prototype.set is not a function");
+            if (!isCallable(adder)) throw new TypeErrorCtor("WeakMap.prototype.set is not a function");
             iterate(iterable, function (item) {
                 if (!isObj(item)) throw new TypeErrorCtor("Iterator value is not an entry object");
                 const k = item[0];
@@ -3805,7 +3801,7 @@
         def(weakMapProto, "getOrInsertComputed", function getOrInsertComputed(key, callbackfn) {
             const found = rApply(wmHas, this, [key]);
             if (!canBeHeldWeakly(key)) throw new TypeErrorCtor("Invalid value used as weak map key");
-            if (typeof callbackfn !== "function") throw new TypeErrorCtor("callbackfn is not a function");
+            if (!isCallable(callbackfn)) throw new TypeErrorCtor("callbackfn is not a function");
             if (found) return rApply(wmGet, this, [key]);
             const value = callbackfn(key);
             rApply(wmSet, this, [key, value]);
@@ -3817,12 +3813,12 @@
         const NativeWeakSet = WeakSet;
         const weakSetProto = NativeWeakSet.prototype;
         const WeakSetWrapper = function WeakSet(iterable) {
-            if (!new.target) throw new TypeErrorCtor("Constructor WeakSet requires 'new'");
+            if (new.target === undefined) throw new TypeErrorCtor("Constructor WeakSet requires 'new'");
             const obj = new NativeWeakSet();
             if (new.target !== WeakSetWrapper) objectSetPrototypeOf(obj, protoFor(new.target, weakSetProto));
             if (iterable === undefined || iterable === null) return obj;
             const adder = obj.add;
-            if (typeof adder !== "function") throw new TypeErrorCtor("WeakSet.prototype.add is not a function");
+            if (!isCallable(adder)) throw new TypeErrorCtor("WeakSet.prototype.add is not a function");
             iterate(iterable, function (item) {
                 rApply(adder, obj, [item]);
             });
@@ -3849,7 +3845,7 @@
             return i;
         };
         const DataViewWrapper = function DataView(buffer, byteOffset, byteLength) {
-            if (!new.target) throw new TypeErrorCtor("Constructor DataView requires 'new'");
+            if (new.target === undefined) throw new TypeErrorCtor("Constructor DataView requires 'new'");
             const isShared = slotOf(buffer) === "SharedArrayBuffer";
             if (!isShared && slotOf(buffer) !== "ArrayBuffer") {
                 throw new TypeErrorCtor("First argument to DataView constructor must be an ArrayBuffer");
@@ -3925,7 +3921,7 @@
         const dsState = new WeakMap();
         const dsProto = DisposableStack.prototype;
         const DisposableStackCtor = function DisposableStack() {
-            if (!new.target) throw new TypeErrorCtor("Constructor DisposableStack requires 'new'");
+            if (new.target === undefined) throw new TypeErrorCtor("Constructor DisposableStack requires 'new'");
             const obj = objectCreate(protoFor(new.target, dsProto));
             vmCall(weakSet, dsState, obj, { disposed: false, stack: [] });
             return obj;
@@ -3936,7 +3932,7 @@
         defineProperty(dsProto, Symbol.toStringTag, { value: "DisposableStack", writable: false, enumerable: false, configurable: true });
 
         function getDsState(self, name) {
-            const st = isObjVal(self) ? vmCall(weakGet, dsState, self) : undefined;
+            const st = isObj(self) ? vmCall(weakGet, dsState, self) : undefined;
             if (!st) throw new TypeErrorCtor("DisposableStack.prototype." + name + " called on incompatible receiver");
             return st;
         }
@@ -3949,9 +3945,9 @@
             const st = getDsState(this, "use");
             if (st.disposed) throw new ReferenceErrorCtor("DisposableStack has already been disposed");
             if (value === null || value === undefined) return value;
-            if (!isObjVal(value)) throw new TypeErrorCtor("DisposableStack.prototype.use requires an object or null/undefined");
+            if (!isObj(value)) throw new TypeErrorCtor("DisposableStack.prototype.use requires an object or null/undefined");
             const method = value[symDispose];
-            if (typeof method !== "function") throw new TypeErrorCtor("Object is not disposable");
+            if (!isCallable(method)) throw new TypeErrorCtor("Object is not disposable");
             vmCall(arrPush, st.stack, { value: value, method: method });
             return value;
         }, 1);
@@ -3959,7 +3955,7 @@
         def(dsProto, "adopt", function adopt(value, onDispose) {
             const st = getDsState(this, "adopt");
             if (st.disposed) throw new ReferenceErrorCtor("DisposableStack has already been disposed");
-            if (typeof onDispose !== "function") throw new TypeErrorCtor("onDispose is not a function");
+            if (!isCallable(onDispose)) throw new TypeErrorCtor("onDispose is not a function");
             vmCall(arrPush, st.stack, { value: undefined, method: function () { return onDispose(value); } });
             return value;
         }, 2);
@@ -3967,7 +3963,7 @@
         def(dsProto, "defer", function defer(onDispose) {
             const st = getDsState(this, "defer");
             if (st.disposed) throw new ReferenceErrorCtor("DisposableStack has already been disposed");
-            if (typeof onDispose !== "function") throw new TypeErrorCtor("onDispose is not a function");
+            if (!isCallable(onDispose)) throw new TypeErrorCtor("onDispose is not a function");
             vmCall(arrPush, st.stack, { value: undefined, method: onDispose });
         }, 1);
 
@@ -4026,7 +4022,7 @@
         const adsState = new WeakMap();
         const adsProto = AsyncDisposableStack.prototype;
         const AsyncDisposableStackCtor = function AsyncDisposableStack() {
-            if (!new.target) throw new TypeErrorCtor("Constructor AsyncDisposableStack requires 'new'");
+            if (new.target === undefined) throw new TypeErrorCtor("Constructor AsyncDisposableStack requires 'new'");
             const obj = objectCreate(protoFor(new.target, adsProto));
             vmCall(weakSet, adsState, obj, { disposed: false, stack: [] });
             return obj;
@@ -4037,7 +4033,7 @@
         defineProperty(adsProto, Symbol.toStringTag, { value: "AsyncDisposableStack", writable: false, enumerable: false, configurable: true });
 
         const getAdsState = function (recv, name) {
-            const st = (recv !== null && (typeof recv === "object" || typeof recv === "function")) ? vmCall(weakGet, adsState, recv) : undefined;
+            const st = isObj(recv) ? vmCall(weakGet, adsState, recv) : undefined;
             if (!st) throw new TypeErrorCtor("AsyncDisposableStack.prototype." + name + " called on incompatible receiver");
             return st;
         };
@@ -4054,7 +4050,7 @@
                 vmCall(arrPush, st.stack, { value: undefined, method: undefined, isSync: false });
                 return value;
             }
-            if (typeof value !== "object" && typeof value !== "function") {
+            if (!isObj(value)) {
                 throw new TypeErrorCtor("AsyncDisposableStack.prototype.use requires an object or null/undefined");
             }
             let method = value[symAsyncDispose];
@@ -4063,7 +4059,7 @@
                 method = value[symDispose];
                 isSync = true;
             }
-            if (typeof method !== "function") {
+            if (!isCallable(method)) {
                 throw new TypeErrorCtor("Object is not async disposable");
             }
             vmCall(arrPush, st.stack, { value: value, method: method, isSync: isSync });
@@ -4073,7 +4069,7 @@
         def(adsProto, "adopt", function adopt(value, onDisposeAsync) {
             const st = getAdsState(this, "adopt");
             if (st.disposed) throw new ReferenceErrorCtor("AsyncDisposableStack has already been disposed");
-            if (typeof onDisposeAsync !== "function") {
+            if (!isCallable(onDisposeAsync)) {
                 throw new TypeErrorCtor("onDisposeAsync must be a function");
             }
             vmCall(arrPush, st.stack, {
@@ -4087,7 +4083,7 @@
         def(adsProto, "defer", function defer(onDisposeAsync) {
             const st = getAdsState(this, "defer");
             if (st.disposed) throw new ReferenceErrorCtor("AsyncDisposableStack has already been disposed");
-            if (typeof onDisposeAsync !== "function") {
+            if (!isCallable(onDisposeAsync)) {
                 throw new TypeErrorCtor("onDisposeAsync must be a function");
             }
             vmCall(arrPush, st.stack, { value: undefined, method: onDisposeAsync, isSync: false });
@@ -4471,33 +4467,30 @@
         function getTrap(handler, trapName) {
             const trap = handler[trapName];
             if (trap === undefined || trap === null) return undefined;
-            if (typeof trap !== "function") {
+            if (!isCallable(trap)) {
                 throw new TypeErrorCtor("Proxy trap '" + trapName + "' is not a function");
             }
             return trap;
         }
-        function isObjLike(v) {
-            return v !== null && (typeof v === "object" || typeof v === "function");
-        }
         function toPropKey(p) {
             if (typeof p === "string" || typeof p === "symbol") return p;
-            if (!isObjLike(p)) return "" + p;
+            if (!isObj(p)) return "" + p;
             const toPrim = p[symToPrimitive];
             if (toPrim !== undefined && toPrim !== null) {
-                if (typeof toPrim !== "function") throw new TypeErrorCtor("@@toPrimitive is not a function");
+                if (!isCallable(toPrim)) throw new TypeErrorCtor("@@toPrimitive is not a function");
                 const res = vmCall(toPrim, p, "string");
-                if (isObjLike(res)) throw new TypeErrorCtor("Cannot convert object to primitive value");
+                if (isObj(res)) throw new TypeErrorCtor("Cannot convert object to primitive value");
                 return typeof res === "symbol" ? res : "" + res;
             }
             const ts = p.toString;
-            if (typeof ts === "function") {
+            if (isCallable(ts)) {
                 const res = vmCall(ts, p);
-                if (!isObjLike(res)) return typeof res === "symbol" ? res : "" + res;
+                if (!isObj(res)) return typeof res === "symbol" ? res : "" + res;
             }
             const vo = p.valueOf;
-            if (typeof vo === "function") {
+            if (isCallable(vo)) {
                 const res = vmCall(vo, p);
-                if (!isObjLike(res)) return typeof res === "symbol" ? res : "" + res;
+                if (!isObj(res)) return typeof res === "symbol" ? res : "" + res;
             }
             throw new TypeErrorCtor("Cannot convert object to primitive value");
         }
@@ -4509,7 +4502,7 @@
             return d !== undefined && ("get" in d || "set" in d);
         }
         function toPropDesc(Obj) {
-            if (!isObjLike(Obj)) throw new TypeErrorCtor("Property description must be an object");
+            if (!isObj(Obj)) throw new TypeErrorCtor("Property description must be an object");
             const desc = { __proto__: null };
             if ("enumerable" in Obj) desc.enumerable = !!Obj.enumerable;
             if ("configurable" in Obj) desc.configurable = !!Obj.configurable;
@@ -4517,12 +4510,12 @@
             if ("writable" in Obj) desc.writable = !!Obj.writable;
             if ("get" in Obj) {
                 const g = Obj.get;
-                if (g !== undefined && typeof g !== "function") throw new TypeErrorCtor("Getter must be a function");
+                if (g !== undefined && !isCallable(g)) throw new TypeErrorCtor("Getter must be a function");
                 desc.get = g;
             }
             if ("set" in Obj) {
                 const s = Obj.set;
-                if (s !== undefined && typeof s !== "function") throw new TypeErrorCtor("Setter must be a function");
+                if (s !== undefined && !isCallable(s)) throw new TypeErrorCtor("Setter must be a function");
                 desc.set = s;
             }
             if (("get" in desc || "set" in desc) && ("value" in desc || "writable" in desc)) {
@@ -4577,7 +4570,7 @@
 
         // User code that the native defineProperty would need: ToUint32 and ToNumber of an array length
         function convertLength(O, key, desc) {
-            if (key === "length" && isObjLike(desc.value) && slotOf(O) === "Array") {
+            if (key === "length" && isObj(desc.value) && slotOf(O) === "Array") {
                 const len = desc.value >>> 0;
                 if (len !== +desc.value) throw new RangeErrorCtor("Invalid array length");
                 desc.value = len;
@@ -4605,7 +4598,7 @@
         }
 
         function reflDefineProperty(O, P, Attributes) {
-            if (!isObjLike(O)) throw new TypeErrorCtor("Reflect.defineProperty called on non-object");
+            if (!isObj(O)) throw new TypeErrorCtor("Reflect.defineProperty called on non-object");
             const key = toPropKey(P);
             const desc = toPropDesc(Attributes);
             const pi = proxyInfo(O);
@@ -4652,7 +4645,7 @@
         }
 
         function objDefineProperty(O, P, Attributes) {
-            if (!isObjLike(O)) throw new TypeErrorCtor("Object.defineProperty called on non-object");
+            if (!isObj(O)) throw new TypeErrorCtor("Object.defineProperty called on non-object");
             const pi = proxyInfo(O);
             if (pi !== undefined) {
                 const ok = reflDefineProperty(O, P, Attributes);
@@ -4674,7 +4667,7 @@
             return desc === undefined ? undefined : rawSetProto(desc, null);
         }
         function reflGetOwnPropDesc(O, P) {
-            if (!isObjLike(O)) throw new TypeErrorCtor("Reflect.getOwnPropertyDescriptor called on non-object");
+            if (!isObj(O)) throw new TypeErrorCtor("Reflect.getOwnPropertyDescriptor called on non-object");
             const key = toPropKey(P);
             const pi = proxyInfo(O);
             if (pi === null) throw new TypeErrorCtor("Cannot perform 'getOwnPropertyDescriptor' on a proxy that has been revoked");
@@ -4683,7 +4676,7 @@
                 const trap = getTrap(handler, "getOwnPropertyDescriptor");
                 if (trap === undefined) return reflGetOwnPropDesc(target, key);
                 const res = rApply(trap, handler, [target, key]);
-                if (res !== undefined && !isObjLike(res)) {
+                if (res !== undefined && !isObj(res)) {
                     throw new TypeErrorCtor("'getOwnPropertyDescriptor' on proxy: trap returned neither object nor undefined");
                 }
                 const targetDesc = internalDesc(target, key);
@@ -4743,7 +4736,7 @@
         }, 1);
 
         def(Object.prototype, "isPrototypeOf", function isPrototypeOf(V) {
-            if (!isObjLike(V)) return false;
+            if (!isObj(V)) return false;
             if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
             const O = ObjectCtor(this);
             let cur = V;
@@ -4757,7 +4750,7 @@
         // ES2025 Iterator.prototype[Symbol.toStringTag] & Iterator.prototype.constructor accessors
         if (iterProto) {
             function setterIgnoringProto(thisVal, home, p, v) {
-                if (!isObjLike(thisVal)) {
+                if (!isObj(thisVal)) {
                     throw new TypeErrorCtor("Cannot set property on non-object");
                 }
                 if (thisVal === home) {
@@ -4790,7 +4783,7 @@
         }
 
         function reflOwnKeys(O) {
-            if (!isObjLike(O)) throw new TypeErrorCtor("Reflect.ownKeys called on non-object");
+            if (!isObj(O)) throw new TypeErrorCtor("Reflect.ownKeys called on non-object");
             const pi = proxyInfo(O);
             if (pi === null) throw new TypeErrorCtor("Cannot perform 'ownKeys' on a proxy that has been revoked");
             if (pi !== undefined) {
@@ -4798,7 +4791,7 @@
                 const trap = getTrap(handler, "ownKeys");
                 if (trap === undefined) return reflOwnKeys(target);
                 const list = rApply(trap, handler, [target]);
-                if (!isObjLike(list)) throw new TypeErrorCtor("'ownKeys' on proxy: trap returned non-object");
+                if (!isObj(list)) throw new TypeErrorCtor("'ownKeys' on proxy: trap returned non-object");
                 const len = toLength(list.length);
                 const keys = [];
                 for (let i = 0; i < len; i++) {
@@ -4889,7 +4882,7 @@
         }
 
         function reflHas(O, P) {
-            if (!isObjLike(O)) throw new TypeErrorCtor("Reflect.has called on non-object");
+            if (!isObj(O)) throw new TypeErrorCtor("Reflect.has called on non-object");
             const key = toPropKey(P);
             const pi = proxyInfo(O);
             if (pi === null) throw new TypeErrorCtor("Cannot perform 'has' on a proxy that has been revoked");
@@ -4910,7 +4903,7 @@
         }
 
         function reflDeleteProperty(O, P) {
-            if (!isObjLike(O)) throw new TypeErrorCtor("Reflect.deleteProperty called on non-object");
+            if (!isObj(O)) throw new TypeErrorCtor("Reflect.deleteProperty called on non-object");
             const key = toPropKey(P);
             const pi = proxyInfo(O);
             if (pi === null) throw new TypeErrorCtor("Cannot perform 'deleteProperty' on a proxy that has been revoked");
@@ -4930,7 +4923,7 @@
         }
 
         function reflGetProto(O) {
-            if (!isObjLike(O)) throw new TypeErrorCtor("Reflect.getPrototypeOf called on non-object");
+            if (!isObj(O)) throw new TypeErrorCtor("Reflect.getPrototypeOf called on non-object");
             const pi = proxyInfo(O);
             if (pi === null) throw new TypeErrorCtor("Cannot perform 'getPrototypeOf' on a proxy that has been revoked");
             if (pi !== undefined) {
@@ -4938,7 +4931,7 @@
                 const trap = getTrap(handler, "getPrototypeOf");
                 if (trap === undefined) return reflGetProto(target);
                 const res = rApply(trap, handler, [target]);
-                if (res !== null && !isObjLike(res)) {
+                if (res !== null && !isObj(res)) {
                     throw new TypeErrorCtor("'getPrototypeOf' on proxy: trap returned neither object nor null");
                 }
                 if (!reflIsExtensible(target) && res !== reflGetProto(target)) {
@@ -4957,8 +4950,8 @@
         }
 
         function reflSetProto(O, proto) {
-            if (!isObjLike(O)) throw new TypeErrorCtor("Reflect.setPrototypeOf called on non-object");
-            if (proto !== null && !isObjLike(proto)) throw new TypeErrorCtor("Object prototype may only be an Object or null");
+            if (!isObj(O)) throw new TypeErrorCtor("Reflect.setPrototypeOf called on non-object");
+            if (proto !== null && !isObj(proto)) throw new TypeErrorCtor("Object prototype may only be an Object or null");
             const pi = proxyInfo(O);
             if (pi === null) throw new TypeErrorCtor("Cannot perform 'setPrototypeOf' on a proxy that has been revoked");
             if (pi !== undefined) {
@@ -5001,7 +4994,7 @@
         }
 
         function reflIsExtensible(O) {
-            if (!isObjLike(O)) throw new TypeErrorCtor("Reflect.isExtensible called on non-object");
+            if (!isObj(O)) throw new TypeErrorCtor("Reflect.isExtensible called on non-object");
             const pi = proxyInfo(O);
             if (pi === null) throw new TypeErrorCtor("Cannot perform 'isExtensible' on a proxy that has been revoked");
             if (pi !== undefined) {
@@ -5018,7 +5011,7 @@
         }
 
         function objIsExtensible(O) {
-            if (!isObjLike(O)) return false;
+            if (!isObj(O)) return false;
             const pi = proxyInfo(O);
             if (pi !== undefined) return reflIsExtensible(O);
             return origIsExt(O);
@@ -5026,7 +5019,7 @@
 
         const vmPreventExtensions = Reflect.preventExtensions;
         function reflPreventExtensions(O) {
-            if (!isObjLike(O)) throw new TypeErrorCtor("Reflect.preventExtensions called on non-object");
+            if (!isObj(O)) throw new TypeErrorCtor("Reflect.preventExtensions called on non-object");
             const pi = proxyInfo(O);
             if (pi === null) throw new TypeErrorCtor("Cannot perform 'preventExtensions' on a proxy that has been revoked");
             if (pi !== undefined) {
@@ -5043,7 +5036,7 @@
         }
 
         function objPreventExtensions(O) {
-            if (!isObjLike(O)) return O;
+            if (!isObj(O)) return O;
             const pi = proxyInfo(O);
             if (pi !== undefined) {
                 if (!reflPreventExtensions(O)) throw new TypeErrorCtor("'preventExtensions' on proxy: trap returned falsish");
@@ -5061,7 +5054,7 @@
         const origReflSet = Reflect.set;
 
         function reflGet(O, P, Receiver) {
-            if (!isObjLike(O)) throw new TypeErrorCtor("Reflect.get called on non-object");
+            if (!isObj(O)) throw new TypeErrorCtor("Reflect.get called on non-object");
             const key = toPropKey(P);
             const recv = arguments.length >= 3 ? Receiver : O;
             const pi = proxyInfo(O);
@@ -5095,7 +5088,7 @@
             }
             if (isDataDesc(ownDesc)) {
                 if (!ownDesc.writable) return false;
-                if (!isObjLike(Receiver)) return false;
+                if (!isObj(Receiver)) return false;
                 const existing = internalDesc(Receiver, P);
                 if (existing !== undefined) {
                     if (isAccessorDesc(existing)) return false;
@@ -5111,7 +5104,7 @@
         }
 
         function reflSet(O, P, V, Receiver) {
-            if (!isObjLike(O)) throw new TypeErrorCtor("Reflect.set called on non-object");
+            if (!isObj(O)) throw new TypeErrorCtor("Reflect.set called on non-object");
             const key = toPropKey(P);
             const recv = arguments.length >= 4 ? Receiver : O;
             const pi = proxyInfo(O);
@@ -5188,7 +5181,7 @@
         __vm__.defineRootHook("[constructScript]", (F, args, newTarget) =>
             constructWith(F, args, newTarget, protoFor(newTarget, ObjectCtor.prototype)));
         __vm__.defineRootHook("[constructExotic]", (Ctor, args, newTarget) => {
-            if (Ctor === PromiseCtor && (args.length === 0 || typeof args[0] !== "function")) throw new TypeErrorCtor("Promise resolver is not a function");
+            if (Ctor === PromiseCtor && (args.length === 0 || !isCallable(args[0]))) throw new TypeErrorCtor("Promise resolver is not a function");
             const defaultProto = Ctor.prototype;
             const proto = protoFor(newTarget, defaultProto);
             const obj = Reflect_construct(Ctor, args);
@@ -5251,7 +5244,7 @@
         }
 
         function objFreeze(O) {
-            if (!isObjLike(O)) return O;
+            if (!isObj(O)) return O;
             // Elements of a typed array can not be frozen, unless they already are
             if (slotOf(O) === "TypedArray" && (!vmPreventExtensions(O) || 0 in O && !vmTaInfo(O, 4))) throw new TypeErrorCtor("Cannot freeze array buffer views with elements");
             if (proxyInfo(O) !== undefined || origFreeze(O) === undefined) {
@@ -5261,7 +5254,7 @@
         }
 
         function objSeal(O) {
-            if (!isObjLike(O)) return O;
+            if (!isObj(O)) return O;
             if (proxyInfo(O) !== undefined || origSeal(O) === undefined) {
                 if (!setIntegrityLevel(O, "sealed")) throw new TypeErrorCtor("Cannot seal object");
             }
@@ -5269,19 +5262,19 @@
         }
 
         function objIsFrozen(O) {
-            if (!isObjLike(O)) return true;
+            if (!isObj(O)) return true;
             const res = proxyInfo(O) !== undefined ? undefined : origIsFrozen(O);
             return res !== undefined ? res : testIntegrityLevel(O, "frozen");
         }
 
         function objIsSealed(O) {
-            if (!isObjLike(O)) return true;
+            if (!isObj(O)) return true;
             const res = proxyInfo(O) !== undefined ? undefined : origIsSealed(O);
             return res !== undefined ? res : testIntegrityLevel(O, "sealed");
         }
 
         function objDefineProperties(O, Properties) {
-            if (!isObjLike(O)) throw new TypeErrorCtor("Object.defineProperties called on non-object");
+            if (!isObj(O)) throw new TypeErrorCtor("Object.defineProperties called on non-object");
             const props = toObj(Properties);
             const keys = reflOwnKeys(props);
             const list = [];
@@ -5295,7 +5288,7 @@
         }
         const origObjCreate = Object.create;
         function objCreate(O, Properties) {
-            if (O !== null && !isObjLike(O)) throw new TypeErrorCtor("Object prototype may only be an Object or null");
+            if (O !== null && !isObj(O)) throw new TypeErrorCtor("Object prototype may only be an Object or null");
             const obj = origObjCreate(O);
             return Properties === undefined ? obj : objDefineProperties(obj, Properties);
         }
@@ -5348,7 +5341,7 @@
         function objFromEntries(iterable) {
             const obj = {};
             iterate(iterable, (entry) => {
-                if (!isObjLike(entry)) throw new TypeErrorCtor("Iterator value is not an entry object");
+                if (!isObj(entry)) throw new TypeErrorCtor("Iterator value is not an entry object");
                 const k = entry[0];
                 const v = entry[1];
                 createData(obj, toPropKey(k), v);

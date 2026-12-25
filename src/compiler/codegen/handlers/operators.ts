@@ -233,8 +233,7 @@ export function generateOperators(node: ts.Node, flag: number, ctx: CodegenConte
                     ...left,
                     op(OpCode.NodeOffset, 2, [headOf(exit)]),
                     op(OpCode.DuplicateSecond),
-                    op(OpCode.NullLiteral),
-                    op(OpCode.BEqualsEquals),
+                    op(OpCode.IsNullish),
                     op(OpCode.JumpIfNot),
 
                     op(OpCode.Pop),
@@ -305,8 +304,7 @@ export function generateOperators(node: ts.Node, flag: number, ctx: CodegenConte
                             ? [op(OpCode.DuplicateSecond), op(OpCode.JumpIf)]
                             : [
                                 op(OpCode.DuplicateSecond),
-                                op(OpCode.NullLiteral),
-                                op(OpCode.BEqualsEquals),
+                                op(OpCode.IsNullish),
                                 op(OpCode.JumpIfNot),
                             ]
                 return [

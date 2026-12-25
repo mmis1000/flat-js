@@ -38,7 +38,7 @@
     function def(obj, name, fn, len) {
         vmDefineBuiltin(obj, name, fn, len, false);
     }
-    const { isObj, toPrim, toStr, toObj, createData, protoFor, iterate } = __vm__.lib;
+    const { isObj, isCallable, toPrim, toStr, toObj, createData, protoFor, iterate } = __vm__.lib;
     function thisStr(v) {
         if (v === undefined || v === null) throw new TypeErrorCtor("String.prototype method called on null or undefined");
         return toStr(v);
@@ -118,7 +118,7 @@
     // --- Functions that convert every argument to a number, or a fixed list of kinds ---
     function numeric(obj, name, kinds) {
         const native = obj[name];
-        if (typeof native !== "function") return;
+        if (!isCallable(native)) return;
         setFallback(native, function () {
             const args = [];
             const n = kinds === undefined ? arguments.length : kinds.length;
@@ -397,11 +397,11 @@
         return list;
     }
     setFallback(Function.prototype.apply, function (thisArg, argArray) {
-        if (typeof this !== "function") throw new TypeErrorCtor("Function.prototype.apply was called on a value that is not a function");
+        if (!isCallable(this)) throw new TypeErrorCtor("Function.prototype.apply was called on a value that is not a function");
         return rApply(this, thisArg, listFrom(argArray));
     }, LIST_1);
     setFallback(rApply, function (target, thisArgument, argumentsList) {
-        if (typeof target !== "function") throw new TypeErrorCtor("Reflect.apply target is not a function");
+        if (!isCallable(target)) throw new TypeErrorCtor("Reflect.apply target is not a function");
         return rApply(target, thisArgument, listFrom(argumentsList));
     }, LIST_2);
     const nativeBind = Function.prototype.bind;
@@ -409,7 +409,7 @@
     const defProp = Object.defineProperty;
     const nativeHasOwn = Object.prototype.hasOwnProperty;
     setFallback(nativeBind, function (thisArg) {
-        if (typeof this !== "function") throw new TypeErrorCtor("Bind must be called on a function");
+        if (!isCallable(this)) throw new TypeErrorCtor("Bind must be called on a function");
         const bound = nativeBindAll(this, arguments);
         let length = 0;
         if (rApply(nativeHasOwn, this, ["length"])) {
@@ -452,7 +452,7 @@
             const obj = new Ctor();
             if (new.target !== Ctor) setProto(obj, protoFor(new.target, defaultProto));
             const adder = obj[adderName];
-            if (typeof adder !== "function") throw new TypeErrorCtor("'" + adderName + "' is not a function");
+            if (!isCallable(adder)) throw new TypeErrorCtor("'" + adderName + "' is not a function");
             iterate(iterable, function (item) {
                 if (isMap) {
                     if (!isObj(item)) throw new TypeErrorCtor("Iterator value is not an entry object");
@@ -487,7 +487,7 @@
     def(arrProto, "toString", function toString() {
         const O = toObj(this);
         const join = O.join;
-        return rApply(typeof join === "function" ? join : objectToString, O, []);
+        return rApply(isCallable(join) ? join : objectToString, O, []);
     }, 0);
     // The same function object by definition
     defineProperty(getProto(Uint8Array.prototype), "toString", { value: arrProto.toString, writable: true, enumerable: false, configurable: true });

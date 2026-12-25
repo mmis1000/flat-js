@@ -842,6 +842,9 @@ pub struct Vm {
     pub(crate) pending_host_call: Option<PendingHostCall>,
     pub(crate) last_result: JsValue,
     pub(crate) last_error: JsValue,
+    /// An error that `throw_value` found no handler for. The code that resumes an operation after a call can't return
+    /// it, so `step` looks here.
+    uncaught: Option<JsValue>,
     pub(crate) debug_enabled: bool,
     pub(crate) debug_saved_state: Option<Box<DebugSavedState>>,
 
@@ -1130,6 +1133,7 @@ impl Vm {
             pending_host_call: None,
             last_result: JsValue::UNDEFINED,
             last_error: JsValue::UNDEFINED,
+            uncaught: None,
             no_index_state: std::cell::Cell::new(None),
             debug_enabled: false,
             debug_saved_state: None,
@@ -1327,6 +1331,14 @@ impl Vm {
         let k = self.strings.intern_str(name);
         self.heap
             .define_own_str_prop(self.realm.global_obj, k, PropDesc::data(value));
+    }
+
+    /// Define a function that marks the object it gets; see `Heap::mark_htmldda`. Only for code of the host.
+    pub fn define_htmldda_marker(&mut self, name: &str) {
+        let proto = self.realm.function_proto;
+        let id = crate::builtins::B_MARK_HTMLDDA;
+        let marker = crate::builtins::make_native_fn(&mut self.heap, &mut self.strings, proto, id, "markHTMLDDA", 1);
+        self.define_global(name, JsValue::from_obj(marker));
     }
 
     pub fn set_program_source(&mut self, prog_id: usize, source_utf16: Vec<u16>, fn_spans: Vec<(usize, u32, u32)>) {
@@ -2256,25 +2268,7 @@ impl Vm {
 
     #[inline(always)]
     pub(crate) fn is_truthy(&self, v: JsValue) -> bool {
-        if v.is_bool() {
-            v.as_bool_unchecked()
-        } else if v.is_int32() {
-            v.as_i32_unchecked() != 0
-        } else if v.is_f64() {
-            let d = v.as_f64_unchecked();
-            d != 0.0 && !d.is_nan()
-        } else if v.is_null() || v.is_undefined() || v.is_empty() {
-            false
-        } else if v.is_str() {
-            !self.strings.is_empty(v.as_str_unchecked())
-        } else if let Some(br) = v.as_bigint() {
-            match self.heap.get(br) {
-                HeapObj::BigInt(bi) => !bi.is_zero(),
-                _ => false,
-            }
-        } else {
-            true
-        }
+        crate::builtins::to_boolean(v, &self.heap, &self.strings)
     }
 
     pub fn format_value(&mut self, v: JsValue) -> String {
@@ -2376,8 +2370,11 @@ impl Vm {
         if a.0 == b.0 {
             return true;
         }
-        if a.is_nullish() && b.is_nullish() {
-            return true;
+        if a.is_nullish() {
+            return b.is_nullish() || self.heap.is_htmldda(b);
+        }
+        if b.is_nullish() {
+            return self.heap.is_htmldda(a);
         }
         if a.is_number() && b.is_str() {
             let s = self.strings.get(b.as_str_unchecked()).to_rust_string();
@@ -2414,14 +2411,12 @@ impl Vm {
         } else if v.is_host() {
             self.wk.typeof_function
         } else if let Some(r) = v.as_obj() {
-            match self.heap.get(r) {
-                HeapObj::Fn(_)
-                | HeapObj::NativeFn(_)
-                | HeapObj::BoundFn(_)
-                | HeapObj::PromiseResolver(_)
-                | HeapObj::ProxyRevoker(_) => self.wk.typeof_function,
-                HeapObj::Proxy(px) => self.typeof_val(JsValue::from_obj(px.target)),
-                _ => self.wk.typeof_object,
+            if self.heap.is_htmldda(v) {
+                self.wk.typeof_undefined
+            } else if self.heap.is_callable(r) {
+                self.wk.typeof_function
+            } else {
+                self.wk.typeof_object
             }
         } else {
             self.wk.typeof_undefined
@@ -4131,6 +4126,7 @@ impl Vm {
                 self.sp = caller.ret_dst;
                 continue;
             }
+            self.uncaught = Some(value);
             return false;
         }
     }
@@ -10819,18 +10815,8 @@ impl Vm {
         }
     }
 
-    fn is_callable_ref(&self, mut r: GcRef) -> bool {
-        loop {
-            match self.heap.get(r) {
-                HeapObj::Fn(_)
-                | HeapObj::NativeFn(_)
-                | HeapObj::BoundFn(_)
-                | HeapObj::PromiseResolver(_)
-                | HeapObj::AutoAccessorFn(_) => return true,
-                HeapObj::Proxy(p) => r = p.target,
-                _ => return false,
-            }
-        }
+    fn is_callable_ref(&self, r: GcRef) -> bool {
+        self.heap.is_callable(r)
     }
 
     pub(crate) fn is_constructor_ref(&self, mut r: GcRef) -> bool {
@@ -12712,6 +12698,7 @@ impl Vm {
         let mut sp = self.sp;
         let mut scope = self.scope;
         // An opaque function pointer keeps LLVM and wasm-opt from inlining the only call.
+        self.uncaught = None;
         let step_slow: fn(&mut Self) -> StepResult = core::hint::black_box(Self::step_slow);
 
         // Whether reaching some `pc` ends or suspends execution. This only changes in callees.
@@ -13075,13 +13062,24 @@ impl Vm {
                     self.stack[sp - 1] = JsValue::from_bool(!self.is_truthy(self.stack[sp - 1]));
                     continue;
                 }
+                // 164: IsNullish
+                164 => {
+                    self.stack[sp - 1] = JsValue::from_bool(self.stack[sp - 1].is_nullish());
+                    continue;
+                }
                 _ => {}
             }
 
             self.pc = op_pc;
             self.sp = sp;
             self.scope = scope;
-            match step_slow(self) {
+            let result = step_slow(self);
+            if let Some(err) = self.uncaught.take() {
+                self.last_error = err;
+                self.fuel_left = fuel;
+                return StepResult::Thrown(err);
+            }
+            match result {
                 StepResult::Yielded => {}
                 r => {
                     self.fuel_left = fuel;

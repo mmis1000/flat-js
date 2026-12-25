@@ -669,6 +669,11 @@ pub const B_VM_MOVE_ARRAY_ITERATOR: u16 = 376;
 /// `peek(object, name)`: the value that `object[name]` gives, found without running code of the program.
 /// Undefined for a getter and for a proxy.
 pub const B_VM_PEEK: u16 = 377;
+/// `isObj(value)` and `isCallable(value)`, which know objects that `typeof` calls "undefined"
+pub const B_VM_IS_OBJ: u16 = 378;
+pub const B_VM_IS_CALLABLE: u16 = 379;
+/// The function that `vm_define_htmldda_marker` gives to the host's own code
+pub const B_MARK_HTMLDDA: u16 = 380;
 pub const B_MAP_ITER_NEXT: u16 = 462;
 pub const B_SET_ITER_NEXT: u16 = 463;
 pub const B_STRING_ITER_NEXT: u16 = 464;
@@ -737,7 +742,7 @@ pub fn is_native_constructor(id: u16) -> bool {
 pub const B_JSON_STRINGIFY: u16 = 160;
 pub const B_JSON_PARSE: u16 = 161;
 
-fn make_native_fn(
+pub(crate) fn make_native_fn(
     heap: &mut Heap,
     strings: &mut StringPool,
     function_proto: GcRef,
@@ -2612,28 +2617,17 @@ pub fn call_leaf_builtin(
             let k_c = PropKey::Str(strings.intern_str("configurable"));
             let k_g = PropKey::Str(strings.intern_str("get"));
             let k_s = PropKey::Str(strings.intern_str("set"));
-            let is_truthy_val = |v: JsValue, strings: &StringPool| -> bool {
-                if v.is_bool() { v.as_bool_unchecked() }
-                else if v.is_nullish() { false }
-                else if v.is_int32() { v.as_i32_unchecked() != 0 }
-                else if v.is_f64() { let f = v.as_f64_unchecked(); f != 0.0 && !f.is_nan() }
-                else if v.is_str() { !strings.get(v.as_str_unchecked()).is_empty() }
-                else { true }
-            };
-            let is_callable_obj = |r: GcRef, heap: &Heap| -> bool {
-                matches!(heap.get(r), HeapObj::Fn(_) | HeapObj::NativeFn(_) | HeapObj::BoundFn(_) | HeapObj::PromiseResolver(_) | HeapObj::Proxy(_) | HeapObj::AutoAccessorFn(_))
-            };
             for (k_probe, slot_id) in [(k_val, 0u8), (k_w, 1), (k_e, 2), (k_c, 3), (k_g, 4), (k_s, 5)] {
                 if let Some(pv) = lookup_data_prop_chain(heap, dr, k_probe) {
                     match slot_id {
                         0 => { has_val = true; val = pv; }
-                        1 => { has_w = true; writable = is_truthy_val(pv, strings); }
-                        2 => { has_e = true; enumerable = is_truthy_val(pv, strings); }
-                        3 => { has_c = true; configurable = is_truthy_val(pv, strings); }
+                        1 => { has_w = true; writable = to_boolean(pv, heap, strings); }
+                        2 => { has_e = true; enumerable = to_boolean(pv, heap, strings); }
+                        3 => { has_c = true; configurable = to_boolean(pv, heap, strings); }
                         4 => {
                             has_g = true;
                             if !pv.is_undefined() {
-                                let Some(gr) = pv.as_obj().filter(|&r| is_callable_obj(r, heap)) else {
+                                let Some(gr) = pv.as_obj().filter(|&r| heap.is_callable(r)) else {
                                     return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Getter must be a function"));
                                 };
                                 get_fn = Some(gr);
@@ -2642,7 +2636,7 @@ pub fn call_leaf_builtin(
                         _ => {
                             has_s = true;
                             if !pv.is_undefined() {
-                                let Some(sr) = pv.as_obj().filter(|&r| is_callable_obj(r, heap)) else {
+                                let Some(sr) = pv.as_obj().filter(|&r| heap.is_callable(r)) else {
                                     return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Setter must be a function"));
                                 };
                                 set_fn = Some(sr);
@@ -3431,32 +3425,21 @@ pub fn call_leaf_builtin(
             let k_c = PropKey::Str(strings.intern_str("configurable"));
             let k_g = PropKey::Str(strings.intern_str("get"));
             let k_s = PropKey::Str(strings.intern_str("set"));
-            let is_truthy_val = |v: JsValue, strings: &StringPool| -> bool {
-                if v.is_bool() { v.as_bool_unchecked() }
-                else if v.is_nullish() { false }
-                else if v.is_int32() { v.as_i32_unchecked() != 0 }
-                else if v.is_f64() { let f = v.as_f64_unchecked(); f != 0.0 && !f.is_nan() }
-                else if v.is_str() { !strings.get(v.as_str_unchecked()).is_empty() }
-                else { true }
-            };
-            let is_callable_obj = |r: GcRef, heap: &Heap| -> bool {
-                matches!(heap.get(r), HeapObj::Fn(_) | HeapObj::NativeFn(_) | HeapObj::BoundFn(_) | HeapObj::PromiseResolver(_) | HeapObj::Proxy(_) | HeapObj::AutoAccessorFn(_))
-            };
             if let Some(pv) = lookup_data_prop_chain(heap, dr, k_v) {
                 val = pv; has_val = true;
             }
             if let Some(pv) = lookup_data_prop_chain(heap, dr, k_w) {
-                writable = is_truthy_val(pv, strings); has_w = true;
+                writable = to_boolean(pv, heap, strings); has_w = true;
             }
             if let Some(pv) = lookup_data_prop_chain(heap, dr, k_e) {
-                enumerable = is_truthy_val(pv, strings); has_e = true;
+                enumerable = to_boolean(pv, heap, strings); has_e = true;
             }
             if let Some(pv) = lookup_data_prop_chain(heap, dr, k_c) {
-                configurable = is_truthy_val(pv, strings); has_c = true;
+                configurable = to_boolean(pv, heap, strings); has_c = true;
             }
             if let Some(pv) = lookup_data_prop_chain(heap, dr, k_g) {
                 if !pv.is_undefined() {
-                    let Some(gr) = pv.as_obj().filter(|&r| is_callable_obj(r, heap)) else {
+                    let Some(gr) = pv.as_obj().filter(|&r| heap.is_callable(r)) else {
                         return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Getter must be a function"));
                     };
                     get_fn = Some(gr);
@@ -3465,7 +3448,7 @@ pub fn call_leaf_builtin(
             }
             if let Some(pv) = lookup_data_prop_chain(heap, dr, k_s) {
                 if !pv.is_undefined() {
-                    let Some(sr) = pv.as_obj().filter(|&r| is_callable_obj(r, heap)) else {
+                    let Some(sr) = pv.as_obj().filter(|&r| heap.is_callable(r)) else {
                         return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Setter must be a function"));
                     };
                     set_fn = Some(sr);
@@ -3713,7 +3696,7 @@ pub fn call_leaf_builtin(
                         _ => "Object",
                     },
                     HeapObj::RegExp(_) => "RegExp",
-                    _ if is_callable_heap(r, heap) => "Function",
+                    _ if heap.is_callable(r) => "Function",
                     _ => "Object",
                 }
             };
@@ -4585,15 +4568,7 @@ pub fn call_leaf_builtin(
             Ok(JsValue::from_str(strings.intern_str(&s)))
         }
         B_BOOLEAN_CTOR => {
-            let v = arg(0);
-            let b = if v.is_bool() { v.as_bool_unchecked() }
-                else if v.is_int32() { v.as_i32_unchecked() != 0 }
-                else if v.is_f64() { let d = v.as_f64_unchecked(); d != 0.0 && !d.is_nan() }
-                else if v.is_nullish() { false }
-                else if v.is_str() { !strings.is_empty(v.as_str_unchecked()) }
-                else if let Some(HeapObj::BigInt(big)) = v.as_obj().or_else(|| v.as_bigint()).map(|r| heap.get(r)) { !big.is_zero() }
-                else { true };
-            Ok(JsValue::from_bool(b))
+            Ok(JsValue::from_bool(to_boolean(arg(0), heap, strings)))
         }
 
         // --- Math ---
@@ -7144,6 +7119,15 @@ pub fn call_leaf_builtin(
             let proto = Some(if is_map { realm.map_iterator_proto } else { realm.set_iterator_proto });
             Ok(JsValue::from_obj(heap.alloc(HeapObj::Iterator(JsIterator { kind, index: 0, done: false, proto }))))
         }
+        B_VM_IS_OBJ => Ok(JsValue::from_bool(arg(0).is_obj() || arg(0).is_host())),
+        B_VM_IS_CALLABLE => Ok(JsValue::from_bool(arg(0).is_host() || arg(0).as_obj().is_some_and(|r| heap.is_callable(r)))),
+        B_MARK_HTMLDDA => {
+            let Some(r) = arg(0).as_obj() else {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Only an object can be marked"));
+            };
+            heap.mark_htmldda(r);
+            Ok(arg(0))
+        }
         B_VM_PEEK => {
             let Some(name) = arg(1).as_str() else { return Ok(JsValue::UNDEFINED) };
             let mut at = arg(0).as_obj();
@@ -8213,18 +8197,26 @@ fn array_through_proxies(
     }
 }
 
-fn is_callable_heap(mut r: GcRef, heap: &Heap) -> bool {
-    loop {
-        match heap.get(r) {
-            HeapObj::Fn(_)
-            | HeapObj::NativeFn(_)
-            | HeapObj::BoundFn(_)
-            | HeapObj::PromiseResolver(_)
-            | HeapObj::AutoAccessorFn(_)
-            | HeapObj::ProxyRevoker(_) => return true,
-            HeapObj::Proxy(px) => r = px.target,
-            _ => return false,
+#[inline(always)]
+pub(crate) fn to_boolean(v: JsValue, heap: &Heap, strings: &StringPool) -> bool {
+    if v.is_bool() {
+        v.as_bool_unchecked()
+    } else if v.is_int32() {
+        v.as_i32_unchecked() != 0
+    } else if v.is_f64() {
+        let d = v.as_f64_unchecked();
+        d != 0.0 && !d.is_nan()
+    } else if v.is_null() || v.is_undefined() || v.is_empty() {
+        false
+    } else if v.is_str() {
+        !strings.is_empty(v.as_str_unchecked())
+    } else if let Some(br) = v.as_bigint() {
+        match heap.get(br) {
+            HeapObj::BigInt(bi) => !bi.is_zero(),
+            _ => false,
         }
+    } else {
+        !heap.is_htmldda(v)
     }
 }
 
@@ -8445,6 +8437,8 @@ pub fn make_stdlib_internals(
     def_method(heap, strings, function_proto, obj, "createData", B_VM_CREATE_DATA, 3);
     def_method(heap, strings, function_proto, obj, "append", B_ARRAY_PUSH, 1);
     def_method(heap, strings, function_proto, obj, "peek", B_VM_PEEK, 2);
+    def_method(heap, strings, function_proto, obj, "isObj", B_VM_IS_OBJ, 1);
+    def_method(heap, strings, function_proto, obj, "isCallable", B_VM_IS_CALLABLE, 1);
     def_method(heap, strings, function_proto, obj, "moveArrayIterator", B_VM_MOVE_ARRAY_ITERATOR, 2);
     def_method(heap, strings, function_proto, obj, "keysIterator", B_VM_KEYS_ITERATOR, 1);
     def_method(heap, strings, function_proto, obj, "bind", B_VM_BIND, 2);

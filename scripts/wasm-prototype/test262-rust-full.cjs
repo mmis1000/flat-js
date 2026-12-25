@@ -301,6 +301,7 @@ $262.agent = {
             if (isStrict && !isModule) preludeSrc += '"use strict";\n'
             preludeSrc += baseHarness
             if (contents.includes('$262.agent')) preludeSrc += agentPrelude
+            if (contents.includes('IsHTMLDDA')) preludeSrc += '\n$262.IsHTMLDDA = __t262_mark_htmldda(() => null);\n'
             if (isAsync) {
                 preludeSrc += `var $DONE = globalThis.$DONE = function $DONE(err) { if (err) { __t262_done(1, err); } else { __t262_done(0); } };\n`
             }
@@ -359,6 +360,10 @@ $262.agent = {
                     const rPtr = exp.vm_io_buf_alloc(h, rBytes.length)
                     new Uint8Array(exp.memory.buffer, rPtr, rBytes.length).set(rBytes)
                     exp.vm_define_host_global(h, rBytes.length, 4)
+                    const dBytes = enc.encode('__t262_mark_htmldda')
+                    const dPtr = exp.vm_io_buf_alloc(h, dBytes.length)
+                    new Uint8Array(exp.memory.buffer, dPtr, dBytes.length).set(dBytes)
+                    exp.vm_define_htmldda_marker(h, dBytes.length)
                     if (usesAgents) {
                         exp.vm_set_can_block(h, 1)
                         defineAgentCall(h)

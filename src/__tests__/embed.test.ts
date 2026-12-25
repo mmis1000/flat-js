@@ -232,6 +232,90 @@ describe('private state', () => {
     })
 })
 
+describe('uncaught errors', () => {
+    const bad = '({ valueOf() { return {} }, toString() { return {} } })'
+    test.each([
+        `${bad} + 1`, `${bad} == 1`, `-${bad}`, `${bad} < 1`, `({})[${bad}]`, `\`\${${bad}}\``, `var u = ${bad}; u++`, `String(${bad})`,
+        `(() => ${bad} + 1)()`, `[1].map(() => ${bad} + 1)`, '({ [Symbol.toPrimitive]: () => ({}) }) + 1',
+        '({ get [Symbol.toPrimitive]() { return 1 } }) + 1', 'new Proxy(function () {}, { get() {} }) + 1',
+        'var [a] = { [Symbol.iterator]: () => ({ next: () => ({ done: false }), return: () => 1 }) }',
+        'class C extends new Proxy(class {}, { get: () => 1 }) {}',
+        '1 instanceof { get [Symbol.hasInstance]() { return 1 } }',
+    ])('%s ends the script with a TypeError', code => {
+        const session = start({ limits: { timeMs: 5000 } })
+        expect(() => session.evaluateSync(code)).toThrow(expect.objectContaining({ name: expect.stringContaining('TypeError') }))
+        // The session goes on
+        expect(session.evaluateSync('1 + 1')).toBe(2)
+    })
+})
+
+describe('markHTMLDDA', () => {
+    const setup = `(() => {
+        const page = { __proto__: null, 0: 'html', main: 'div', toString: () => 'all' }
+        const all = new Proxy(function () {}, {
+            get: (target, key) => page[key],
+            apply: (target, self, args) => page[args[0]] ?? null,
+        })
+        globalThis.wrapper = new Proxy(all, {})
+        __host__.markHTMLDDA(all)
+        globalThis.document = { all }
+    })()`
+    const withAll = () => {
+        const session = start()
+        session.evaluateSync(setup, { privileged: true })
+        return session
+    }
+
+    test('typeof, truthiness and == take the object for undefined', () => {
+        const session = withAll()
+        const { all, ...rest } = session.evaluateSync(`const { all } = document; ({
+            type: typeof all, not: !all, cond: all ? 1 : 2, or: (all || 3) === 3, and: (all && 3) === all, bool: Boolean(all),
+            eq: [all == null, null == all, all == undefined, undefined != all, all == all, all == 0, all == false, all == ''],
+            filter: [1, 2].filter(() => all), desc: Object.getOwnPropertyDescriptor(Object.defineProperty({}, 'x', { enumerable: all }), 'x').enumerable,
+            all,
+        })`) as any
+        expect(rest).toEqual({
+            type: 'undefined', not: true, cond: 2, or: true, and: true, bool: false,
+            eq: [true, true, true, false, true, false, false, false], filter: [], desc: false,
+        })
+        // The host gets what typeof says
+        expect(all).toBeUndefined()
+    })
+
+    test('everything else takes it for an object', () => {
+        const session = withAll()
+        expect(session.evaluateSync(`const { all } = document; [
+            all === undefined, all === null, (all ?? 1) === all, all?.main, all[0], all('main'), all('none'),
+            ((x = 1) => x === all)(all), (({ a = 1 }) => a === all)({ a: all }), Object.is(all, undefined),
+            typeof wrapper, wrapper == null, new WeakMap([[all, 5]]).get(all), Object(all) === all,
+            [1, 2].map(all).length, Reflect.apply(all, undefined, [0]), JSON.stringify([all]),
+            'a'.replace({ [Symbol.replace]: all }, ''), Array.from({ 0: 'main', length: 1 }, all)[0],
+        ]`)).toEqual([
+            false, false, true, 'div', 'html', 'div', null, true, true, false,
+            'function', false, 5, true, 2, 'html', '[null]', null, 'div',
+        ])
+    })
+
+    test('only privileged scripts can mark, and only objects', () => {
+        const session = withAll()
+        expect(session.evaluateSync(`[typeof __flatjs_mark_htmldda, Reflect.ownKeys(globalThis).filter(k => /mark/.test(String(k))).length]`))
+            .toEqual(['undefined', 0])
+        expect(() => session.evaluateSync('__host__.markHTMLDDA(1)', { privileged: true })).toThrow(/Only an object can be marked/)
+        expect(session.evaluateSync('Object.keys(__host__)', { privileged: true })).toEqual([])
+    })
+
+    test('the mark is part of snapshots, and does not pass on to later objects', () => {
+        const session = withAll()
+        const copy = restoreSession(session.snapshot())
+        open.push(copy)
+        expect(copy.evaluateSync('[typeof document.all, document.all("main")]')).toEqual(['undefined', 'div'])
+        // The collector reuses the place of an object that is gone
+        expect(copy.evaluateSync(`__host__.markHTMLDDA({}); let wrong = 0
+            for (let i = 0; i < 50000; i++) if (!{ i }) wrong++
+            wrong`, { privileged: true })).toBe(0)
+    })
+})
+
 describe('host functions', () => {
     test('a sync call returns the answer, or throws the error', () => {
         const session = start()

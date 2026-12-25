@@ -2,7 +2,7 @@
 (function () {
     "use strict";
     // Captured before user code can replace them; see scripts/check-vm-builtins.cjs
-    const { isObj, toStr, toPrim, toObj, createData } = __vm__.lib;
+    const { isObj, isCallable, toStr, toPrim, toObj, createData } = __vm__.lib;
     const vmDefineBuiltin = __vm__.defineBuiltin;
     const defineAccessor = __vm__.defineAccessor;
     const setMeta = __vm__.setMeta;
@@ -2104,7 +2104,7 @@
             const list = newList();
             if (iterable === undefined) return list;
             const method = iterable[symIterator]; // observable
-            if (typeof method !== "function") throw typeError("The value is not iterable");
+            if (!isCallable(method)) throw typeError("The value is not iterable");
             const iterator = rApply(method, iterable, []);
             if (!isObj(iterator)) throw typeError("The iterator is not an object");
             const { next } = iterator; // observable

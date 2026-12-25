@@ -2195,6 +2195,7 @@ export const getExecution = (
                 case OpCode.PrefixUnaryPlus:
                 case OpCode.PrefixUnaryMinus:
                 case OpCode.PrefixExclamation:
+                case OpCode.IsNullish:
                 case OpCode.PrefixTilde:
                 case OpCode.PrefixPlusPlus:
                 case OpCode.PrefixMinusMinus:

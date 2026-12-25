@@ -211,6 +211,7 @@ export class Session {
         this.#applyLimits(vm)
         vm.vm_seed_random(VM, this.#options.randomSeed ?? crypto.getRandomValues(new BigUint64Array(1))[0])
         vm.vm_define_host_global(VM, writeText(vm, '__flatjs_host'), HOST_FUNCTION)
+        vm.vm_define_htmldda_marker(VM, writeText(vm, '__flatjs_mark_htmldda'))
         prelude.words.forEach((word, i) => vm.vm_put_extra_word(VM, i, word))
         for (const i of prelude.negativeZeros) vm.vm_put_extra_word(VM, i, -0)
         let status: number = vm.vm_prepare_extra(VM, prelude.words.length)

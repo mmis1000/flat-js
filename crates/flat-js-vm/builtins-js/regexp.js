@@ -12,7 +12,7 @@
     const strSlice = String.prototype.slice;
     const strTrim = String.prototype.trim;
     const vmCall = __vm__.call;
-    const { isObj, toStr, toObj, createData, protoFor, speciesConstructor } = __vm__.lib;
+    const { isObj, isCallable, toStr, toObj, createData, protoFor, speciesConstructor } = __vm__.lib;
     const rApply = Reflect.apply;
     const is = Object.is;
     const TypeErrorCtor = TypeError;
@@ -84,7 +84,7 @@
     // RegExpExec
     function rxExec(R, S) {
         const ex = R.exec;
-        if (typeof ex === "function" && ex !== defaultExec) {
+        if (isCallable(ex) && ex !== defaultExec) {
             const res = rApply(ex, R, [S]);
             if (res !== null && !isObj(res)) {
                 throw new TypeErrorCtor("RegExp exec method returned something other than an Object or null");
@@ -271,7 +271,7 @@
     def(reProto, symReplace, function (string, replaceValue) {
         if (!isObj(this)) throw new TypeErrorCtor("RegExp.prototype[@@replace] requires an object");
         const S = toStr(string);
-        const functional = typeof replaceValue === "function";
+        const functional = isCallable(replaceValue);
         const repl = functional ? "" : toStr(replaceValue);
         const flags = toStr(this.flags);
         const global = has(flags, "g");
@@ -458,7 +458,7 @@
         if (replacer !== undefined) return rApply(replacer, searchValue, [this, replaceValue]);
         const S = toStr(this);
         const search = toStr(searchValue);
-        const functional = typeof replaceValue === "function";
+        const functional = isCallable(replaceValue);
         const repl = functional ? "" : toStr(replaceValue);
         const pos = vmCall(strIndexOf, S, search);
         if (pos < 0) return S;
@@ -473,7 +473,7 @@
         if (replacer !== undefined) return rApply(replacer, searchValue, [this, replaceValue]);
         const S = toStr(this);
         const search = toStr(searchValue);
-        const functional = typeof replaceValue === "function";
+        const functional = isCallable(replaceValue);
         const repl = functional ? "" : toStr(replaceValue);
         const step = mathMax(search.length, 1);
         let end = 0;

@@ -140,8 +140,7 @@ function appendOptionalNullishJump(ops: Segment, state: OptionalChainState, clea
     ops.push(
         op(OpCode.NodeOffset, 2, [shortCircuit[0]]),
         op(OpCode.DuplicateSecond),
-        op(OpCode.NullLiteral),
-        op(OpCode.BEqualsEquals),
+        op(OpCode.IsNullish),
         op(OpCode.JumpIf),
     )
 }

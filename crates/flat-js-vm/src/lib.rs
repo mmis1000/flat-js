@@ -486,6 +486,19 @@ pub extern "C" fn vm_define_host_global(handle: u32, name_len: u32, host_id: u32
     }
 }
 
+/// Define a global function that gives an object the [[IsHTMLDDA]] slot, like `document.all` of browsers.
+/// Trusted code should take it and delete the global before other code runs.
+#[no_mangle]
+pub extern "C" fn vm_define_htmldda_marker(handle: u32, name_len: u32) {
+    unsafe {
+        let Some(slot) = get_slot_mut(handle) else { return };
+        if let Ok(name) = core::str::from_utf8(&slot.io_buf[..name_len as usize]) {
+            let owned = name.to_string();
+            slot.vm.define_htmldda_marker(&owned);
+        }
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn vm_host_call_id(handle: u32) -> u32 {
     unsafe {

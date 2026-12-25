@@ -412,6 +412,7 @@ export const handleValueOpcode = (command: OpCode, ctx: RuntimeOpcodeContext): O
         case OpCode.PrefixUnaryPlus:
         case OpCode.PrefixUnaryMinus:
         case OpCode.PrefixExclamation:
+        case OpCode.IsNullish:
         case OpCode.PrefixTilde: {
             const value = ctx[OpcodeContextField.popCurrentFrameStack]<any>()
             let result
@@ -424,6 +425,9 @@ export const handleValueOpcode = (command: OpCode, ctx: RuntimeOpcodeContext): O
                     break
                 case OpCode.PrefixExclamation:
                     result = !value
+                    break
+                case OpCode.IsNullish:
+                    result = value === null || value === undefined
                     break
                 case OpCode.PrefixTilde:
                     result = ~value

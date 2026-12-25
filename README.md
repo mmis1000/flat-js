@@ -152,6 +152,8 @@ session.evaluateSync('__host__.trigger(__args__)', { privileged: true, args: [{ 
 
 The example is careful because the guest can change built-ins: `push`, array iterators or a setter on `Array.prototype` would reveal a normal array, and `handlers[i]()` would pass `handlers` as `this`. `handler(...args)` is not safe either, because the spread calls `Array.prototype[Symbol.iterator]`. A rest parameter such as `(...args) => {}` does not.
 
+`__host__.markHTMLDDA(object)` makes an object, function or proxy behave like `document.all` in browsers: `typeof` says `'undefined'`, it is falsy, and it equals `null` and `undefined` with `==`. Everything else still sees an object. The mark cannot be removed, and the host receives such an object as `undefined`.
+
 ### Limits
 
 | Limit | Default | When exceeded |

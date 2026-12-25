@@ -2121,6 +2121,8 @@ impl Tracer<'_> {
 pub(crate) struct HeapSlot {
     obj: Option<HeapObj>,
     marked: bool,
+    /// See `Heap::mark_htmldda`
+    htmldda: bool,
     /// For kinds without fields of their own for this
     ext: Option<Box<SlotExt>>,
 }
@@ -2174,6 +2176,8 @@ pub struct Heap {
     pub agent: u32,
     /// Whether `Atomics.wait` stops the VM until another one wakes it. Alone, it would wait for ever.
     pub can_block: bool,
+    /// Whether any object was ever marked, so that programs without one pay nothing
+    has_htmldda: bool,
     /// The functions that settle the promises of `Atomics.waitAsync`, by the number of the call
     pub wait_resolvers: Vec<(u32, JsValue)>,
     pub last_wait: u32,
@@ -2197,6 +2201,7 @@ impl Heap {
             last_matches: Vec::new(),
             agent: 0,
             can_block: false,
+            has_htmldda: false,
             wait_resolvers: Vec::new(),
             last_wait: 0,
         }
@@ -2271,6 +2276,7 @@ impl Heap {
             let slot = &mut self.slots[idx as usize];
             slot.obj = Some(obj);
             slot.marked = false;
+            slot.htmldda = false;
             slot.ext = None;
             GcRef(idx)
         } else {
@@ -2278,6 +2284,7 @@ impl Heap {
             self.slots.push(HeapSlot {
                 obj: Some(obj),
                 marked: false,
+                htmldda: false,
                 ext: None,
             });
             GcRef(idx)
@@ -2568,6 +2575,33 @@ impl Heap {
         match self.get(r) {
             HeapObj::Array(a) => a.len(),
             _ => 0,
+        }
+    }
+
+    /// Give an object the [[IsHTMLDDA]] slot of ES262 Annex B, which browsers use for `document.all`: `typeof` says
+    /// "undefined", it is falsy, and it equals `null` and `undefined` with `==`. A proxy has a mark of its own.
+    pub fn mark_htmldda(&mut self, r: GcRef) {
+        self.has_htmldda = true;
+        self.slots[r.0 as usize].htmldda = true;
+    }
+
+    #[inline(always)]
+    pub fn is_htmldda(&self, v: JsValue) -> bool {
+        self.has_htmldda && v.as_obj().is_some_and(|r| self.slots[r.0 as usize].htmldda)
+    }
+
+    pub fn is_callable(&self, mut r: GcRef) -> bool {
+        loop {
+            match self.get(r) {
+                HeapObj::Fn(_)
+                | HeapObj::NativeFn(_)
+                | HeapObj::BoundFn(_)
+                | HeapObj::PromiseResolver(_)
+                | HeapObj::AutoAccessorFn(_)
+                | HeapObj::ProxyRevoker(_) => return true,
+                HeapObj::Proxy(px) => r = px.target,
+                _ => return false,
+            }
         }
     }
 
