@@ -154,6 +154,46 @@ The example is careful because the guest can change built-ins: `push`, array ite
 
 `__host__.markHTMLDDA(object)` makes an object, function or proxy behave like `document.all` in browsers: `typeof` says `'undefined'`, it is falsy, and it equals `null` and `undefined` with `==`. Everything else still sees an object. The mark cannot be removed, and the host receives such an object as `undefined`.
 
+### Proxies that stand for host objects
+
+`__host__.createUncheckedProxy(target, handler)` creates a proxy whose traps may contradict `target`. A normal proxy cannot report a non-configurable property or a non-extensible object unless its target has the same properties, so one that stands for a frozen host object needs a copy of the whole property list. An unchecked proxy does not, and can fetch what the script asks for:
+
+```js
+session.injectHostFunction('read')
+session.evaluateSync(`(() => {
+  const read = globalThis.host__read
+  delete globalThis.host__read
+  const no = () => false
+  const own = (target, key) => {
+    const found = typeof key === 'string' ? read(target.id, key) : undefined // [value], or undefined
+    return found && { value: found[0], writable: false, enumerable: true, configurable: false }
+  }
+  const handler = {
+    __proto__: null,
+    get: (target, key) => own(target, key)?.value,
+    has: (target, key) => own(target, key) !== undefined,
+    getOwnPropertyDescriptor: own,
+    ownKeys: target => read(target.id),
+    isExtensible: no, preventExtensions: () => true,
+    set: no, defineProperty: no, deleteProperty: no, setPrototypeOf: no,
+  }
+  // The scripts never see the target, so it can hold the data of the proxy
+  globalThis.settings = __host__.createUncheckedProxy({ __proto__: null, id: 1 }, handler)
+})()`, { privileged: true })
+
+const objects = { 1: Object.freeze({ theme: 'dark', size: 12 }) }
+session.onHostCall(({ callId, args: [id, key] }) => {
+  const object = objects[id]
+  session.resolveHostCall(callId, key === undefined ? Object.keys(object) : Object.hasOwn(object, key) ? [object[key]] : undefined)
+})
+session.evaluateSync('[settings.size, Object.isFrozen(settings)]') // [12, true]
+```
+
+- Only the comparison with the target is skipped. The results still need the right type: `ownKeys` must give strings and symbols without duplicates, `getOwnPropertyDescriptor` a valid descriptor or `undefined`, `getPrototypeOf` an object or `null`, and `construct` an object.
+- It is a property of the new proxy, and nothing else changes. `new Proxy` and existing proxies are checked as always. A missing trap uses the target, `Array.isArray` looks at the target, and only a proxy of a function can be called.
+- Scripts can no longer rely on a frozen object staying the same if your traps change their answers, so return the same value for the same property every time.
+- Every trap above is a call to the host. Keep the answers for objects that cannot change.
+
 ### Limits
 
 | Limit | Default | When exceeded |

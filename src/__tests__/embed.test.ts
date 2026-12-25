@@ -316,6 +316,136 @@ describe('markHTMLDDA', () => {
     })
 })
 
+describe('createUncheckedProxy', () => {
+    // Stands for a frozen object of the host. The guest has no copy: the traps are the only source.
+    const setup = `(() => {
+        const { createUncheckedProxy } = __host__
+        const frozen = (target, data) => createUncheckedProxy(target, {
+            __proto__: null,
+            get: (t, key) => data[key],
+            has: (t, key) => key in data,
+            set: () => false, deleteProperty: () => false, defineProperty: () => false, setPrototypeOf: () => false,
+            ownKeys: () => Reflect.ownKeys(data),
+            getOwnPropertyDescriptor: (t, key) => Object.hasOwn(data, key)
+                ? { value: data[key], writable: false, enumerable: key !== 'length', configurable: false } : undefined,
+            getPrototypeOf: () => Object.getPrototypeOf(data), isExtensible: () => false, preventExtensions: () => true,
+        })
+        const tag = Symbol.for('tag')
+        globalThis.point = frozen({}, { x: 1, y: 2, [tag]: 3 })
+        globalThis.list = frozen([], Object.freeze([10, 20, 30]))
+        // Contradicts a target that cannot change, in every trap
+        globalThis.liar = frozen(Object.freeze({ x: 'target', old: 1 }), { x: 1 })
+        globalThis.make = createUncheckedProxy
+    })()`
+    const withProxies = () => {
+        const session = start()
+        session.evaluateSync(setup, { privileged: true })
+        return session
+    }
+
+    test('looks like a frozen object although the target is empty', () => {
+        const session = withProxies()
+        expect(session.evaluateSync(`'use strict'
+            const fails = f => { try { f(); return false } catch (e) { return e instanceof TypeError } }
+            const { x, ...rest } = point, { [Symbol.for('tag')]: _, ...strings } = point
+            const loop = []
+            for (const key in point) loop.push(key)
+            ;[
+                point.x, 'y' in point, 'z' in point, Object.isFrozen(point), Object.isSealed(point), Object.isExtensible(point),
+                Object.getOwnPropertyDescriptor(point, 'x'), Object.keys(point), Object.entries(point), { ...point }, rest[Symbol.for('tag')],
+                Object.keys(rest), strings, loop, JSON.stringify(point), Object.freeze(Object.create(point)).x, Object.getPrototypeOf(point) === Object.prototype,
+                fails(() => { point.x = 2 }), fails(() => { delete point.x }), fails(() => { Object.defineProperty(point, 'x', { value: 1 }) }),
+            ]`)).toEqual([
+            1, true, false, true, true, false,
+            { value: 1, writable: false, enumerable: true, configurable: false }, ['x', 'y'], [['x', 1], ['y', 2]], { x: 1, y: 2 }, 3,
+            ['y'], { x: 1, y: 2 }, ['x', 'y'], '{"x":1,"y":2}', 1, true,
+            true, true, true,
+        ])
+        // The host gets a copy of what the traps say
+        expect(session.evaluateSync('point')).toEqual({ x: 1, y: 2 })
+    })
+
+    test('works for arrays', () => {
+        expect(withProxies().evaluateSync(`[
+            Array.isArray(list), list.length, [...list], list.map(x => x + 1), JSON.stringify(list), Object.isFrozen(list),
+            Object.getOwnPropertyDescriptor(list, 'length'), list.concat(1), list.at(-1), Reflect.ownKeys(list),
+        ]`)).toEqual([
+            true, 3, [10, 20, 30], [11, 21, 31], '[10,20,30]', true,
+            { value: 3, writable: false, enumerable: false, configurable: false }, [10, 20, 30, 1], 30, ['0', '1', '2', 'length'],
+        ])
+    })
+
+    test('may contradict its target in every trap, unlike a normal proxy', () => {
+        const session = withProxies()
+        const probe = (create: string) => session.evaluateSync(`(() => {
+            const target = Object.freeze({ a: 1 })
+            const p = handler => (${create})(target, handler)
+            const run = f => { try { return f() } catch (e) { return e.name } }
+            const other = { own: 1 }
+            return [
+                run(() => p({ get: () => 2 }).a),
+                run(() => Reflect.get(p({ get: () => 2 }), 'a')),
+                run(() => Reflect.set(p({ set: () => true }), 'a', 2)),
+                run(() => { 'use strict'; p({ set: () => true }).a = 2; return 'set' }),
+                run(() => 'a' in p({ has: () => false })),
+                run(() => delete p({ deleteProperty: () => true }).a),
+                run(() => Reflect.defineProperty(p({ defineProperty: () => true }), 'b', { value: 1, configurable: false })),
+                run(() => Object.getOwnPropertyDescriptor(p({ getOwnPropertyDescriptor: () => undefined }), 'a') === undefined),
+                run(() => Object.getOwnPropertyDescriptor(p({ getOwnPropertyDescriptor: () => ({ value: 5 }) }), 'a').value),
+                run(() => Reflect.ownKeys(p({ ownKeys: () => ['b'] }))[0]),
+                run(() => Object.getPrototypeOf(p({ getPrototypeOf: () => other })) === other),
+                run(() => Reflect.setPrototypeOf(p({ setPrototypeOf: () => true }), other)),
+                run(() => Object.isExtensible(p({ isExtensible: () => true }))),
+                run(() => Reflect.preventExtensions((${create})({}, { preventExtensions: () => true }))),
+            ]
+        })()`)
+        const allowed = [2, 2, true, 'set', false, true, true, true, 5, 'b', true, true, true, true]
+        expect(probe('make')).toEqual(allowed)
+        expect(probe('(t, h) => new Proxy(t, h)')).toEqual(allowed.map(() => 'TypeError'))
+        expect(probe('(t, h) => Proxy.revocable(t, h).proxy')).toEqual(allowed.map(() => 'TypeError'))
+        expect(session.evaluateSync('[liar.x, liar.old, Object.keys(liar), "old" in liar, (({ ...r }) => r)(liar)]')).toEqual([1, undefined, ['x'], false, { x: 1 }])
+    })
+
+    test('the results of the traps still need the right type', () => {
+        expect(withProxies().evaluateSync(`
+            const bad = (handler, use, target = {}) => { try { use(make(target, handler)); return 'ok' } catch (e) { return e.name } }
+            const rest = p => { const { ...r } = p }
+            ;[
+                bad({ ownKeys: () => 1 }, Reflect.ownKeys), bad({ ownKeys: () => [1] }, Reflect.ownKeys), bad({ ownKeys: () => ['a', 'a'] }, Reflect.ownKeys),
+                bad({ ownKeys: () => ['a', 'a'] }, rest), bad({ ownKeys: () => ['a'], getOwnPropertyDescriptor: () => 1 }, rest),
+                bad({ getOwnPropertyDescriptor: () => 1 }, p => Object.getOwnPropertyDescriptor(p, 'a')),
+                bad({ getOwnPropertyDescriptor: () => ({ get: 1 }) }, p => Object.getOwnPropertyDescriptor(p, 'a')),
+                bad({ getOwnPropertyDescriptor: () => ({ get() {}, value: 1 }) }, p => Object.getOwnPropertyDescriptor(p, 'a')),
+                bad({ getPrototypeOf: () => 1 }, Object.getPrototypeOf), bad({ construct: () => 1 }, P => new P(), function () {}),
+                bad({ get: 1 }, p => p.a), bad({ apply: () => 1 }, p => p()),
+            ]`)).toEqual(Array(12).fill('TypeError'))
+    })
+
+    test('traps that are missing use the target, and calls work', () => {
+        expect(withProxies().evaluateSync(`
+            const plain = make({ a: 1, get self() { return this } }, {})
+            const f = make(function () { return new.target ? { made: 1 } : 'called' }, { __proto__: null, get: (t, key) => key, ownKeys: () => [] })
+            const nested = new Proxy(make({}, { get: () => 7 }), {})
+            ;[plain.a, plain.self === plain, Object.keys(plain), typeof f, f(), new f().made, f.prototype, Object.keys(f), nested.any, (plain.b = 2, plain.b)]
+        `)).toEqual([1, true, ['a', 'self'], 'function', 'called', 1, 'prototype', [], 7, 2])
+    })
+
+    test('only privileged scripts can create one, from objects', () => {
+        const session = start()
+        expect(session.evaluateSync('[typeof __flatjs_unchecked_proxy, Reflect.ownKeys(globalThis).filter(k => /unchecked/i.test(String(k))).length]'))
+            .toEqual(['undefined', 0])
+        for (const args of ['', '{}', '1, {}', '{}, null']) {
+            expect(() => session.evaluateSync(`__host__.createUncheckedProxy(${args})`, { privileged: true })).toThrow(/non-object as target or handler/)
+        }
+    })
+
+    test('stays unchecked in a snapshot', () => {
+        const copy = restoreSession(withProxies().snapshot())
+        open.push(copy)
+        expect(copy.evaluateSync('[liar.x, Object.keys(liar), Object.isFrozen(point), list.length]')).toEqual([1, ['x'], true, 3])
+    })
+})
+
 describe('host functions', () => {
     test('a sync call returns the answer, or throws the error', () => {
         const session = start()

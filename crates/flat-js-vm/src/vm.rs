@@ -1341,6 +1341,15 @@ impl Vm {
         self.define_global(name, JsValue::from_obj(marker));
     }
 
+    /// Define a function that makes proxies whose traps are not compared with the target; see `JsProxy::unchecked`.
+    /// Only for code of the host.
+    pub fn define_unchecked_proxy(&mut self, name: &str) {
+        let proto = self.realm.function_proto;
+        let id = crate::builtins::B_CREATE_UNCHECKED_PROXY;
+        let create = crate::builtins::make_native_fn(&mut self.heap, &mut self.strings, proto, id, "createUncheckedProxy", 2);
+        self.define_global(name, JsValue::from_obj(create));
+    }
+
     pub fn set_program_source(&mut self, prog_id: usize, source_utf16: Vec<u16>, fn_spans: Vec<(usize, u32, u32)>) {
         if prog_id == 0 {
             self.main_source_utf16 = source_utf16;
@@ -2765,7 +2774,7 @@ impl Vm {
         let mut proxy_ref = proxy_ref;
         for _ in 0..10_000 {
             let HeapObj::Proxy(px) = self.heap.get(proxy_ref) else { break };
-            let p_target = px.target;
+            let (p_target, unchecked) = (px.target, px.unchecked);
             let Some(handler) = px.handler else {
                 return Err(make_error_obj(
                     &mut self.heap, &mut self.strings, &self.wk,
@@ -2794,13 +2803,13 @@ impl Vm {
             }
             let simple_trap = trap.and_then(|t| t.as_obj()).filter(|&t| self.is_callable_ref(t));
             // The result has to be checked against a property of the target that cannot change
-            let unchecked = !matches!(self.heap.get(p_target), HeapObj::Proxy(_)) && {
+            let any_result = unchecked || !matches!(self.heap.get(p_target), HeapObj::Proxy(_)) && {
                 let k = self.to_property_key(key);
                 let own = self.heap.own_props(p_target).and_then(|p| prop_list_get(p, k));
                 own.map_or(true, |d| d.configurable)
             };
             let key = if key.is_sym() { key } else { JsValue::from_str(self.to_str_key(key)) };
-            if let (Some(trap), true) = (simple_trap, unchecked) {
+            if let (Some(trap), true) = (simple_trap, any_result) {
                 return Ok(PropGet::ProxyTrap { trap, handler, target: p_target, key, receiver });
             }
             if let Some(hook) = self.root_hook("[proxyGet]") {
@@ -9070,7 +9079,7 @@ impl Vm {
                             "Cannot create proxy with a non-object as target or handler",
                         ));
                     };
-                    let px = self.heap.alloc(HeapObj::Proxy(JsProxy { target: tr, handler: Some(hr) }));
+                    let px = self.heap.alloc(HeapObj::Proxy(JsProxy { target: tr, handler: Some(hr), unchecked: false }));
                     let out = if id == B_PROXY_REVOCABLE {
                         let rev = self.heap.alloc(HeapObj::ProxyRevoker(px));
                         let mut obj = JsObject::new(Some(self.realm.object_proto));
@@ -15197,6 +15206,27 @@ impl Vm {
                     } else if let Some(sr) = src.as_obj() {
                         if let HeapObj::Proxy(px) = self.heap.get(sr) {
                             let (pt, ph) = (px.target, px.handler);
+                            if let (true, Some(hook)) = (px.unchecked, self.root_hook("[proxyRest]")) {
+                                let names = excluded.iter().map(|&k| match k {
+                                    PropKey::Str(s) => JsValue::from_str(s),
+                                    PropKey::Sym(s) => JsValue::from_sym(s),
+                                });
+                                let names = JsArray::from_vec(names.collect(), Some(self.realm.array_proto));
+                                let names = self.heap.alloc(HeapObj::Array(names));
+                                self.ensure_stack(sp + 2);
+                                self.stack[sp] = src;
+                                self.stack[sp + 1] = JsValue::from_obj(names);
+                                let (args, dst) = (sp, sp - 1);
+                                sp += 2;
+                                sync_to_self!();
+                                match self.invoke_callable(JsValue::from_obj(hook), JsValue::UNDEFINED, args, 2, dst, INVOKE_APPLY, false) {
+                                    CallOutcome::EnteredFrame | CallOutcome::Returned => sync_from_self!(),
+                                    CallOutcome::HostCall(id) => return StepResult::HostCall(id),
+                                    CallOutcome::CompileRequest => return StepResult::CompileRequest,
+                                    CallOutcome::Throw(err) => handle_throw!(err),
+                                }
+                                continue;
+                            }
                             let out_ref = self.heap.alloc(HeapObj::Object(out));
                             let slot = sp - 1;
                             let orc = ObjectRestCont {

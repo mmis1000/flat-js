@@ -4447,6 +4447,8 @@
 
     // --- Full ES262 Proxy trap dispatch for Object.* / Reflect.* / `in` ---
     {
+        // [target, handler, unchecked] of a proxy, null if it was revoked, and undefined for other objects.
+        // The traps of an unchecked proxy may contradict the target, but their results still need the right type.
         const proxyInfo = __vm__.proxyInfo;
         const vmIsModuleNs = __vm__.isModuleNs;
         const origDefProp = Object.defineProperty;
@@ -4610,6 +4612,7 @@
                 const descObj = fromPropDesc(desc);
                 const ok = !!rApply(trap, handler, [target, key, descObj]);
                 if (!ok) return false;
+                if (pi[2]) return true;
                 const targetDesc = internalDesc(target, key);
                 const ext = reflIsExtensible(target);
                 const settingConfigFalse = ("configurable" in desc) && !desc.configurable;
@@ -4679,6 +4682,7 @@
                 if (res !== undefined && !isObj(res)) {
                     throw new TypeErrorCtor("'getOwnPropertyDescriptor' on proxy: trap returned neither object nor undefined");
                 }
+                if (pi[2]) return res === undefined ? undefined : fromPropDesc(completePropDesc(toPropDesc(res)));
                 const targetDesc = internalDesc(target, key);
                 if (res === undefined) {
                     if (targetDesc !== undefined && (!targetDesc.configurable || !reflIsExtensible(target))) {
@@ -4806,6 +4810,7 @@
                     if (vmCall(setHas, seen, keys[i])) throw new TypeErrorCtor("'ownKeys' on proxy: trap returned duplicate key");
                     vmCall(setAdd, seen, keys[i]);
                 }
+                if (pi[2]) return keys;
                 const ext = reflIsExtensible(target);
                 const targetKeys = reflOwnKeys(target);
                 const targetNonCfg = [];
@@ -4891,7 +4896,7 @@
                 const trap = getTrap(handler, "has");
                 if (trap === undefined) return reflHas(target, key);
                 const ok = !!rApply(trap, handler, [target, key]);
-                if (!ok) {
+                if (!ok && !pi[2]) {
                     const td = internalDesc(target, key);
                     if (td !== undefined && (!td.configurable || !reflIsExtensible(target))) {
                         throw new TypeErrorCtor("'has' on proxy: trap returned falsish for non-configurable or non-extensible property");
@@ -4913,6 +4918,7 @@
                 if (trap === undefined) return reflDeleteProperty(target, key);
                 const ok = !!rApply(trap, handler, [target, key]);
                 if (!ok) return false;
+                if (pi[2]) return true;
                 const td = internalDesc(target, key);
                 if (td !== undefined && (!td.configurable || !reflIsExtensible(target))) {
                     throw new TypeErrorCtor("'deleteProperty' on proxy: trap returned truish for non-configurable property");
@@ -4934,6 +4940,7 @@
                 if (res !== null && !isObj(res)) {
                     throw new TypeErrorCtor("'getPrototypeOf' on proxy: trap returned neither object nor null");
                 }
+                if (pi[2]) return res;
                 if (!reflIsExtensible(target) && res !== reflGetProto(target)) {
                     throw new TypeErrorCtor("'getPrototypeOf' on proxy: trap returned different prototype for non-extensible target");
                 }
@@ -4960,6 +4967,7 @@
                 if (trap === undefined) return reflSetProto(target, proto);
                 const ok = !!rApply(trap, handler, [target, proto]);
                 if (!ok) return false;
+                if (pi[2]) return true;
                 if (!reflIsExtensible(target) && proto !== reflGetProto(target)) {
                     throw new TypeErrorCtor("'setPrototypeOf' on proxy: trap returned truish for non-extensible target");
                 }
@@ -5002,7 +5010,7 @@
                 const trap = getTrap(handler, "isExtensible");
                 if (trap === undefined) return reflIsExtensible(target);
                 const res = !!rApply(trap, handler, [target]);
-                if (res !== reflIsExtensible(target)) {
+                if (!pi[2] && res !== reflIsExtensible(target)) {
                     throw new TypeErrorCtor("'isExtensible' on proxy: trap result does not reflect extensibility of proxy target");
                 }
                 return res;
@@ -5027,7 +5035,7 @@
                 const trap = getTrap(handler, "preventExtensions");
                 if (trap === undefined) return reflPreventExtensions(target);
                 const ok = !!rApply(trap, handler, [target]);
-                if (ok && reflIsExtensible(target)) {
+                if (ok && !pi[2] && reflIsExtensible(target)) {
                     throw new TypeErrorCtor("'preventExtensions' on proxy: trap returned truish but target is extensible");
                 }
                 return ok;
@@ -5064,6 +5072,7 @@
                 const trap = getTrap(handler, "get");
                 if (trap === undefined) return reflGet(target, key, recv);
                 const res = rApply(trap, handler, [target, key, recv]);
+                if (pi[2]) return res;
                 const td = internalDesc(target, key);
                 if (td !== undefined && !td.configurable) {
                     if (isDataDesc(td) && !td.writable && !objectIs(res, td.value)) {
@@ -5115,6 +5124,7 @@
                 if (trap === undefined) return reflSet(target, key, V, recv);
                 const ok = !!rApply(trap, handler, [target, key, V, recv]);
                 if (!ok) return false;
+                if (pi[2]) return true;
                 const td = internalDesc(target, key);
                 if (td !== undefined && !td.configurable) {
                     if (isDataDesc(td) && !td.writable && !objectIs(V, td.value)) {
@@ -5158,6 +5168,19 @@
             if (!reflSet(O, P, V, receiver)) throw new TypeErrorCtor("Cannot assign to a read only property");
         });
         __vm__.defineRootHook("[proxyDelete]", proxyDeleteStrict);
+        // `{ a, ...rest } = proxy` for an unchecked proxy
+        __vm__.defineRootHook("[proxyRest]", (from, excluded) => {
+            const out = {};
+            const skip = new SetCtor();
+            for (let i = 0; i < excluded.length; i++) vmCall(setAdd, skip, excluded[i]);
+            const keys = reflOwnKeys(from);
+            for (let i = 0; i < keys.length; i++) {
+                if (vmCall(setHas, skip, keys[i])) continue;
+                const desc = internalDesc(from, keys[i]);
+                if (desc !== undefined && desc.enumerable) createData(out, keys[i], from[keys[i]]);
+            }
+            return out;
+        });
         const keysIterator = __vm__.keysIterator;
         __vm__.defineRootHook("[forInKeys]", (O) => {
             const keys = [];

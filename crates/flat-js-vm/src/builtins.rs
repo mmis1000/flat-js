@@ -674,6 +674,8 @@ pub const B_VM_IS_OBJ: u16 = 378;
 pub const B_VM_IS_CALLABLE: u16 = 379;
 /// The function that `vm_define_htmldda_marker` gives to the host's own code
 pub const B_MARK_HTMLDDA: u16 = 380;
+/// The function that `vm_define_unchecked_proxy` gives to the host's own code
+pub const B_CREATE_UNCHECKED_PROXY: u16 = 381;
 pub const B_MAP_ITER_NEXT: u16 = 462;
 pub const B_SET_ITER_NEXT: u16 = 463;
 pub const B_STRING_ITER_NEXT: u16 = 464;
@@ -5978,11 +5980,12 @@ pub fn call_leaf_builtin(
         B_VM_PROXY_INFO => {
             if let Some(r) = arg(0).as_obj() {
                 if let HeapObj::Proxy(px) = heap.get(r) {
-                    let (t, h) = (px.target, px.handler);
+                    let (t, h, unchecked) = (px.target, px.handler, px.unchecked);
                     if let Some(hr) = h {
                         let mut arr = JsArray::new(Some(realm.array_proto));
                         arr.elements.push(JsValue::from_obj(t));
                         arr.elements.push(JsValue::from_obj(hr));
+                        arr.elements.push(JsValue::from_bool(unchecked));
                         return Ok(JsValue::from_obj(heap.alloc(HeapObj::Array(arr))));
                     }
                     return Ok(JsValue::NULL);
@@ -7127,6 +7130,12 @@ pub fn call_leaf_builtin(
             };
             heap.mark_htmldda(r);
             Ok(arg(0))
+        }
+        B_CREATE_UNCHECKED_PROXY => {
+            let (Some(target), Some(handler)) = (arg(0).as_obj(), arg(1).as_obj()) else {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot create proxy with a non-object as target or handler"));
+            };
+            Ok(JsValue::from_obj(heap.alloc(HeapObj::Proxy(crate::heap::JsProxy { target, handler: Some(handler), unchecked: true }))))
         }
         B_VM_PEEK => {
             let Some(name) = arg(1).as_str() else { return Ok(JsValue::UNDEFINED) };

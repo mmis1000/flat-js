@@ -10,6 +10,8 @@
     delete globalThis.__flatjs_host
     const markHTMLDDA = globalThis.__flatjs_mark_htmldda
     delete globalThis.__flatjs_mark_htmldda
+    const createUncheckedProxy = globalThis.__flatjs_unchecked_proxy
+    delete globalThis.__flatjs_unchecked_proxy
 
     const { apply, ownKeys, getOwnPropertyDescriptor, getPrototypeOf } = Reflect
     const { create, defineProperty } = Object
@@ -262,6 +264,8 @@
     const privateState = create(null)
     /** Makes an object behave like `document.all`: `typeof` says 'undefined', it is falsy, and `== null` is true. */
     defineHidden(privateState, 'markHTMLDDA', markHTMLDDA)
+    /** A proxy whose traps may contradict the target, so that it can stand for a frozen object it has no copy of. */
+    defineHidden(privateState, 'createUncheckedProxy', createUncheckedProxy)
 
     /** The result of a run for the host. A promise is reported once it settles. */
     function report(id, value) {

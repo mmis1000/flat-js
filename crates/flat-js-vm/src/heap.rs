@@ -1687,6 +1687,8 @@ pub struct JsPromiseResolver {
 pub struct JsProxy {
     pub target: GcRef,
     pub handler: Option<GcRef>,
+    /// The results of the traps are not compared with the target. Only the host's own code can make such a proxy.
+    pub unchecked: bool,
 }
 
 /// Private field / method / accessor brand storage (`#name`).

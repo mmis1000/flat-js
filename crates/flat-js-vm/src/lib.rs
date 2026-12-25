@@ -499,6 +499,19 @@ pub extern "C" fn vm_define_htmldda_marker(handle: u32, name_len: u32) {
     }
 }
 
+/// Define a global function (target, handler) that makes a proxy whose traps may contradict the target.
+/// Trusted code should take it and delete the global before other code runs.
+#[no_mangle]
+pub extern "C" fn vm_define_unchecked_proxy(handle: u32, name_len: u32) {
+    unsafe {
+        let Some(slot) = get_slot_mut(handle) else { return };
+        if let Ok(name) = core::str::from_utf8(&slot.io_buf[..name_len as usize]) {
+            let owned = name.to_string();
+            slot.vm.define_unchecked_proxy(&owned);
+        }
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn vm_host_call_id(handle: u32) -> u32 {
     unsafe {
