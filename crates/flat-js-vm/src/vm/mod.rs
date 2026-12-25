@@ -29,6 +29,7 @@ mod update_ops;
 use std::collections::VecDeque;
 
 use crate::bigint::JsBigInt;
+use crate::bytecode::{eval_flag, fn_type, literal_kind, op, resolve_type, set_flag, var_type};
 use crate::debug::DebugSavedState;
 use crate::builtins::{
     advance_builtin_iterator, call_leaf_builtin, init_realm, is_native_constructor, make_error_obj,
@@ -65,22 +66,6 @@ const INITIAL_CODE_CAP: usize = 16384;
 pub(crate) const INVOKE_APPLY: u8 = 0;
 const INVOKE_CONSTRUCT: u8 = 1;
 
-const FN_TYPE_DECL: u8 = 3;
-const FN_TYPE_EXPR: u8 = 4;
-const FN_TYPE_ARROW: u8 = 5;
-const FN_TYPE_GETTER: u8 = 7;
-const FN_TYPE_SETTER: u8 = 8;
-const FN_TYPE_GEN_DECL: u8 = 10;
-const FN_TYPE_GEN_EXPR: u8 = 11;
-const FN_TYPE_GEN_METHOD: u8 = 12;
-const FN_TYPE_ASYNC_GEN_DECL: u8 = 13;
-const FN_TYPE_ASYNC_GEN_EXPR: u8 = 14;
-const FN_TYPE_ASYNC_GEN_METHOD: u8 = 15;
-const FN_TYPE_ASYNC_DECL: u8 = 16;
-const FN_TYPE_ASYNC_EXPR: u8 = 17;
-const FN_TYPE_ASYNC_ARROW: u8 = 18;
-const FN_TYPE_ASYNC_METHOD: u8 = 19;
-const FN_TYPE_DERIVED_CTOR: u8 = 20;
 
 #[derive(Copy, Clone, Debug)]
 pub(crate) enum ClassInitItem {
@@ -141,10 +126,18 @@ impl ClassInitFrame {
     }
 }
 
+/// What a decorated class member is
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum MemberKind {
+    Method,
+    Getter,
+    Setter,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct DecoratedElement {
     name: JsValue,
-    kind: u8, // 0=method, 1=getter, 2=setter, 3=field
+    kind: MemberKind,
     is_static: bool,
     fn_ref: GcRef,
     decorators: Vec<(JsValue, GcRef)>,
@@ -178,12 +171,6 @@ pub(crate) struct GenCallerFrame {
     cont_idx: Option<usize>,
 }
 
-const VAR_TYPE_VAR: i32 = 1;
-const VAR_TYPE_LET: i32 = 2;
-const VAR_TYPE_CONST: i32 = 3;
-const VAR_TYPE_PARAMETER: i32 = 4;
-const VAR_TYPE_FUNCTION: i32 = 5;
-const VAR_TYPE_BLOCK_FUNCTION: i32 = 6;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum StepResult {
@@ -264,7 +251,7 @@ impl CompiledProgram {
     }
 }
 
-/// Find every `EnterFunction` (op 11) whose activation can skip its implicit `arguments` binding.
+/// Find every `EnterFunction` whose activation can skip its implicit `arguments` binding.
 ///
 /// The result is indexed by pc and is `true` only when no code that could resolve `arguments` to
 /// that binding exists: the function and all nested functions without an `arguments` binding of
@@ -272,11 +259,6 @@ impl CompiledProgram {
 /// non-static name accesses carry their name as a string literal, and the compiler never resolves
 /// the implicit binding to a static slot, so the literal scan is exhaustive.
 fn analyze_arguments_use(code: &[i32]) -> Vec<bool> {
-    const OP_LITERAL: i32 = 1;
-    const OP_ENTER_FUNCTION: i32 = 11;
-    const OP_DEFINE_FUNCTION: i32 = 43;
-    const OP_CALL_AS_EVAL: i32 = 53;
-    const OP_CALL_AS_EVAL_RESOLVED: i32 = 54;
     let word = |i: usize| (code[i] as u32 ^ Vm::literal_pool_word_mask(i)) as i32;
     let pool_str_is = |pos: usize, want: &[u8]| {
         pos + 2 + want.len() <= code.len()
@@ -295,7 +277,7 @@ fn analyze_arguments_use(code: &[i32]) -> Vec<bool> {
     let mut pc = 0;
     while pc < end {
         let op = code[pc];
-        if op == OP_LITERAL {
+        if op == op::LITERAL {
             let Some(&w) = code.get(pc + 1) else { break };
             if w < 0 {
                 let pos = (w & 0x7fff_ffff) as usize;
@@ -311,9 +293,9 @@ fn analyze_arguments_use(code: &[i32]) -> Vec<bool> {
             continue;
         }
         match op {
-            OP_ENTER_FUNCTION => enters.push(pc),
-            OP_CALL_AS_EVAL | OP_CALL_AS_EVAL_RESOLVED => uses.push(pc),
-            OP_DEFINE_FUNCTION => match lits {
+            op::ENTER_FUNCTION => enters.push(pc),
+            op::CALL_AS_EVAL | op::CALL_AS_EVAL_RESOLVED => uses.push(pc),
+            op::DEFINE_FUNCTION => match lits {
                 [Some(entry), Some(_), Some(ty)] => defs.push((pc, entry as usize, ty as u8)),
                 // Unknown producer: keep every `arguments` binding.
                 _ => return vec![false; code.len()],
@@ -337,7 +319,7 @@ fn analyze_arguments_use(code: &[i32]) -> Vec<bool> {
     loop {
         let mut changed = false;
         for &(site, entry, ty) in &defs {
-            let binds_own = ty >= 3 && ty != FN_TYPE_ARROW && ty != FN_TYPE_ASYNC_ARROW;
+            let binds_own = ty >= fn_type::FUNCTION_DECLARATION && ty != fn_type::ARROW_FUNCTION && ty != fn_type::ASYNC_ARROW_FUNCTION;
             let parent = owner(site);
             if !binds_own && needs[owner(entry)] && !needs[parent] {
                 needs[parent] = true;
@@ -360,6 +342,7 @@ pub struct PendingCompile {
     /// WTF-8
     pub source: Vec<u8>,
     pub direct: bool,
+    /// `eval_flag`
     pub compile_flags: u32,
     pub ret_dst: usize,
     pub override_proto: Option<GcRef>,
@@ -397,6 +380,23 @@ pub(crate) enum FrameType {
     PromiseExecutor(GcRef, GcRef),
 }
 
+/// `JsGenerator::awaiting`: what an async generator that is suspended waits for, if that isn't a plain `await`.
+/// For a step of the delegate of `yield*` it is `AWAIT_DELEGATE` plus the `GEN_RESUME_*` that caused the step.
+const AWAIT_NONE: u8 = 0;
+const AWAIT_DELEGATE: u8 = 1;
+const AWAIT_DELEGATE_LAST: u8 = AWAIT_DELEGATE + 2;
+/// The operand of `yield`
+const AWAIT_YIELD: u8 = 4;
+/// The value of `return()`, which then finishes the generator
+const AWAIT_RETURN: u8 = 5;
+/// The value of `return()`, which then goes to the delegate
+const AWAIT_RETURN_TO_DELEGATE: u8 = 6;
+
+/// What `[arrayStep]` in the JS built-ins gives for each item
+const ARRAY_STEP_VALUES: i32 = 0;
+const ARRAY_STEP_KEYS: i32 = 1;
+const ARRAY_STEP_ENTRIES: i32 = 2;
+
 const YS_STAGE_STEP: u8 = 0;
 const YS_STAGE_GET_ITER: u8 = 1;
 const YS_STAGE_GET_SYNC_ITER_GETTER: u8 = 3;
@@ -422,6 +422,23 @@ pub(crate) struct YieldStarCont {
     pub caller: Caller,
 }
 
+/// What an array spread waits for
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum SpreadStage {
+    /// `[Symbol.iterator]()`
+    Iterator,
+    /// `next()`
+    Next,
+    /// The getter of `done`
+    Done,
+    /// The getter of `value`
+    Value,
+    /// The getter of `[Symbol.iterator]`, or a proxy trap
+    IteratorMethod,
+    /// The getter of `next`
+    NextMethod,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct ArraySpreadCont {
     pub dst_arr: GcRef,
@@ -430,20 +447,27 @@ pub(crate) struct ArraySpreadCont {
     /// The `next` method, read once; EMPTY before that
     pub next_fn: JsValue,
     pub step_res: JsValue,
-    /// 0 = waiting for @@iterator(), 1 = waiting for next(), 2 = waiting for done getter, 3 = waiting for value getter, 4 = waiting for @@iterator getter/proxy trap, 5 = waiting for the getter of next
-    pub stage: u8,
+    pub stage: SpreadStage,
     pub slot: usize,
     pub next_pc: usize,
     pub saved_sp: usize,
     pub caller: Caller,
 }
 
+/// Which method of a resource is being read
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum DisposableStage {
+    /// `[Symbol.asyncDispose]`
+    Async,
+    /// `[Symbol.dispose]`
+    Sync,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct DisposableMethodCont {
     pub val: JsValue,
     pub is_async: bool,
-    /// 0 = waiting for @@asyncDispose getter/proxy, 1 = waiting for @@dispose getter/proxy
-    pub stage: u8,
+    pub stage: DisposableStage,
     pub disposables_id: u32,
     pub slot: usize,
     pub next_pc: usize,
@@ -489,20 +513,40 @@ pub(crate) struct ApplyDecoratorsCont {
     pub caller: Caller,
 }
 
+/// What the lookup of a name in a `with` object waits for
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum WithStage {
+    /// The getter of `[Symbol.unscopables]`
+    Unscopables,
+    /// The getter of the name in the unscopables object
+    UnscopablesValue,
+    /// The trap `has`, to find out whether the object has the name
+    HasBinding,
+    /// The trap `has`, asked once more before reading
+    HasBeforeGet,
+    /// The trap `has`, asked once more before writing
+    HasBeforeSet,
+}
+
+/// What a name in a `with` object is looked up for
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum WithUse {
+    /// To read it, or for `++` and `--`
+    Get,
+    ResolveScope,
+    ResolveScopeGetValue,
+    Set,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct WithUnscopablesCont {
     pub wo: GcRef,
     pub name: StrRef,
     pub env_parent: Option<GcRef>,
-    /// 0 = waiting for `get [Symbol.unscopables]()`, 1 = waiting for `get unscopables[name]()`,
-    /// 2 = waiting for `Proxy.has(wo, name)` (HasBinding),
-    /// 3 = waiting for `Proxy.has(wo, name)` (GetBindingValue),
-    /// 4 = waiting for `Proxy.has(wo, name)` (SetMutableBinding)
-    pub stage: u8,
-    /// 0 = normal Get/UpdateOp, 1 = ResolveScope (37), 2 = ResolveScopeGetValue (38), 3 = SetMutableBinding
-    pub resolve_mode: u8,
-    /// 0 = normal Get, or 116/119/126/129 for dynamic ++/--
-    pub update_op: u8,
+    pub stage: WithStage,
+    pub lookup_for: WithUse,
+    /// The instruction, if this is `++` or `--`
+    pub update_op: Option<i32>,
     pub set_val: JsValue,
     pub set_result_val: JsValue,
     pub ret_dst: usize,
@@ -510,10 +554,18 @@ pub(crate) struct WithUnscopablesCont {
     pub caller: Caller,
 }
 
+/// What `Reflect.set` waits for
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ReflectSetStage {
+    /// The trap `getOwnPropertyDescriptor` of the receiver
+    GetOwnProperty,
+    /// The trap `defineProperty` of the receiver
+    DefineOwnProperty,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct ReflectSetCont {
-    /// 0 = waiting for Receiver.[[GetOwnProperty]](P), 1 = waiting for Receiver.[[DefineOwnProperty]](P, desc)
-    pub stage: u8,
+    pub stage: ReflectSetStage,
     pub receiver_proxy: GcRef,
     pub key: JsValue,
     pub val: JsValue,
@@ -522,9 +574,18 @@ pub(crate) struct ReflectSetCont {
     pub caller: Caller,
 }
 
+/// What closing an iterator waits for
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum IterCloseStage {
+    /// The getter of `return`
+    GetReturn,
+    /// `return()`
+    CallReturn,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct IterCloseCont {
-    pub stage: u8, // 0 = waiting for `get return()`, 1 = waiting for `return()`
+    pub stage: IterCloseStage,
     pub iter_val: JsValue,
     pub suppress: bool,
     pub saved_sp: usize,
@@ -539,10 +600,18 @@ const TP_STAGE_CALL_FIRST: u8 = 3;
 const TP_STAGE_GET_SECOND: u8 = 4;
 const TP_STAGE_CALL_SECOND: u8 = 5;
 
+/// The argument of `[Symbol.toPrimitive]`
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Hint {
+    Default,
+    Number,
+    String,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct ToPrimitiveCont {
     pub orig: JsValue,
-    pub hint_kind: u8, // 0 = "default", 1 = "number", 2 = "string"
+    pub hint: Hint,
     pub stage: u8,
     pub slot: usize,
     pub op_pc: usize,
@@ -551,13 +620,24 @@ pub(crate) struct ToPrimitiveCont {
     pub then_update: Option<Box<UpdateOpCont>>,
 }
 
+/// What `++` or `--` on a property waits for
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum UpdateStage {
+    /// The old value
+    Get,
+    /// The setter
+    Set,
+    /// The trap `set`
+    ProxySet,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct UpdateOpCont {
     pub is_static: bool,
     pub is_inc: bool,
     pub is_post: bool,
     pub checked: bool,
-    pub stage: u8,
+    pub stage: UpdateStage,
     pub target: JsValue,
     pub key: JsValue,
     pub result_val: JsValue,
@@ -590,11 +670,20 @@ pub(crate) struct CreateClassProtoCont {
     pub caller: Caller,
 }
 
+/// The method that is being read
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum IterMethod {
+    /// `[Symbol.iterator]`
+    Iterator,
+    /// `next`
+    Next,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct CallAfterGetCont {
     pub receiver: JsValue,
     pub ret_dst: usize,
-    pub err_kind: u8, // 0 = sync iter, 2 = next
+    pub method: IterMethod,
     pub cache_wrapper: Option<GcRef>,
     pub next_pc: usize,
     pub caller: Caller,
@@ -707,28 +796,28 @@ struct GlobalHint {
     absent: Option<(GcRef, StrRef, usize)>,
 }
 
-/// Binary operator `op` (79..=97, except equality) on two numbers. `None` means the operands need
+/// Binary operator `op`, except equality and `**`, on two numbers. `None` means the operands need
 /// conversion, which `step_slow` does.
 #[inline(always)]
 fn fast_number_binop(op: i32, a: JsValue, b: JsValue) -> Option<JsValue> {
     if JsValue::both_int32(a, b) {
         let (x, y) = (a.as_i32_unchecked(), b.as_i32_unchecked());
         let exact = match op {
-            79 => x.checked_add(y),
-            80 => x.checked_sub(y),
-            81 => Some(x ^ y),
-            82 => Some(x & y),
-            83 => Some(x | y),
-            84 => return Some(JsValue::from_bool(x > y)),
-            85 => Some(x >> (y & 31)),
-            86 => return Some(JsValue::from_number(((x as u32) >> (y & 31)) as f64)),
-            87 => return Some(JsValue::from_bool(x >= y)),
-            88 => return Some(JsValue::from_bool(x < y)),
-            89 => Some(x << (y & 31)),
-            90 => return Some(JsValue::from_bool(x <= y)),
+            op::B_PLUS => x.checked_add(y),
+            op::B_MINUS => x.checked_sub(y),
+            op::B_CARET => Some(x ^ y),
+            op::B_AMPERSAND => Some(x & y),
+            op::B_BAR => Some(x | y),
+            op::B_GREATER_THAN => return Some(JsValue::from_bool(x > y)),
+            op::B_GREATER_THAN_GREATER_THAN => Some(x >> (y & 31)),
+            op::B_GREATER_THAN_GREATER_THAN_GREATER_THAN => return Some(JsValue::from_number(((x as u32) >> (y & 31)) as f64)),
+            op::B_GREATER_THAN_EQUALS => return Some(JsValue::from_bool(x >= y)),
+            op::B_LESS_THAN => return Some(JsValue::from_bool(x < y)),
+            op::B_LESS_THAN_LESS_THAN => Some(x << (y & 31)),
+            op::B_LESS_THAN_EQUALS => return Some(JsValue::from_bool(x <= y)),
             // Leave results that may be -0 to the f64 path.
-            95 if x != 0 && y != 0 => x.checked_mul(y),
-            97 if x >= 0 && y > 0 => Some(x % y),
+            op::B_ASTERISK if x != 0 && y != 0 => x.checked_mul(y),
+            op::B_PERCENT if x >= 0 && y > 0 => Some(x % y),
             _ => None,
         };
         if let Some(v) = exact {
@@ -739,15 +828,15 @@ fn fast_number_binop(op: i32, a: JsValue, b: JsValue) -> Option<JsValue> {
     }
     let (x, y) = (a.to_f64(), b.to_f64());
     Some(match op {
-        79 => JsValue::from_f64(x + y),
-        80 => JsValue::from_f64(x - y),
-        84 => JsValue::from_bool(x > y),
-        87 => JsValue::from_bool(x >= y),
-        88 => JsValue::from_bool(x < y),
-        90 => JsValue::from_bool(x <= y),
-        95 => JsValue::from_f64(x * y),
-        96 => JsValue::from_f64(x / y),
-        97 => JsValue::from_f64(x % y),
+        op::B_PLUS => JsValue::from_f64(x + y),
+        op::B_MINUS => JsValue::from_f64(x - y),
+        op::B_GREATER_THAN => JsValue::from_bool(x > y),
+        op::B_GREATER_THAN_EQUALS => JsValue::from_bool(x >= y),
+        op::B_LESS_THAN => JsValue::from_bool(x < y),
+        op::B_LESS_THAN_EQUALS => JsValue::from_bool(x <= y),
+        op::B_ASTERISK => JsValue::from_f64(x * y),
+        op::B_SLASH => JsValue::from_f64(x / y),
+        op::B_PERCENT => JsValue::from_f64(x % y),
         _ => return None,
     })
 }
@@ -1055,7 +1144,7 @@ enum PropGet {
         env_parent: Option<GcRef>,
         getter: GcRef,
         recv: JsValue,
-        stage: u8,
+        stage: WithStage,
     },
 }
 

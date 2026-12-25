@@ -118,20 +118,50 @@ impl Vm {
             self.extra_programs[self.prog_id - 1].code[self.pc]
         };
         match op {
-            14 | 22 | 23 | 24 | 25 | 26 | 27 | 29 | 30 | 37 | 38 | 39 | 40 | 41 | 42 | 58 | 60 | 61 | 62 | 163 => self.op_variable(op),
-            28 | 31 | 32 | 33 | 34 | 35 | 36 | 59 => self.op_property(op),
-            63 | 78 | 114 | 144 | 159 | 160 | 161 => self.op_object(op),
-            75 | 76 | 77 | 142 | 143 => self.op_literal(op),
-            43 | 51 | 52 | 53 | 54 | 55 | 56 | 57 | 141 => self.op_call(op),
-            44 | 45 | 46 | 47 | 48 | 49 | 50 | 115 | 132 | 150 | 151 | 152 => self.op_control(op),
-            64 | 65 | 66 | 67 | 68 | 70 | 162 => self.op_iterator(op),
-            69 | 71 | 72 => self.op_iterator_result(op),
-            79 | 80 | 81 | 82 | 83 | 84 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 93 | 95 | 96 | 97 | 98 | 122 | 123 | 125 => self.op_operator(op),
-            99 | 100 | 101 | 102 | 103 | 104 | 105 | 106 | 107 | 108 | 109 | 110 | 111 | 112 | 113 | 116 | 117 | 118 | 119 | 120 | 121 | 126 | 127 | 128 | 129 | 130 | 131 => self.op_update(op),
-            133 | 134 | 135 | 136 | 145 | 146 | 147 | 148 | 149 | 153 => self.op_class(op),
-            154 | 155 | 156 | 157 | 158 => self.op_decorator(op),
-            137 | 138 | 140 => self.op_suspend(op),
-            139 => self.op_yield_star(op),
+            op::ENTER_WITH | op::GET_STATIC | op::GET_STATIC_KEEP_CTX | op::GET_STATIC_UNCHECKED
+            | op::GET_STATIC_UNCHECKED_KEEP_CTX | op::SET_INITIALIZED | op::SET_INITIALIZED_STATIC
+            | op::SET_STATIC | op::SET_STATIC_UNCHECKED | op::RESOLVE_SCOPE | op::RESOLVE_SCOPE_GET_VALUE
+            | op::DE_TDZ | op::DE_TDZ_STATIC | op::FREEZE_VARIABLE | op::FREEZE_VARIABLE_STATIC | op::TYPEOF
+            | op::TYPEOF_REFERENCE | op::TYPEOF_STATIC_REFERENCE | op::TYPEOF_STATIC_REFERENCE_UNCHECKED
+            | op::RESOLVE_FUNCTION_VAR => self.op_variable(op),
+            op::SET | op::SET_KEEP_CTX | op::SET_MULTIPLE | op::DEFINE_KEEP_CTX | op::SET_PROTOTYPE_KEEP_CTX
+            | op::GET | op::GET_KEEP_CTX | op::TO_PROPERTY_KEY => self.op_property(op),
+            op::INSTANCE_OF | op::B_IN | op::DELETE | op::MAKE_SUPER_REFERENCE | op::TO_STRING
+            | op::REQUIRE_OBJECT_COERCIBLE | op::REQUIRE_ITERATOR_RESULT => self.op_object(op),
+            op::OBJECT_REST | op::OBJECT_SPREAD | op::REGEXP_LITERAL | op::ARRAY_SPREAD | op::TEMPLATE_OBJECT => self.op_literal(op),
+            op::DEFINE_FUNCTION | op::CALL | op::CALL_RESOLVED | op::CALL_AS_EVAL | op::CALL_AS_EVAL_RESOLVED
+            | op::NEW | op::CALL_VALUE | op::EXPAND_ARGUMENT_ARRAY | op::SUPER_CALL => self.op_call(op),
+            op::RETURN | op::RETURN_IN_TRY_CATCH_FINALLY | op::THROW | op::THROW_IN_TRY_CATCH_FINALLY
+            | op::BREAK_IN_TRY_CATCH_FINALLY | op::EXIT_TRY_CATCH_FINALLY | op::INIT_TRY_CATCH
+            | op::THROW_REFERENCE_ERROR | op::DEBUGGER | op::ADD_DISPOSABLE_RESOURCE | op::DISPOSE_RESOURCES
+            | op::PENDING_COMPLETION => self.op_control(op),
+            op::GET_PROPERTY_ITERATOR | op::GET_ITERATOR | op::GET_ASYNC_ITERATOR | op::ITERATOR_NEXT
+            | op::ASYNC_ITERATOR_NEXT | op::NEXT_ENTRY | op::ASYNC_ITERATOR_RETURN => self.op_iterator(op),
+            op::ITERATOR_CLOSE | op::ENTRY_IS_DONE | op::ENTRY_GET_VALUE => self.op_iterator_result(op),
+            op::B_PLUS | op::B_MINUS | op::B_CARET | op::B_AMPERSAND | op::B_BAR | op::B_GREATER_THAN
+            | op::B_GREATER_THAN_GREATER_THAN | op::B_GREATER_THAN_GREATER_THAN_GREATER_THAN
+            | op::B_GREATER_THAN_EQUALS | op::B_LESS_THAN | op::B_LESS_THAN_LESS_THAN | op::B_LESS_THAN_EQUALS
+            | op::B_EQUALS_EQUALS | op::B_EXCLAMATION_EQUALS | op::B_ASTERISK | op::B_SLASH | op::B_PERCENT
+            | op::B_ASTERISK_ASTERISK | op::PREFIX_UNARY_PLUS | op::PREFIX_UNARY_MINUS | op::PREFIX_TILDE => self.op_operator(op),
+            op::B_PLUS_EQUAL | op::B_PLUS_EQUAL_STATIC | op::B_PLUS_EQUAL_STATIC_UNCHECKED | op::B_MINUS_EQUAL
+            | op::B_MINUS_EQUAL_STATIC | op::B_MINUS_EQUAL_STATIC_UNCHECKED | op::B_SLASH_EQUAL
+            | op::B_SLASH_EQUAL_STATIC | op::B_SLASH_EQUAL_STATIC_UNCHECKED | op::B_ASTERISK_EQUAL
+            | op::B_ASTERISK_EQUAL_STATIC | op::B_ASTERISK_EQUAL_STATIC_UNCHECKED
+            | op::B_GREATER_THAN_GREATER_THAN_GREATER_THAN_EQUAL
+            | op::B_GREATER_THAN_GREATER_THAN_GREATER_THAN_EQUAL_STATIC
+            | op::B_GREATER_THAN_GREATER_THAN_GREATER_THAN_EQUAL_STATIC_UNCHECKED | op::POST_FIX_MINUS_MINUS
+            | op::POST_FIX_MINUS_MINUS_STATIC | op::POST_FIX_MINUS_MINUS_STATIC_UNCHECKED
+            | op::POST_FIX_PLUS_PLUS | op::POST_FIX_PLUS_PLUS_STATIC
+            | op::POST_FIX_PLUS_PLUS_STATIC_UNCHECKED | op::PREFIX_PLUS_PLUS | op::PREFIX_PLUS_PLUS_STATIC
+            | op::PREFIX_PLUS_PLUS_STATIC_UNCHECKED | op::PREFIX_MINUS_MINUS | op::PREFIX_MINUS_MINUS_STATIC
+            | op::PREFIX_MINUS_MINUS_STATIC_UNCHECKED => self.op_update(op),
+            op::CREATE_CLASS | op::DEFINE_METHOD | op::DEFINE_GETTER | op::DEFINE_SETTER
+            | op::DEFINE_CLASS_FIELD | op::INITIALIZE_STATIC_ELEMENTS | op::DEFINE_STATIC_BLOCK
+            | op::CREATE_PRIVATE_NAME | op::DEFINE_PRIVATE_METHOD | op::DEFINE_AUTO_ACCESSOR => self.op_class(op),
+            op::COLLECT_DECORATORS | op::BEGIN_DECORATORS | op::DEFINE_DECORATED_METHOD | op::APPLY_DECORATORS
+            | op::FINISH_DECORATORS => self.op_decorator(op),
+            op::YIELD | op::YIELD_RESUME | op::AWAIT => self.op_suspend(op),
+            op::YIELD_STAR => self.op_yield_star(op),
             other => {
                 self.pc += 1;
                 let err = VmError::UnsupportedOpcode(other);

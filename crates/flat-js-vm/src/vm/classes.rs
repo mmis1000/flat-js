@@ -27,9 +27,9 @@ impl Vm {
                     let pk = self.to_property_key(el.name);
                     let cur_fn = dc.cur_el_fn;
                     let desc = match el.kind {
-                        1 => PropDesc { kind: PropKind::Accessor { get: Some(cur_fn), set: None }, enumerable: false, configurable: true },
-                        2 => PropDesc { kind: PropKind::Accessor { get: None, set: Some(cur_fn) }, enumerable: false, configurable: true },
-                        _ => PropDesc::method(JsValue::from_obj(cur_fn), false),
+                        MemberKind::Getter => PropDesc { kind: PropKind::Accessor { get: Some(cur_fn), set: None }, enumerable: false, configurable: true },
+                        MemberKind::Setter => PropDesc { kind: PropKind::Accessor { get: None, set: Some(cur_fn) }, enumerable: false, configurable: true },
+                        MemberKind::Method => PropDesc::method(JsValue::from_obj(cur_fn), false),
                     };
                     self.heap.define_own_prop(to, pk, desc);
                 }
@@ -63,7 +63,11 @@ impl Vm {
                 let el_kind = dc.elements[dc.el_idx].kind;
                 let el_name = dc.elements[dc.el_idx].name;
                 let el_is_static = dc.elements[dc.el_idx].is_static;
-                let kind_str = match el_kind { 1 => "getter", 2 => "setter", _ => "method" };
+                let kind_str = match el_kind {
+                    MemberKind::Getter => "getter",
+                    MemberKind::Setter => "setter",
+                    MemberKind::Method => "method",
+                };
                 let mut ctx = JsObject::new(Some(self.realm.object_proto));
                 let kk = PropKey::Str(self.strings.intern_str("kind"));
                 let ks = PropKey::Str(self.strings.intern_str("static"));

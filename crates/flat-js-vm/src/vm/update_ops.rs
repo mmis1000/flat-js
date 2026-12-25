@@ -13,7 +13,7 @@ impl Vm {
         match self.get_property_or_env(uc.target, uc.key) {
             Ok(PropGet::Value(v)) => self.drive_update_op_with_old(uc, v),
             Ok(PropGet::Getter(getter, recv)) => {
-                uc.stage = 0;
+                uc.stage = UpdateStage::Get;
                 let slot = uc.ret_dst;
                 self.ensure_stack(slot + 1);
                 self.sp = slot;
@@ -39,7 +39,7 @@ impl Vm {
                 }
             }
             Ok(PropGet::ProxyTrap { trap, handler, target, key, receiver }) => {
-                uc.stage = 0;
+                uc.stage = UpdateStage::Get;
                 let slot = uc.ret_dst;
                 self.ensure_stack(slot + 4);
                 self.stack[slot] = JsValue::from_obj(target);
@@ -68,18 +68,18 @@ impl Vm {
                 }
             }
             Ok(PropGet::WithUnscopables { wo, name, env_parent, getter, recv, stage }) => {
-                let update_op = match (uc.is_post, uc.is_inc) {
-                    (true, false) => 116,
-                    (true, true) => 119,
-                    (false, true) => 126,
-                    (false, false) => 129,
-                };
+                let update_op = Some(match (uc.is_post, uc.is_inc) {
+                    (true, false) => op::POST_FIX_MINUS_MINUS,
+                    (true, true) => op::POST_FIX_PLUS_PLUS,
+                    (false, true) => op::PREFIX_PLUS_PLUS,
+                    (false, false) => op::PREFIX_MINUS_MINUS,
+                });
                 let wu = WithUnscopablesCont {
                     wo,
                     name,
                     env_parent,
                     stage,
-                    resolve_mode: 0,
+                    lookup_for: WithUse::Get,
                     update_op,
                     set_val: JsValue::UNDEFINED,
                     set_result_val: JsValue::UNDEFINED,
@@ -88,7 +88,7 @@ impl Vm {
                     caller: uc.caller,
                 };
                 let arg_start = uc.ret_dst;
-                let argc = if stage == 2 || stage == 3 {
+                let argc = if matches!(stage, WithStage::HasBinding | WithStage::HasBeforeGet) {
                     self.ensure_stack(arg_start + 3);
                     self.stack[arg_start] = JsValue::from_obj(wo);
                     self.stack[arg_start + 1] = JsValue::from_str(name);
@@ -131,7 +131,7 @@ impl Vm {
         if old.is_obj() {
             let tp = ToPrimitiveCont {
                 orig: old,
-                hint_kind: 1,
+                hint: Hint::Number,
                 stage: TP_STAGE_GET_EXOTIC,
                 slot: uc.ret_dst,
                 op_pc: uc.next_pc,
@@ -209,7 +209,7 @@ impl Vm {
                 CoerceOutcome::Called
             }
             Ok(PropSet::Setter(setter, recv, val)) => {
-                uc.stage = 1;
+                uc.stage = UpdateStage::Set;
                 let slot = uc.ret_dst;
                 self.ensure_stack(slot + 2);
                 self.stack[slot] = val;
@@ -239,7 +239,7 @@ impl Vm {
                 }
             }
             Ok(PropSet::ProxyTrap { trap, handler, target, key, val, receiver }) => {
-                uc.stage = 2;
+                uc.stage = UpdateStage::ProxySet;
                 let slot = uc.ret_dst;
                 self.ensure_stack(slot + 5);
                 self.stack[slot] = JsValue::from_obj(target);
@@ -288,9 +288,9 @@ impl Vm {
                     wo,
                     name,
                     env_parent: None,
-                    stage: 4,
-                    resolve_mode: 3,
-                    update_op: 0,
+                    stage: WithStage::HasBeforeSet,
+                    lookup_for: WithUse::Set,
+                    update_op: None,
                     set_val: val,
                     set_result_val: uc.result_val,
                     ret_dst: uc.ret_dst,
@@ -330,20 +330,20 @@ impl Vm {
 
     pub(super) fn resume_update_op(&mut self, uc: UpdateOpCont, ret_val: JsValue) {
         match uc.stage {
-            0 => {
+            UpdateStage::Get => {
                 if let CoerceOutcome::Throw(err) = self.drive_update_op_with_old(uc, ret_val) {
                     if !self.throw_value(err) {
                         self.last_error = err;
                     }
                 }
             }
-            1 => {
+            UpdateStage::Set => {
                 self.restore_update_op_caller(&uc);
                 self.ensure_stack(uc.ret_dst + 1);
                 self.stack[uc.ret_dst] = uc.result_val;
                 self.sp = uc.ret_dst + 1;
             }
-            _ => {
+            UpdateStage::ProxySet => {
                 self.restore_update_op_caller(&uc);
                 if !self.is_truthy(ret_val) && uc.caller.strict {
                     let err = make_error_obj(

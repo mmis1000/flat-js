@@ -21,8 +21,8 @@ impl Vm {
             done = true;
 
             match op {
-                // 64: GetPropertyIterator (for..in)
-                64 => {
+                // `for..in`
+                op::GET_PROPERTY_ITERATOR => {
                     let target = self.stack[sp - 1];
                     let mut link = target.as_obj();
                     while let Some(r) = link {
@@ -169,14 +169,14 @@ impl Vm {
                     }));
                     self.stack[sp - 1] = JsValue::from_obj(it);
                 }
-                // 65: GetIterator (for..of — supports custom `[Symbol.iterator]` + built-ins + getters/Proxies)
-                65 => {
+                // `for..of`. Supports custom `[Symbol.iterator]` + built-ins + getters/Proxies
+                op::GET_ITERATOR => {
                     let iterable = self.stack[sp - 1];
                     let slot = sp - 1;
                     let make_cag = |this: &Self, scope: GcRef, pc: usize| CallAfterGetCont {
                         receiver: iterable,
                         ret_dst: slot,
-                        err_kind: 0,
+                        method: IterMethod::Iterator,
                         cache_wrapper: None,
                         next_pc: pc,
                         caller: Caller { scope, ..this.save_caller() },
@@ -271,10 +271,9 @@ impl Vm {
                         CallOutcome::Throw(err) => handle_throw!(err),
                     }
                 }
-                // 66: GetAsyncIterator | 162: AsyncIteratorReturn
-                66 | 162 => {
+                op::GET_ASYNC_ITERATOR | op::ASYNC_ITERATOR_RETURN => {
                     let iterable = self.stack[sp - 1];
-                    let name = if op == 66 { "[asyncIteratorOf]" } else { "[asyncIteratorReturn]" };
+                    let name = if op == op::GET_ASYNC_ITERATOR { "[asyncIteratorOf]" } else { "[asyncIteratorReturn]" };
                     let Some(hook) = self.root_hook(name) else { return StepResult::Error(VmError::TypeError) };
                     sync_to_self!();
                     match self.invoke_callable(JsValue::from_obj(hook), iterable, sp, 0, sp - 1, INVOKE_APPLY, false) {
@@ -284,8 +283,7 @@ impl Vm {
                         CallOutcome::Throw(err) => handle_throw!(err),
                     }
                 }
-                // 67: IteratorNext | 68: AsyncIteratorNext | 70: NextEntry
-                67 | 68 | 70 => {
+                op::ITERATOR_NEXT | op::ASYNC_ITERATOR_NEXT | op::NEXT_ENTRY => {
                     let mut iter_val = self.stack[sp - 1];
                     let mut cache_wrapper: Option<GcRef> = None;
                     let mut cached_next_fn: Option<JsValue> = None;
@@ -327,7 +325,7 @@ impl Vm {
                     let make_cag = |this: &Self, scope: GcRef, pc: usize| CallAfterGetCont {
                         receiver: iter_val,
                         ret_dst: slot,
-                        err_kind: 2,
+                        method: IterMethod::Next,
                         cache_wrapper,
                         next_pc: pc,
                         caller: Caller { scope, ..this.save_caller() },
@@ -432,8 +430,7 @@ impl Vm {
             done = true;
 
             match op {
-                // 69: IteratorClose
-                69 => {
+                op::ITERATOR_CLOSE => {
                     sp -= 2; // iteratorRecord, suppressErrors
                     let mut iter_val = self.stack[sp];
                     if let Some(ir) = iter_val.as_obj() {
@@ -456,7 +453,7 @@ impl Vm {
                                     }
                                 } else {
                                     let ic = IterCloseCont {
-                                        stage: 1,
+                                        stage: IterCloseStage::CallReturn,
                                         iter_val,
                                         suppress,
                                         saved_sp,
@@ -496,7 +493,7 @@ impl Vm {
                         }
                         Ok(PropGet::Getter(getter, recv)) => {
                             let ic = IterCloseCont {
-                                stage: 0,
+                                stage: IterCloseStage::GetReturn,
                                 iter_val,
                                 suppress,
                                 saved_sp,
@@ -531,7 +528,7 @@ impl Vm {
                         }
                         Ok(PropGet::ProxyTrap { trap, target, handler, .. }) => {
                             let ic = IterCloseCont {
-                                stage: 0,
+                                stage: IterCloseStage::GetReturn,
                                 iter_val,
                                 suppress,
                                 saved_sp,
@@ -576,8 +573,7 @@ impl Vm {
                         _ => {}
                     }
                 }
-                // 71: EntryIsDone
-                71 => {
+                op::ENTRY_IS_DONE => {
                     let entry = self.stack[sp - 1];
                     if !entry.is_obj() {
                         let err = make_error_obj(
@@ -623,8 +619,7 @@ impl Vm {
                         Err(err) => handle_throw!(err),
                     }
                 }
-                // 72: EntryGetValue
-                72 => {
+                op::ENTRY_GET_VALUE => {
                     let entry = self.stack[sp - 1];
                     match self.get_property_or_env(entry, JsValue::from_str(self.wk.value)) {
                         Ok(PropGet::Value(v)) => {

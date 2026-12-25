@@ -1,6 +1,7 @@
 //! Realm intrinsics and leaf native Rust builtins (100% non-reentrant).
 
 use crate::agents::Bytes;
+use crate::bytecode::fn_type;
 use crate::bigint::JsBigInt;
 use crate::weak::Registry;
 use crate::heap::{
@@ -8333,9 +8334,9 @@ fn apply_builtin_fn_meta(
         }
         if let Some(is_ctor) = ctor_opt {
             if is_ctor {
-                f.fn_type = 4;
-            } else if matches!(f.fn_type, 3 | 4 | 9 | 20) {
-                f.fn_type = 6;
+                f.fn_type = fn_type::FUNCTION_EXPRESSION;
+            } else if matches!(f.fn_type, fn_type::FUNCTION_DECLARATION | fn_type::FUNCTION_EXPRESSION | fn_type::CONSTRUCTOR | fn_type::DERIVED_CONSTRUCTOR) {
+                f.fn_type = fn_type::METHOD_DECLARATION;
             }
         }
         let props = f.props.get_or_insert_with(|| Box::new(Vec::new()));

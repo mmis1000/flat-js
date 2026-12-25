@@ -614,7 +614,7 @@ impl Vm {
                                             env_parent: None,
                                             getter: has_hook,
                                             recv: JsValue::UNDEFINED,
-                                            stage: 3,
+                                            stage: WithStage::HasBeforeGet,
                                         });
                                     }
                                 }
@@ -655,7 +655,7 @@ impl Vm {
                                         env_parent,
                                         getter: has_hook,
                                         recv: JsValue::UNDEFINED,
-                                        stage: 2,
+                                        stage: WithStage::HasBinding,
                                     });
                                 }
                             }
@@ -670,7 +670,7 @@ impl Vm {
                                             env_parent,
                                             getter,
                                             recv: JsValue::from_obj(wo),
-                                            stage: 0,
+                                            stage: WithStage::Unscopables,
                                         });
                                     }
                                     PropKind::Data { value, .. } => {
@@ -684,7 +684,7 @@ impl Vm {
                                                             env_parent,
                                                             getter: g2,
                                                             recv: value,
-                                                            stage: 1,
+                                                            stage: WithStage::UnscopablesValue,
                                                         });
                                                     }
                                                     PropKind::Data { value: nv, .. } => {

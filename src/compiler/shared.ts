@@ -863,19 +863,19 @@ export const enum OpCode {
      * Stack (bottom to top): target, name
      * Result: oldValue
      */
-    PostFixPlusPLus,
+    PostFixPlusPlus,
     /**
      * Evaluates a checked statically resolved `++` and returns the previous value.
      * Stack (bottom to top): scopeDepth, scopeIndex
      * Result: oldValue
      */
-    PostFixPlusPLusStatic,
+    PostFixPlusPlusStatic,
     /**
      * Evaluates an unchecked statically resolved `++` and returns the previous value.
      * Stack (bottom to top): scopeDepth, scopeIndex
      * Result: oldValue
      */
-    PostFixPlusPLusStaticUnchecked,
+    PostFixPlusPlusStaticUnchecked,
     /**
      * Applies unary `+`.
      * Stack (bottom to top): value
@@ -1085,6 +1085,16 @@ export const enum ResolveType {
     throw,
     return,
     break
+}
+
+/** What the Rust VM asks of the compiler for `eval` and the like, see `vm_compile_flags` */
+export const enum EvalFlag {
+    RuntimeEval = 1,
+    /** The code that calls `eval` is strict. */
+    Strict = 2,
+    NewTarget = 4,
+    SuperProperty = 8,
+    InClassInitializer = 16,
 }
 
 export const enum FunctionTypes {

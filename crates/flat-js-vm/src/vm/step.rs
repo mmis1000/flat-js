@@ -113,10 +113,8 @@ impl Vm {
             // Arms finish with `continue`. Falling out of the match, before changing any state,
             // hands the instruction to `step_slow`.
             match op {
-                // 0: Nop
-                0 => continue,
-                // 1: Literal
-                1 => {
+                op::NOP => continue,
+                op::LITERAL => {
                     let word = code[pc];
                     let v = if word > 0 {
                         JsValue::from_i32(word)
@@ -140,39 +138,34 @@ impl Vm {
                     sp += 1;
                     continue;
                 }
-                // 2: NullLiteral | 3: UndefinedLiteral
-                2 | 3 => {
-                    self.stack[sp] = if op == 2 { JsValue::NULL } else { JsValue::UNDEFINED };
+                op::NULL_LITERAL | op::UNDEFINED_LITERAL => {
+                    self.stack[sp] = if op == op::NULL_LITERAL { JsValue::NULL } else { JsValue::UNDEFINED };
                     sp += 1;
                     continue;
                 }
-                // 6: JumpIfNot | 7: JumpIf
-                6 | 7 => {
+                op::JUMP_IF_NOT | op::JUMP_IF => {
                     sp -= 2;
-                    if self.is_truthy(self.stack[sp + 1]) == (op == 7) {
+                    if self.is_truthy(self.stack[sp + 1]) == (op == op::JUMP_IF) {
                         jump_to!(self.stack[sp].to_i32_fast() as usize, op_pc);
                     }
                     continue;
                 }
-                // 8: Jump
-                8 => {
+                op::JUMP => {
                     sp -= 1;
                     jump_to!(self.stack[sp].to_i32_fast() as usize, op_pc);
                     continue;
                 }
-                // 9: JumpIfAndKeep | 10: JumpIfNotAndKeep
-                9 | 10 => {
+                op::JUMP_IF_AND_KEEP | op::JUMP_IF_NOT_AND_KEEP => {
                     let cond = self.stack[sp - 1];
                     let addr = self.stack[sp - 2].to_i32_fast() as usize;
                     sp -= 1;
                     self.stack[sp - 1] = cond;
-                    if self.is_truthy(cond) == (op == 9) {
+                    if self.is_truthy(cond) == (op == op::JUMP_IF_AND_KEEP) {
                         pc = addr;
                     }
                     continue;
                 }
-                // 11: EnterFunction
-                11 => {
+                op::ENTER_FUNCTION => {
                     self.pc = op_pc;
                     self.sp = sp;
                     self.scope = scope;
@@ -188,63 +181,54 @@ impl Vm {
                     sync_from_self!();
                     continue;
                 }
-                // 12: EnterScope | 13: EnterBodyScope
-                12 | 13 => {
+                op::ENTER_SCOPE | op::ENTER_BODY_SCOPE => {
                     maybe_gc!();
                     self.pop_names_and_flags(&mut sp);
                     let mut env = JsEnv::new_with_flags(Some(scope), &self.name_scratch, &self.flag_scratch);
-                    if op == 13 {
+                    if op == op::ENTER_BODY_SCOPE {
                         env.env_kind = ENV_VAR;
                     }
                     scope = self.heap.alloc(HeapObj::Env(env));
                     continue;
                 }
-                // 15: LeaveScope
-                15 => {
+                op::LEAVE_SCOPE => {
                     scope = self.heap.get_env(scope).parent.expect("no parent scope");
                     continue;
                 }
-                // 16: Pop
-                16 => {
+                op::POP => {
                     sp -= 1;
                     continue;
                 }
-                // 17: SetEvalResult
-                17 => {
+                op::SET_EVAL_RESULT => {
                     self.eval_result = self.stack[sp - 1];
                     continue;
                 }
-                // 18: Duplicate
-                18 => {
+                op::DUPLICATE => {
                     self.stack[sp] = self.stack[sp - 1];
                     sp += 1;
                     continue;
                 }
-                // 19: DuplicateSecond
-                19 => {
+                op::DUPLICATE_SECOND => {
                     self.stack[sp] = self.stack[sp - 2];
                     sp += 1;
                     continue;
                 }
-                // 20: Swap
-                20 => {
+                op::SWAP => {
                     self.stack.swap(sp - 1, sp - 2);
                     continue;
                 }
-                // 21: GetRecord
-                21 => {
+                op::GET_RECORD => {
                     self.stack[sp] = JsValue::from_obj(scope);
                     sp += 1;
                     continue;
                 }
-                // 22: GetStatic | 23: GetStaticKeepCtx | 24: GetStaticUnchecked | 25: GetStaticUncheckedKeepCtx
-                22..=25 => {
+                op::GET_STATIC..=op::GET_STATIC_UNCHECKED_KEEP_CTX => {
                     let idx = self.stack[sp - 1].to_i32_fast() as usize;
                     let depth = self.stack[sp - 2].to_i32_fast() as u32;
                     let env = self.heap.get_env(self.heap.env_outer(scope, depth));
                     let val = env.get_slot(idx);
-                    if op >= 24 || ((env.get_flag(idx) & SLOT_TDZ) == 0 && !val.is_empty()) {
-                        if op == 22 || op == 24 {
+                    if op >= op::GET_STATIC_UNCHECKED || ((env.get_flag(idx) & SLOT_TDZ) == 0 && !val.is_empty()) {
+                        if op == op::GET_STATIC || op == op::GET_STATIC_UNCHECKED {
                             sp -= 2;
                         }
                         self.stack[sp] = val;
@@ -252,8 +236,7 @@ impl Vm {
                         continue;
                     }
                 }
-                // 27: SetInitializedStatic | 29: SetStatic | 30: SetStaticUnchecked
-                27 | 29 | 30 => {
+                op::SET_INITIALIZED_STATIC | op::SET_STATIC | op::SET_STATIC_UNCHECKED => {
                     let idx = self.stack[sp - 1].to_i32_fast() as usize;
                     let depth = self.stack[sp - 2].to_i32_fast() as u32;
                     let val = self.stack[sp - 3];
@@ -262,9 +245,9 @@ impl Vm {
                     let flag = env.get_flag(idx);
                     // Global `var`s are mirrored on `globalThis`.
                     if env_ref != self.root_env
-                        && (op != 29 || (flag & (SLOT_TDZ | SLOT_FROZEN | SLOT_FN_NAME)) == 0)
+                        && (op != op::SET_STATIC || (flag & (SLOT_TDZ | SLOT_FROZEN | SLOT_FN_NAME)) == 0)
                     {
-                        if op == 27 {
+                        if op == op::SET_INITIALIZED_STATIC {
                             env.set_flag(idx, flag & !SLOT_TDZ);
                         }
                         env.set_slot(idx, val);
@@ -272,8 +255,7 @@ impl Vm {
                         continue;
                     }
                 }
-                // 28: Set
-                28 => {
+                op::SET => {
                     let val = self.stack[sp - 1];
                     if self.fast_set(self.stack[sp - 3], self.stack[sp - 2], val) {
                         sp -= 2;
@@ -281,10 +263,9 @@ impl Vm {
                         continue;
                     }
                 }
-                // 35: Get | 36: GetKeepCtx
-                35 | 36 => {
+                op::GET | op::GET_KEEP_CTX => {
                     if let Some(val) = self.fast_get(self.stack[sp - 2], self.stack[sp - 1]) {
-                        if op == 35 {
+                        if op == op::GET {
                             sp -= 2;
                         }
                         self.stack[sp] = val;
@@ -292,15 +273,13 @@ impl Vm {
                         continue;
                     }
                 }
-                // 44: Return
-                44 => {
+                op::RETURN => {
                     if self.try_return_to_plain_frame(self.stack[sp - 1]) {
                         sync_from_self!();
                         continue;
                     }
                 }
-                // 52: CallResolved
-                52 => {
+                op::CALL_RESOLVED => {
                     let count = self.stack[sp - 1].to_i32_fast() as usize;
                     let arg_start = sp - 1 - count;
                     let target = self.stack[arg_start - 3];
@@ -316,10 +295,9 @@ impl Vm {
                         continue;
                     }
                 }
-                // 73: ArrayLiteral | 74: ObjectLiteral
-                73 | 74 => {
+                op::ARRAY_LITERAL | op::OBJECT_LITERAL => {
                     maybe_gc!();
-                    let obj = if op == 73 {
+                    let obj = if op == op::ARRAY_LITERAL {
                         HeapObj::Array(JsArray::new(Some(self.realm.array_proto)))
                     } else {
                         HeapObj::Object(JsObject::new(Some(self.realm.object_proto)))
@@ -328,8 +306,8 @@ impl Vm {
                     sp += 1;
                     continue;
                 }
-                // 79..=98: Binary operators on numbers
-                79..=90 | 95..=97 => {
+                // Binary operators on numbers
+                op::B_PLUS..=op::B_LESS_THAN_EQUALS | op::B_ASTERISK..=op::B_PERCENT => {
                     let b = self.stack[sp - 1];
                     let a = self.stack[sp - 2];
                     if let Some(v) = fast_number_binop(op, a, b) {
@@ -338,24 +316,26 @@ impl Vm {
                         continue;
                     }
                 }
-                // 92: BEqualsEqualsEquals (===) | 94: BExclamationEqualsEquals (!==)
-                92 | 94 => {
+                op::B_EQUALS_EQUALS_EQUALS | op::B_EXCLAMATION_EQUALS_EQUALS => {
                     sp -= 1;
                     let same = self.strict_eq_val(self.stack[sp - 1], self.stack[sp]);
-                    self.stack[sp - 1] = JsValue::from_bool(same == (op == 92));
+                    self.stack[sp - 1] = JsValue::from_bool(same == (op == op::B_EQUALS_EQUALS_EQUALS));
                     continue;
                 }
-                // 100, 101, 103, 104, 106, 107, 109, 110: Static compound assignments
-                100 | 101 | 103 | 104 | 106 | 107 | 109 | 110 => {
+                // Static compound assignments
+                op::B_PLUS_EQUAL_STATIC | op::B_PLUS_EQUAL_STATIC_UNCHECKED | op::B_MINUS_EQUAL_STATIC
+                | op::B_MINUS_EQUAL_STATIC_UNCHECKED | op::B_SLASH_EQUAL_STATIC
+                | op::B_SLASH_EQUAL_STATIC_UNCHECKED | op::B_ASTERISK_EQUAL_STATIC
+                | op::B_ASTERISK_EQUAL_STATIC_UNCHECKED => {
                     let b = self.stack[sp - 1];
                     let a = self.stack[sp - 2];
                     let idx = self.stack[sp - 3].to_i32_fast() as usize;
                     let depth = self.stack[sp - 4].to_i32_fast() as u32;
                     let bin_op = match op {
-                        100 | 101 => 79,
-                        103 | 104 => 80,
-                        106 | 107 => 96,
-                        _ => 95,
+                        op::B_PLUS_EQUAL_STATIC | op::B_PLUS_EQUAL_STATIC_UNCHECKED => op::B_PLUS,
+                        op::B_MINUS_EQUAL_STATIC | op::B_MINUS_EQUAL_STATIC_UNCHECKED => op::B_MINUS,
+                        op::B_SLASH_EQUAL_STATIC | op::B_SLASH_EQUAL_STATIC_UNCHECKED => op::B_SLASH,
+                        _ => op::B_ASTERISK,
                     };
                     let env = self.heap.get_env_mut(self.heap.env_outer(scope, depth));
                     if (env.get_flag(idx) & SLOT_FROZEN) == 0 {
@@ -367,30 +347,31 @@ impl Vm {
                         }
                     }
                 }
-                // 117, 118, 120, 121, 127, 128, 130, 131: Static ++ / -- (postfix & prefix)
-                117 | 118 | 120 | 121 | 127 | 128 | 130 | 131 => {
+                // Static ++ / -- (postfix & prefix)
+                op::POST_FIX_MINUS_MINUS_STATIC | op::POST_FIX_MINUS_MINUS_STATIC_UNCHECKED
+                | op::POST_FIX_PLUS_PLUS_STATIC | op::POST_FIX_PLUS_PLUS_STATIC_UNCHECKED
+                | op::PREFIX_PLUS_PLUS_STATIC | op::PREFIX_PLUS_PLUS_STATIC_UNCHECKED
+                | op::PREFIX_MINUS_MINUS_STATIC | op::PREFIX_MINUS_MINUS_STATIC_UNCHECKED => {
                     let idx = self.stack[sp - 1].to_i32_fast() as usize;
                     let depth = self.stack[sp - 2].to_i32_fast() as u32;
                     let env = self.heap.get_env_mut(self.heap.env_outer(scope, depth));
                     let old = env.get_slot(idx);
                     if old.is_int32() && (env.get_flag(idx) & SLOT_FROZEN) == 0 {
-                        let delta = if matches!(op, 120 | 121 | 127 | 128) { 1 } else { -1 };
+                        let delta = if matches!(op, op::POST_FIX_PLUS_PLUS_STATIC | op::POST_FIX_PLUS_PLUS_STATIC_UNCHECKED | op::PREFIX_PLUS_PLUS_STATIC | op::PREFIX_PLUS_PLUS_STATIC_UNCHECKED) { 1 } else { -1 };
                         if let Some(n) = old.as_i32_unchecked().checked_add(delta) {
                             let next = JsValue::from_i32(n);
                             env.set_slot(idx, next);
                             sp -= 1;
-                            self.stack[sp - 1] = if op <= 121 { old } else { next };
+                            self.stack[sp - 1] = if op <= op::POST_FIX_PLUS_PLUS_STATIC_UNCHECKED { old } else { next };
                             continue;
                         }
                     }
                 }
-                // 124: PrefixExclamation (!)
-                124 => {
+                op::PREFIX_EXCLAMATION => {
                     self.stack[sp - 1] = JsValue::from_bool(!self.is_truthy(self.stack[sp - 1]));
                     continue;
                 }
-                // 164: IsNullish
-                164 => {
+                op::IS_NULLISH => {
                     self.stack[sp - 1] = JsValue::from_bool(self.stack[sp - 1].is_nullish());
                     continue;
                 }

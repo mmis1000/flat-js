@@ -223,7 +223,7 @@ impl Vm {
                             g.strict = self.strict;
                             g.saved_stack = saved_stack;
                             g.saved_try_frames = saved_try_frames;
-                            g.awaiting_ys_kind = ys.resume_kind + 1;
+                            g.awaiting = AWAIT_DELEGATE + ys.resume_kind;
                             g.async_promise.unwrap_or(awaited_p)
                         }
                         _ => awaited_p,
@@ -527,7 +527,7 @@ impl Vm {
         self.ensure_stack(slot + 2);
         let saved_flen = self.frames.len();
         let saved_glen = self.gen_callers.len();
-        let next_ic = IterCloseCont { stage: 1, ..ic };
+        let next_ic = IterCloseCont { stage: IterCloseStage::CallReturn, ..ic };
         match self.invoke_callable(ret_fn, next_ic.iter_val, slot, 0, slot, INVOKE_APPLY, false) {
             CallOutcome::EnteredFrame => {
                 let cidx = self.continuations.len();
@@ -575,9 +575,9 @@ impl Vm {
     pub(super) fn array_iter_state(&self, ir: GcRef) -> Option<(GcRef, usize, i32)> {
         match self.heap.get(ir) {
             HeapObj::Iterator(it) => match it.kind {
-                JsIterKind::Array(ar) => Some((ar, it.index, 0)),
-                JsIterKind::ArrayKeys(ar) => Some((ar, it.index, 1)),
-                JsIterKind::ArrayEntries(ar) => Some((ar, it.index, 2)),
+                JsIterKind::Array(ar) => Some((ar, it.index, ARRAY_STEP_VALUES)),
+                JsIterKind::ArrayKeys(ar) => Some((ar, it.index, ARRAY_STEP_KEYS)),
+                JsIterKind::ArrayEntries(ar) => Some((ar, it.index, ARRAY_STEP_ENTRIES)),
                 _ => None,
             },
             _ => None,
@@ -617,11 +617,11 @@ impl Vm {
             return Ok(Some((true, JsValue::UNDEFINED)));
         }
         let index = JsValue::from_number(idx as f64);
-        let value = if kind == 1 {
+        let value = if kind == ARRAY_STEP_KEYS {
             index
         } else {
             let PropGet::Value(v) = self.get_property_or_env(JsValue::from_obj(ar), index)? else { return Ok(None) };
-            if kind == 2 {
+            if kind == ARRAY_STEP_ENTRIES {
                 let mut pair = JsArray::new(Some(self.realm.array_proto));
                 pair.elements.extend([index, v]);
                 JsValue::from_obj(self.heap.alloc(HeapObj::Array(pair)))
@@ -681,7 +681,7 @@ impl Vm {
         }
         let slot = sc.slot;
         let iterable = sc.iterable;
-        sc.stage = 0;
+        sc.stage = SpreadStage::Iterator;
         self.ensure_stack(slot + 2);
         self.sp = slot;
         let saved_flen = self.frames.len();
@@ -711,7 +711,7 @@ impl Vm {
 
     /// Reads `obj[key]`. Returns None if that threw, or if it entered a function, whose result
     /// then arrives in `resume_native_continuation` with `stage`.
-    pub(super) fn read_for_array_spread(&mut self, mut sc: ArraySpreadCont, obj: JsValue, key: JsValue, stage: u8) -> Option<(ArraySpreadCont, JsValue)> {
+    pub(super) fn read_for_array_spread(&mut self, mut sc: ArraySpreadCont, obj: JsValue, key: JsValue, stage: SpreadStage) -> Option<(ArraySpreadCont, JsValue)> {
         let slot = sc.slot;
         self.ensure_stack(slot + 5);
         let (f, this_val, argc) = match self.get_property_or_env(obj, key) {
@@ -752,30 +752,30 @@ impl Vm {
         }
     }
 
-    /// Goes on after `next()` (1), `done` (2), `value` (3) or `next` (5) gave `val`. Returns the state if the next step
+    /// Goes on after `next()`, `done`, `value` or `next` gave `val`. Returns the state if the next step
     /// is due. The caller loops then, because a call from here would nest once for each element.
-    pub(super) fn advance_array_spread(&mut self, mut sc: ArraySpreadCont, mut stage: u8, mut val: JsValue) -> Option<ArraySpreadCont> {
-        if stage == 5 {
+    pub(super) fn advance_array_spread(&mut self, mut sc: ArraySpreadCont, mut stage: SpreadStage, mut val: JsValue) -> Option<ArraySpreadCont> {
+        if stage == SpreadStage::NextMethod {
             sc.next_fn = val;
             return Some(sc);
         }
-        if stage == 1 {
+        if stage == SpreadStage::Next {
             if !val.is_obj() {
                 let err = make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Iterator result is not an object");
                 self.throw_from_array_spread(&sc, err);
                 return None;
             }
             sc.step_res = val;
-            (sc, val) = self.read_for_array_spread(sc, val, JsValue::from_str(self.wk.done), 2)?;
-            stage = 2;
+            (sc, val) = self.read_for_array_spread(sc, val, JsValue::from_str(self.wk.done), SpreadStage::Done)?;
+            stage = SpreadStage::Done;
         }
-        if stage == 2 {
+        if stage == SpreadStage::Done {
             if self.is_truthy(val) {
                 self.restore_array_spread_caller(&sc);
                 return None;
             }
             let step_res = sc.step_res;
-            (sc, val) = self.read_for_array_spread(sc, step_res, JsValue::from_str(self.wk.value), 3)?;
+            (sc, val) = self.read_for_array_spread(sc, step_res, JsValue::from_str(self.wk.value), SpreadStage::Value)?;
         }
         if let Err(err) = self.push_spread_dst(sc.dst_arr, val) {
             self.throw_from_array_spread(&sc, err);
@@ -788,7 +788,7 @@ impl Vm {
         loop {
             if sc.next_fn.is_empty() {
                 let iter_obj = sc.iter_obj;
-                let Some((next_sc, next_fn)) = self.read_for_array_spread(sc, iter_obj, JsValue::from_str(self.wk.next), 5) else { return };
+                let Some((next_sc, next_fn)) = self.read_for_array_spread(sc, iter_obj, JsValue::from_str(self.wk.next), SpreadStage::NextMethod) else { return };
                 sc = next_sc;
                 sc.next_fn = next_fn;
             }
@@ -814,7 +814,7 @@ impl Vm {
             let saved_glen = self.gen_callers.len();
             match self.invoke_callable(sc.next_fn, sc.iter_obj, slot, 0, slot, INVOKE_APPLY, false) {
                 CallOutcome::EnteredFrame => {
-                    sc.stage = 1;
+                    sc.stage = SpreadStage::Next;
                     let cidx = self.continuations.len();
                     self.continuations.push(NativeContinuation::ArraySpread(sc));
                     self.attach_continuation(saved_flen, saved_glen, cidx);
@@ -822,7 +822,7 @@ impl Vm {
                 }
                 CallOutcome::Returned => {
                     let step_res = self.stack[slot];
-                    match self.advance_array_spread(sc, 1, step_res) {
+                    match self.advance_array_spread(sc, SpreadStage::Next, step_res) {
                         Some(next) => sc = next,
                         None => return,
                     }

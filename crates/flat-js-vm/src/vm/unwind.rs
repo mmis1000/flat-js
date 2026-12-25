@@ -294,7 +294,7 @@ impl Vm {
 
         let is_derived_ctor = self.invoke_type == INVOKE_CONSTRUCT
             && self.callee.as_obj().map_or(false, |r| {
-                matches!(self.heap.get(r), HeapObj::Fn(f) if f.fn_type == FN_TYPE_DERIVED_CTOR)
+                matches!(self.heap.get(r), HeapObj::Fn(f) if f.fn_type == fn_type::DERIVED_CONSTRUCTOR)
             });
         let effective = if self.is_eval {
             self.eval_result

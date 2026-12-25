@@ -21,8 +21,7 @@ impl Vm {
             done = true;
 
             match op {
-                // 44: Return | 45: ReturnInTryCatchFinally
-                44 | 45 => {
+                op::RETURN | op::RETURN_IN_TRY_CATCH_FINALLY => {
                     sp -= 1;
                     let ret_val = self.stack[sp];
                     sync_to_self!();
@@ -31,14 +30,12 @@ impl Vm {
                     }
                     sync_from_self!();
                 }
-                // 46: Throw | 47: ThrowInTryCatchFinally
-                46 | 47 => {
+                op::THROW | op::THROW_IN_TRY_CATCH_FINALLY => {
                     sp -= 1;
                     let err_val = self.stack[sp];
                     handle_throw!(err_val);
                 }
-                // 48: BreakInTryCatchFinally
-                48 => {
+                op::BREAK_IN_TRY_CATCH_FINALLY => {
                     sp -= 2;
                     let depth = self.stack[sp].to_i32_fast();
                     let break_addr = self.stack[sp + 1].to_i32_fast() as usize;
@@ -62,8 +59,7 @@ impl Vm {
                     }
                     sync_from_self!();
                 }
-                // 49: ExitTryCatchFinally
-                49 => {
+                op::EXIT_TRY_CATCH_FINALLY => {
                     sync_to_self!();
                     let tf = *self.try_frames.last().expect("ExitTryCatchFinally without TryFrame");
                     self.scope = tf.saved_scope;
@@ -110,8 +106,7 @@ impl Vm {
                     }
                     sync_from_self!();
                 }
-                // 50: InitTryCatch
-                50 => {
+                op::INIT_TRY_CATCH => {
                     sp -= 4;
                     let exit_addr = self.stack[sp].to_i32_fast() as usize;
                     let catch_addr = self.stack[sp + 1].to_i32_fast();
@@ -134,8 +129,7 @@ impl Vm {
                         awaiting_disposal: false,
                     });
                 }
-                // 115: ThrowReferenceError
-                115 => {
+                op::THROW_REFERENCE_ERROR => {
                     sp -= 1;
                     let msg_sr = value_to_string(self.stack[sp], &self.heap, &mut self.strings, &self.wk);
                     let msg = self.strings.get(msg_sr).to_rust_string();
@@ -149,8 +143,7 @@ impl Vm {
                     );
                     handle_throw!(err);
                 }
-                // 132: Debugger
-                132 => {
+                op::DEBUGGER => {
                     if self.debug_enabled {
                         self.pc = pc;
                         self.sp = sp;
@@ -158,8 +151,8 @@ impl Vm {
                         return StepResult::DebuggerPause;
                     }
                 }
-                // 150: AddDisposableResource (`using x = res` / `await using x = res`)
-                150 => {
+                // `using x = res` / `await using x = res`
+                op::ADD_DISPOSABLE_RESOURCE => {
                     sp -= 1;
                     let is_async = self.is_truthy(self.stack[sp]);
                     let val = self.stack[sp - 1]; // peek, leave on stack
@@ -181,7 +174,7 @@ impl Vm {
                     let dm = DisposableMethodCont {
                         val,
                         is_async,
-                        stage: if is_async { 0 } else { 1 },
+                        stage: if is_async { DisposableStage::Async } else { DisposableStage::Sync },
                         disposables_id,
                         slot: sp,
                         next_pc: pc,
@@ -190,9 +183,9 @@ impl Vm {
                     };
                     sync_to_self!();
                     if is_async {
-                        self.lookup_disposable_sym(dm, SYM_ASYNC_DISPOSE, 0);
+                        self.lookup_disposable_sym(dm, SYM_ASYNC_DISPOSE, DisposableStage::Async);
                     } else {
-                        self.lookup_disposable_sym(dm, SYM_DISPOSE, 1);
+                        self.lookup_disposable_sym(dm, SYM_DISPOSE, DisposableStage::Sync);
                     }
                     sync_from_self!();
                     if !self.last_error.is_undefined() {
@@ -202,8 +195,7 @@ impl Vm {
                     }
                     continue;
                 }
-                // 151: DisposeResources
-                151 => {
+                op::DISPOSE_RESOURCES => {
                     let disp_id = self.try_frames.last().map_or(0, |tf| tf.disposables_id);
                     let next_res = if disp_id != 0 {
                         self.disposables
@@ -278,12 +270,11 @@ impl Vm {
                         }
                     }
                 }
-                // 152: PendingCompletion
-                152 => {
+                op::PENDING_COMPLETION => {
                     let completion = match self.try_frames.last().map(|tf| tf.resolve_kind) {
-                        Some(ResolveKind::Throw) => 1,
-                        Some(ResolveKind::Return) => 2,
-                        _ => 0,
+                        Some(ResolveKind::Throw) => resolve_type::THROW,
+                        Some(ResolveKind::Return) => resolve_type::RETURN,
+                        _ => resolve_type::NORMAL,
                     };
                     self.ensure_stack(sp + 1);
                     self.stack[sp] = JsValue::from_i32(completion);

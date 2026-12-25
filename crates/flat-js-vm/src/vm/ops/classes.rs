@@ -21,8 +21,7 @@ impl Vm {
             done = true;
 
             match op {
-                // 133: CreateClass
-                133 => {
+                op::CREATE_CLASS => {
                     sp -= 3;
                     let ctor_val = self.stack[sp];
                     let super_val = self.stack[sp + 1];
@@ -141,8 +140,7 @@ impl Vm {
                     self.stack[sp] = JsValue::from_obj(class_ref);
                     sp += 1;
                 }
-                // 134: DefineMethod
-                134 => {
+                op::DEFINE_METHOD => {
                     if self.stack[sp - 3].is_obj() {
                         sync_to_self!();
                         match self.coerce_object_at(sp - 3, "string", op_pc) {
@@ -186,8 +184,7 @@ impl Vm {
                     self.stack[sp] = obj;
                     sp += 1;
                 }
-                // 135: DefineGetter | 136: DefineSetter
-                135 | 136 => {
+                op::DEFINE_GETTER | op::DEFINE_SETTER => {
                     if self.stack[sp - 3].is_obj() {
                         sync_to_self!();
                         match self.coerce_object_at(sp - 3, "string", op_pc) {
@@ -209,7 +206,7 @@ impl Vm {
                             if let HeapObj::Fn(f) = self.heap.get_mut(fr) {
                                 f.home_object = Some(or);
                             }
-                            self.set_function_name_for_key(fr, k, if op == 135 { "get " } else { "set " });
+                            self.set_function_name_for_key(fr, k, if op == op::DEFINE_GETTER { "get " } else { "set " });
                         }
                         let (mut get_fn, mut set_fn) = (None, None);
                         if let Some(props) = self.heap.own_props(or) {
@@ -231,7 +228,7 @@ impl Vm {
                                 }
                             }
                         }
-                        if op == 135 {
+                        if op == op::DEFINE_GETTER {
                             get_fn = fn_val.as_obj();
                         } else {
                             set_fn = fn_val.as_obj();
@@ -249,8 +246,7 @@ impl Vm {
                     self.stack[sp] = obj;
                     sp += 1;
                 }
-                // 145: DefineClassField | 153: DefineAutoAccessor
-                145 | 153 => {
+                op::DEFINE_CLASS_FIELD | op::DEFINE_AUTO_ACCESSOR => {
                     if !self.is_truthy(self.stack[sp - 3]) && self.stack[sp - 4].is_obj() {
                         sync_to_self!();
                         match self.coerce_object_at(sp - 4, "string", op_pc) {
@@ -302,7 +298,7 @@ impl Vm {
                         f.home_object = home;
                         f.in_class_init = true;
                     }
-                    let storage = if op == 153 {
+                    let storage = if op == op::DEFINE_AUTO_ACCESSOR {
                         // DefineAutoAccessor: allocate private storage + getter/setter pair
                         let slots = self.heap.alloc(HeapObj::PrivateBrand(JsPrivateBrand {
                             entries: Vec::new(),
@@ -361,8 +357,7 @@ impl Vm {
                         false,
                     );
                 }
-                // 146: InitializeStaticElements
-                146 => {
+                op::INITIALIZE_STATIC_ELEMENTS => {
                     let ctor_val = self.stack[sp - 1];
                     if let Some(ctor_ref) = ctor_val.as_obj() {
                         let items = self.take_class_static_inits(ctor_ref);
@@ -388,8 +383,7 @@ impl Vm {
                         }
                     }
                 }
-                // 147: DefineStaticBlock
-                147 => {
+                op::DEFINE_STATIC_BLOCK => {
                     sp -= 1;
                     let block_val = self.stack[sp];
                     let ctor_val = self.stack[sp - 1];
@@ -406,8 +400,7 @@ impl Vm {
                         );
                     }
                 }
-                // 148: CreatePrivateName
-                148 => {
+                op::CREATE_PRIVATE_NAME => {
                     sp -= 1;
                     let name = self.to_str_key(self.stack[sp]);
                     let brand = self.heap.alloc(HeapObj::PrivateBrand(JsPrivateBrand {
@@ -425,8 +418,7 @@ impl Vm {
                         self.heap.get_env_mut(scope).push_binding(name, JsValue::from_obj(brand), 0);
                     }
                 }
-                // 149: DefinePrivateMethod
-                149 => {
+                op::DEFINE_PRIVATE_METHOD => {
                     sp -= 3;
                     let name_val = self.stack[sp];
                     let fn_val = self.stack[sp + 1];
@@ -459,9 +451,9 @@ impl Vm {
                                 HeapObj::PrivateBrand(pb) => {
                                     let was = pb.is_method_or_accessor;
                                     pb.is_method_or_accessor = true;
-                                    if fn_type == FN_TYPE_GETTER {
+                                    if fn_type == fn_type::GET_ACCESSOR {
                                         pb.get = Some(fn_ref);
-                                    } else if fn_type == FN_TYPE_SETTER {
+                                    } else if fn_type == fn_type::SET_ACCESSOR {
                                         pb.set = Some(fn_ref);
                                     } else {
                                         pb.method = Some(fn_ref);
@@ -510,8 +502,7 @@ impl Vm {
             done = true;
 
             match op {
-                // 154: CollectDecorators
-                154 => {
+                op::COLLECT_DECORATORS => {
                     sp -= 2;
                     let count = self.stack[sp].to_i32_fast().max(0) as usize;
                     let is_class = self.is_truthy(self.stack[sp + 1]);
@@ -537,8 +528,7 @@ impl Vm {
                         }
                     }
                 }
-                // 155: BeginDecorators
-                155 => {
+                op::BEGIN_DECORATORS => {
                     sp -= 2;
                     let ctor_val = self.stack[sp];
                     let named = self.is_truthy(self.stack[sp + 1]);
@@ -570,8 +560,7 @@ impl Vm {
                     self.stack[sp] = ctor_val;
                     sp += 1;
                 }
-                // 156: DefineDecoratedMethod
-                156 => {
+                op::DEFINE_DECORATED_METHOD => {
                     sp -= 3;
                     let name_val = self.stack[sp];
                     let fn_val = self.stack[sp + 1];
@@ -579,7 +568,11 @@ impl Vm {
                     let ctor_val = self.stack[sp - 1];
                     if let (Some(ctor_ref), Some(fn_ref)) = (ctor_val.as_obj(), fn_val.as_obj()) {
                         let fn_type = match self.heap.get(fn_ref) { HeapObj::Fn(f) => f.fn_type, _ => 0 };
-                        let kind = if fn_type == FN_TYPE_GETTER { 1 } else if fn_type == FN_TYPE_SETTER { 2 } else { 0 };
+                        let kind = match fn_type {
+                            fn_type::GET_ACCESSOR => MemberKind::Getter,
+                            fn_type::SET_ACCESSOR => MemberKind::Setter,
+                            _ => MemberKind::Method,
+                        };
                         let home = if is_static {
                             Some(ctor_ref)
                         } else {
@@ -594,9 +587,9 @@ impl Vm {
                             if let Some(target_obj) = home {
                                 let pk = self.to_property_key(name_val);
                                 let desc = match kind {
-                                    1 => PropDesc { kind: PropKind::Accessor { get: Some(fn_ref), set: None }, enumerable: false, configurable: true },
-                                    2 => PropDesc { kind: PropKind::Accessor { get: None, set: Some(fn_ref) }, enumerable: false, configurable: true },
-                                    _ => PropDesc::method(JsValue::from_obj(fn_ref), false),
+                                    MemberKind::Getter => PropDesc { kind: PropKind::Accessor { get: Some(fn_ref), set: None }, enumerable: false, configurable: true },
+                                    MemberKind::Setter => PropDesc { kind: PropKind::Accessor { get: None, set: Some(fn_ref) }, enumerable: false, configurable: true },
+                                    MemberKind::Method => PropDesc::method(JsValue::from_obj(fn_ref), false),
                                 };
                                 self.heap.define_own_prop(target_obj, pk, desc);
                             }
@@ -605,8 +598,7 @@ impl Vm {
                         }
                     }
                 }
-                // 157: ApplyDecorators
-                157 => {
+                op::APPLY_DECORATORS => {
                     let ctor_val = self.stack[sp - 1];
                     let Some(ctor_ref) = ctor_val.as_obj() else {
                         self.stack[sp] = ctor_val;
@@ -648,8 +640,7 @@ impl Vm {
                     sync_from_self!();
                     continue;
                 }
-                // 158: FinishDecorators
-                158 => {
+                op::FINISH_DECORATORS => {
                     sp -= 2;
                     let ctor_val = self.stack[sp];
                     let result_val = self.stack[sp + 1];

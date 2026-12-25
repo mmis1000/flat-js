@@ -21,8 +21,7 @@ impl Vm {
             done = true;
 
             match op {
-                // 79: BPlus
-                79 => {
+                op::B_PLUS => {
                     ensure_primitive!(sp - 2, "default", op_pc);
                     ensure_primitive!(sp - 1, "default", op_pc);
                     sp -= 1;
@@ -33,15 +32,14 @@ impl Vm {
                         Err(err) => handle_throw!(err),
                     }
                 }
-                // 80: BMinus
-                80 => {
+                op::B_MINUS => {
                     ensure_numeric!(sp - 2, op_pc);
                     ensure_numeric!(sp - 1, op_pc);
                     sp -= 1;
                     let b = self.stack[sp];
                     let a = self.stack[sp - 1];
                     if a.is_bigint() || b.is_bigint() {
-                        match self.bigint_binop(a, b, 80) {
+                        match self.bigint_binop(a, b, op::B_MINUS) {
                             Ok(v) => self.stack[sp - 1] = v,
                             Err(err) => handle_throw!(err),
                         }
@@ -56,15 +54,14 @@ impl Vm {
                         };
                     }
                 }
-                // 81: BCaret (^)
-                81 => {
+                op::B_CARET => {
                     ensure_numeric!(sp - 2, op_pc);
                     ensure_numeric!(sp - 1, op_pc);
                     sp -= 1;
                     let b = self.stack[sp];
                     let a = self.stack[sp - 1];
                     if a.is_bigint() || b.is_bigint() {
-                        match self.bigint_binop(a, b, 81) {
+                        match self.bigint_binop(a, b, op::B_CARET) {
                             Ok(v) => self.stack[sp - 1] = v,
                             Err(err) => handle_throw!(err),
                         }
@@ -76,15 +73,14 @@ impl Vm {
                         };
                     }
                 }
-                // 82: BAmpersand (&)
-                82 => {
+                op::B_AMPERSAND => {
                     ensure_numeric!(sp - 2, op_pc);
                     ensure_numeric!(sp - 1, op_pc);
                     sp -= 1;
                     let b = self.stack[sp];
                     let a = self.stack[sp - 1];
                     if a.is_bigint() || b.is_bigint() {
-                        match self.bigint_binop(a, b, 82) {
+                        match self.bigint_binop(a, b, op::B_AMPERSAND) {
                             Ok(v) => self.stack[sp - 1] = v,
                             Err(err) => handle_throw!(err),
                         }
@@ -96,15 +92,14 @@ impl Vm {
                         };
                     }
                 }
-                // 83: BBar (|)
-                83 => {
+                op::B_BAR => {
                     ensure_numeric!(sp - 2, op_pc);
                     ensure_numeric!(sp - 1, op_pc);
                     sp -= 1;
                     let b = self.stack[sp];
                     let a = self.stack[sp - 1];
                     if a.is_bigint() || b.is_bigint() {
-                        match self.bigint_binop(a, b, 83) {
+                        match self.bigint_binop(a, b, op::B_BAR) {
                             Ok(v) => self.stack[sp - 1] = v,
                             Err(err) => handle_throw!(err),
                         }
@@ -116,8 +111,7 @@ impl Vm {
                         };
                     }
                 }
-                // 84: BGreaterThan (>)
-                84 => {
+                op::B_GREATER_THAN => {
                     ensure_primitive!(sp - 2, "number", op_pc);
                     ensure_primitive!(sp - 1, "number", op_pc);
                     sp -= 1;
@@ -133,15 +127,14 @@ impl Vm {
                     };
                     self.stack[sp - 1] = JsValue::from_bool(res);
                 }
-                // 85: BGreaterThanGreaterThan (>>)
-                85 => {
+                op::B_GREATER_THAN_GREATER_THAN => {
                     ensure_numeric!(sp - 2, op_pc);
                     ensure_numeric!(sp - 1, op_pc);
                     sp -= 1;
                     let b = self.stack[sp];
                     let a = self.stack[sp - 1];
                     if a.is_bigint() || b.is_bigint() {
-                        match self.bigint_binop(a, b, 85) {
+                        match self.bigint_binop(a, b, op::B_GREATER_THAN_GREATER_THAN) {
                             Ok(v) => self.stack[sp - 1] = v,
                             Err(err) => handle_throw!(err),
                         }
@@ -151,15 +144,14 @@ impl Vm {
                         self.stack[sp - 1] = JsValue::from_i32(ai >> bi);
                     }
                 }
-                // 86: BGreaterThanGreaterThanGreaterThan (>>>)
-                86 => {
+                op::B_GREATER_THAN_GREATER_THAN_GREATER_THAN => {
                     ensure_numeric!(sp - 2, op_pc);
                     ensure_numeric!(sp - 1, op_pc);
                     sp -= 1;
                     let b = self.stack[sp];
                     let a = self.stack[sp - 1];
                     if a.is_bigint() || b.is_bigint() {
-                        match self.bigint_binop(a, b, 86) {
+                        match self.bigint_binop(a, b, op::B_GREATER_THAN_GREATER_THAN_GREATER_THAN) {
                             Ok(v) => self.stack[sp - 1] = v,
                             Err(err) => handle_throw!(err),
                         }
@@ -169,8 +161,7 @@ impl Vm {
                         self.stack[sp - 1] = JsValue::from_number((au >> bi) as f64);
                     }
                 }
-                // 87: BGreaterThanEquals (>=)
-                87 => {
+                op::B_GREATER_THAN_EQUALS => {
                     ensure_primitive!(sp - 2, "number", op_pc);
                     ensure_primitive!(sp - 1, "number", op_pc);
                     sp -= 1;
@@ -186,8 +177,7 @@ impl Vm {
                     };
                     self.stack[sp - 1] = JsValue::from_bool(res);
                 }
-                // 88: BLessThan (<)
-                88 => {
+                op::B_LESS_THAN => {
                     ensure_primitive!(sp - 2, "number", op_pc);
                     ensure_primitive!(sp - 1, "number", op_pc);
                     sp -= 1;
@@ -203,15 +193,14 @@ impl Vm {
                     };
                     self.stack[sp - 1] = JsValue::from_bool(res);
                 }
-                // 89: BLessThanLessThan (<<)
-                89 => {
+                op::B_LESS_THAN_LESS_THAN => {
                     ensure_numeric!(sp - 2, op_pc);
                     ensure_numeric!(sp - 1, op_pc);
                     sp -= 1;
                     let b = self.stack[sp];
                     let a = self.stack[sp - 1];
                     if a.is_bigint() || b.is_bigint() {
-                        match self.bigint_binop(a, b, 89) {
+                        match self.bigint_binop(a, b, op::B_LESS_THAN_LESS_THAN) {
                             Ok(v) => self.stack[sp - 1] = v,
                             Err(err) => handle_throw!(err),
                         }
@@ -221,8 +210,7 @@ impl Vm {
                         self.stack[sp - 1] = JsValue::from_i32(ai << bi);
                     }
                 }
-                // 90: BLessThanEquals (<=)
-                90 => {
+                op::B_LESS_THAN_EQUALS => {
                     ensure_primitive!(sp - 2, "number", op_pc);
                     ensure_primitive!(sp - 1, "number", op_pc);
                     sp -= 1;
@@ -238,8 +226,7 @@ impl Vm {
                     };
                     self.stack[sp - 1] = JsValue::from_bool(res);
                 }
-                // 91: BEqualsEquals (==) | 93: BExclamationEquals (!=)
-                91 | 93 => {
+                op::B_EQUALS_EQUALS | op::B_EXCLAMATION_EQUALS => {
                     let a0 = self.stack[sp - 2];
                     let b0 = self.stack[sp - 1];
                     if a0.is_obj() && !b0.is_obj() && !b0.is_nullish() {
@@ -251,17 +238,16 @@ impl Vm {
                     let b = self.stack[sp];
                     let a = self.stack[sp - 1];
                     let eq = self.abstract_eq(a, b);
-                    self.stack[sp - 1] = JsValue::from_bool(eq == (op == 91));
+                    self.stack[sp - 1] = JsValue::from_bool(eq == (op == op::B_EQUALS_EQUALS));
                 }
-                // 95: BAsterisk (*)
-                95 => {
+                op::B_ASTERISK => {
                     ensure_numeric!(sp - 2, op_pc);
                     ensure_numeric!(sp - 1, op_pc);
                     sp -= 1;
                     let b = self.stack[sp];
                     let a = self.stack[sp - 1];
                     if a.is_bigint() || b.is_bigint() {
-                        match self.bigint_binop(a, b, 95) {
+                        match self.bigint_binop(a, b, op::B_ASTERISK) {
                             Ok(v) => self.stack[sp - 1] = v,
                             Err(err) => handle_throw!(err),
                         }
@@ -282,15 +268,14 @@ impl Vm {
                         };
                     }
                 }
-                // 96: BSlash (/)
-                96 => {
+                op::B_SLASH => {
                     ensure_numeric!(sp - 2, op_pc);
                     ensure_numeric!(sp - 1, op_pc);
                     sp -= 1;
                     let b = self.stack[sp];
                     let a = self.stack[sp - 1];
                     if a.is_bigint() || b.is_bigint() {
-                        match self.bigint_binop(a, b, 96) {
+                        match self.bigint_binop(a, b, op::B_SLASH) {
                             Ok(v) => self.stack[sp - 1] = v,
                             Err(err) => handle_throw!(err),
                         }
@@ -298,15 +283,14 @@ impl Vm {
                         self.stack[sp - 1] = JsValue::from_f64(value_to_f64(a, &self.strings) / value_to_f64(b, &self.strings));
                     }
                 }
-                // 97: BPercent (%)
-                97 => {
+                op::B_PERCENT => {
                     ensure_numeric!(sp - 2, op_pc);
                     ensure_numeric!(sp - 1, op_pc);
                     sp -= 1;
                     let b = self.stack[sp];
                     let a = self.stack[sp - 1];
                     if a.is_bigint() || b.is_bigint() {
-                        match self.bigint_binop(a, b, 97) {
+                        match self.bigint_binop(a, b, op::B_PERCENT) {
                             Ok(v) => self.stack[sp - 1] = v,
                             Err(err) => handle_throw!(err),
                         }
@@ -324,15 +308,14 @@ impl Vm {
                         };
                     }
                 }
-                // 98: BAsteriskAsterisk (**)
-                98 => {
+                op::B_ASTERISK_ASTERISK => {
                     ensure_numeric!(sp - 2, op_pc);
                     ensure_numeric!(sp - 1, op_pc);
                     sp -= 1;
                     let b = self.stack[sp];
                     let a = self.stack[sp - 1];
                     if a.is_bigint() || b.is_bigint() {
-                        match self.bigint_binop(a, b, 98) {
+                        match self.bigint_binop(a, b, op::B_ASTERISK_ASTERISK) {
                             Ok(v) => self.stack[sp - 1] = v,
                             Err(err) => handle_throw!(err),
                         }
@@ -349,8 +332,7 @@ impl Vm {
                         self.stack[sp - 1] = JsValue::from_number(r);
                     }
                 }
-                // 122: PrefixUnaryPlus (+)
-                122 => {
+                op::PREFIX_UNARY_PLUS => {
                     ensure_primitive!(sp - 1, "number", op_pc);
                     let v = self.stack[sp - 1];
                     if v.is_bigint() || v.is_sym() {
@@ -368,8 +350,7 @@ impl Vm {
                         self.stack[sp - 1] = JsValue::from_number(value_to_f64(v, &self.strings));
                     }
                 }
-                // 123: PrefixUnaryMinus (-)
-                123 => {
+                op::PREFIX_UNARY_MINUS => {
                     ensure_primitive!(sp - 1, "number", op_pc);
                     let v = self.stack[sp - 1];
                     if let Some(br) = v.as_bigint() {
@@ -403,8 +384,7 @@ impl Vm {
                         };
                     }
                 }
-                // 125: PrefixTilde (~)
-                125 => {
+                op::PREFIX_TILDE => {
                     ensure_primitive!(sp - 1, "number", op_pc);
                     let v = self.stack[sp - 1];
                     if let Some(br) = v.as_bigint() {

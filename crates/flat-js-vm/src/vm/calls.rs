@@ -350,7 +350,7 @@ impl Vm {
                 )
             }
             Dispatch::Js { prog_id, entry, body_offset, capture, fn_type, realm_id } => {
-                if invoke_type == INVOKE_CONSTRUCT && !matches!(fn_type, 3 | 4 | 9 | FN_TYPE_DERIVED_CTOR) {
+                if invoke_type == INVOKE_CONSTRUCT && !matches!(fn_type, fn_type::FUNCTION_DECLARATION | fn_type::FUNCTION_EXPRESSION | fn_type::CONSTRUCTOR | fn_type::DERIVED_CONSTRUCTOR) {
                     return CallOutcome::Throw(make_error_obj(
                         &mut self.heap,
                         &mut self.strings,
@@ -360,7 +360,7 @@ impl Vm {
                         "Value is not a constructor",
                     ));
                 }
-                if invoke_type != INVOKE_CONSTRUCT && eff_new_target.is_undefined() && matches!(fn_type, 9 | FN_TYPE_DERIVED_CTOR) {
+                if invoke_type != INVOKE_CONSTRUCT && eff_new_target.is_undefined() && matches!(fn_type, 9 | fn_type::DERIVED_CONSTRUCTOR) {
                     return CallOutcome::Throw(make_error_obj(
                         &mut self.heap,
                         &mut self.strings,
@@ -374,16 +374,16 @@ impl Vm {
                 // synchronously (`entry..body_offset`) and suspends at `body_offset` returning the Generator!
                 if matches!(
                     fn_type,
-                    FN_TYPE_GEN_DECL
-                        | FN_TYPE_GEN_EXPR
-                        | FN_TYPE_GEN_METHOD
-                        | FN_TYPE_ASYNC_GEN_DECL
-                        | FN_TYPE_ASYNC_GEN_EXPR
-                        | FN_TYPE_ASYNC_GEN_METHOD
+                    fn_type::GENERATOR_DECLARATION
+                        | fn_type::GENERATOR_EXPRESSION
+                        | fn_type::GENERATOR_METHOD
+                        | fn_type::ASYNC_GENERATOR_DECLARATION
+                        | fn_type::ASYNC_GENERATOR_EXPRESSION
+                        | fn_type::ASYNC_GENERATOR_METHOD
                 ) {
                     let is_async_gen = matches!(
                         fn_type,
-                        FN_TYPE_ASYNC_GEN_DECL | FN_TYPE_ASYNC_GEN_EXPR | FN_TYPE_ASYNC_GEN_METHOD
+                        fn_type::ASYNC_GENERATOR_DECLARATION | fn_type::ASYNC_GENERATOR_EXPRESSION | fn_type::ASYNC_GENERATOR_METHOD
                     );
                     let fn_realm = self.realms.get(realm_id as usize).unwrap_or(&self.realm);
                     let default_gen_proto = if is_async_gen {
@@ -417,7 +417,7 @@ impl Vm {
                         delegate: None,
                         delegate_next: None,
                         is_async_gen,
-                        awaiting_ys_kind: 0,
+                        awaiting: AWAIT_NONE,
                         proto: Some(gen_proto),
                     }));
                     if body_offset > entry {
@@ -462,7 +462,7 @@ impl Vm {
                     return CallOutcome::Returned;
                 }
                 // Async function: create promise + internal generator frame and execute immediately until first `await`!
-                if matches!(fn_type, FN_TYPE_ASYNC_DECL | FN_TYPE_ASYNC_EXPR | FN_TYPE_ASYNC_ARROW | FN_TYPE_ASYNC_METHOD) {
+                if matches!(fn_type, fn_type::ASYNC_FUNCTION_DECLARATION | fn_type::ASYNC_FUNCTION_EXPRESSION | fn_type::ASYNC_ARROW_FUNCTION | fn_type::ASYNC_METHOD) {
                     let result_promise = self.alloc_promise(PROMISE_PENDING, JsValue::UNDEFINED);
                     let saved_args = self.stack[arg_start..arg_start + arg_count].to_vec();
                     let gen_ref = self.heap.alloc(HeapObj::Generator(JsGenerator {
@@ -483,7 +483,7 @@ impl Vm {
                         delegate: None,
                         delegate_next: None,
                         is_async_gen: false,
-                        awaiting_ys_kind: 0,
+                        awaiting: AWAIT_NONE,
                         proto: Some(self.realm.generator_proto),
                     }));
                     return self.resume_generator(JsValue::from_obj(gen_ref), GEN_RESUME_NEXT, JsValue::UNDEFINED, ret_dst, false);
@@ -510,7 +510,7 @@ impl Vm {
                     let known_proto = self.pending_instance_proto.take();
                     // The constructors of the JS built-ins read it themselves
                     let is_builtin = matches!(self.heap.get(cr), HeapObj::Fn(f) if f.is_builtin);
-                    if known_proto.is_none() && !is_builtin && fn_type != FN_TYPE_DERIVED_CTOR && self.has_exotic_prototype(proto_src) {
+                    if known_proto.is_none() && !is_builtin && fn_type != fn_type::DERIVED_CONSTRUCTOR && self.has_exotic_prototype(proto_src) {
                         if let Some(hook) = self.root_hook("[constructScript]") {
                             let mut args = JsArray::new(Some(self.realm.array_proto));
                             args.elements.extend_from_slice(&self.stack[arg_start..arg_start + arg_count]);
@@ -569,7 +569,7 @@ impl Vm {
                 self.new_target = eff_new_target;
                 self.invoke_type = invoke_type;
                 self.try_base = self.try_frames.len();
-                if invoke_type == INVOKE_CONSTRUCT && fn_type != FN_TYPE_DERIVED_CTOR {
+                if invoke_type == INVOKE_CONSTRUCT && fn_type != fn_type::DERIVED_CONSTRUCTOR {
                     let inst_inits = self.clone_class_instance_inits(cr);
                     if !inst_inits.is_empty() {
                         if let Some(inst_ref) = effective_this.as_obj() {
@@ -854,7 +854,7 @@ impl Vm {
     /// Whether `r` is a function that may have `caller` and `arguments`: sloppy, and no arrow or method
     pub(super) fn is_legacy_function(&self, r: GcRef) -> bool {
         let HeapObj::Fn(f) = self.heap.get(r) else { return false };
-        if f.is_builtin || f.home_object.is_some() || !matches!(f.fn_type, FN_TYPE_DECL | FN_TYPE_EXPR) {
+        if f.is_builtin || f.home_object.is_some() || !matches!(f.fn_type, fn_type::FUNCTION_DECLARATION | fn_type::FUNCTION_EXPRESSION) {
             return false;
         }
         let code: &[i32] = if f.prog_id == 0 { &self.code } else { &self.extra_programs[f.prog_id - 1].code };
@@ -968,11 +968,11 @@ impl Vm {
             let var_type = self.stack[*sp + 1].to_i32_fast();
             self.name_scratch.push(name_val.as_str_unchecked());
             let flag = match var_type {
-                VAR_TYPE_LET | VAR_TYPE_CONST => SLOT_TDZ | SLOT_LEXICAL,
-                VAR_TYPE_PARAMETER => SLOT_TDZ,
-                VAR_TYPE_VAR => SLOT_VAR,
-                VAR_TYPE_FUNCTION => SLOT_VAR | SLOT_FUNC_DECL,
-                VAR_TYPE_BLOCK_FUNCTION => SLOT_BLOCK_FUNC,
+                var_type::LET | var_type::CONST => SLOT_TDZ | SLOT_LEXICAL,
+                var_type::PARAMETER => SLOT_TDZ,
+                var_type::VAR => SLOT_VAR,
+                var_type::FUNCTION => SLOT_VAR | SLOT_FUNC_DECL,
+                var_type::BLOCK_FUNCTION => SLOT_BLOCK_FUNC,
                 _ => 0,
             };
             self.flag_scratch.push(flag);
@@ -986,7 +986,7 @@ impl Vm {
     pub(crate) fn is_constructor_ref(&self, mut r: GcRef) -> bool {
         loop {
             match self.heap.get(r) {
-                HeapObj::Fn(f) => return matches!(f.fn_type, 3 | 4 | 9 | FN_TYPE_DERIVED_CTOR),
+                HeapObj::Fn(f) => return matches!(f.fn_type, fn_type::FUNCTION_DECLARATION | fn_type::FUNCTION_EXPRESSION | fn_type::CONSTRUCTOR | fn_type::DERIVED_CONSTRUCTOR),
                 HeapObj::NativeFn(nf) => return is_native_constructor(nf.id),
                 HeapObj::BoundFn(bf) => r = bf.target,
                 HeapObj::Proxy(p) => r = p.target,
@@ -1149,7 +1149,7 @@ impl Vm {
                 );
                 if self.is_eval && strict {
                     env.env_kind = ENV_VAR;
-                } else if !self.is_eval && fn_type >= 3 {
+                } else if !self.is_eval && fn_type >= fn_type::FUNCTION_DECLARATION {
                     env.env_kind = if has_param_exprs { ENV_PARAM } else { ENV_VAR };
                 }
                 self.heap.alloc(HeapObj::Env(env))
@@ -1165,9 +1165,9 @@ impl Vm {
         let arg_base = self.arg_base;
         let arg_count = self.arg_count;
 
-        let binds_arguments = fn_type >= 3
-            && fn_type != FN_TYPE_ARROW
-            && fn_type != FN_TYPE_ASYNC_ARROW
+        let binds_arguments = fn_type >= fn_type::FUNCTION_DECLARATION
+            && fn_type != fn_type::ARROW_FUNCTION
+            && fn_type != fn_type::ASYNC_ARROW_FUNCTION
             && self.needs_arguments(op_pc);
         let mut param_keys: Vec<StrRef> = Vec::new();
         let mut param_slots: Vec<usize> = Vec::new();
@@ -1199,7 +1199,7 @@ impl Vm {
         // `GeneratorExpression`, `AsyncGeneratorExpression`, `AsyncFunctionExpression`).
         if matches!(
             fn_type,
-            4 | FN_TYPE_GEN_EXPR | FN_TYPE_ASYNC_GEN_EXPR | FN_TYPE_ASYNC_EXPR
+            4 | fn_type::GENERATOR_EXPRESSION | fn_type::ASYNC_GENERATOR_EXPRESSION | fn_type::ASYNC_FUNCTION_EXPRESSION
         ) {
             if let Some(cr) = self.callee.as_obj() {
                 if let HeapObj::Fn(f) = self.heap.get(cr) {
@@ -1213,7 +1213,7 @@ impl Vm {
         }
 
         // Bind `[this]`, `[newTarget]`, `[super]` (for derived ctors), and `arguments`
-        if fn_type != FN_TYPE_ARROW && fn_type != FN_TYPE_ASYNC_ARROW {
+        if fn_type != fn_type::ARROW_FUNCTION && fn_type != fn_type::ASYNC_ARROW_FUNCTION {
             let effective_this = if strict {
                 self.this_val
             } else if self.this_val.is_nullish() {
@@ -1243,7 +1243,7 @@ impl Vm {
             } else {
                 JsValue::UNDEFINED
             };
-            let super_val = if fn_type == FN_TYPE_DERIVED_CTOR {
+            let super_val = if fn_type == fn_type::DERIVED_CONSTRUCTOR {
                 self.callee
                     .as_obj()
                     .and_then(|r| self.heap.proto_of(r))
@@ -1280,7 +1280,7 @@ impl Vm {
             let inherit_eval_this = self.is_eval && self.heap.env_resolve_opt(scope, this_key).is_some();
             let env = self.heap.get_env_mut(activation_scope);
             if !inherit_eval_this {
-                let init_this = if fn_type == FN_TYPE_DERIVED_CTOR {
+                let init_this = if fn_type == fn_type::DERIVED_CONSTRUCTOR {
                     JsValue::EMPTY
                 } else {
                     effective_this
@@ -1289,16 +1289,16 @@ impl Vm {
             }
             env.push_binding(nt_key, nt_val, 0);
             // Only direct eval reads this, so the `arguments` analysis covers it too.
-            if fn_type < 3 || binds_arguments {
+            if fn_type < fn_type::FUNCTION_DECLARATION || binds_arguments {
                 env.push_binding(k_ici, if callee_in_class_init { JsValue::TRUE } else { JsValue::FALSE }, 0);
             }
-            if fn_type == FN_TYPE_DERIVED_CTOR {
+            if fn_type == fn_type::DERIVED_CONSTRUCTOR {
                 env.push_binding(super_key, super_val, 0);
             }
             if let Some(sh) = super_home_val {
                 env.push_binding(super_home_key, JsValue::from_obj(sh), 0);
             }
-            if fn_type == FN_TYPE_DERIVED_CTOR {
+            if fn_type == fn_type::DERIVED_CONSTRUCTOR {
                 env.push_binding(derived_ctor_key, self.callee, 0);
             }
         }
@@ -1320,7 +1320,7 @@ impl Vm {
     ) -> bool {
         let Some(cr) = callee_val.as_obj() else { return false };
         let HeapObj::Fn(f) = self.heap.get(cr) else { return false };
-        if !matches!(f.fn_type, 3..=8) || f.realm_id != self.cur_realm_id || self.pending_new_target.is_some() {
+        if !matches!(f.fn_type, fn_type::FUNCTION_DECLARATION..=fn_type::SET_ACCESSOR) || f.realm_id != self.cur_realm_id || self.pending_new_target.is_some() {
             return false;
         }
         let (prog_id, entry, capture) = (f.prog_id, f.entry, f.capture);

@@ -42,7 +42,7 @@ impl Vm {
             (decode_word(&ep.code, pos), decode_word(&ep.code, pos + 1) as usize)
         };
         let val = match tag {
-            1 => {
+            literal_kind::BOOLEAN => {
                 let w = if prog_id == 0 {
                     decode_word(&self.code, pos + 2)
                 } else {
@@ -50,7 +50,7 @@ impl Vm {
                 };
                 JsValue::from_bool(w != 0)
             }
-            2 => {
+            literal_kind::NUMBER => {
                 let (lo, hi) = if prog_id == 0 {
                     (decode_word(&self.code, pos + 2) as u32 as u64, decode_word(&self.code, pos + 3) as u32 as u64)
                 } else {
@@ -59,7 +59,7 @@ impl Vm {
                 };
                 JsValue::from_number(f64::from_bits((hi << 32) | lo))
             }
-            3 => {
+            literal_kind::STRING => {
                 let mut utf16_buf: Vec<u16> = Vec::with_capacity(len);
                 if prog_id == 0 {
                     for j in 0..len {
@@ -73,7 +73,7 @@ impl Vm {
                 }
                 JsValue::from_str(self.strings.intern_utf16(&utf16_buf))
             }
-            4 => {
+            literal_kind::BIG_INT => {
                 let mut text = String::with_capacity(len);
                 if prog_id == 0 {
                     for j in 0..len {

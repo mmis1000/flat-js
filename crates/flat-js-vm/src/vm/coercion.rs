@@ -10,16 +10,14 @@ impl Vm {
         if !orig.is_obj() {
             return CoerceOutcome::Ready;
         }
-        let hint_kind: u8 = if hint_str == "string" {
-            2
-        } else if hint_str == "number" {
-            1
-        } else {
-            0
+        let hint = match hint_str {
+            "string" => Hint::String,
+            "number" => Hint::Number,
+            _ => Hint::Default,
         };
         let tp = ToPrimitiveCont {
             orig,
-            hint_kind,
+            hint,
             stage: TP_STAGE_GET_EXOTIC,
             slot,
             op_pc,
@@ -56,12 +54,12 @@ impl Vm {
         mut stage: u8,
         mut pending_ret: Option<JsValue>,
     ) -> CoerceOutcome {
-        let hint_str = match tp.hint_kind {
-            2 => "string",
-            1 => "number",
-            _ => "default",
+        let hint_str = match tp.hint {
+            Hint::String => "string",
+            Hint::Number => "number",
+            Hint::Default => "default",
         };
-        let prefer_string = tp.hint_kind == 2;
+        let prefer_string = tp.hint == Hint::String;
         let first_key = if prefer_string { self.wk.to_string } else { self.wk.value_of };
         let second_key = if prefer_string { self.wk.value_of } else { self.wk.to_string };
 

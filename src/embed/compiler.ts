@@ -1,7 +1,7 @@
 /** The default compiler. It needs TypeScript, so runtimes that only run bytecode leave it out. */
 import { compile, type CompileOptions, type DebugInfo } from '../compiler'
 import { compileModule as compileModuleSource } from '../compiler/module'
-import { getProgramFunctionSpans, getProgramSource } from '../compiler/shared'
+import { EvalFlag, getProgramFunctionSpans, getProgramSource } from '../compiler/shared'
 import type { Bytecode } from './bytecode'
 
 /** What `eval` and `new Function` need from the place they are called from */
@@ -50,11 +50,11 @@ function compileWith(name: string, source: string, options: CompileOptions): Byt
 export const compiler = {
     script: (source, name) => compileWith(name, source, {}),
     eval: (source, { flags, privateNames }) => compileWith('eval', source, {
-        runtimeEval: (flags & 1) !== 0,
-        withStrict: (flags & 2) !== 0,
-        allowDirectEvalNewTarget: (flags & 4) !== 0,
-        allowDirectEvalSuperProperty: (flags & 8) !== 0,
-        inClassInitializer: (flags & 16) !== 0,
+        runtimeEval: (flags & EvalFlag.RuntimeEval) !== 0,
+        withStrict: (flags & EvalFlag.Strict) !== 0,
+        allowDirectEvalNewTarget: (flags & EvalFlag.NewTarget) !== 0,
+        allowDirectEvalSuperProperty: (flags & EvalFlag.SuperProperty) !== 0,
+        inClassInitializer: (flags & EvalFlag.InClassInitializer) !== 0,
         hasPrivateName: name => privateNames.includes(name),
     }),
     module(source, url) {

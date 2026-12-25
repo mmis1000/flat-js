@@ -46,22 +46,22 @@ impl Vm {
                     let src = self.strings.get(first.as_str_unchecked()).to_wtf8();
                     let mut compile_flags: u32 = 0;
                     if !self.next_eval_is_script {
-                        compile_flags |= 1; // runtimeEval
+                        compile_flags |= eval_flag::RUNTIME_EVAL;
                     }
                     if direct_eval && self.strict {
-                        compile_flags |= 2; // withStrict
+                        compile_flags |= eval_flag::STRICT;
                     }
                     if direct_eval {
                         if self.heap.env_resolve_opt(self.scope, self.wk.special_new_target).map_or(false, |(er, _)| er != self.root_env) {
-                            compile_flags |= 4; // allowDirectEvalNewTarget
+                            compile_flags |= eval_flag::NEW_TARGET;
                         }
                         if self.heap.env_resolve_opt(self.scope, self.wk.special_super_home).is_some() {
-                            compile_flags |= 8; // allowDirectEvalSuperProperty
+                            compile_flags |= eval_flag::SUPER_PROPERTY;
                         }
                         let k_ici = self.wk.special_in_class_init;
                         if let Some((er, slot)) = self.heap.env_resolve_opt(self.scope, k_ici) {
                             if self.heap.get_env(er).get_slot(slot) == JsValue::TRUE {
-                                compile_flags |= 16; // inClassInitializer
+                                compile_flags |= eval_flag::IN_CLASS_INITIALIZER;
                             }
                         }
                     }
@@ -312,7 +312,7 @@ impl Vm {
                                             ));
                                         };
                                         let rs = ReflectSetCont {
-                                            stage: 0,
+                                            stage: ReflectSetStage::GetOwnProperty,
                                             receiver_proxy: rr,
                                             key: key_val,
                                             val,
@@ -676,7 +676,7 @@ impl Vm {
                             delegate: None,
                             delegate_next: None,
                             is_async_gen: false,
-                            awaiting_ys_kind: 0,
+                            awaiting: AWAIT_NONE,
                             proto: Some(self.realm.generator_proto),
                         }));
                         return self.resume_generator(JsValue::from_obj(gen_ref), GEN_RESUME_NEXT, JsValue::UNDEFINED, ret_dst, false);

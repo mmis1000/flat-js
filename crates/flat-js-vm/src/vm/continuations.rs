@@ -19,10 +19,10 @@ impl Vm {
             NativeContinuation::YieldStarNext(ys) => self.finish_yield_star_step(ys, ret_val),
             NativeContinuation::ArraySpread(mut sc) => {
                 match sc.stage {
-                    4 => {
+                    SpreadStage::IteratorMethod => {
                         self.start_array_spread_with_method(sc, ret_val);
                     }
-                    0 => {
+                    SpreadStage::Iterator => {
                         sc.iter_obj = ret_val;
                         self.drive_array_spread(sc);
                     }
@@ -54,7 +54,7 @@ impl Vm {
                 self.restore_caller(ic.caller);
                 self.pc = ic.next_pc;
                 self.sp = ic.saved_sp;
-                if ic.stage == 0 {
+                if ic.stage == IterCloseStage::GetReturn {
                     // `get return()` finished -> invoke `ret_val` if non-nullish
                     let ret_fn = ret_val;
                     if !ret_fn.is_nullish() {
@@ -68,7 +68,7 @@ impl Vm {
                             self.ensure_stack(slot + 2);
                             let saved_flen = self.frames.len();
                             let saved_glen = self.gen_callers.len();
-                            let next_ic = IterCloseCont { stage: 1, ..ic };
+                            let next_ic = IterCloseCont { stage: IterCloseStage::CallReturn, ..ic };
                             match self.invoke_callable(ret_fn, next_ic.iter_val, slot, 0, slot, INVOKE_APPLY, false) {
                                 CallOutcome::EnteredFrame => {
                                     let cidx = self.continuations.len();
@@ -165,14 +165,14 @@ impl Vm {
         self.restore_caller(wu.caller);
         self.pc = wu.next_pc;
 
-        let scratch_slot = if wu.resolve_mode == 1 || wu.resolve_mode == 2 {
+        let scratch_slot = if matches!(wu.lookup_for, WithUse::ResolveScope | WithUse::ResolveScopeGetValue) {
             wu.ret_dst + 2
         } else {
             wu.ret_dst
         };
 
-        // Stage 4: SetMutableBinding(N, V, S) step 2 — Proxy.has(wo, name) result
-        if wu.stage == 4 {
+        // SetMutableBinding(N, V, S) step 2 — Proxy.has(wo, name) result
+        if wu.stage == WithStage::HasBeforeSet {
             if !self.is_truthy(ret_val) && self.strict {
                 let nstr = self.strings.get(wu.name).to_rust_string();
                 let err = make_error_obj(
@@ -259,8 +259,8 @@ impl Vm {
             return;
         }
 
-        // Stage 3: GetBindingValue(N, S) step 2 — Proxy.has(wo, name) result
-        if wu.stage == 3 {
+        // GetBindingValue(N, S) step 2 — Proxy.has(wo, name) result
+        if wu.stage == WithStage::HasBeforeGet {
             if !self.is_truthy(ret_val) {
                 if self.strict {
                     let nstr = self.strings.get(wu.name).to_rust_string();
@@ -270,13 +270,13 @@ impl Vm {
                         &format!("{nstr} is not defined"),
                     );
                     if !self.throw_value(err) { self.last_error = err; }
-                } else if wu.update_op != 0 {
+                } else if wu.update_op.is_some() {
                     let uc = UpdateOpCont {
                         is_static: false,
-                        is_inc: wu.update_op == 119 || wu.update_op == 126,
-                        is_post: wu.update_op == 116 || wu.update_op == 119,
+                        is_inc: wu.update_op.is_some_and(op::is_increment),
+                        is_post: wu.update_op.is_some_and(op::is_postfix),
                         checked: false,
-                        stage: 0,
+                        stage: UpdateStage::Get,
                         target: JsValue::from_obj(wu.wo),
                         key: JsValue::from_str(wu.name),
                         result_val: JsValue::UNDEFINED,
@@ -299,13 +299,13 @@ impl Vm {
                 return;
             }
             // HasProperty returned true -> Get(wo, name) (or UpdateOp)
-            if wu.update_op != 0 {
+            if wu.update_op.is_some() {
                 let uc = UpdateOpCont {
                     is_static: false,
-                    is_inc: wu.update_op == 119 || wu.update_op == 126,
-                    is_post: wu.update_op == 116 || wu.update_op == 119,
+                    is_inc: wu.update_op.is_some_and(op::is_increment),
+                    is_post: wu.update_op.is_some_and(op::is_postfix),
                     checked: false,
-                    stage: 0,
+                    stage: UpdateStage::Get,
                     target: JsValue::from_obj(wu.wo),
                     key: JsValue::from_str(wu.name),
                     result_val: JsValue::UNDEFINED,
@@ -325,7 +325,7 @@ impl Vm {
             return;
         }
 
-        let is_unscopable = if wu.stage == 2 {
+        let is_unscopable = if wu.stage == WithStage::HasBinding {
             // Result of `Proxy.has(wo, name)`
             if !self.is_truthy(ret_val) {
                 true
@@ -337,7 +337,7 @@ impl Vm {
                             match self.get_property_or_env(JsValue::from_obj(ur), JsValue::from_str(wu.name)) {
                                 Ok(PropGet::Value(nv)) => self.is_truthy(nv),
                                 Ok(PropGet::Getter(g2, r2)) => {
-                                    wu.stage = 1;
+                                    wu.stage = WithStage::UnscopablesValue;
                                     let slot = scratch_slot;
                                     self.ensure_stack(slot + 1);
                                     let saved_flen = self.frames.len();
@@ -370,7 +370,7 @@ impl Vm {
                         }
                     }
                     Ok(PropGet::Getter(g, recv)) => {
-                        wu.stage = 0;
+                        wu.stage = WithStage::Unscopables;
                         let slot = scratch_slot;
                         self.ensure_stack(slot + 1);
                         let saved_flen = self.frames.len();
@@ -393,7 +393,7 @@ impl Vm {
                         return;
                     }
                     Ok(PropGet::ProxyTrap { trap, handler, target: pt, key: pk, receiver }) => {
-                        wu.stage = 0;
+                        wu.stage = WithStage::Unscopables;
                         let slot = scratch_slot;
                         self.ensure_stack(slot + 4);
                         self.stack[slot] = JsValue::from_obj(pt);
@@ -426,12 +426,12 @@ impl Vm {
                     _ => false,
                 }
             }
-        } else if wu.stage == 0 {
+        } else if wu.stage == WithStage::Unscopables {
             if let Some(ur) = ret_val.as_obj() {
                 match self.get_property_or_env(JsValue::from_obj(ur), JsValue::from_str(wu.name)) {
                     Ok(PropGet::Value(v)) => self.is_truthy(v),
                     Ok(PropGet::Getter(g2, r2)) => {
-                        wu.stage = 1;
+                        wu.stage = WithStage::UnscopablesValue;
                         let slot = scratch_slot;
                         self.ensure_stack(slot + 1);
                         let saved_flen = self.frames.len();
@@ -466,15 +466,14 @@ impl Vm {
             self.is_truthy(ret_val)
         };
 
-        // ResolveScope (resolve_mode == 1) / ResolveScopeGetValue (resolve_mode == 2)
-        if wu.resolve_mode == 1 || wu.resolve_mode == 2 {
+        if matches!(wu.lookup_for, WithUse::ResolveScope | WithUse::ResolveScopeGetValue) {
             if !is_unscopable {
                 let bound_env = self.heap.alloc(HeapObj::Env(JsEnv::new_with_obj(None, wu.wo)));
                 self.stack[wu.ret_dst] = JsValue::from_obj(bound_env);
                 self.sp = wu.ret_dst + 2;
-                if wu.resolve_mode == 2 {
+                if wu.lookup_for == WithUse::ResolveScopeGetValue {
                     let mut get_wu = wu.clone();
-                    get_wu.resolve_mode = 0;
+                    get_wu.lookup_for = WithUse::Get;
                     get_wu.ret_dst = wu.ret_dst + 2;
                     self.finish_with_get_value(JsValue::from_obj(bound_env), wu.name, wu.ret_dst + 2, &get_wu);
                 }
@@ -499,7 +498,7 @@ impl Vm {
                 let hook_name = self.strings.intern_str("[proxyHas]");
                 if let Some((er_h, slot_h)) = self.heap.env_resolve_opt(self.root_env, hook_name) {
                     if let Some(has_hook) = self.heap.get_env(er_h).get_slot(slot_h).as_obj() {
-                        wu.stage = 3;
+                        wu.stage = WithStage::HasBeforeGet;
                         let slot = wu.ret_dst;
                         self.ensure_stack(slot + 3);
                         self.stack[slot] = JsValue::from_obj(wu.wo);
@@ -537,7 +536,7 @@ impl Vm {
                     if !self.throw_value(err) { self.last_error = err; }
                     return;
                 }
-                if wu.update_op == 0 {
+                if wu.update_op.is_none() {
                     self.sp = wu.ret_dst;
                     self.ensure_stack(self.sp + 1);
                     self.stack[self.sp] = JsValue::UNDEFINED;
@@ -565,13 +564,13 @@ impl Vm {
             JsValue::from_obj(wu.wo)
         };
 
-        if wu.update_op != 0 {
+        if wu.update_op.is_some() {
             let uc = UpdateOpCont {
                 is_static: false,
-                is_inc: wu.update_op == 119 || wu.update_op == 126,
-                is_post: wu.update_op == 116 || wu.update_op == 119,
+                is_inc: wu.update_op.is_some_and(op::is_increment),
+                is_post: wu.update_op.is_some_and(op::is_postfix),
                 checked: false,
-                stage: 0,
+                stage: UpdateStage::Get,
                 target,
                 key: JsValue::from_str(wu.name),
                 result_val: JsValue::UNDEFINED,
@@ -626,7 +625,7 @@ impl Vm {
             Ok(PropGet::WithUnscopables { wo, name, env_parent, getter, recv, stage }) => {
                 let next_wu = WithUnscopablesCont { wo, name, env_parent, stage, ret_dst, ..template_wu.clone() };
                 let slot = next_wu.ret_dst;
-                let argc = if stage == 2 || stage == 3 {
+                let argc = if matches!(stage, WithStage::HasBinding | WithStage::HasBeforeGet) {
                     self.ensure_stack(slot + 3);
                     self.stack[slot] = JsValue::from_obj(wo);
                     self.stack[slot + 1] = JsValue::from_str(name);
@@ -664,7 +663,7 @@ impl Vm {
     pub(super) fn continue_resolve_scope(&mut self, start_env: Option<GcRef>, wu: WithUnscopablesCont) {
         let name = wu.name;
         let base_slot = wu.ret_dst;
-        let resolve_mode = wu.resolve_mode;
+        let lookup_for = wu.lookup_for;
         let orig_target = self.stack[base_slot];
         let mut resolved = orig_target;
         let mut found = false;
@@ -686,7 +685,7 @@ impl Vm {
                     let hook_name = self.strings.intern_str("[proxyHas]");
                     if let Some((er_h, slot_h)) = self.heap.env_resolve_opt(self.root_env, hook_name) {
                         if let Some(has_hook) = self.heap.get_env(er_h).get_slot(slot_h).as_obj() {
-                            let next_wu = WithUnscopablesCont { wo, name, env_parent, stage: 2, ..wu };
+                            let next_wu = WithUnscopablesCont { wo, name, env_parent, stage: WithStage::HasBinding, ..wu };
                             let slot = base_slot + 2;
                             self.ensure_stack(slot + 3);
                             self.stack[slot] = JsValue::from_obj(wo);
@@ -717,7 +716,7 @@ impl Vm {
                     if let Some(ud) = self.lookup_proto_prop(Some(wo), PropKey::Sym(SYM_UNSCOPABLES)) {
                         match ud.kind {
                             PropKind::Accessor { get: Some(getter), .. } => {
-                                let next_wu = WithUnscopablesCont { wo, name, env_parent, stage: 0, ..wu };
+                                let next_wu = WithUnscopablesCont { wo, name, env_parent, stage: WithStage::Unscopables, ..wu };
                                 let slot = base_slot + 2;
                                 self.ensure_stack(slot + 1);
                                 self.sp = slot;
@@ -745,7 +744,7 @@ impl Vm {
                                     if let Some(nd) = self.lookup_proto_prop(Some(ur), PropKey::Str(name)) {
                                         match nd.kind {
                                             PropKind::Accessor { get: Some(g2), .. } => {
-                                                let next_wu = WithUnscopablesCont { wo, name, env_parent, stage: 1, ..wu };
+                                                let next_wu = WithUnscopablesCont { wo, name, env_parent, stage: WithStage::UnscopablesValue, ..wu };
                                                 let slot = base_slot + 2;
                                                 self.ensure_stack(slot + 1);
                                                 self.sp = slot;
@@ -801,7 +800,7 @@ impl Vm {
             cur = env_parent;
         }
         if !found {
-            if resolve_mode == 1
+            if lookup_for == WithUse::ResolveScope
                 && self.strict
                 && self.lookup_proto_prop(Some(self.realm.global_obj), PropKey::Str(name)).is_none()
             {
@@ -812,9 +811,9 @@ impl Vm {
         }
         self.stack[base_slot] = resolved;
         self.sp = base_slot + 2;
-        if resolve_mode == 2 {
+        if lookup_for == WithUse::ResolveScopeGetValue {
             let mut get_wu = wu;
-            get_wu.resolve_mode = 0;
+            get_wu.lookup_for = WithUse::Get;
             get_wu.ret_dst = base_slot + 2;
             self.finish_with_get_value(resolved, name, base_slot + 2, &get_wu);
         }
@@ -824,7 +823,7 @@ impl Vm {
         self.restore_caller(rs.caller);
         self.pc = rs.caller_pc;
 
-        if rs.stage == 1 {
+        if rs.stage == ReflectSetStage::DefineOwnProperty {
             self.sp = rs.ret_dst;
             self.ensure_stack(self.sp + 1);
             self.stack[self.sp] = JsValue::from_bool(self.is_truthy(ret_val));
@@ -832,7 +831,7 @@ impl Vm {
             return;
         }
 
-        // stage == 0: ret_val is existingDescriptor from Receiver.[[GetOwnProperty]](P)
+        // ret_val is existingDescriptor from Receiver.[[GetOwnProperty]](P)
         let desc_obj = self.heap.alloc(HeapObj::Object(JsObject::new(Some(self.realm.object_proto))));
         let k_val = self.strings.intern_str("value");
         self.heap.define_own_str_prop(desc_obj, k_val, PropDesc::data(rs.val));
@@ -891,7 +890,7 @@ impl Vm {
             self.lookup_proto_prop(Some(handler), PropKey::Str(k_dp))
         {
             if let Some(trap) = tv.as_obj() {
-                rs.stage = 1;
+                rs.stage = ReflectSetStage::DefineOwnProperty;
                 let slot = rs.ret_dst;
                 self.ensure_stack(slot + 4);
                 self.stack[slot] = JsValue::from_obj(p_target);
@@ -1103,9 +1102,9 @@ impl Vm {
         self.pc = cag.next_pc;
         self.sp = cag.ret_dst + 1;
         if method_val.is_nullish() || !method_val.as_obj().map_or(false, |r| self.is_callable_ref(r)) {
-            let msg = match cag.err_kind {
-                2 => "Iterator next is not a function",
-                _ => "Value is not iterable",
+            let msg = match cag.method {
+                IterMethod::Next => "Iterator next is not a function",
+                IterMethod::Iterator => "Value is not iterable",
             };
             let err = make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", msg);
             if !self.throw_value(err) { self.last_error = err; }
@@ -1122,12 +1121,12 @@ impl Vm {
         let saved_flen = self.frames.len();
         match self.invoke_callable(method_val, cag.receiver, arg_start, 0, cag.ret_dst, INVOKE_APPLY, false) {
             CallOutcome::EnteredFrame => {
-                if cag.err_kind == 0 && self.frames.len() > saved_flen {
+                if cag.method == IterMethod::Iterator && self.frames.len() > saved_flen {
                     self.frames[saved_flen].kind = FrameType::WrapCustomIter;
                 }
             }
             CallOutcome::Returned => {
-                if cag.err_kind == 0 {
+                if cag.method == IterMethod::Iterator {
                     self.stack[cag.ret_dst] = self.wrap_iterator(self.stack[cag.ret_dst]);
                 }
             }

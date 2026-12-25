@@ -372,38 +372,38 @@ export const handleValueOpcode = (command: OpCode, ctx: RuntimeOpcodeContext): O
             ctx[OpcodeContextField.pushCurrentFrameStack](ops[command](left, right))
         }
             break
-        case OpCode.PostFixPlusPLus:
+        case OpCode.PostFixPlusPlus:
         case OpCode.PostFixMinusMinus: {
             const name = ctx[OpcodeContextField.popCurrentFrameStack]()
             const target = ctx[OpcodeContextField.popCurrentFrameStack]<Context>()
             const propertyKey = toReferencePropertyKey(target, name)
             const { oldValue, newValue } = applyUpdate(
                 ctx[OpcodeContextField.getValue](target, propertyKey),
-                command === OpCode.PostFixPlusPLus ? 1 : -1
+                command === OpCode.PostFixPlusPlus ? 1 : -1
             )
             ctx[OpcodeContextField.setValue](target, propertyKey, newValue)
             ctx[OpcodeContextField.pushCurrentFrameStack](oldValue)
         }
             break
-        case OpCode.PostFixPlusPLusStatic:
+        case OpCode.PostFixPlusPlusStatic:
         case OpCode.PostFixMinusMinusStatic: {
             const index = ctx[OpcodeContextField.popCurrentFrameStack]<number>()
             const depth = ctx[OpcodeContextField.popCurrentFrameStack]<number>()
             const { oldValue, newValue } = applyUpdate(
                 ctx[OpcodeContextField.getStaticVariableValueChecked](ctx[OpcodeContextField.currentFrame], depth, index),
-                command === OpCode.PostFixPlusPLusStatic ? 1 : -1
+                command === OpCode.PostFixPlusPlusStatic ? 1 : -1
             )
             ctx[OpcodeContextField.setStaticVariableValueChecked](ctx[OpcodeContextField.currentFrame], depth, index, newValue)
             ctx[OpcodeContextField.pushCurrentFrameStack](oldValue)
         }
             break
-        case OpCode.PostFixPlusPLusStaticUnchecked:
+        case OpCode.PostFixPlusPlusStaticUnchecked:
         case OpCode.PostFixMinusMinusStaticUnchecked: {
             const index = ctx[OpcodeContextField.popCurrentFrameStack]<number>()
             const depth = ctx[OpcodeContextField.popCurrentFrameStack]<number>()
             const { oldValue, newValue } = applyUpdate(
                 ctx[OpcodeContextField.getStaticVariableValue](ctx[OpcodeContextField.currentFrame], depth, index),
-                command === OpCode.PostFixPlusPLusStaticUnchecked ? 1 : -1
+                command === OpCode.PostFixPlusPlusStaticUnchecked ? 1 : -1
             )
             ctx[OpcodeContextField.setStaticVariableValue](ctx[OpcodeContextField.currentFrame], depth, index, newValue)
             ctx[OpcodeContextField.pushCurrentFrameStack](oldValue)

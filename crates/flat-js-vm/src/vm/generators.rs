@@ -182,10 +182,10 @@ impl Vm {
     }
 
     pub(super) fn suspend_async_gen_await_return(&mut self, val: JsValue, op_pc: usize) -> Option<JsValue> {
-        self.suspend_async_gen_await_return_kind(val, op_pc, 5, true)
+        self.suspend_async_gen_await_return_kind(val, op_pc, AWAIT_RETURN, true)
     }
 
-    pub(super) fn suspend_async_gen_await_return_kind(&mut self, val: JsValue, op_pc: usize, ys_kind: u8, clear_delegate: bool) -> Option<JsValue> {
+    pub(super) fn suspend_async_gen_await_return_kind(&mut self, val: JsValue, op_pc: usize, awaiting: u8, clear_delegate: bool) -> Option<JsValue> {
         let gc = self.gen_callers.pop()?;
         let (awaited_p, need_settle) = if let Some(r) = val.as_obj() {
             if matches!(self.heap.get(r), HeapObj::Promise(_)) {
@@ -210,7 +210,7 @@ impl Vm {
                 g.strict = self.strict;
                 g.saved_stack = saved_stack;
                 g.saved_try_frames = saved_try_frames;
-                g.awaiting_ys_kind = ys_kind;
+                g.awaiting = awaiting;
                 if clear_delegate {
                     g.delegate = None;
                     g.delegate_next = None;
@@ -297,7 +297,7 @@ impl Vm {
                 delegate: None,
                 delegate_next: None,
                 is_async_gen: false,
-                awaiting_ys_kind: 0,
+                awaiting: AWAIT_NONE,
                 proto: Some(self.realm.generator_proto),
             }));
             self.attach_promise_reaction(awaited_p, PromiseReaction::ResumeAsync { gen_ref });

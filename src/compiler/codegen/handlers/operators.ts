@@ -519,14 +519,14 @@ export function generateOperators(node: ts.Node, flag: number, ctx: CodegenConte
                     if (staticAccess) {
                         return [
                             ...ctx.generateStaticAccessOps(staticAccess),
-                            op(ctx.isStaticAccessUnchecked(staticAccess) ? OpCode.PostFixPlusPLusStaticUnchecked : OpCode.PostFixPlusPLusStatic)
+                            op(ctx.isStaticAccessUnchecked(staticAccess) ? OpCode.PostFixPlusPlusStaticUnchecked : OpCode.PostFixPlusPlusStatic)
                         ]
                     }
                 }
                 return [
                     ...ctx.generateLeft(node.operand, flag),
                     ...(ts.isIdentifier(plusOperand) && needsResolveScope(plusOperand, ctx) ? [op(OpCode.ResolveScope)] : []),
-                    op(OpCode.PostFixPlusPLus)
+                    op(OpCode.PostFixPlusPlus)
                 ]
             case ts.SyntaxKind.MinusMinusToken:
                 const minusOperand = ctx.extractQuote(node.operand)

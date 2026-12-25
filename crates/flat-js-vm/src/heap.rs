@@ -1678,7 +1678,8 @@ pub struct JsGenerator {
     pub delegate: Option<GcRef>,
     pub delegate_next: Option<JsValue>,
     pub is_async_gen: bool,
-    pub awaiting_ys_kind: u8,
+    /// `AWAIT_*` in `vm`
+    pub awaiting: u8,
     pub proto: Option<GcRef>,
 }
 

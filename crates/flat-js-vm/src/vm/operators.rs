@@ -317,26 +317,26 @@ impl Vm {
             _ => unreachable!(),
         };
         let res = match op {
-            80 => ab.sub(&bb),
-            81 => ab.bitxor(&bb),
-            82 => ab.bitand(&bb),
-            83 => ab.bitor(&bb),
-            95 => ab.mul(&bb),
-            96 => match ab.div_rem(&bb) {
+            op::B_MINUS => ab.sub(&bb),
+            op::B_CARET => ab.bitxor(&bb),
+            op::B_AMPERSAND => ab.bitand(&bb),
+            op::B_BAR => ab.bitor(&bb),
+            op::B_ASTERISK => ab.mul(&bb),
+            op::B_SLASH => match ab.div_rem(&bb) {
                 Some((q, _)) => q,
                 None => return Err(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.range_error_proto, "RangeError", "Division by zero")),
             },
-            97 => match ab.div_rem(&bb) {
+            op::B_PERCENT => match ab.div_rem(&bb) {
                 Some((_, r)) => r,
                 None => return Err(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.range_error_proto, "RangeError", "Division by zero")),
             },
-            98 => match ab.pow(&bb) {
+            op::B_ASTERISK_ASTERISK => match ab.pow(&bb) {
                 Some(p) => p,
                 None => return Err(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.range_error_proto, "RangeError", "Exponent must be positive")),
             },
-            89 | 85 => {
+            op::B_LESS_THAN_LESS_THAN | op::B_GREATER_THAN_GREATER_THAN => {
                 // `89` = `<<`, `85` = `>>`. Negative shift reverses direction.
-                let is_right = (op == 85) ^ bb.neg;
+                let is_right = (op == op::B_GREATER_THAN_GREATER_THAN) ^ bb.neg;
                 let shift = if bb.limbs.len() > 1 {
                     if is_right {
                         return Ok(JsValue::from_bigint(self.heap.alloc(HeapObj::BigInt(
@@ -356,7 +356,7 @@ impl Vm {
                     ab.shl_bits(shift)
                 }
             }
-            86 => return Err(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "BigInts have no unsigned right shift, use >> instead")),
+            op::B_GREATER_THAN_GREATER_THAN_GREATER_THAN => return Err(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "BigInts have no unsigned right shift, use >> instead")),
             _ => JsBigInt::zero(),
         };
         Ok(JsValue::from_bigint(self.heap.alloc(HeapObj::BigInt(res))))

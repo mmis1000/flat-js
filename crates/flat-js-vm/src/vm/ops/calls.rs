@@ -21,8 +21,7 @@ impl Vm {
             done = true;
 
             match op {
-                // 43: DefineFunction
-                43 => {
+                op::DEFINE_FUNCTION => {
                     maybe_gc!();
                     // Stack: [..., name, expectedArgCount, entry, bodyOffset, fnType]
                     let fn_type = self.stack[sp - 1].to_i32_fast() as u8;
@@ -61,15 +60,15 @@ impl Vm {
                     let is_builtin = self.prog_id > 0 && self.prog_id <= self.stdlib_prog_count;
                     let is_gen = matches!(
                         fn_type,
-                        FN_TYPE_GEN_DECL | FN_TYPE_GEN_EXPR | FN_TYPE_GEN_METHOD
+                        fn_type::GENERATOR_DECLARATION | fn_type::GENERATOR_EXPRESSION | fn_type::GENERATOR_METHOD
                     );
                     let is_async_gen = matches!(
                         fn_type,
-                        FN_TYPE_ASYNC_GEN_DECL | FN_TYPE_ASYNC_GEN_EXPR | FN_TYPE_ASYNC_GEN_METHOD
+                        fn_type::ASYNC_GENERATOR_DECLARATION | fn_type::ASYNC_GENERATOR_EXPRESSION | fn_type::ASYNC_GENERATOR_METHOD
                     );
                     let is_async = matches!(
                         fn_type,
-                        FN_TYPE_ASYNC_DECL | FN_TYPE_ASYNC_EXPR | FN_TYPE_ASYNC_ARROW | FN_TYPE_ASYNC_METHOD
+                        fn_type::ASYNC_FUNCTION_DECLARATION | fn_type::ASYNC_FUNCTION_EXPRESSION | fn_type::ASYNC_ARROW_FUNCTION | fn_type::ASYNC_METHOD
                     );
                     let fn_obj_proto = if is_gen {
                         self.realm.generator_function_proto
@@ -126,7 +125,7 @@ impl Vm {
                                 configurable: false,
                             },
                         );
-                    } else if matches!(fn_type, 3 | 4 | 9 | FN_TYPE_DERIVED_CTOR) {
+                    } else if matches!(fn_type, fn_type::FUNCTION_DECLARATION | fn_type::FUNCTION_EXPRESSION | fn_type::CONSTRUCTOR | fn_type::DERIVED_CONSTRUCTOR) {
                         let fn_proto = self
                             .heap
                             .alloc(HeapObj::Object(JsObject::new(Some(self.realm.object_proto))));
@@ -151,8 +150,7 @@ impl Vm {
                     self.stack[sp] = JsValue::from_obj(fn_ref);
                     sp += 1;
                 }
-                // 51: Call | 53: CallAsEval
-                51 | 53 => {
+                op::CALL | op::CALL_AS_EVAL => {
                     sp -= 1;
                     let count = self.stack[sp].to_i32_fast() as usize;
                     let arg_start = sp - count;
@@ -166,15 +164,14 @@ impl Vm {
                     };
                     let this_for_call = self.call_receiver(target);
                     sync_to_self!();
-                    match self.invoke_callable(callee, this_for_call, arg_start, count, ret_dst, INVOKE_APPLY, op == 53) {
+                    match self.invoke_callable(callee, this_for_call, arg_start, count, ret_dst, INVOKE_APPLY, op == op::CALL_AS_EVAL) {
                         CallOutcome::EnteredFrame | CallOutcome::Returned => sync_from_self!(),
                         CallOutcome::HostCall(id) => return StepResult::HostCall(id),
                         CallOutcome::CompileRequest => return StepResult::CompileRequest,
                         CallOutcome::Throw(err) => handle_throw!(err),
                     }
                 }
-                // 52: CallResolved | 54: CallAsEvalResolved
-                52 | 54 => {
+                op::CALL_RESOLVED | op::CALL_AS_EVAL_RESOLVED => {
                     let count = self.stack[sp - 1].to_i32_fast() as usize;
                     let arg_start = sp - 1 - count;
                     let callee = self.stack[arg_start - 1];
@@ -204,15 +201,14 @@ impl Vm {
                     let ret_dst = arg_start - 3;
                     let this_for_call = self.call_receiver(target);
                     sync_to_self!();
-                    match self.invoke_callable(callee, this_for_call, arg_start, count, ret_dst, INVOKE_APPLY, op == 54) {
+                    match self.invoke_callable(callee, this_for_call, arg_start, count, ret_dst, INVOKE_APPLY, op == op::CALL_AS_EVAL_RESOLVED) {
                         CallOutcome::EnteredFrame | CallOutcome::Returned => sync_from_self!(),
                         CallOutcome::HostCall(id) => return StepResult::HostCall(id),
                         CallOutcome::CompileRequest => return StepResult::CompileRequest,
                         CallOutcome::Throw(err) => handle_throw!(err),
                     }
                 }
-                // 55: New
-                55 => {
+                op::NEW => {
                     let count = self.stack[sp - 1].to_i32_fast() as usize;
                     let arg_start = sp - 1 - count;
                     let callee = self.stack[arg_start - 1];
@@ -247,8 +243,7 @@ impl Vm {
                         CallOutcome::Throw(err) => handle_throw!(err),
                     }
                 }
-                // 56: CallValue
-                56 => {
+                op::CALL_VALUE => {
                     let count = self.stack[sp - 1].to_i32_fast() as usize;
                     let arg_start = sp - 1 - count;
                     let callee = self.stack[arg_start - 1];
@@ -283,8 +278,7 @@ impl Vm {
                         CallOutcome::Throw(err) => handle_throw!(err),
                     }
                 }
-                // 57: ExpandArgumentArray
-                57 => {
+                op::EXPAND_ARGUMENT_ARRAY => {
                     sp -= 1;
                     let arr_val = self.stack[sp];
                     if let Some(ar) = arr_val.as_obj() {
@@ -311,8 +305,7 @@ impl Vm {
                     );
                     handle_throw!(err);
                 }
-                // 141: SuperCall
-                141 => {
+                op::SUPER_CALL => {
                     sp -= 1;
                     let mut count = self.stack[sp].to_i32_fast() as usize;
                     let mut arg_start = sp - count;

@@ -21,8 +21,7 @@ impl Vm {
             done = true;
 
             match op {
-                // 137: Yield
-                137 => {
+                op::YIELD => {
                     sp -= 1;
                     let yielded_val = self.stack[sp];
                     let gc = self.gen_callers.pop().expect("yield outside generator");
@@ -33,10 +32,10 @@ impl Vm {
                     }).collect();
                     let (is_ag, was_await_yield, resume_kind_after_await) = match self.heap.get_mut(gc.gen_ref) {
                         HeapObj::Generator(g) => {
-                            let w = g.awaiting_ys_kind == 4;
+                            let w = g.awaiting == AWAIT_YIELD;
                             let rk = g.pending_resume_kind;
                             if w {
-                                g.awaiting_ys_kind = 0;
+                                g.awaiting = AWAIT_NONE;
                                 g.pending_resume_kind = GEN_RESUME_NEXT;
                             }
                             (g.is_async_gen, w, rk)
@@ -67,7 +66,7 @@ impl Vm {
                                 g.strict = self.strict;
                                 g.saved_stack = saved_stack;
                                 g.saved_try_frames = saved_try_frames;
-                                g.awaiting_ys_kind = 4;
+                                g.awaiting = AWAIT_YIELD;
                                 g.async_promise.unwrap_or(awaited_p)
                             }
                             _ => awaited_p,
@@ -140,21 +139,20 @@ impl Vm {
                         return StepResult::Done(ret_val);
                     }
                 }
-                // 138: YieldResume
-                138 => {
+                op::YIELD_RESUME => {
                     if let Some(gc) = self.gen_callers.last().copied() {
                         let (kind, val, is_ag, saved_aw) = match self.heap.get_mut(gc.gen_ref) {
                             HeapObj::Generator(g) => {
                                 let k = g.pending_resume_kind;
                                 let v = g.pending_resume_val;
-                                let aw = g.awaiting_ys_kind;
+                                let aw = g.awaiting;
                                 g.pending_resume_kind = GEN_RESUME_NEXT;
-                                if aw == 5 { g.awaiting_ys_kind = 0; }
+                                if aw == AWAIT_RETURN { g.awaiting = AWAIT_NONE; }
                                 (k, v, g.is_async_gen, aw)
                             }
-                            _ => (GEN_RESUME_NEXT, JsValue::UNDEFINED, false, 0),
+                            _ => (GEN_RESUME_NEXT, JsValue::UNDEFINED, false, AWAIT_NONE),
                         };
-                        if saved_aw == 5 {
+                        if saved_aw == AWAIT_RETURN {
                             let awaited_val = if sp > gc.gen_sp_base { sp -= 1; self.stack[sp] } else { val };
                             if kind == GEN_RESUME_THROW {
                                 handle_throw!(val);
@@ -185,8 +183,8 @@ impl Vm {
                         }
                     }
                 }
-                // 140: Await (supports both async functions/generators AND module top-level await!)
-                140 => {
+                // Supports both async functions/generators AND module top-level await
+                op::AWAIT => {
                     sp -= 1;
                     let awaited = self.stack[sp];
                     let awaited_p = if let Some(r) = awaited.as_obj() {
@@ -319,18 +317,18 @@ impl Vm {
             done = true;
 
             match op {
-                // 139: YieldStar (`yield* iterable`)
-                139 => {
+                // `yield* iterable`
+                op::YIELD_STAR => {
                     let gc = *self.gen_callers.last().expect("yield* outside generator");
-                    let (existing_del, saved_ys_kind) = match self.heap.get_mut(gc.gen_ref) {
+                    let (existing_del, awaited) = match self.heap.get_mut(gc.gen_ref) {
                         HeapObj::Generator(g) => {
-                            let aw = g.awaiting_ys_kind;
-                            g.awaiting_ys_kind = 0;
+                            let aw = g.awaiting;
+                            g.awaiting = AWAIT_NONE;
                             (g.delegate, aw)
                         }
-                        _ => (None, 0),
+                        _ => (None, AWAIT_NONE),
                     };
-                    if saved_ys_kind == 5 {
+                    if awaited == AWAIT_RETURN {
                         let (r_kind, r_val) = match self.heap.get_mut(gc.gen_ref) {
                             HeapObj::Generator(g) => {
                                 let k = g.pending_resume_kind;
@@ -353,7 +351,7 @@ impl Vm {
                             continue;
                         }
                     }
-                    if saved_ys_kind == 6 {
+                    if awaited == AWAIT_RETURN_TO_DELEGATE {
                         let (r_kind, r_val) = match self.heap.get_mut(gc.gen_ref) {
                             HeapObj::Generator(g) => {
                                 let k = g.pending_resume_kind;
@@ -373,7 +371,7 @@ impl Vm {
                             }
                         }
                     }
-                    if saved_ys_kind >= 1 && saved_ys_kind <= 3 {
+                    if (AWAIT_DELEGATE..=AWAIT_DELEGATE_LAST).contains(&awaited) {
                         let (r_kind, r_val) = match self.heap.get_mut(gc.gen_ref) {
                             HeapObj::Generator(g) => {
                                 let k = g.pending_resume_kind;
@@ -400,7 +398,7 @@ impl Vm {
                             gen_ref: gc.gen_ref,
                             stage: YS_STAGE_AWAITED,
                             target: awaited_val,
-                            resume_kind: saved_ys_kind - 1,
+                            resume_kind: awaited - AWAIT_DELEGATE,
                             resume_val: JsValue::UNDEFINED,
                             has_arg: false,
                             done_flag: false,
@@ -416,8 +414,8 @@ impl Vm {
                     }
                     let mut sent_val = JsValue::UNDEFINED;
                     let del_ref = if let Some(dr) = existing_del {
-                        // Pop sent value pushed on resume (if any, and not already popped by saved_ys_kind == 6)
-                        if saved_ys_kind != 6 && sp > gc.gen_sp_base {
+                        // Pop sent value pushed on resume (if any, and not already popped above)
+                        if awaited != AWAIT_RETURN_TO_DELEGATE && sp > gc.gen_sp_base {
                             sp -= 1;
                             sent_val = self.stack[sp];
                         }
@@ -510,7 +508,7 @@ impl Vm {
                         }
                     };
                     // ES262 27.6.3.7 AsyncGeneratorUnwrapYieldResumption: await return value before GetMethod(iterator, "return")
-                    if saved_ys_kind == 0 && existing_del.is_some() {
+                    if awaited == AWAIT_NONE && existing_del.is_some() {
                         let ag_ret_val = match self.heap.get_mut(gc.gen_ref) {
                             HeapObj::Generator(g) if g.is_async_gen && g.pending_resume_kind == GEN_RESUME_RETURN => {
                                 let v = g.pending_resume_val;
@@ -522,7 +520,7 @@ impl Vm {
                         };
                         if let Some(rv) = ag_ret_val {
                             sync_to_self!();
-                            if let Some(final_val) = self.suspend_async_gen_await_return_kind(rv, op_pc, 6, false) {
+                            if let Some(final_val) = self.suspend_async_gen_await_return_kind(rv, op_pc, AWAIT_RETURN_TO_DELEGATE, false) {
                                 return StepResult::Done(final_val);
                             }
                             sync_from_self!();

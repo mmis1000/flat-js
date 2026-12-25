@@ -2186,11 +2186,11 @@ export const getExecution = (
                 case OpCode.BAsteriskAsterisk:
                 case OpCode.BSlash:
                 case OpCode.BPercent:
-                case OpCode.PostFixPlusPLus:
+                case OpCode.PostFixPlusPlus:
                 case OpCode.PostFixMinusMinus:
-                case OpCode.PostFixPlusPLusStatic:
+                case OpCode.PostFixPlusPlusStatic:
                 case OpCode.PostFixMinusMinusStatic:
-                case OpCode.PostFixPlusPLusStaticUnchecked:
+                case OpCode.PostFixPlusPlusStaticUnchecked:
                 case OpCode.PostFixMinusMinusStaticUnchecked:
                 case OpCode.PrefixUnaryPlus:
                 case OpCode.PrefixUnaryMinus:

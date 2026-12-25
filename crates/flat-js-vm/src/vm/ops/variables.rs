@@ -21,8 +21,7 @@ impl Vm {
             done = true;
 
             match op {
-                // 14: EnterWith
-                14 => {
+                op::ENTER_WITH => {
                     sp -= 1;
                     let val = self.stack[sp];
                     if val.is_nullish() {
@@ -36,8 +35,8 @@ impl Vm {
                     };
                     scope = self.heap.alloc(HeapObj::Env(JsEnv::new_with_obj(Some(scope), obj_ref)));
                 }
-                // 22: GetStatic | 23: GetStaticKeepCtx | 24: GetStaticUnchecked | 25: GetStaticUncheckedKeepCtx
-                22 | 23 | 24 | 25 => {
+                op::GET_STATIC | op::GET_STATIC_KEEP_CTX | op::GET_STATIC_UNCHECKED
+                | op::GET_STATIC_UNCHECKED_KEEP_CTX => {
                     let idx = self.stack[sp - 1].to_i32_fast() as usize;
                     let depth = self.stack[sp - 2].to_i32_fast() as u32;
                     let env_ref = if depth == 0 {
@@ -46,7 +45,7 @@ impl Vm {
                         self.heap.env_outer(scope, depth)
                     };
                     let env = self.heap.get_env(env_ref);
-                    if (op == 22 || op == 23) && (env.get_flag(idx) & SLOT_TDZ) != 0 {
+                    if (op == op::GET_STATIC || op == op::GET_STATIC_KEEP_CTX) && (env.get_flag(idx) & SLOT_TDZ) != 0 {
                         let err = make_error_obj(
                             &mut self.heap,
                             &mut self.strings,
@@ -58,7 +57,7 @@ impl Vm {
                         handle_throw!(err);
                     }
                     let val = env.get_slot(idx);
-                    if (op == 22 || op == 23) && val.is_empty() {
+                    if (op == op::GET_STATIC || op == op::GET_STATIC_KEEP_CTX) && val.is_empty() {
                         let err = make_error_obj(
                             &mut self.heap,
                             &mut self.strings,
@@ -69,14 +68,13 @@ impl Vm {
                         );
                         handle_throw!(err);
                     }
-                    if op == 22 || op == 24 {
+                    if op == op::GET_STATIC || op == op::GET_STATIC_UNCHECKED {
                         sp -= 2;
                     }
                     self.stack[sp] = val;
                     sp += 1;
                 }
-                // 26: SetInitialized
-                26 => {
+                op::SET_INITIALIZED => {
                     sp -= 3;
                     let target = self.stack[sp];
                     let key = self.stack[sp + 1];
@@ -87,8 +85,7 @@ impl Vm {
                     self.stack[sp] = val;
                     sp += 1;
                 }
-                // 27: SetInitializedStatic | 29: SetStatic | 30: SetStaticUnchecked
-                27 | 29 | 30 => {
+                op::SET_INITIALIZED_STATIC | op::SET_STATIC | op::SET_STATIC_UNCHECKED => {
                     let idx = self.stack[sp - 1].to_i32_fast() as usize;
                     let depth = self.stack[sp - 2].to_i32_fast() as u32;
                     sp -= 2;
@@ -100,13 +97,13 @@ impl Vm {
                     };
                     let env = self.heap.get_env_mut(env_ref);
                     let mut sync_global_name: Option<StrRef> = None;
-                    if op == 27 {
+                    if op == op::SET_INITIALIZED_STATIC {
                         env.set_flag(idx, env.get_flag(idx) & !SLOT_TDZ);
                         env.set_slot(idx, val);
                         if env_ref == self.root_env && (env.get_flag(idx) & SLOT_VAR) != 0 {
                             sync_global_name = Some(env.names()[idx]);
                         }
-                    } else if op == 29 {
+                    } else if op == op::SET_STATIC {
                         let f = env.get_flag(idx);
                         if (f & SLOT_TDZ) != 0 {
                             let err = make_error_obj(
@@ -160,8 +157,7 @@ impl Vm {
                         }
                     }
                 }
-                // 37: ResolveScope | 38: ResolveScopeGetValue
-                37 | 38 => {
+                op::RESOLVE_SCOPE | op::RESOLVE_SCOPE_GET_VALUE => {
                     let key = self.stack[sp - 1];
                     let target = self.stack[sp - 2];
                     if let Some(r) = target.as_obj() {
@@ -172,9 +168,9 @@ impl Vm {
                                 wo: r,
                                 name,
                                 env_parent: None,
-                                stage: 0,
-                                resolve_mode: if op == 37 { 1 } else { 2 },
-                                update_op: 0,
+                                stage: WithStage::Unscopables,
+                                lookup_for: if op == op::RESOLVE_SCOPE { WithUse::ResolveScope } else { WithUse::ResolveScopeGetValue },
+                                update_op: None,
                                 set_val: JsValue::UNDEFINED,
                                 set_result_val: JsValue::UNDEFINED,
                                 ret_dst: base_slot,
@@ -194,7 +190,7 @@ impl Vm {
                     }
                     let resolved = target;
                     self.stack[sp - 2] = resolved;
-                    if op == 38 {
+                    if op == op::RESOLVE_SCOPE_GET_VALUE {
                         match self.get_property_or_env(resolved, key) {
                             Ok(PropGet::Value(val)) => {
                                 self.stack[sp] = val;
@@ -248,8 +244,8 @@ impl Vm {
                                     name,
                                     env_parent,
                                     stage,
-                                    resolve_mode: 0,
-                                    update_op: 0,
+                                    lookup_for: WithUse::Get,
+                                    update_op: None,
                                     set_val: JsValue::UNDEFINED,
                                     set_result_val: JsValue::UNDEFINED,
                                     ret_dst,
@@ -257,7 +253,7 @@ impl Vm {
                                     caller: Caller { scope, ..self.save_caller() },
                                 };
                                 let arg_start = sp;
-                                let argc = if stage == 2 || stage == 3 {
+                                let argc = if matches!(stage, WithStage::HasBinding | WithStage::HasBeforeGet) {
                                     self.ensure_stack(arg_start + 3);
                                     self.stack[arg_start] = JsValue::from_obj(wo);
                                     self.stack[arg_start + 1] = JsValue::from_str(name);
@@ -290,8 +286,7 @@ impl Vm {
                         }
                     }
                 }
-                // 39: DeTDZ
-                39 => {
+                op::DE_TDZ => {
                     let key = self.stack[sp - 1];
                     let target = self.stack[sp - 2];
                     if let Some(r) = target.as_obj() {
@@ -304,8 +299,7 @@ impl Vm {
                         }
                     }
                 }
-                // 40: DeTDZStatic
-                40 => {
+                op::DE_TDZ_STATIC => {
                     let idx = self.stack[sp - 1].to_i32_fast() as usize;
                     let depth = self.stack[sp - 2].to_i32_fast() as u32;
                     sp -= 2;
@@ -313,8 +307,7 @@ impl Vm {
                     let env = self.heap.get_env_mut(er);
                     env.set_flag(idx, env.get_flag(idx) & !SLOT_TDZ);
                 }
-                // 41: FreezeVariable
-                41 => {
+                op::FREEZE_VARIABLE => {
                     let key = self.stack[sp - 1];
                     let target = self.stack[sp - 2];
                     if let Some(r) = target.as_obj() {
@@ -327,8 +320,7 @@ impl Vm {
                         }
                     }
                 }
-                // 42: FreezeVariableStatic
-                42 => {
+                op::FREEZE_VARIABLE_STATIC => {
                     let idx = self.stack[sp - 1].to_i32_fast() as usize;
                     let depth = self.stack[sp - 2].to_i32_fast() as u32;
                     sp -= 2;
@@ -336,13 +328,11 @@ impl Vm {
                     let env = self.heap.get_env_mut(er);
                     env.set_flag(idx, env.get_flag(idx) | SLOT_FROZEN);
                 }
-                // 58: Typeof
-                58 => {
+                op::TYPEOF => {
                     let v = self.stack[sp - 1];
                     self.stack[sp - 1] = JsValue::from_str(self.typeof_val(v));
                 }
-                // 60: TypeofReference
-                60 => {
+                op::TYPEOF_REFERENCE => {
                     let target_peek = self.stack[sp - 2];
                     let is_env = target_peek.as_obj().map_or(false, |r| matches!(self.heap.get(r), HeapObj::Env(_)));
                     if !target_peek.is_nullish() && !is_env && self.is_coercible_key(self.stack[sp - 1]) {
@@ -444,14 +434,13 @@ impl Vm {
                         }
                     }
                 }
-                // 61: TypeofStaticReference | 62: TypeofStaticReferenceUnchecked
-                61 | 62 => {
+                op::TYPEOF_STATIC_REFERENCE | op::TYPEOF_STATIC_REFERENCE_UNCHECKED => {
                     let idx = self.stack[sp - 1].to_i32_fast() as usize;
                     let depth = self.stack[sp - 2].to_i32_fast() as u32;
                     sp -= 2;
                     let er = self.heap.env_outer(scope, depth);
                     let env = self.heap.get_env(er);
-                    if op == 61 && (env.get_flag(idx) & SLOT_TDZ) != 0 {
+                    if op == op::TYPEOF_STATIC_REFERENCE && (env.get_flag(idx) & SLOT_TDZ) != 0 {
                         let err = make_error_obj(
                             &mut self.heap,
                             &mut self.strings,
@@ -466,8 +455,7 @@ impl Vm {
                     self.stack[sp] = JsValue::from_str(self.typeof_val(val));
                     sp += 1;
                 }
-                // 163: ResolveFunctionVar
-                163 => {
+                op::RESOLVE_FUNCTION_VAR => {
                     let name = self.stack[sp - 1].as_str_unchecked();
                     self.stack[sp - 1] = self.resolve_function_var(scope, name);
                 }

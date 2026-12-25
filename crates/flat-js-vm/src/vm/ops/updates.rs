@@ -21,9 +21,10 @@ impl Vm {
             done = true;
 
             match op {
-                // 99, 102, 105, 108, 111: Dynamic compound assignments
-                99 | 102 | 105 | 108 | 111 => {
-                    if op == 99 {
+                // Dynamic compound assignments
+                op::B_PLUS_EQUAL | op::B_MINUS_EQUAL | op::B_SLASH_EQUAL | op::B_ASTERISK_EQUAL
+                | op::B_GREATER_THAN_GREATER_THAN_GREATER_THAN_EQUAL => {
+                    if op == op::B_PLUS_EQUAL {
                         ensure_primitive!(sp - 2, "default", op_pc);
                         ensure_primitive!(sp - 1, "default", op_pc);
                     } else {
@@ -35,17 +36,17 @@ impl Vm {
                     let key = self.stack[sp + 1];
                     let a = self.stack[sp + 2];
                     let b = self.stack[sp + 3];
-                    let res = if op == 99 {
+                    let res = if op == op::B_PLUS_EQUAL {
                         match self.js_add(a, b) {
                             Ok(v) => v,
                             Err(err) => handle_throw!(err),
                         }
                     } else if a.is_bigint() || b.is_bigint() {
                         let bi_op = match op {
-                            102 => 80,
-                            105 => 96,
-                            108 => 95,
-                            111 => {
+                            op::B_MINUS_EQUAL => op::B_MINUS,
+                            op::B_SLASH_EQUAL => op::B_SLASH,
+                            op::B_ASTERISK_EQUAL => op::B_ASTERISK,
+                            op::B_GREATER_THAN_GREATER_THAN_GREATER_THAN_EQUAL => {
                                 let err = make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "BigInts have no unsigned right shift, use >> instead");
                                 handle_throw!(err);
                             }
@@ -57,10 +58,10 @@ impl Vm {
                         }
                     } else {
                         match op {
-                            102 => JsValue::from_f64(value_to_f64(a, &self.strings) - value_to_f64(b, &self.strings)),
-                            105 => JsValue::from_f64(value_to_f64(a, &self.strings) / value_to_f64(b, &self.strings)),
-                            108 => JsValue::from_f64(value_to_f64(a, &self.strings) * value_to_f64(b, &self.strings)),
-                            111 => {
+                            op::B_MINUS_EQUAL => JsValue::from_f64(value_to_f64(a, &self.strings) - value_to_f64(b, &self.strings)),
+                            op::B_SLASH_EQUAL => JsValue::from_f64(value_to_f64(a, &self.strings) / value_to_f64(b, &self.strings)),
+                            op::B_ASTERISK_EQUAL => JsValue::from_f64(value_to_f64(a, &self.strings) * value_to_f64(b, &self.strings)),
+                            op::B_GREATER_THAN_GREATER_THAN_GREATER_THAN_EQUAL => {
                                 let au = to_uint32_f64(value_to_f64(a, &self.strings));
                                 let bu = to_uint32_f64(value_to_f64(b, &self.strings)) & 0x1F;
                                 JsValue::from_number((au >> bu) as f64)
@@ -150,9 +151,9 @@ impl Vm {
                                 wo,
                                 name,
                                 env_parent: None,
-                                stage: 4,
-                                resolve_mode: 3,
-                                update_op: 0,
+                                stage: WithStage::HasBeforeSet,
+                                lookup_for: WithUse::Set,
+                                update_op: None,
                                 set_val: val,
                                 set_result_val: res,
                                 ret_dst,
@@ -187,9 +188,14 @@ impl Vm {
                         Err(err) => handle_throw!(err),
                     }
                 }
-                // 100, 101, 103, 104, 106, 107, 109, 110, 112, 113: Static compound assignments
-                100 | 101 | 103 | 104 | 106 | 107 | 109 | 110 | 112 | 113 => {
-                    if matches!(op, 100 | 101) {
+                // Static compound assignments
+                op::B_PLUS_EQUAL_STATIC | op::B_PLUS_EQUAL_STATIC_UNCHECKED | op::B_MINUS_EQUAL_STATIC
+                | op::B_MINUS_EQUAL_STATIC_UNCHECKED | op::B_SLASH_EQUAL_STATIC
+                | op::B_SLASH_EQUAL_STATIC_UNCHECKED | op::B_ASTERISK_EQUAL_STATIC
+                | op::B_ASTERISK_EQUAL_STATIC_UNCHECKED
+                | op::B_GREATER_THAN_GREATER_THAN_GREATER_THAN_EQUAL_STATIC
+                | op::B_GREATER_THAN_GREATER_THAN_GREATER_THAN_EQUAL_STATIC_UNCHECKED => {
+                    if matches!(op, op::B_PLUS_EQUAL_STATIC | op::B_PLUS_EQUAL_STATIC_UNCHECKED) {
                         ensure_primitive!(sp - 2, "default", op_pc);
                         ensure_primitive!(sp - 1, "default", op_pc);
                     } else {
@@ -202,17 +208,18 @@ impl Vm {
                     let depth = self.stack[sp - 4].to_i32_fast() as u32;
                     sp -= 4;
 
-                    let res = if matches!(op, 100 | 101) {
+                    let res = if matches!(op, op::B_PLUS_EQUAL_STATIC | op::B_PLUS_EQUAL_STATIC_UNCHECKED) {
                         match self.js_add(a, b) {
                             Ok(v) => v,
                             Err(err) => handle_throw!(err),
                         }
                     } else if a.is_bigint() || b.is_bigint() {
                         let bi_op = match op {
-                            103 | 104 => 80,
-                            106 | 107 => 96,
-                            109 | 110 => 95,
-                            112 | 113 => {
+                            op::B_MINUS_EQUAL_STATIC | op::B_MINUS_EQUAL_STATIC_UNCHECKED => op::B_MINUS,
+                            op::B_SLASH_EQUAL_STATIC | op::B_SLASH_EQUAL_STATIC_UNCHECKED => op::B_SLASH,
+                            op::B_ASTERISK_EQUAL_STATIC | op::B_ASTERISK_EQUAL_STATIC_UNCHECKED => op::B_ASTERISK,
+                            op::B_GREATER_THAN_GREATER_THAN_GREATER_THAN_EQUAL_STATIC
+                            | op::B_GREATER_THAN_GREATER_THAN_GREATER_THAN_EQUAL_STATIC_UNCHECKED => {
                                 let err = make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "BigInts have no unsigned right shift, use >> instead");
                                 handle_throw!(err);
                             }
@@ -224,7 +231,7 @@ impl Vm {
                         }
                     } else {
                         match op {
-                            103 | 104 => {
+                            op::B_MINUS_EQUAL_STATIC | op::B_MINUS_EQUAL_STATIC_UNCHECKED => {
                                 if JsValue::both_int32(a, b) {
                                     match a.as_i32_unchecked().checked_sub(b.as_i32_unchecked()) {
                                         Some(v) => JsValue::from_i32(v),
@@ -234,9 +241,10 @@ impl Vm {
                                     JsValue::from_f64(value_to_f64(a, &self.strings) - value_to_f64(b, &self.strings))
                                 }
                             }
-                            106 | 107 => JsValue::from_f64(value_to_f64(a, &self.strings) / value_to_f64(b, &self.strings)),
-                            109 | 110 => JsValue::from_f64(value_to_f64(a, &self.strings) * value_to_f64(b, &self.strings)),
-                            112 | 113 => {
+                            op::B_SLASH_EQUAL_STATIC | op::B_SLASH_EQUAL_STATIC_UNCHECKED => JsValue::from_f64(value_to_f64(a, &self.strings) / value_to_f64(b, &self.strings)),
+                            op::B_ASTERISK_EQUAL_STATIC | op::B_ASTERISK_EQUAL_STATIC_UNCHECKED => JsValue::from_f64(value_to_f64(a, &self.strings) * value_to_f64(b, &self.strings)),
+                            op::B_GREATER_THAN_GREATER_THAN_GREATER_THAN_EQUAL_STATIC
+                            | op::B_GREATER_THAN_GREATER_THAN_GREATER_THAN_EQUAL_STATIC_UNCHECKED => {
                                 let au = to_uint32_f64(value_to_f64(a, &self.strings));
                                 let bu = to_uint32_f64(value_to_f64(b, &self.strings)) & 0x1F;
                                 JsValue::from_number((au >> bu) as f64)
@@ -246,7 +254,7 @@ impl Vm {
                     };
 
                     let env_ref = if depth == 0 { scope } else { self.heap.env_outer(scope, depth) };
-                    let checked = matches!(op, 100 | 103 | 106 | 109 | 112);
+                    let checked = matches!(op, op::B_PLUS_EQUAL_STATIC | op::B_MINUS_EQUAL_STATIC | op::B_SLASH_EQUAL_STATIC | op::B_ASTERISK_EQUAL_STATIC | op::B_GREATER_THAN_GREATER_THAN_GREATER_THAN_EQUAL_STATIC);
                     let env = self.heap.get_env_mut(env_ref);
                     if checked && (env.get_flag(idx) & SLOT_FROZEN) != 0 {
                         let err = make_error_obj(
@@ -263,8 +271,9 @@ impl Vm {
                     self.stack[sp] = res;
                     sp += 1;
                 }
-                // 116, 119, 126, 129: Dynamic ++ / -- (postfix & prefix)
-                116 | 119 | 126 | 129 => {
+                // Dynamic ++ / -- (postfix & prefix)
+                op::POST_FIX_MINUS_MINUS | op::POST_FIX_PLUS_PLUS | op::PREFIX_PLUS_PLUS
+                | op::PREFIX_MINUS_MINUS => {
                     let target_peek = self.stack[sp - 2];
                     let is_env = target_peek.as_obj().map_or(false, |r| matches!(self.heap.get(r), HeapObj::Env(_)));
                     if !target_peek.is_nullish() && !is_env && self.is_coercible_key(self.stack[sp - 1]) {
@@ -282,10 +291,10 @@ impl Vm {
                     let key = self.stack[sp + 1];
                     let uc = UpdateOpCont {
                         is_static: false,
-                        is_inc: op == 119 || op == 126,
-                        is_post: op == 116 || op == 119,
+                        is_inc: op::is_increment(op),
+                        is_post: op::is_postfix(op),
                         checked: false,
-                        stage: 0,
+                        stage: UpdateStage::Get,
                         target,
                         key,
                         result_val: JsValue::UNDEFINED,
@@ -307,15 +316,18 @@ impl Vm {
                         }
                     }
                 }
-                // 117, 118, 120, 121, 127, 128, 130, 131: Static ++ / -- (postfix & prefix)
-                117 | 118 | 120 | 121 | 127 | 128 | 130 | 131 => {
+                // Static ++ / -- (postfix & prefix)
+                op::POST_FIX_MINUS_MINUS_STATIC | op::POST_FIX_MINUS_MINUS_STATIC_UNCHECKED
+                | op::POST_FIX_PLUS_PLUS_STATIC | op::POST_FIX_PLUS_PLUS_STATIC_UNCHECKED
+                | op::PREFIX_PLUS_PLUS_STATIC | op::PREFIX_PLUS_PLUS_STATIC_UNCHECKED
+                | op::PREFIX_MINUS_MINUS_STATIC | op::PREFIX_MINUS_MINUS_STATIC_UNCHECKED => {
                     let idx = self.stack[sp - 1].to_i32_fast() as usize;
                     let depth = self.stack[sp - 2].to_i32_fast() as u32;
                     sp -= 2;
                     let env_ref = if depth == 0 { scope } else { self.heap.env_outer(scope, depth) };
-                    let checked = matches!(op, 117 | 120 | 127 | 130);
-                    let is_inc = matches!(op, 120 | 121 | 127 | 128);
-                    let is_post = matches!(op, 117 | 118 | 120 | 121);
+                    let checked = matches!(op, op::POST_FIX_MINUS_MINUS_STATIC | op::POST_FIX_PLUS_PLUS_STATIC | op::PREFIX_PLUS_PLUS_STATIC | op::PREFIX_MINUS_MINUS_STATIC);
+                    let is_inc = matches!(op, op::POST_FIX_PLUS_PLUS_STATIC | op::POST_FIX_PLUS_PLUS_STATIC_UNCHECKED | op::PREFIX_PLUS_PLUS_STATIC | op::PREFIX_PLUS_PLUS_STATIC_UNCHECKED);
+                    let is_post = matches!(op, op::POST_FIX_MINUS_MINUS_STATIC | op::POST_FIX_MINUS_MINUS_STATIC_UNCHECKED | op::POST_FIX_PLUS_PLUS_STATIC | op::POST_FIX_PLUS_PLUS_STATIC_UNCHECKED);
 
                     let old = self.heap.get_env(env_ref).get_slot(idx);
                     if old.is_empty() {
@@ -357,7 +369,7 @@ impl Vm {
                             is_inc,
                             is_post,
                             checked,
-                            stage: 0,
+                            stage: UpdateStage::Get,
                             target: JsValue::from_obj(env_ref),
                             key: JsValue::from_i32(idx as i32),
                             result_val: JsValue::UNDEFINED,

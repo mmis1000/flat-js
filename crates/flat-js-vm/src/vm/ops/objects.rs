@@ -21,8 +21,7 @@ impl Vm {
             done = true;
 
             match op {
-                // 63: InstanceOf
-                63 => {
+                op::INSTANCE_OF => {
                     sp -= 1;
                     let right = self.stack[sp];
                     let left = self.stack[sp - 1];
@@ -85,8 +84,7 @@ impl Vm {
                         CallOutcome::CompileRequest => return StepResult::CompileRequest,
                     }
                 }
-                // 78: BIn
-                78 => {
+                op::B_IN => {
                     let right = self.stack[sp - 1];
                     let left = self.stack[sp - 2];
                     let Some(rr) = right.as_obj() else {
@@ -204,8 +202,7 @@ impl Vm {
                     };
                     self.stack[sp - 1] = JsValue::from_bool(has);
                 }
-                // 114: Delete
-                114 => {
+                op::DELETE => {
                     let target_peek = self.stack[sp - 2];
                     if target_peek.is_nullish() {
                         sp -= 2;
@@ -421,8 +418,7 @@ impl Vm {
                     self.stack[sp] = JsValue::from_bool(ok);
                     sp += 1;
                 }
-                // 144: MakeSuperReference
-                144 => {
+                op::MAKE_SUPER_REFERENCE => {
                     let prop_key = self.stack[sp - 1];
                     let actual_this = self.stack[sp - 2];
                     let home_obj = self
@@ -445,8 +441,8 @@ impl Vm {
                     self.stack[sp - 2] = JsValue::from_obj(sr);
                     self.stack[sp - 1] = prop_key;
                 }
-                // 159: ToString (ES262 ToString for template literal substitutions: ToPrimitive(..., "string"))
-                159 => {
+                // ES262 ToString for template literal substitutions: ToPrimitive(..., "string")
+                op::TO_STRING => {
                     let v = self.stack[sp - 1];
                     if v.is_obj() {
                         sync_to_self!();
@@ -482,10 +478,9 @@ impl Vm {
                         self.stack[sp - 1] = JsValue::from_str(sr);
                     }
                 }
-                // 160: RequireObjectCoercible | 161: RequireIteratorResult
-                160 | 161 => {
+                op::REQUIRE_OBJECT_COERCIBLE | op::REQUIRE_ITERATOR_RESULT => {
                     let v = self.stack[sp - 1];
-                    let problem = if op == 160 {
+                    let problem = if op == op::REQUIRE_OBJECT_COERCIBLE {
                         v.is_nullish().then_some("Cannot convert undefined or null to object")
                     } else {
                         (!v.is_obj()).then_some("Iterator result is not an object")
@@ -518,8 +513,7 @@ impl Vm {
             done = true;
 
             match op {
-                // 75: ObjectRest
-                75 => {
+                op::OBJECT_REST => {
                     sp -= 1;
                     let excl_count = self.stack[sp].to_i32_fast() as usize;
                     let mut excluded = Vec::with_capacity(excl_count);
@@ -607,8 +601,7 @@ impl Vm {
                     let out_ref = self.heap.alloc(HeapObj::Object(out));
                     self.stack[sp - 1] = JsValue::from_obj(out_ref);
                 }
-                // 76: ObjectSpread
-                76 => {
+                op::OBJECT_SPREAD => {
                     sp -= 1;
                     let src = self.stack[sp];
                     let target = self.stack[sp - 1];
@@ -665,8 +658,7 @@ impl Vm {
                         }
                     }
                 }
-                // 77: RegexpLiteral
-                77 => {
+                op::REGEXP_LITERAL => {
                     sp -= 2;
                     let src_sr = value_to_string(self.stack[sp], &self.heap, &mut self.strings, &self.wk);
                     let flg_sr = value_to_string(self.stack[sp + 1], &self.heap, &mut self.strings, &self.wk);
@@ -684,8 +676,8 @@ impl Vm {
                         }
                     }
                 }
-                // 142: ArraySpread (supports String, Array, Set, TypedArray, and custom `[Symbol.iterator]`!)
-                142 => {
+                // Supports String, Array, Set, TypedArray, and custom `[Symbol.iterator]`
+                op::ARRAY_SPREAD => {
                     sp -= 1;
                     let iterable = self.stack[sp];
                     let arr_val = self.stack[sp - 1];
@@ -708,14 +700,14 @@ impl Vm {
                                     iter_obj: JsValue::UNDEFINED,
                                     next_fn: JsValue::EMPTY,
                                     step_res: JsValue::UNDEFINED,
-                                    stage: 0,
+                                    stage: SpreadStage::Iterator,
                                     slot,
                                     next_pc: pc,
                                     saved_sp: sp,
                                     caller: Caller { scope, ..self.save_caller() },
                                 };
                                 sync_to_self!();
-                                if let Some((sc, method)) = self.read_for_array_spread(sc, iterable, JsValue::from_sym(SYM_ITERATOR), 4) {
+                                if let Some((sc, method)) = self.read_for_array_spread(sc, iterable, JsValue::from_sym(SYM_ITERATOR), SpreadStage::IteratorMethod) {
                                     self.start_array_spread_with_method(sc, method);
                                 }
                                 sync_from_self!();
@@ -732,8 +724,8 @@ impl Vm {
                         }
                     }
                 }
-                // 143: TemplateObject (ES262 GetTemplateObject: per-realm cached, deeply frozen!)
-                143 => {
+                // ES262 GetTemplateObject: per-realm cached, deeply frozen
+                op::TEMPLATE_OBJECT => {
                     sp -= 1;
                     let count = self.stack[sp].to_i32_fast() as usize;
                     let cooked_start = sp - count;

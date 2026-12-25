@@ -119,7 +119,7 @@ impl Vm {
                 delegate: None,
                 delegate_next: None,
                 is_async_gen: false,
-                awaiting_ys_kind: 0,
+                awaiting: AWAIT_NONE,
                 proto: Some(self.realm.generator_proto),
             }));
             self.attach_promise_reaction(awaited_p, PromiseReaction::ResumeAsync { gen_ref });
@@ -138,7 +138,7 @@ impl Vm {
             return;
         }
         let m_ref = method.as_obj().unwrap();
-        let is_fallback = dm.is_async && dm.stage == 1;
+        let is_fallback = dm.is_async && dm.stage == DisposableStage::Sync;
         if let Some((_, list)) = self.disposables.iter_mut().find(|(i, _)| *i == dm.disposables_id) {
             list.push((dm.val, Some(m_ref), dm.is_async, is_fallback));
         } else {
@@ -147,7 +147,7 @@ impl Vm {
         self.restore_disposable_caller(&dm);
     }
 
-    pub(super) fn lookup_disposable_sym(&mut self, mut dm: DisposableMethodCont, sym_id: u32, stage: u8) {
+    pub(super) fn lookup_disposable_sym(&mut self, mut dm: DisposableMethodCont, sym_id: u32, stage: DisposableStage) {
         dm.stage = stage;
         match self.get_property_or_env(dm.val, JsValue::from_sym(sym_id)) {
             Ok(PropGet::Value(v)) => {
@@ -213,8 +213,8 @@ impl Vm {
     }
 
     pub(super) fn advance_disposable_method(&mut self, dm: DisposableMethodCont, ret_val: JsValue) {
-        if dm.stage == 0 && ret_val.is_nullish() {
-            self.lookup_disposable_sym(dm, SYM_DISPOSE, 1);
+        if dm.stage == DisposableStage::Async && ret_val.is_nullish() {
+            self.lookup_disposable_sym(dm, SYM_DISPOSE, DisposableStage::Sync);
         } else {
             self.finish_disposable_method(dm, ret_val);
         }

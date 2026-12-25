@@ -1164,11 +1164,13 @@
         const arrayIterNext = arrayIterProto.next;
         const { moveArrayIterator, peek } = __vm__;
         // A step of an array iterator that reads a getter or a proxy. The VM ended the iterator, in case this throws.
+        // The kinds of the Rust constants ARRAY_STEP_*
+        const STEP_KEYS = 1, STEP_ENTRIES = 2;
         __vm__.defineRootHook("[arrayStep]", (iter, O, index, kind) => {
             if (index >= toLength(O.length)) return { value: undefined, done: true };
-            const value = kind === 1 ? index : O[index];
+            const value = kind === STEP_KEYS ? index : O[index];
             moveArrayIterator(iter, index + 1);
-            return { value: kind === 2 ? [index, value] : value, done: false };
+            return { value: kind === STEP_ENTRIES ? [index, value] : value, done: false };
         });
         function valuesOf(obj, method) {
             const list = rawList();

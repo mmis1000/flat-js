@@ -21,8 +21,7 @@ impl Vm {
             done = true;
 
             match op {
-                // 28: Set | 31: SetKeepCtx
-                28 | 31 => {
+                op::SET | op::SET_KEEP_CTX => {
                     if !self.stack[sp - 3].is_nullish() && self.is_coercible_key(self.stack[sp - 2]) {
                         sync_to_self!();
                         match self.coerce_object_at(sp - 2, "string", op_pc) {
@@ -37,7 +36,7 @@ impl Vm {
                     let target = self.stack[sp];
                     let key = self.stack[sp + 1];
                     let val = self.stack[sp + 2];
-                    if op == 28 && target.as_obj().map_or(false, |r| matches!(self.heap.get(r), HeapObj::Proxy(_))) {
+                    if op == op::SET && target.as_obj().map_or(false, |r| matches!(self.heap.get(r), HeapObj::Proxy(_))) {
                         let hook_name = self.strings.intern_str("[proxySet]");
                         let hook_fn = self
                             .heap
@@ -62,7 +61,7 @@ impl Vm {
                             continue;
                         }
                     }
-                    let result_val = if op == 28 { val } else { target };
+                    let result_val = if op == op::SET { val } else { target };
                     match self.set_property_or_env(target, key, val, false) {
                         Ok(PropSet::Done) => {
                             self.stack[sp] = result_val;
@@ -145,9 +144,9 @@ impl Vm {
                                 wo,
                                 name,
                                 env_parent: None,
-                                stage: 4,
-                                resolve_mode: 3,
-                                update_op: 0,
+                                stage: WithStage::HasBeforeSet,
+                                lookup_for: WithUse::Set,
+                                update_op: None,
                                 set_val: val,
                                 set_result_val: result_val,
                                 ret_dst,
@@ -182,8 +181,7 @@ impl Vm {
                         Err(err) => handle_throw!(err),
                     }
                 }
-                // 32: SetMultiple
-                32 => {
+                op::SET_MULTIPLE => {
                     sp -= 1;
                     let env_val = self.stack[sp];
                     sp -= 1;
@@ -199,8 +197,8 @@ impl Vm {
                         if let Some(slot) = env.resolve_index(name) {
                             env.set_slot(slot, val);
                             let mut f = env.get_flag(slot);
-                            if (flag & 1) != 0 { f &= !SLOT_TDZ; }
-                            if (flag & 2) != 0 { f |= SLOT_FROZEN; }
+                            if (flag & set_flag::DE_TDZ) != 0 { f &= !SLOT_TDZ; }
+                            if (flag & set_flag::FREEZE) != 0 { f |= SLOT_FROZEN; }
                             env.set_flag(slot, f);
                             if env_ref == self.root_env && (f & SLOT_VAR) != 0 {
                                 sync_global_var = true;
@@ -213,8 +211,7 @@ impl Vm {
                         }
                     }
                 }
-                // 33: DefineKeepCtx
-                33 => {
+                op::DEFINE_KEEP_CTX => {
                     if !self.stack[sp - 3].is_nullish() && self.is_coercible_key(self.stack[sp - 2]) {
                         sync_to_self!();
                         match self.coerce_object_at(sp - 2, "string", op_pc) {
@@ -313,8 +310,7 @@ impl Vm {
                     self.stack[sp] = target;
                     sp += 1;
                 }
-                // 34: SetPrototypeKeepCtx
-                34 => {
+                op::SET_PROTOTYPE_KEEP_CTX => {
                     sp -= 2;
                     let target = self.stack[sp];
                     let proto_v = self.stack[sp + 1];
@@ -328,8 +324,7 @@ impl Vm {
                     self.stack[sp] = target;
                     sp += 1;
                 }
-                // 35: Get | 36: GetKeepCtx
-                35 | 36 => {
+                op::GET | op::GET_KEEP_CTX => {
                     if !self.stack[sp - 2].is_nullish() && self.is_coercible_key(self.stack[sp - 1]) {
                         sync_to_self!();
                         match self.coerce_object_at(sp - 1, "string", op_pc) {
@@ -342,7 +337,7 @@ impl Vm {
                     }
                     let key = self.stack[sp - 1];
                     let target = self.stack[sp - 2];
-                    if op == 35 {
+                    if op == op::GET {
                         sp -= 2;
                     }
                     match self.get_property_or_env(target, key) {
@@ -402,8 +397,8 @@ impl Vm {
                                 name,
                                 env_parent,
                                 stage,
-                                resolve_mode: 0,
-                                update_op: 0,
+                                lookup_for: WithUse::Get,
+                                update_op: None,
                                 set_val: JsValue::UNDEFINED,
                                 set_result_val: JsValue::UNDEFINED,
                                 ret_dst,
@@ -411,7 +406,7 @@ impl Vm {
                                 caller: Caller { scope, ..self.save_caller() },
                             };
                             let arg_start = sp;
-                            let argc = if stage == 2 || stage == 3 {
+                            let argc = if matches!(stage, WithStage::HasBinding | WithStage::HasBeforeGet) {
                                 self.ensure_stack(arg_start + 3);
                                 self.stack[arg_start] = JsValue::from_obj(wo);
                                 self.stack[arg_start + 1] = JsValue::from_str(name);
@@ -443,8 +438,7 @@ impl Vm {
                         Err(err) => handle_throw!(err),
                     }
                 }
-                // 59: ToPropertyKey
-                59 => {
+                op::TO_PROPERTY_KEY => {
                     if self.stack[sp - 1].is_obj() {
                         sync_to_self!();
                         match self.coerce_object_at(sp - 1, "string", op_pc) {

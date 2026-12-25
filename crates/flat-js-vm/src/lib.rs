@@ -5,6 +5,7 @@ pub mod bigint;
 mod bridge;
 mod text;
 pub mod builtins;
+pub mod bytecode;
 pub mod debug;
 pub mod heap;
 pub mod limits;
