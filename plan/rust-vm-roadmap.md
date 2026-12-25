@@ -91,7 +91,7 @@ Node and take 60 µs or less for such input.
 - [ ] **More web globals (4.3)**, each opt-in: `AbortController`, `EventTarget`, `Event`, `DOMException`,
   `performance.now()` on the clock of the session, and `crypto.getRandomValues` and `randomUUID` from the host.
 - [ ] **`structuredClone` with `transfer` and `DataView` (4.3).**
-- [ ] **Time zone of `Date` as an option (4.4)**, UTC by default. The data is already there.
+- [x] **Time zone of `Date` as an option (4.4)**, UTC by default. The data is already there.
 
 ## Later, if someone needs it
 

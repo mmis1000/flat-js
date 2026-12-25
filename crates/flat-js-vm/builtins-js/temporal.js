@@ -15,6 +15,7 @@
     const recordOf = __vm__.recordOf;
     const findZone = __vm__.findZone;
     const zoneOffset = __vm__.zoneOffset;
+    const timeZone = __vm__.timeZone;
     const zoneTransition = __vm__.zoneTransition;
     const calendarDate = __vm__.calendarDate;
     const calendarYear = __vm__.calendarYear;
@@ -815,6 +816,13 @@
         }
         const UTC_ZONE = findZone("UTC");
         const UTC = { id: "UTC", primary: "UTC", index: UTC_ZONE[0], offset: undefined };
+        // The zone of the session
+        let ownZone;
+        function systemZone() {
+            const id = timeZone();
+            if (ownZone === undefined || ownZone.id !== id) ownZone = zoneOfIdentifier(id);
+            return ownZone;
+        }
         // The zone of an identifier, or undefined if it is not even written like one
         function zoneOfIdentifier(id) {
             const offset = parseOffset(id);
@@ -2549,13 +2557,13 @@
         // --- Temporal.Now ---
 
         const nowNs = () => BigIntCtor(dateNow()) * 1000000n;
-        const zoneOrSystem = (value) => value === undefined ? UTC : toTimeZone(value);
+        const zoneOrSystem = (value) => value === undefined ? systemZone() : toTimeZone(value);
         const Now = objectCreate(objectProto);
         defineProperty(Now, symToStringTag, { __proto__: null, value: "Temporal.Now", writable: false, enumerable: false, configurable: true });
         defineProperty(Temporal, "Now", { __proto__: null, value: Now, writable: true, enumerable: false, configurable: true });
         defineMethods(Now, {
             timeZoneId() {
-                return UTC.id;
+                return systemZone().id;
             },
             instant() {
                 return makeInstant(nowNs());
@@ -2576,7 +2584,7 @@
         });
         // For intl.js
         const internals = {
-            __proto__: null, Temporal, makeInstant, recordOf, kindOf, DATE, TIME, DATE_TIME, YEAR_MONTH, MONTH_DAY, INSTANT, ZONED, DURATION, UTC, NOON,
+            __proto__: null, Temporal, makeInstant, recordOf, kindOf, DATE, TIME, DATE_TIME, YEAR_MONTH, MONTH_DAY, INSTANT, ZONED, DURATION, systemZone, NOON,
             MIDNIGHT, zoneOfIdentifier, offsetAt, dateTimeAt, dateTimeFromNs, instantFor, utcNs, toCalendar, calendarField, CALENDARS,
             dayOfWeek, epochDays, dateFromDays, toDuration, durationSign, durationTime, checkDateTime, formatOffset, calendarYear, monthCodeNumber, formatDate,
         };

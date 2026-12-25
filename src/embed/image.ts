@@ -9,6 +9,7 @@ export interface VmExports {
     vm_set_program_source(vm: number, program: number, sourceLength: number, spanCount: number): void
     vm_set_program_lines(vm: number, program: number, nameLength: number, count: number): void
     vm_current_prog_id(vm: number): number
+    vm_set_time_zone(vm: number, nameLength: number): number
     vm_seed_random(vm: number, seed: bigint): void
     vm_step(vm: number, fuel: number): number
     vm_drain_microtasks(vm: number, fuel: number): number

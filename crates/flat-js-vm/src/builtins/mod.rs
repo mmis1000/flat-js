@@ -112,7 +112,9 @@ pub fn call_leaf_builtin(
         | B_THROW_TYPE_ERROR | B_DEFAULT_CLASS_CTOR => {
             call_function(id, this_val, args, heap, strings, symbols, wk, realm)
         }
-        B_DATE_CTOR | B_DATE_UTC | B_DATE_PARSE | B_DATE_VALUE_OF | B_DATE_SET_TIME | B_DATE_GET_TZ_OFFSET
+        B_DATE_GET_LOCAL_YEAR | B_DATE_GET_LOCAL_MONTH | B_DATE_GET_LOCAL_DATE | B_DATE_GET_LOCAL_DAY
+        | B_DATE_GET_LOCAL_HOURS | B_DATE_GET_LOCAL_MINUTES | B_DATE_GET_LOCAL_SECONDS | B_DATE_GET_LOCAL_MS
+        | B_DATE_CTOR | B_DATE_UTC | B_VM_LOCAL_TIME | B_DATE_PARSE | B_DATE_VALUE_OF | B_DATE_SET_TIME | B_DATE_GET_TZ_OFFSET
         | B_DATE_GET_YEAR | B_DATE_GET_MONTH | B_DATE_GET_DATE | B_DATE_GET_DAY | B_DATE_GET_HOURS
         | B_DATE_GET_MINUTES | B_DATE_GET_SECONDS | B_DATE_GET_MS | B_DATE_TO_ISO_STRING | B_DATE_TO_UTC_STRING
         | B_DATE_TO_STRING | B_DATE_TO_DATE_STRING | B_DATE_TO_TIME_STRING => {
@@ -204,7 +206,7 @@ pub fn call_leaf_builtin(
             call_json(id, this_val, args, heap, strings, symbols, wk, realm)
         }
         B_VM_COLLATE | B_VM_SEGMENTS | B_VM_LOCALE_CASE | B_VM_LOCALE_TAG | B_VM_LIKELY_SUBTAGS | B_VM_INTL_DATA
-        | B_VM_LOCALE_DATA | B_VM_FIND_ZONE | B_VM_ZONE_OFFSET | B_VM_ZONE_TRANSITION | B_VM_CALENDAR_DATE
+        | B_VM_LOCALE_DATA | B_VM_FIND_ZONE | B_VM_TIME_ZONE | B_VM_ZONE_OFFSET | B_VM_ZONE_TRANSITION | B_VM_CALENDAR_DATE
         | B_VM_CALENDAR_YEAR | B_VM_PARSE_DATE | B_VM_PARSE_DURATION | B_VM_PARSE_OFFSET => {
             call_intl(id, this_val, args, heap, strings, symbols, wk, realm)
         }

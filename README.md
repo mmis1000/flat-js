@@ -123,6 +123,7 @@ const { createSession } = require('flat-js-next/embed')
 
 const session = createSession({
   globals: true, // or some of 'console', 'timers', 'queueMicrotask', 'structuredClone', 'encoding', 'url'
+  timeZone: 'Europe/Berlin', // of Date, Intl and Temporal.Now; UTC by default
   limits: { timeMs: 1000, memoryBytes: 64 * 1024 * 1024 },
 })
 await session.evaluate('Promise.resolve(6 * 7)') // 42

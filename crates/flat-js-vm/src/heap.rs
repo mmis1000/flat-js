@@ -2146,6 +2146,8 @@ pub struct Heap {
     pub(crate) kept_for_modules: Vec<(String, JsValue)>,
     /// Time zones that were used last
     pub(crate) zones: crate::temporal::ZoneCache,
+    /// The zone of `Date`, as an index in `ZONE_NAMES`. `None` is UTC.
+    pub(crate) time_zone: Option<usize>,
     pub(crate) slots: Vec<HeapSlot>,
     pub(crate) free_list: Vec<u32>,
     live_count: usize,
@@ -2184,6 +2186,7 @@ impl Heap {
         Self {
             received: Vec::new(),
             kept_for_modules: Vec::new(),
+            time_zone: None,
             slots: Vec::with_capacity(256),
             free_list: Vec::new(),
             live_count: 0,

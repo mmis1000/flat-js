@@ -397,6 +397,8 @@ pub fn make_stdlib_internals(
     def_method(heap, strings, function_proto, obj, "makeRecord", B_VM_MAKE_RECORD, 2);
     def_method(heap, strings, function_proto, obj, "recordOf", B_VM_RECORD_OF, 2);
     def_method(heap, strings, function_proto, obj, "findZone", B_VM_FIND_ZONE, 2);
+    def_method(heap, strings, function_proto, obj, "timeZone", B_VM_TIME_ZONE, 0);
+    def_method(heap, strings, function_proto, obj, "localTime", B_VM_LOCAL_TIME, 7);
     def_method(heap, strings, function_proto, obj, "localeTag", B_VM_LOCALE_TAG, 1);
     def_method(heap, strings, function_proto, obj, "likelySubtags", B_VM_LIKELY_SUBTAGS, 2);
     def_method(heap, strings, function_proto, obj, "localeData", B_VM_LOCALE_DATA, 2);

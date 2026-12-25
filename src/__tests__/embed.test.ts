@@ -1002,6 +1002,42 @@ describe('host modules', () => {
     })
 })
 
+describe('the time zone', () => {
+    const fields = 'd => [d.getFullYear(), d.getMonth(), d.getDate(), d.getDay(), d.getHours(), d.getMinutes(), d.getTimezoneOffset()]'
+
+    test('is UTC by default', () => {
+        expect(start().evaluateSync(`[...(${fields})(new Date(2024, 6, 1, 12)), String(new Date(0)), Temporal.Now.timeZoneId()]`))
+            .toEqual([2024, 6, 1, 1, 12, 0, 0, 'Thu Jan 01 1970 00:00:00 GMT+0000 (Coordinated Universal Time)', 'UTC'])
+    })
+
+    test('applies to Date, Intl and Temporal', () => {
+        const session = start({ timeZone: 'europe/berlin' })
+        const run = (source: string) => session.evaluateSync(source)
+        expect(run(`(${fields})(new Date(Date.UTC(2024, 6, 1, 22, 30)))`)).toEqual([2024, 6, 2, 2, 0, 30, -120])
+        expect(run('String(new Date(Date.UTC(2024, 0, 1)))')).toBe('Mon Jan 01 2024 01:00:00 GMT+0100 (Europe/Berlin)')
+        expect(run('["2024-07-01", "2024-07-01T00:00", "2024-07-01T00:00Z", "Jul 1 2024"].map(text => new Date(text).toISOString())'))
+            .toEqual(['2024-07-01T00:00:00.000Z', '2024-06-30T22:00:00.000Z', '2024-07-01T00:00:00.000Z', '2024-06-30T22:00:00.000Z'])
+        expect(run('new Date(Date.UTC(2024, 6, 1)).toLocaleString("de")')).toBe('1.7.2024, 02:00:00')
+        expect(run('[Intl.DateTimeFormat().resolvedOptions().timeZone, Temporal.Now.timeZoneId(), Temporal.Now.zonedDateTimeISO().timeZoneId]'))
+            .toEqual(['Europe/Berlin', 'Europe/Berlin', 'Europe/Berlin'])
+        expect(restoreSession(session.snapshot()).evaluateSync('new Date(0).getHours()')).toBe(1)
+    })
+
+    test('changes of the clock', () => {
+        const session = start({ timeZone: 'America/New_York' })
+        // 2:30 does not exist on March 10, and 1:30 is there twice on November 3
+        expect(session.evaluateSync('[new Date(2024, 2, 10, 2, 30), new Date(2024, 10, 3, 1, 30)].map(d => d.toISOString())'))
+            .toEqual(['2024-03-10T07:30:00.000Z', '2024-11-03T05:30:00.000Z'])
+        expect(session.evaluateSync('const d = new Date(2024, 2, 9, 2, 30); d.setDate(10); [d.getHours(), d.setUTCHours(6), d.getHours(), d.setHours(4), d.toISOString()]'))
+            .toEqual([3, Date.UTC(2024, 2, 10, 6, 30), 1, Date.UTC(2024, 2, 10, 8, 30), '2024-03-10T08:30:00.000Z'])
+        expect(session.evaluateSync('const e = new Date(NaN); e.setFullYear(2000); [e.getMonth(), e.getDate(), e.getHours()]')).toEqual([0, 1, 0])
+    })
+
+    test('an unknown one is refused', () => {
+        expect(() => start({ timeZone: 'Mars/Olympus' })).toThrow(RangeError)
+    })
+})
+
 describe('snapshots', () => {
     test('keep pending calls, timers, modules and evaluations', async () => {
         jest.useFakeTimers()

@@ -190,6 +190,17 @@ pub const B_DATE_GET_SECONDS: u16 = 215;
 pub const B_DATE_GET_MS: u16 = 216;
 pub const B_DATE_GET_TZ_OFFSET: u16 = 217;
 pub const B_DATE_SET_TIME: u16 = 218;
+// The same fields in the time zone of the session
+pub const B_DATE_GET_LOCAL_YEAR: u16 = 491;
+pub const B_DATE_GET_LOCAL_MONTH: u16 = 492;
+pub const B_DATE_GET_LOCAL_DATE: u16 = 493;
+pub const B_DATE_GET_LOCAL_DAY: u16 = 494;
+pub const B_DATE_GET_LOCAL_HOURS: u16 = 495;
+pub const B_DATE_GET_LOCAL_MINUTES: u16 = 496;
+pub const B_DATE_GET_LOCAL_SECONDS: u16 = 497;
+pub const B_DATE_GET_LOCAL_MS: u16 = 498;
+/// Like `Date.UTC`, for a time in the time zone of the session
+pub const B_VM_LOCAL_TIME: u16 = 499;
 pub const B_PROXY_CTOR: u16 = 219;
 pub const B_PROXY_REVOCABLE: u16 = 220;
 pub const B_REFLECT_GET: u16 = 221;
@@ -343,6 +354,7 @@ pub const B_VM_INTL_DATA: u16 = 367;
 pub const B_VM_MAKE_RECORD: u16 = 392;
 pub const B_VM_RECORD_OF: u16 = 393;
 pub const B_VM_FIND_ZONE: u16 = 394;
+pub const B_VM_TIME_ZONE: u16 = 500;
 pub const B_VM_ZONE_OFFSET: u16 = 395;
 pub const B_VM_ZONE_TRANSITION: u16 = 396;
 pub const B_VM_CALENDAR_DATE: u16 = 397;

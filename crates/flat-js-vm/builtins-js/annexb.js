@@ -140,7 +140,7 @@
         const y = +year;
         if (y !== y) return rApply(setTime, this, [NaN]);
         const yi = toIntOrInf(y);
-        const date = new NativeDate(t !== t ? 0 : t);
+        const date = new NativeDate(t);
         return rApply(setTime, this, [rApply(setFullYear, date, [yi >= 0 && yi <= 99 ? yi + 1900 : yi])]);
     }, 1);
     defineProperty(dateProto, "toGMTString", {

@@ -57,6 +57,11 @@ export interface SessionOptions {
     modules?: ModuleLoader
     /** Clock of the guest in epoch milliseconds. Default: `Date.now` */
     now?: () => number
+    /**
+     * Time zone of `Date`, `Intl` and `Temporal.Now`, such as 'Europe/Berlin'. Default: 'UTC'. A restored session keeps
+     * the one it was saved with.
+     */
+    timeZone?: string
     /** Seed of `Math.random`. Default: random, or for a restored session the state it was saved with */
     randomSeed?: bigint
     onHostCall?: (call: HostCall) => void
@@ -224,7 +229,10 @@ export class Session {
             this.#vm = boot(options.wasm)
             this.#applyLimits(this.#vm)
             this.#vm.vm_seed_random(VM, options.randomSeed ?? crypto.getRandomValues(new BigUint64Array(1))[0])
-            const { globals } = options
+            const { globals, timeZone } = options
+            if (timeZone !== undefined && this.#vm.vm_set_time_zone(VM, writeText(this.#vm, timeZone)) !== 0) {
+                throw new RangeError(`Unknown time zone: ${timeZone}`)
+            }
             const names = globals === true ? ALL_GLOBALS : globals || []
             if (names.length > 0) this.#send(['globals', ...names])
         }

@@ -68,6 +68,11 @@ pub(super) fn call_intl(
             ];
             Ok(JsValue::from_obj(heap.alloc(HeapObj::Array(JsArray::from_vec(elements, None)))))
         }
+        // __vm__.timeZone(): the name of the session's own zone
+        B_VM_TIME_ZONE => {
+            let name = heap.time_zone.map_or("UTC", |index| crate::time_data::ZONE_NAMES[index].0);
+            Ok(JsValue::from_str(strings.intern_str(name)))
+        }
         B_VM_ZONE_OFFSET => {
             // (index, epoch seconds) => seconds east of UTC
             let offset = heap.zones.offset(value_to_f64(arg(0), strings) as usize, value_to_f64(arg(1), strings) as i64);

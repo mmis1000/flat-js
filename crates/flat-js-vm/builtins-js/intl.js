@@ -1405,7 +1405,7 @@
 
         // --- Intl.DateTimeFormat ---
 
-        const { zoneOfIdentifier, offsetAt, dateFromDays, kindOf, epochDays, toCalendar, calendarField, monthCodeNumber, toDuration, durationSign, CALENDARS, NOON, UTC } = getTemporal();
+        const { zoneOfIdentifier, offsetAt, dateFromDays, kindOf, epochDays, toCalendar, calendarField, monthCodeNumber, toDuration, durationSign, CALENDARS, NOON, systemZone } = getTemporal();
         const { DATE, TIME, DATE_TIME, YEAR_MONTH, MONTH_DAY, INSTANT, ZONED, DURATION } = getTemporal();
         // The placeholders in the patterns of dates, each with a variant after it
         const ERA = "\uE010", YEAR = "\uE011", MONTH = "\uE012", DAY = "\uE013", WEEKDAY = "\uE014", PERIOD = "\uE015", HOUR = "\uE016";
@@ -1475,7 +1475,7 @@
             r.numberingSystem = resolved.nu || defaultNumberingSystem(base);
             const zone = options.timeZone;
             if (zone === undefined) {
-                r.zone = zoneOfIdentifier(zoneId === undefined ? UTC.id : zoneId);
+                r.zone = zoneId === undefined ? systemZone() : zoneOfIdentifier(zoneId);
             } else {
                 if (zoneId !== undefined) throw typeError("The value already has a time zone");
                 const id = toStr(zone);

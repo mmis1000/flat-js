@@ -190,6 +190,14 @@ impl ZoneCache {
         self.with(index, |zone| zone.offset(epoch))
     }
 
+    /// Seconds east of UTC at a local time. In a gap, and when a time repeats, the offset before the change counts.
+    pub fn local_offset(&mut self, index: usize, local: i64) -> Option<i64> {
+        self.with(index, |zone| {
+            let (before, after) = (zone.offset(local - 86_400), zone.offset(local + 86_400));
+            if zone.offset(local - before) != before && zone.offset(local - after) == after { after } else { before }
+        })
+    }
+
     pub fn transition(&mut self, index: usize, epoch: i64, forward: bool) -> Option<i64> {
         self.with(index, |zone| if forward { zone.next(epoch) } else { zone.previous(epoch) })?
     }

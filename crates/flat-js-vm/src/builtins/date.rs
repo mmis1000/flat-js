@@ -20,22 +20,23 @@ pub(super) fn call_date(
             let ms = if args.len() == 1 {
                 if let Some(sr) = arg(0).as_str() {
                     let s = strings.get(sr).to_rust_string();
-                    parse_date_string(&s)
+                    parse_date_string(&s, heap)
                 } else {
                     time_clip(value_to_f64(arg(0), strings))
                 }
             } else {
-                make_date_from_args(args, strings)
+                local_to_utc(make_date_from_args(args, strings), heap)
             };
             let mut obj = JsObject::new_boxed(Some(realm.date_proto), JsValue::from_number(ms));
             obj.cls = CLS_DATE;
             Ok(JsValue::from_obj(heap.alloc(HeapObj::Object(obj))))
         }
-        B_DATE_UTC => Ok(JsValue::from_number(make_date_from_args(args, strings))),
+        B_DATE_UTC => Ok(JsValue::from_number(time_clip(make_date_from_args(args, strings)))),
+        B_VM_LOCAL_TIME => Ok(JsValue::from_number(local_to_utc(make_date_from_args(args, strings), heap))),
         B_DATE_PARSE => {
             let sr = value_to_string(arg(0), heap, strings, wk);
             let s = strings.get(sr).to_rust_string();
-            Ok(JsValue::from_number(parse_date_string(&s)))
+            Ok(JsValue::from_number(parse_date_string(&s, heap)))
         }
         B_DATE_VALUE_OF => {
             let ms = date_this_ms(this_val, heap, strings, wk, realm)?;
@@ -55,14 +56,19 @@ pub(super) fn call_date(
         }
         B_DATE_GET_TZ_OFFSET => {
             let ms = date_this_ms(this_val, heap, strings, wk, realm)?;
-            if ms.is_nan() { Ok(JsValue::NAN) } else { Ok(JsValue::from_i32(0)) }
+            if ms.is_nan() { Ok(JsValue::NAN) } else { Ok(JsValue::from_number(0.0 - offset_at(ms, heap) as f64 / 60.0)) }
         }
         B_DATE_GET_YEAR | B_DATE_GET_MONTH | B_DATE_GET_DATE | B_DATE_GET_DAY
-        | B_DATE_GET_HOURS | B_DATE_GET_MINUTES | B_DATE_GET_SECONDS | B_DATE_GET_MS => {
+        | B_DATE_GET_HOURS | B_DATE_GET_MINUTES | B_DATE_GET_SECONDS | B_DATE_GET_MS
+        | B_DATE_GET_LOCAL_YEAR | B_DATE_GET_LOCAL_MONTH | B_DATE_GET_LOCAL_DATE | B_DATE_GET_LOCAL_DAY
+        | B_DATE_GET_LOCAL_HOURS | B_DATE_GET_LOCAL_MINUTES | B_DATE_GET_LOCAL_SECONDS | B_DATE_GET_LOCAL_MS => {
             let ms = date_this_ms(this_val, heap, strings, wk, realm)?;
             if !ms.is_finite() {
                 return Ok(JsValue::NAN);
             }
+            let is_local = id >= B_DATE_GET_LOCAL_YEAR;
+            let ms = if is_local { ms + offset_at(ms, heap) as f64 * 1000.0 } else { ms };
+            let id = if is_local { id - B_DATE_GET_LOCAL_YEAR + B_DATE_GET_YEAR } else { id };
             let (y, m, d, dow, h, min, sec, milli) = split_utc_ms(ms);
             let out = match id {
                 B_DATE_GET_YEAR => y as f64,
@@ -97,21 +103,38 @@ pub(super) fn call_date(
             if !ms.is_finite() {
                 return Ok(JsValue::from_str(strings.intern_str("Invalid Date")));
             }
-            let (y, m, d, dow, h, min, sec, _) = split_utc_ms(ms);
+            let offset = if id == B_DATE_TO_UTC_STRING { 0 } else { offset_at(ms, heap) };
+            let (y, m, d, dow, h, min, sec, _) = split_utc_ms(ms + offset as f64 * 1000.0);
             let (day, month) = (DATE_DAYS[dow as usize], DATE_MONTHS[m as usize]);
             let year = if y < 0 { format!("-{:04}", -y) } else { format!("{y:04}") };
             let time = format!("{h:02}:{min:02}:{sec:02} GMT");
-            const ZONE: &str = "+0000 (Coordinated Universal Time)";
+            let minutes = offset.abs() / 60;
+            let sign = if offset < 0 { '-' } else { '+' };
+            let name = heap.time_zone.map_or("Coordinated Universal Time", |index| crate::time_data::ZONE_NAMES[index].0);
+            let zone = format!("{sign}{:02}{:02} ({name})", minutes / 60, minutes % 60);
             let s = match id {
                 B_DATE_TO_UTC_STRING => format!("{day}, {d:02} {month} {year} {time}"),
                 B_DATE_TO_DATE_STRING => format!("{day} {month} {d:02} {year}"),
-                B_DATE_TO_TIME_STRING => format!("{time}{ZONE}"),
-                _ => format!("{day} {month} {d:02} {year} {time}{ZONE}"),
+                B_DATE_TO_TIME_STRING => format!("{time}{zone}"),
+                _ => format!("{day} {month} {d:02} {year} {time}{zone}"),
             };
             Ok(JsValue::from_str(strings.intern_str(&s)))
         }
         _ => unreachable!(),
     }
+}
+
+/// Seconds east of UTC in the session's zone
+fn offset_at(ms: f64, heap: &mut Heap) -> i64 {
+    heap.time_zone.and_then(|index| heap.zones.offset(index, (ms / 1000.0).floor() as i64)).unwrap_or(0)
+}
+
+/// A time in the session's zone, as UTC
+fn local_to_utc(ms: f64, heap: &mut Heap) -> f64 {
+    // Further away it is not a valid time in any zone
+    let Some(index) = heap.time_zone.filter(|_| ms.abs() < 8.65e15) else { return time_clip(ms) };
+    let offset = heap.zones.local_offset(index, (ms / 1000.0).floor() as i64).unwrap_or(0);
+    time_clip(ms - offset as f64 * 1000.0)
 }
 
 pub(crate) fn time_clip(t: f64) -> f64 {
@@ -174,6 +197,7 @@ pub(super) fn split_utc_ms(ms: f64) -> (i64, i64, i64, i64, i64, i64, i64, i64) 
     (y, m - 1, d, dow, h, min, sec, milli)
 }
 
+/// The result may be out of range.
 pub(super) fn make_date_from_args(args: &[JsValue], strings: &StringPool) -> f64 {
     if args.is_empty() {
         return f64::NAN;
@@ -195,24 +219,27 @@ pub(super) fn make_date_from_args(args: &[JsValue], strings: &StringPool) -> f64
     let m0 = mn.rem_euclid(12.0) as i64;
     let day = days_from_civil(ym as i64, m0 + 1, 1) as f64 + (d_raw.trunc() - 1.0);
     let time = h_raw.trunc() * 3_600_000.0 + min_raw.trunc() * 60_000.0 + s_raw.trunc() * 1_000.0 + ms_raw.trunc();
-    time_clip(day * 86_400_000.0 + time)
+    day * 86_400_000.0 + time
 }
 
 pub(super) const DATE_DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
 pub(super) const DATE_MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
-pub(super) fn parse_date_string(s: &str) -> f64 {
-    let s = s.trim();
+/// A time without an offset is in the session's zone, but a date in the ISO format without a time is in UTC.
+fn parse_date_string(s: &str, heap: &mut Heap) -> f64 {
+    // `toString` has the name of the time zone in parentheses, which may be in any language
+    let s = s.split('(').next().unwrap_or("").trim();
     if s.is_empty() || !s.is_ascii() { return f64::NAN; }
-    let t = parse_iso_date(s);
-    if t.is_nan() { parse_text_date(s).unwrap_or(f64::NAN) } else { t }
+    let iso = parse_iso_date(s);
+    let (ms, is_local) = if iso.0.is_nan() { parse_text_date(s).unwrap_or(iso) } else { iso };
+    if is_local { local_to_utc(ms, heap) } else { time_clip(ms) }
 }
 
 /// The formats of `toString` and `toUTCString`, and close relatives: `[Tue] Nov 14 2023 [22:13[:20]] [GMT[+0000]] [(zone)]`,
 /// `[Tue,] 14 Nov 2023 …` and `11/14/2023 …`
-pub(super) fn parse_text_date(s: &str) -> Option<f64> {
-    let s = s.split('(').next().unwrap_or("");
+/// Returns the time, and whether it has no offset.
+fn parse_text_date(s: &str) -> Option<(f64, bool)> {
     let (mut month, mut day, mut year) = (None::<i64>, None::<i64>, None::<i64>);
     let (mut time, mut offset) = (None::<i64>, None::<i64>);
     let zone = |text: &str| -> Option<i64> {
@@ -267,18 +294,20 @@ pub(super) fn parse_text_date(s: &str) -> Option<f64> {
     let (month, day, year) = (month?, day?, year?);
     if !(1..=12).contains(&month) || !(1..=31).contains(&day) { return None; }
     let secs = time.unwrap_or(0) - offset.unwrap_or(0) * 60;
-    Some(time_clip(days_from_civil(year, month, day) as f64 * 86_400_000.0 + secs as f64 * 1000.0))
+    Some((days_from_civil(year, month, day) as f64 * 86_400_000.0 + secs as f64 * 1000.0, offset.is_none()))
 }
 
-pub(super) fn parse_iso_date(s: &str) -> f64 {
+/// Returns the time, and whether it has no offset.
+fn parse_iso_date(s: &str) -> (f64, bool) {
+    const INVALID: (f64, bool) = (f64::NAN, false);
     // Parse ISO 8601: YYYY[-MM[-DD]][THH:mm[:ss[.sss]][Z|±HH:mm]]
     let bytes = s.as_bytes();
     let mut pos = 0usize;
     let sign = if bytes[0] == b'+' { pos = 1; 1i64 } else if bytes[0] == b'-' { pos = 1; -1i64 } else { 1i64 };
     let y_digits = if pos == 1 { 6 } else { 4 };
-    if bytes.len() < pos + y_digits { return f64::NAN; }
-    let Ok(y_abs) = s[pos..pos + y_digits].parse::<i64>() else { return f64::NAN; };
-    if sign < 0 && y_abs == 0 { return f64::NAN; }
+    if bytes.len() < pos + y_digits { return INVALID; }
+    let Ok(y_abs) = s[pos..pos + y_digits].parse::<i64>() else { return INVALID; };
+    if sign < 0 && y_abs == 0 { return INVALID; }
     let year = sign * y_abs;
     pos += y_digits;
     let mut month = 1i64;
@@ -288,34 +317,36 @@ pub(super) fn parse_iso_date(s: &str) -> f64 {
     let mut sec = 0i64;
     let mut ms = 0i64;
     let mut tz_offset_min = 0i64;
+    let mut is_local = false;
     if pos < bytes.len() && bytes[pos] == b'-' {
         pos += 1;
-        if pos + 2 > bytes.len() { return f64::NAN; }
-        let Ok(m) = s[pos..pos + 2].parse::<i64>() else { return f64::NAN; };
-        if !(1..=12).contains(&m) { return f64::NAN; }
+        if pos + 2 > bytes.len() { return INVALID; }
+        let Ok(m) = s[pos..pos + 2].parse::<i64>() else { return INVALID; };
+        if !(1..=12).contains(&m) { return INVALID; }
         month = m;
         pos += 2;
         if pos < bytes.len() && bytes[pos] == b'-' {
             pos += 1;
-            if pos + 2 > bytes.len() { return f64::NAN; }
-            let Ok(d) = s[pos..pos + 2].parse::<i64>() else { return f64::NAN; };
-            if !(1..=31).contains(&d) { return f64::NAN; }
+            if pos + 2 > bytes.len() { return INVALID; }
+            let Ok(d) = s[pos..pos + 2].parse::<i64>() else { return INVALID; };
+            if !(1..=31).contains(&d) { return INVALID; }
             day = d;
             pos += 2;
         }
     }
     if pos < bytes.len() && (bytes[pos] == b'T' || bytes[pos] == b' ') {
         pos += 1;
-        if pos + 5 > bytes.len() || bytes[pos + 2] != b':' { return f64::NAN; }
-        let Ok(h) = s[pos..pos + 2].parse::<i64>() else { return f64::NAN; };
-        let Ok(mi) = s[pos + 3..pos + 5].parse::<i64>() else { return f64::NAN; };
-        if h > 24 || mi > 59 { return f64::NAN; }
+        is_local = true;
+        if pos + 5 > bytes.len() || bytes[pos + 2] != b':' { return INVALID; }
+        let Ok(h) = s[pos..pos + 2].parse::<i64>() else { return INVALID; };
+        let Ok(mi) = s[pos + 3..pos + 5].parse::<i64>() else { return INVALID; };
+        if h > 24 || mi > 59 { return INVALID; }
         hour = h; min = mi; pos += 5;
         if pos < bytes.len() && bytes[pos] == b':' {
             pos += 1;
-            if pos + 2 > bytes.len() { return f64::NAN; }
-            let Ok(sc) = s[pos..pos + 2].parse::<i64>() else { return f64::NAN; };
-            if sc > 59 { return f64::NAN; }
+            if pos + 2 > bytes.len() { return INVALID; }
+            let Ok(sc) = s[pos..pos + 2].parse::<i64>() else { return INVALID; };
+            if sc > 59 { return INVALID; }
             sec = sc; pos += 2;
             if pos < bytes.len() && bytes[pos] == b'.' {
                 pos += 1;
@@ -332,23 +363,24 @@ pub(super) fn parse_iso_date(s: &str) -> f64 {
             }
         }
         if pos < bytes.len() {
+            is_local = false;
             if bytes[pos] == b'Z' || bytes[pos] == b'z' {
                 pos += 1;
             } else if bytes[pos] == b'+' || bytes[pos] == b'-' {
                 let tz_sign = if bytes[pos] == b'-' { -1i64 } else { 1i64 };
                 pos += 1;
                 if pos + 5 <= bytes.len() && bytes[pos + 2] == b':' {
-                    let Ok(th) = s[pos..pos + 2].parse::<i64>() else { return f64::NAN; };
-                    let Ok(tm) = s[pos + 3..pos + 5].parse::<i64>() else { return f64::NAN; };
+                    let Ok(th) = s[pos..pos + 2].parse::<i64>() else { return INVALID; };
+                    let Ok(tm) = s[pos + 3..pos + 5].parse::<i64>() else { return INVALID; };
                     tz_offset_min = tz_sign * (th * 60 + tm);
                     pos += 5;
                 }
             }
         }
     }
-    if pos != bytes.len() { return f64::NAN; }
+    if pos != bytes.len() { return INVALID; }
     let days = days_from_civil(year, month, day) as f64;
     let total_ms = days * 86_400_000.0
         + (hour * 3_600_000 + min * 60_000 + sec * 1_000 + ms - tz_offset_min * 60_000) as f64;
-    time_clip(total_ms)
+    (total_ms, is_local)
 }
