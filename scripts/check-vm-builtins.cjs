@@ -2,7 +2,8 @@
 // the program, so after boot they must not read globals (`Math.min`) or call methods through a prototype
 // (`str.indexOf(x)`): both can be replaced. Capture the function at boot and use `rApply` instead.
 // `==` and `typeof` treat an object like `document.all` as undefined, so `===`, `isObj` and `isCallable` are used.
-// Where the spec itself does the lookup (`Invoke`, `GetMethod`), end the line with `// observable`.
+// Where the spec itself does the lookup (`Invoke`, `GetMethod`), end the line with `// observable`. A line that takes
+// care of `document.all` itself ends with `// checked`.
 const ts = require('typescript')
 
 const CONSTANTS = new Set(['undefined', 'NaN', 'Infinity', 'arguments', '__vm__'])
@@ -61,7 +62,7 @@ function checkBuiltins(fileName, source) {
     const report = (node, kind) => {
         const { line } = file.getLineAndCharacterOfPosition(node.getStart())
         const end = file.getLineAndCharacterOfPosition(node.getEnd()).line
-        if ([line, end].some((l) => /\/\/ observable\b/.test(lines[l]))) return
+        if ([line, end].some((l) => /\/\/ (observable|checked)\b/.test(lines[l]))) return
         problems.push({ line: line + 1, pos: `${node.getStart()}:${node.getEnd()}`, kind, text: node.getText().split('\n')[0].slice(0, 90) })
     }
     const isReference = (n) => {
@@ -93,7 +94,9 @@ function checkBuiltins(fileName, source) {
         if (ts.isFunctionLike(n) && !(isIife(n) && !late)) late = true
         if (late) {
             if (ts.isIdentifier(n) && isReference(n) && !declared.has(n.text) && !CONSTANTS.has(n.text)) report(n.parent, 'global')
-            if (ts.isCallExpression(n) && (ts.isPropertyAccessExpression(n.expression) || ts.isElementAccessExpression(n.expression))) {
+            // Nothing can replace a private method
+            const isPrivate = (f) => ts.isPropertyAccessExpression(f) && ts.isPrivateIdentifier(f.name)
+            if (ts.isCallExpression(n) && !isPrivate(n.expression) && (ts.isPropertyAccessExpression(n.expression) || ts.isElementAccessExpression(n.expression))) {
                 const obj = n.expression.expression
                 if (!(ts.isIdentifier(obj) && (isTable(obj) || !declared.has(obj.text) && !CONSTANTS.has(obj.text)))) report(n, 'method')
             }

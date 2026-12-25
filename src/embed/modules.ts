@@ -1,5 +1,6 @@
 /** Loads module graphs and links them inside the VM. The VM evaluates them, including top-level `await`. */
 import { describeProgram, type Bytecode, type ModuleLink } from './bytecode'
+import { valueModule } from './prelude'
 import { readText, VM, VmStatus, writeIo, type VmExports } from './image'
 
 export interface ModuleRecord {
@@ -11,15 +12,26 @@ export interface ModuleRecord {
     id: number
 }
 
+/** How the VM reads the data of a `ValueModule`: `MODULE_VALUE_*` in `bytecode.rs` */
+const VALUE_KINDS = { bytes: 0, text: 1, json: 2 }
+
+/** A module whose default export is data. The VM makes the value itself, so no source has to be compiled. */
+export interface ValueModule {
+    url: string
+    type: keyof typeof VALUE_KINDS
+    data: Uint8Array
+}
+
 interface LoadedModule extends Omit<ModuleRecord, 'id'> {
     code: Bytecode
+    value?: ValueModule
 }
 
 export type Graph = Map<string, LoadedModule | ModuleRecord>
 
 export interface ModuleHooks {
     resolve(specifier: string, referrer: string): string
-    load(url: string, type: string): Promise<Bytecode>
+    load(url: string, type: string): Promise<Bytecode | ValueModule>
 }
 
 type Target = { key: string; name: string | null; deferred?: boolean }
@@ -63,11 +75,13 @@ export class ModuleRegistry {
         const known = this.#loading.get(key)
         if (known) return known
         const loaded = (async () => {
-            const code = given ?? await this.hooks.load(url, type)
+            const loaded = given ?? await this.hooks.load(url, type)
+            const value = 'data' in loaded ? loaded : undefined
+            const code = 'data' in loaded ? { ...valueModule, name: url } : loaded
             const link = code.module
             if (!link) throw new TypeError(`${url} is not a module`)
             const deps = link.requests.map(r => moduleKey(this.hooks.resolve(r.specifier, url), r.type))
-            return { key, link, deps, code }
+            return { key, link, deps, code, value }
         })()
         this.#loading.set(key, loaded)
         // The records take over once the module is in the VM. A failed module may be tried again.
@@ -134,10 +148,16 @@ export class ModuleRegistry {
         }
 
         const encoder = new TextEncoder()
-        for (const { key, link, deps, code } of fresh) {
+        for (const { key, link, deps, code, value } of fresh) {
             const url = encoder.encode(code.name)
             writeIo(vm, url)
             const id = vm.vm_module_alloc(VM, url.length)
+            if (value) {
+                writeIo(vm, value.data)
+                if (vm.vm_module_set_value(VM, id, VALUE_KINDS[value.type], value.data.length) !== 0) {
+                    throw new SyntaxError(`Cannot read the data of ${code.name}`)
+                }
+            }
             code.words.forEach((word, i) => vm.vm_put_extra_word(VM, i, word))
             const status = vm.vm_module_load_bytecode(VM, id, link.bodyOffset, code.words.length)
             if (status === VmStatus.Thrown) throw new Error(readText(vm, vm.vm_format_error(VM)))
@@ -190,16 +210,4 @@ export class ModuleRegistry {
         }
         return handle(root)
     }
-}
-
-/** A module that exports parsed JSON. The value is written as code, so the guest cannot interfere. */
-export function jsonModuleSource(text: string): string {
-    const literal = (value: unknown): string => {
-        if (Array.isArray(value)) return `[${value.map(literal).join()}]`
-        if (typeof value === 'object' && value !== null) {
-            return `{${Object.entries(value).map(([k, v]) => `[${JSON.stringify(k)}]:${literal(v)}`).join()}}`
-        }
-        return Object.is(value, -0) ? '-0' : JSON.stringify(value)
-    }
-    return `export default ${literal(JSON.parse(text))}`
 }

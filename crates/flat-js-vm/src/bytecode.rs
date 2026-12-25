@@ -419,3 +419,8 @@ pub mod eval_flag {
     pub const SUPER_PROPERTY: u32 = 8;
     pub const IN_CLASS_INITIALIZER: u32 = 16;
 }
+
+// What `vm_module_set_value` gets, as `ModuleValue` in `src/embed/modules.ts`
+pub const MODULE_VALUE_BYTES: u32 = 0;
+pub const MODULE_VALUE_TEXT: u32 = 1;
+pub const MODULE_VALUE_JSON: u32 = 2;

@@ -240,12 +240,13 @@ session.evaluateSync('[settings.size, Object.isFrozen(settings)]') // [12, true]
 | Limit | Default | When exceeded |
 |---|---|---|
 | `timeMs`, for each script, module or callback | none | the session ends |
+| `totalMs`, for all of them together | none | the session ends |
 | `memoryBytes` | 256 MB | the session ends; large buffers throw a `RangeError` first |
 | `operationUnits`, native work of one operation such as a regular expression match | 4e8, about a second | the session ends |
 | `callDepth` | 10,000 | `RangeError` in the script |
 | `sourceLength`, `messageBytes`, `pending` | 5,000,000, 16 MB, 10,000 | an error |
 
-Set `timeMs` for untrusted code. `evaluate` gives the host's event loop a turn about every 10 ms, while `evaluateSync` blocks. A session that ended fails with a `SessionError`, whose `code` is `time`, `memory`, `work`, `crash` or `closed`. Other sessions are not affected.
+Set `timeMs` for untrusted code, and `totalMs` if it has timers, because a script can start one after the other. Neither counts the time that the script waits; `session.timeUsed` tells how much of `totalMs` is gone. `evaluate` gives the host's event loop a turn about every 10 ms, while `evaluateSync` blocks. A session that ended fails with a `SessionError`, whose `code` is `time`, `memory`, `work`, `crash` or `closed`. Other sessions are not affected.
 
 A script is removed from memory once nothing it created is in use. Modules stay until the session closes, because later code can import them.
 
@@ -263,7 +264,7 @@ const session = createSession({ modules: { load: url => readModule(url) } }) // 
 await session.evaluateModule('import { a } from "./a.js"', { url: 'app:/main.js' })
 ```
 
-`modules.resolve(specifier, referrer)` replaces the default URL resolution. Imports `with { type: 'json' }` and `'text'` need the text of the file from `load`, and `'bytes'` needs a `Uint8Array`.
+`modules.resolve(specifier, referrer)` replaces the default URL resolution. Imports `with { type: 'json' }` and `'text'` need the text of the file from `load`, and `'bytes'` needs a `Uint8Array`. The VM reads all three itself, so they work without a compiler.
 
 ### Snapshots
 

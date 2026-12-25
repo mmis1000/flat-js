@@ -39,7 +39,7 @@ async function until(isTrue: () => unknown) {
 
 test('the prelude is current', () => {
     // If this fails, run `npm run build:embed-prelude`
-    expect(readFileSync(output, 'utf8').replace(/\r\n/g, '\n')).toBe(generate(require('../compiler')))
+    expect(readFileSync(output, 'utf8').replace(/\r\n/g, '\n')).toBe(generate(require('../compiler'), require('../compiler/module')))
 })
 
 describe('scripts', () => {
@@ -667,6 +667,34 @@ describe('modules', () => {
         await expect(session.evaluate('import("app:/cycle1.js").then(async m => [m.sum(), (await import("app:/cycle2.js")).early])')).resolves.toEqual([3, 'ReferenceError'])
     })
 
+    test('data modules are made by the VM, without the compiler', async () => {
+        const data: Record<string, string | Uint8Array> = {
+            'app:/a.bin': new Uint8Array(200_000).map((_, i) => i),
+            'app:/big.json': JSON.stringify(Array.from({ length: 100_000 }, (_, i) => i)),
+            'app:/odd.json': '{ "__proto__": [-0, "\\ud800 é"] }',
+            'app:/bad.json': '{ a }',
+            'app:/a.txt': 'é "quoted"\n\\',
+        }
+        const code = compiler.module(`
+            import bytes from './a.bin' with { type: 'bytes' }
+            import big from './big.json' with { type: 'json' }
+            import odd from './odd.json' with { type: 'json' }
+            import text from './a.txt' with { type: 'text' }
+            globalThis.result = [
+                bytes instanceof Uint8Array, bytes.length, bytes[256 * 3 + 7], bytes.buffer.immutable,
+                big.length, big[99_999], Object.getPrototypeOf(odd) === Object.prototype, Object.keys(odd), odd['__proto__'], text,
+            ]
+        `, 'app:/main.js')
+        const session = start({ compiler: null, modules: { load: url => data[url] } })
+        await session.evaluateModule(code)
+        const read = compiler.script('result', 'read')
+        const expected = [true, 200_000, 7, true, 100_000, 99_999, true, ['__proto__'], [-0, '\ud800 é'], data['app:/a.txt']]
+        expect(session.evaluateSync(read)).toEqual(expected)
+        expect(restoreSession(session.snapshot(), { compiler: null }).evaluateSync(read)).toEqual(expected)
+        const bad = compiler.script('import("app:/bad.json", { with: { type: "json" } }).catch(e => e.name)', 'bad')
+        await expect(session.evaluate(bad)).resolves.toBe('SyntaxError')
+    })
+
     test('errors reach the importer', async () => {
         const session = start({ modules })
         const run = (source: string) => failure(() => session.evaluateModule(source, { url: `app:/${Math.random()}.js` }))
@@ -725,6 +753,23 @@ describe('limits', () => {
         expect(() => session.evaluateSync('eval(" ".repeat(101))')).toThrow(/too long/)
         expect(() => session.evaluateSync('console.log("x".repeat(2000))')).toThrow(/too long/)
         expect(() => session.evaluateSync('while (true) setTimeout(() => {}, 1e6)')).toThrow(/pending/)
+    })
+
+    test('totalMs is for all jobs together, also after a restore', () => {
+        const limits = { timeMs: 1e6, totalMs: 50 }
+        const work = 'for (let i = 0; i < 2000; i++);'
+        const first = start({ limits })
+        first.evaluateSync(work)
+        const { timeUsed } = first
+        expect(timeUsed).toBeGreaterThan(0)
+        const session = restoreSession(first.snapshot(), { limits })
+        expect(session.timeUsed).toBe(timeUsed)
+        let error: any
+        for (let i = 0; i < 1e6 && !error; i++) {
+            try { session.evaluateSync(work) } catch (e) { error = e }
+        }
+        expect(error).toMatchObject({ code: 'time', message: 'The session ran too long' })
+        expect(session.closed).toBe(true)
     })
 
     test('a closed session ends its evaluations', async () => {

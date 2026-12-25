@@ -21,18 +21,32 @@ pub(super) fn call_json(
         }),
         // Argument 1 asks for the node tree instead of the bare value
         B_JSON_PARSE => {
-            let sr = value_to_string(arg(0), heap, strings, wk);
-            let units = strings.get(sr).to_utf16();
-            let track = arg(1) == JsValue::TRUE;
-            let mut parser = JsonParser { units: &units, pos: 0, track, depth: 0 };
-            let res = parser.parse_value(heap, strings, realm).and_then(|(v, node)| {
-                parser.skip_ws();
-                if parser.pos == units.len() { Ok(if track { node } else { v }) } else { Err("Unexpected token in JSON") }
-            });
-            res.map_err(|msg| make_error_obj(heap, strings, wk, realm.syntax_error_proto, "SyntaxError", msg))
+            parse_text(arg(0), arg(1) == JsValue::TRUE, heap, strings, wk, realm)
         }
         _ => unreachable!(),
     }
+}
+
+pub fn json_parse(text: JsValue, heap: &mut Heap, strings: &mut StringPool, wk: &WellKnownStrings, realm: &Realm) -> Result<JsValue, JsValue> {
+    parse_text(text, false, heap, strings, wk, realm)
+}
+
+fn parse_text(
+    text: JsValue,
+    track: bool,
+    heap: &mut Heap,
+    strings: &mut StringPool,
+    wk: &WellKnownStrings,
+    realm: &Realm,
+) -> Result<JsValue, JsValue> {
+    let sr = value_to_string(text, heap, strings, wk);
+    let units = strings.get(sr).to_utf16();
+    let mut parser = JsonParser { units: &units, pos: 0, track, depth: 0 };
+    let res = parser.parse_value(heap, strings, realm).and_then(|(v, node)| {
+        parser.skip_ws();
+        if parser.pos == units.len() { Ok(if track { node } else { v }) } else { Err("Unexpected token in JSON") }
+    });
+    res.map_err(|msg| make_error_obj(heap, strings, wk, realm.syntax_error_proto, "SyntaxError", msg))
 }
 
 /// JSON text of a primitive; the JS side walks objects.

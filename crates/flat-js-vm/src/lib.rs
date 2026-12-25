@@ -750,6 +750,18 @@ pub extern "C" fn vm_module_load_bytecode(handle: u32, mod_id: u32, body_offset:
     }
 }
 
+/// Give a module, before its bytecode is loaded, the constant `__value__` from `io_buf[..length]`.
+/// `kind` is one of `MODULE_VALUE_*` in `bytecode.rs`. Returns 0, or -1 if the data can't be read.
+#[no_mangle]
+pub extern "C" fn vm_module_set_value(handle: u32, mod_id: u32, kind: u32, length: u32) -> i32 {
+    unsafe {
+        let Some(slot) = get_slot_mut(handle) else { return STATUS_ERROR };
+        let data = core::mem::take(&mut slot.io_buf);
+        let Some(data) = data.get(..length as usize) else { return STATUS_ERROR };
+        if slot.vm.module_set_value(mod_id, kind, data) { STATUS_DONE } else { STATUS_ERROR }
+    }
+}
+
 /// Return the VM's `prog_id` assigned to `mod_id` after `vm_module_load_bytecode`.
 #[no_mangle]
 pub extern "C" fn vm_module_prog_id(handle: u32, mod_id: u32) -> u32 {

@@ -49,7 +49,7 @@ pub use ids::*;
 pub use internals::*;
 use intl::*;
 pub use iterators::*;
-use json::*;
+pub use json::*;
 use number::*;
 use object::*;
 use primitives::*;

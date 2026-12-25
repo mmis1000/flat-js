@@ -50,6 +50,7 @@ export interface VmExports {
     vm_call_dispatcher(vm: number, length: number): number
     vm_module_alloc(vm: number, urlLength: number): number
     vm_module_load_bytecode(vm: number, module: number, bodyOffset: number, length: number): number
+    vm_module_set_value(vm: number, module: number, kind: number, length: number): number
     vm_module_prog_id(vm: number, module: number): number
     vm_module_bind_import(vm: number, module: number, target: number, localLength: number, exportLength: number): void
     vm_module_bind_deferred_import(vm: number, module: number, target: number, localLength: number): void

@@ -24,6 +24,15 @@
     const ObjectProto = Object.prototype, ErrorProto = Error.prototype
     const symIterator = Symbol.iterator, symTag = Symbol.toStringTag
     const is = Object.is
+    const globalObject = globalThis
+
+    // An object like `document.all` has the type 'undefined'
+    const isCallable = (value) => typeof value === 'function' || typeof value === 'undefined' && value !== undefined && callableHTMLDDA(value) // checked
+    const callableHTMLDDA = (value) => {
+        try { apply(functionToString, value, []); return true } catch (_) { return false }
+    }
+    const functionToString = Function.prototype.toString
+    const isObject = (value) => value !== null && (typeof value === 'object' || typeof value === 'function' || typeof value === 'undefined' && value !== undefined) // checked
 
     const uncurry = (f) => (self, a, b) => apply(f, self, b === undefined ? [a] : [a, b])
     const getter = (proto, key) => {
@@ -238,7 +247,7 @@
             send(message)
             return promise
         } }[name]
-        defineHidden(globalThis, 'host__' + name, call)
+        defineHidden(globalObject, 'host__' + name, call)
     }
 
     // --- Modules ---
@@ -294,8 +303,8 @@
                 delete pending[id]
                 if (entry === undefined) return
                 const value = decode(message[3])
-                if (message[2]) entry.resolve(value)
-                else entry.reject(value)
+                const settle = message[2] ? entry.resolve : entry.reject
+                settle(value)
                 return
             }
             case 'module': {
@@ -307,7 +316,7 @@
                 const timer = timers[id]
                 if (timer === undefined) return
                 if (!timer.repeat) delete timers[id]
-                apply(timer.callback, globalThis, timer.args)
+                apply(timer.callback, globalObject, timer.args)
                 return
             }
             case 'bind': {
@@ -340,11 +349,11 @@
                 for (let i = 0; i < args.length; i++) push(text, args[i])
                 send('["console","error",' + encodeList('a', text, true, []) + ']')
             })
-            defineHidden(globalThis, 'console', console)
+            defineHidden(globalObject, 'console', console)
         },
         timers() {
             const add = (callback, delay, args, repeat) => {
-                if (typeof callback !== 'function') throw new TypeErrorCtor('The callback must be a function')
+                if (!isCallable(callback)) throw new TypeErrorCtor('The callback must be a function')
                 const id = nextId++
                 const ms = NumberCtor(delay)
                 timers[id] = { __proto__: null, callback, args, repeat }
@@ -357,41 +366,41 @@
                 delete timers[id]
                 send('["clear",' + id + ']')
             }
-            defineHidden(globalThis, 'setTimeout', function setTimeout(callback, delay, ...args) { return add(callback, delay, args, false) })
-            defineHidden(globalThis, 'setInterval', function setInterval(callback, delay, ...args) { return add(callback, delay, args, true) })
-            defineHidden(globalThis, 'clearTimeout', function clearTimeout(id) { remove(id) })
-            defineHidden(globalThis, 'clearInterval', function clearInterval(id) { remove(id) })
+            defineHidden(globalObject, 'setTimeout', function setTimeout(callback, delay, ...args) { return add(callback, delay, args, false) })
+            defineHidden(globalObject, 'setInterval', function setInterval(callback, delay, ...args) { return add(callback, delay, args, true) })
+            defineHidden(globalObject, 'clearTimeout', function clearTimeout(id) { remove(id) })
+            defineHidden(globalObject, 'clearInterval', function clearInterval(id) { remove(id) })
         },
         queueMicrotask() {
             const settled = new PromiseCtor((resolve) => { resolve() })
-            defineHidden(globalThis, 'queueMicrotask', function queueMicrotask(callback) {
-                if (typeof callback !== 'function') throw new TypeErrorCtor('The callback must be a function')
+            defineHidden(globalObject, 'queueMicrotask', function queueMicrotask(callback) {
+                if (!isCallable(callback)) throw new TypeErrorCtor('The callback must be a function')
                 promiseThen(settled, () => { callback() })
             })
         },
         structuredClone() {
-            defineHidden(globalThis, 'structuredClone', function structuredClone(value) {
+            defineHidden(globalObject, 'structuredClone', function structuredClone(value) {
                 if (arguments.length === 0) throw new TypeErrorCtor('structuredClone needs a value')
                 return clone(value, new MapCtor(), 0)
             })
         },
         encoding() {
-            defineHidden(globalThis, 'TextEncoder', TextEncoder)
-            defineHidden(globalThis, 'TextDecoder', TextDecoder)
-            defineHidden(globalThis, 'btoa', btoa)
-            defineHidden(globalThis, 'atob', atob)
+            defineHidden(globalObject, 'TextEncoder', TextEncoder)
+            defineHidden(globalObject, 'TextDecoder', TextDecoder)
+            defineHidden(globalObject, 'btoa', btoa)
+            defineHidden(globalObject, 'atob', atob)
         },
         url() {
-            defineHidden(globalThis, 'URL', URL)
-            defineHidden(globalThis, 'URLSearchParams', URLSearchParams)
+            defineHidden(globalObject, 'URL', URL)
+            defineHidden(globalObject, 'URLSearchParams', URLSearchParams)
         },
     }
 
     function clone(value, seen, depth) {
-        if (typeof value === 'function' || typeof value === 'symbol') {
+        if (isCallable(value) || typeof value === 'symbol') {
             throw makeError('DataCloneError', errorText(typeof value === 'symbol' ? symToString(value) : value) + ' could not be cloned.')
         }
-        if (typeof value !== 'object' || value === null) return value
+        if (!isObject(value)) return value
         if (mapHas(seen, value)) return mapGet(seen, value)
         if (depth > 1000) throw new RangeErrorCtor('The value is nested too deeply')
         const keep = (copy) => { mapSet(seen, value, copy); return copy }
@@ -656,12 +665,13 @@
             return pairs
         }
         constructor(init = '') {
-            if (typeof init !== 'object' && typeof init !== 'function' || init === null) {
+            const iterator = isObject(init) ? init[symIterator] : undefined
+            if (!isObject(init)) {
                 this.#pairs = URLSearchParams.#parse(StringCtor(init))
-            } else if (init[symIterator] != null) {
-                for (const item of init) {
+            } else if (iterator !== undefined && iterator !== null) {
+                for (const item of init) { // observable
                     const pair = []
-                    for (const part of item) push(pair, StringCtor(part))
+                    for (const part of item) push(pair, StringCtor(part)) // observable
                     if (pair.length !== 2) throw new TypeErrorCtor('Each query pair must have a name and a value')
                     push(this.#pairs, pair)
                 }
@@ -763,7 +773,7 @@
             linkParams(this.#params, (query) => { this.#parts = changeUrl(this.#parts.href, 'search', query) })
         }
         static canParse(input, base = undefined) { return parseUrl(input, base) !== null }
-        static parse(input, base = undefined) { return URL.canParse(input, base) ? new URL(input, base) : null }
+        static parse(input, base = undefined) { return parseUrl(input, base) === null ? null : new URL(input, base) }
         #set(part, value) {
             const parts = changeUrl(this.#parts.href, part, value)
             if (parts === null) throw new TypeErrorCtor('Invalid URL')

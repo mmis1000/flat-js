@@ -2,7 +2,7 @@ import { describeProgram, type Bytecode } from './bytecode'
 import { decode, decodeThrown, encode, GuestError, type Encoded } from './codec'
 import type { Compiler } from './compiler'
 import { instantiate, loadImage, readSource, readText, saveImage, VM, VmStatus, writeText, type VmExports } from './image'
-import { jsonModuleSource, ModuleRegistry, type Graph, type ModuleHooks, type ModuleRecord } from './modules'
+import { ModuleRegistry, type Graph, type ModuleHooks, type ModuleRecord, type ValueModule } from './modules'
 import { prelude } from './prelude'
 
 export type GlobalName = 'console' | 'timers' | 'queueMicrotask' | 'structuredClone' | 'encoding' | 'url'
@@ -15,6 +15,8 @@ const ALL_GLOBALS: GlobalName[] = ['console', 'timers', 'queueMicrotask', 'struc
 export interface Limits {
     /** Time that one script, module or callback may run, without the time it waits for the host. Default: no limit */
     timeMs?: number
+    /** Time that the session may run in total, counted in the same way. Default: no limit */
+    totalMs?: number
     /** Bytes that the VM may use in total, about 10 MB of which are its own. Default: 256 MB */
     memoryBytes?: number
     /** How deep calls may nest. The script can catch the error. Default: 10,000 */
@@ -117,6 +119,7 @@ type SavedState = {
     results: number[]
     nextId: number
     messages: { id?: number; text: string }[]
+    spent: number
     current?: { id?: number; spent: number }
     stage: Stage
     waiting?: Waiting
@@ -157,6 +160,8 @@ export class Session {
     #pumping = false
     /** How many `evaluateSync` run while other code waits for a host call */
     #nesting = 0
+    /** Milliseconds that the VM ran so far */
+    #spent = 0
 
     #nextId = 1
     #results = new Map<number, Outcome>()
@@ -173,6 +178,7 @@ export class Session {
         this.#onHostCall = options.onHostCall
         this.#limits = {
             timeMs: Infinity,
+            totalMs: Infinity,
             memoryBytes: 256 * 1024 * 1024,
             callDepth: 10_000,
             operationUnits: 4e8,
@@ -236,6 +242,7 @@ export class Session {
 
     #resume(state: SavedState) {
         this.#nextId = state.nextId
+        this.#spent = state.spent
         this.#calls = new Map(state.calls)
         for (const id of state.results) {
             const result = this.#outcome(id)
@@ -367,18 +374,20 @@ export class Session {
         return this.#options.compiler
     }
 
-    async #loadModule(url: string, type: string): Promise<Bytecode> {
+    async #loadModule(url: string, type: string): Promise<Bytecode | ValueModule> {
         const { modules } = this.#options
         if (!modules) throw new TypeError(`Cannot load ${url}: the session has no module loader`)
         if (!['', 'json', 'text', 'bytes'].includes(type)) throw new TypeError(`Modules of type '${type}' are not supported`)
         const source = await modules.load(url, type)
         if (source instanceof Uint8Array) {
             if (type !== 'bytes') throw new TypeError(`${url} is bytes, but was not imported with the type 'bytes'`)
-            return this.#compileModule(`export default new Uint8Array(new Uint8Array([${source}]).buffer.transferToImmutable())`, url)
+            return { url, type, data: source }
         }
         if (type === 'bytes') throw new TypeError(`The loader has to return a Uint8Array for ${url}`)
         if (typeof source !== 'string' || type === '') return this.#compileModule(source, url)
-        return this.#compileModule(type === 'json' ? jsonModuleSource(source) : `export default ${JSON.stringify(source)}`, url)
+        if (source.length > this.#limits.sourceLength) throw new RangeError('The source is too long')
+        if (type === 'json') JSON.parse(source) // for its error message
+        return { url, type: type as 'json' | 'text', data: new TextEncoder().encode(source) }
     }
 
     #attempt<T>(run: () => Promise<T>): Promise<T> {
@@ -657,6 +666,11 @@ export class Session {
         return this.#dead !== undefined
     }
 
+    /** Milliseconds that the session ran so far, as counted by `totalMs` */
+    get timeUsed(): number {
+        return this.#spent
+    }
+
     /** Memory in use in bytes */
     get memoryUsed(): number {
         return this.#assertAlive().vm_memory_used()
@@ -764,6 +778,8 @@ export class Session {
     }
 
     #begin(job: Job) {
+        // Also stops jobs that are too short to be interrupted
+        this.#checkTotal()
         this.#stage = 'main'
         this.#guard(vm => {
             if (job.kind === 'link') {
@@ -817,10 +833,19 @@ export class Session {
         return this.#guard(vm => {
             const start = performance.now()
             const status = this.#stage === 'drain' ? vm.vm_drain_microtasks(VM, FUEL) : vm.vm_step(VM, FUEL)
-            job.spent += performance.now() - start
-            if (job.spent > this.#limits.timeMs && status !== VmStatus.Done) this.#end('time', 'The script ran too long')
+            const spent = performance.now() - start
+            job.spent += spent
+            this.#spent += spent
+            if (status !== VmStatus.Done) {
+                if (job.spent > this.#limits.timeMs) this.#end('time', 'The script ran too long')
+                this.#checkTotal()
+            }
             return status
         })
+    }
+
+    #checkTotal() {
+        if (this.#spent > this.#limits.totalMs) this.#end('time', 'The session ran too long')
     }
 
     #handle(status: number) {
@@ -975,6 +1000,7 @@ export class Session {
             results: [...this.#results.keys()],
             nextId: this.#nextId,
             messages,
+            spent: this.#spent,
             current: this.#current && { id: this.#current.id, spent: this.#current.spent },
             stage: this.#stage,
             waiting: this.#status === VmStatus.CompileRequest ? { kind: 'compile' } : this.#waiting,

@@ -1,6 +1,10 @@
 //! ECMAScript modules
 
 use super::*;
+use crate::agents::Bytes;
+use crate::builtins::json_parse;
+use crate::bytecode::{MODULE_VALUE_BYTES, MODULE_VALUE_JSON, MODULE_VALUE_TEXT};
+use crate::heap::{JsArrayBuffer, JsTypedArray};
 
 impl Vm {
     pub fn module_alloc(&mut self, url: &str) -> u32 {
@@ -31,6 +35,49 @@ impl Vm {
             async_deps: Vec::new(),
         });
         id
+    }
+
+    /// Give a module the constant `[value]`, which `VALUE_MODULE` of the embedding API exports.
+    /// Returns whether the data can be read.
+    pub fn module_set_value(&mut self, mod_id: u32, kind: u32, data: &[u8]) -> bool {
+        let value = match kind {
+            MODULE_VALUE_BYTES => {
+                let buffer = self.heap.alloc(HeapObj::ArrayBuffer(JsArrayBuffer {
+                    data: Bytes::new(data.to_vec(), false),
+                    max_byte_length: None,
+                    shared: false,
+                    detached: false,
+                    immutable: true,
+                    proto: Some(self.realm.array_buffer_proto),
+                }));
+                JsValue::from_obj(self.heap.alloc(HeapObj::TypedArray(JsTypedArray {
+                    buffer,
+                    kind: TypedArrayKind::Uint8,
+                    byte_offset: 0,
+                    length: data.len(),
+                    length_tracking: false,
+                    proto: Some(self.realm.typed_array_protos[TypedArrayKind::Uint8 as usize]),
+                    props: None,
+                })))
+            }
+            MODULE_VALUE_TEXT | MODULE_VALUE_JSON => {
+                let text = JsValue::from_str(self.strings.intern_str(&String::from_utf8_lossy(data)));
+                if kind == MODULE_VALUE_TEXT {
+                    text
+                } else {
+                    match json_parse(text, &mut self.heap, &mut self.strings, &self.wk, &self.realm) {
+                        Ok(value) => value,
+                        Err(_) => return false,
+                    }
+                }
+            }
+            _ => return false,
+        };
+        let Some(module) = self.modules.get(mod_id as usize) else { return false };
+        let env = module.module_env;
+        let name = self.strings.intern_str("__value__");
+        self.heap.get_env_mut(env).push_binding(name, value, SLOT_FROZEN);
+        true
     }
 
     pub fn module_prog_id(&self, mod_id: u32) -> usize {
