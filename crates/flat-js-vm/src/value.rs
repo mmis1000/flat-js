@@ -349,6 +349,20 @@ pub fn to_uint32_f64(x: f64) -> u32 {
     to_int32_f64(x) as u32
 }
 
+/// The shortest digits that identify a finite number, like `1.5e3`
+pub fn shortest_exponential(n: f64) -> String {
+    let shortest = format!("{n:e}");
+    let digits = shortest.bytes().take_while(|&b| b != b'e').filter(u8::is_ascii_digit).count();
+    if digits > 15 {
+        // Two numbers of this length can be equally close. Rust takes the upper one, but JS the even one.
+        let even = format!("{:.*e}", digits - 1, n);
+        if even.parse() == Ok(n) {
+            return even;
+        }
+    }
+    shortest
+}
+
 /// Format a JS `f64` to its ECMAScript string representation.
 pub fn js_number_to_string(n: f64) -> String {
     if n.is_nan() {
@@ -372,14 +386,7 @@ pub fn js_number_to_string(n: f64) -> String {
         return if neg { format!("-{i}") } else { i.to_string() };
     }
     // Exact ES262 Number::toString (6.1.6.1.20) using Rust's shortest-decimal {:e}
-    let mut sci = format!("{abs_n:e}");
-    if abs_n > 1e9 && sci.len() > 17 {
-        // Two numbers of this length can be equally close. Rust takes the upper one, but JS the even one.
-        let even = format!("{:.*e}", sci.find('e').unwrap_or(2) - 2, abs_n);
-        if even.parse() == Ok(abs_n) {
-            sci = even;
-        }
-    }
+    let sci = shortest_exponential(abs_n);
     let (mantissa, exp_str) = sci.split_once('e').unwrap_or((&sci, "0"));
     let exp: i32 = exp_str.parse().unwrap_or(0);
     let mut digits = String::with_capacity(mantissa.len());

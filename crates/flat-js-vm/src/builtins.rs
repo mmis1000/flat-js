@@ -13,7 +13,7 @@ use crate::heap::{
     SYM_SPECIES, SYM_SPLIT, SYM_TO_PRIMITIVE, SYM_TO_STRING_TAG, SYM_UNSCOPABLES,
 };
 use crate::value::{
-    js_number_to_string, js_pow, js_string_to_number, to_int32_f64, to_uint32_f64, GcRef, JsValue, StrRef,
+    js_number_to_string, js_pow, js_string_to_number, shortest_exponential, to_int32_f64, to_uint32_f64, GcRef, JsValue, StrRef,
 };
 
 #[derive(Copy, Clone, Debug)]
@@ -4492,7 +4492,7 @@ pub fn call_leaf_builtin(
                 if !n.is_finite() {
                     return Ok(JsValue::from_str(strings.intern_str(&js_number_to_string(n))));
                 }
-                let s = format!("{:e}", if n == 0.0 { 0.0 } else { n }).replace("e", "e+").replace("e+-", "e-");
+                let s = shortest_exponential(if n == 0.0 { 0.0 } else { n }).replace("e", "e+").replace("e+-", "e-");
                 return Ok(JsValue::from_str(strings.intern_str(&s)));
             }
             let df = to_number_checked(arg(0), heap, strings, wk, realm)?;

@@ -128,7 +128,9 @@ test.each([
     '[10n,9n,"1",2].sort().map(String)',
     '(()=>{const log=[];const o=n=>({toString(){log.push(n);return n}});return [[o("b"),"a"].sort().map(String).join(),log.length>0]})()',
     '(()=>{try{[1,Symbol()].sort()}catch(e){return e.name}})()',
-])('sort without a comparison function: %s', (source) => {
+    // Halfway between two shortest forms
+    '[-787.14288330078125,201.142852783203125,938.2857055664063,2**-24+1,5e-324,0.1+0.2].map(x=>[String(x),x.toExponential(),JSON.stringify(x)])',
+])('sorting and number text: %s', (source) => {
     expect(JSON.stringify(start().evaluateSync(source))).toBe(JSON.stringify(runInNewContext(source)))
 })
 
