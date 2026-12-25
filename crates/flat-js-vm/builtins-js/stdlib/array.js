@@ -199,7 +199,7 @@ function toIntOrInf(v) {
     return n - (n % 1);
 }
 
-def(arrProto, "copyWithin", function copyWithin(target, start, end) {
+defFallback(arrProto, "copyWithin", function copyWithin(target, start, end) {
     if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
     const O = ObjectCtor(this);
     const len = toLength(O.length);
@@ -227,9 +227,9 @@ def(arrProto, "copyWithin", function copyWithin(target, start, end) {
         count--;
     }
     return O;
-}, 2);
+});
 
-def(arrProto, "with", function withMethod(index, value) {
+defFallback(arrProto, "with", function withMethod(index, value) {
     if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
     const O = ObjectCtor(this);
     const len = toLength(O.length);
@@ -241,18 +241,18 @@ def(arrProto, "with", function withMethod(index, value) {
         createData(A, k, k === actual ? value : O[k]);
     }
     return A;
-}, 2);
+});
 
-def(arrProto, "toReversed", function toReversed() {
+defFallback(arrProto, "toReversed", function toReversed() {
     if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
     const O = ObjectCtor(this);
     const len = toLength(O.length);
     const A = new ArrayCtor(len);
     for (let k = 0; k < len; k++) createData(A, k, O[len - 1 - k]);
     return A;
-}, 0);
+});
 
-def(arrProto, "toSpliced", function toSpliced(start, skipCount) {
+defFallback(arrProto, "toSpliced", function toSpliced(start, skipCount) {
     if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
     const O = ObjectCtor(this);
     const len = toLength(O.length);
@@ -271,9 +271,9 @@ def(arrProto, "toSpliced", function toSpliced(start, skipCount) {
     for (let j = 0; j < insertCount; j++) createData(A, i++, arguments[2 + j]);
     for (let r = actualStart + actualSkip; r < len; r++) createData(A, i++, O[r]);
     return A;
-}, 2);
+});
 
-def(arrProto, "at", function at(index) {
+defFallback(arrProto, "at", function at(index) {
     if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
     const O = ObjectCtor(this);
     const len = toLength(O.length);
@@ -281,9 +281,9 @@ def(arrProto, "at", function at(index) {
     const k = rel >= 0 ? rel : len + rel;
     if (k < 0 || k >= len) return undefined;
     return O[k];
-}, 1);
+});
 
-def(arrProto, "fill", function fill(value, start, end) {
+defFallback(arrProto, "fill", function fill(value, start, end) {
     if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
     const O = ObjectCtor(this);
     const len = toLength(O.length);
@@ -293,7 +293,7 @@ def(arrProto, "fill", function fill(value, start, end) {
     const fin = relEnd === -Infinity ? 0 : relEnd < 0 ? mathMax(len + relEnd, 0) : mathMin(relEnd, len);
     for (; k < fin; k++) O[k] = value;
     return O;
-}, 1);
+});
 
 const nativeArrIndexOf = arrProto.indexOf;
 const arrIsArray = Array.isArray;
@@ -317,7 +317,7 @@ def(arrProto, "indexOf", function indexOf(searchElement, fromIndex) {
     return -1;
 }, 1);
 
-def(arrProto, "lastIndexOf", function lastIndexOf(searchElement, fromIndex) {
+defFallback(arrProto, "lastIndexOf", function lastIndexOf(searchElement, fromIndex) {
     if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
     const O = ObjectCtor(this);
     const len = toLength(O.length);
@@ -329,9 +329,9 @@ def(arrProto, "lastIndexOf", function lastIndexOf(searchElement, fromIndex) {
         if (k >= 0 && k in O && O[k] === searchElement) return k;
     }
     return -1;
-}, 1);
+});
 
-def(arrProto, "includes", function includes(searchElement, fromIndex) {
+defFallback(arrProto, "includes", function includes(searchElement, fromIndex) {
     if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
     const O = ObjectCtor(this);
     const len = toLength(O.length);
@@ -345,7 +345,7 @@ def(arrProto, "includes", function includes(searchElement, fromIndex) {
         if (v === searchElement || (v !== v && searchElement !== searchElement)) return true;
     }
     return false;
-}, 1);
+});
 
 // --- Generic ES2023+ Array.prototype callback methods & flat ---
 def(arrProto, "forEach", function forEach(callbackfn) {
@@ -504,16 +504,16 @@ def(arrProto, "reduce", function reduce(callbackfn) {
     return acc;
 }, 1);
 
-def(arrProto, "flat", function flat(depth) {
+defFallback(arrProto, "flat", function flat(depth) {
     const O = toObj(this);
     const len = toLength(O.length);
     const d = depth === undefined ? 1 : toIntOrInf(depth);
     const A = arraySpeciesCreate(O, 0);
     flattenInto(A, 0, O, len, d);
     return A;
-}, 0);
+});
 
-def(arrProto, "slice", function slice(start, end) {
+defFallback(arrProto, "slice", function slice(start, end) {
     if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
     const O = ObjectCtor(this);
     const len = toLength(O.length);
@@ -539,9 +539,9 @@ def(arrProto, "slice", function slice(start, end) {
     }
     A.length = n;
     return A;
-}, 2);
+});
 
-def(arrProto, "splice", function splice(start, deleteCount) {
+defFallback(arrProto, "splice", function splice(start, deleteCount) {
     if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
     const O = ObjectCtor(this);
     const len = toLength(O.length);
@@ -600,7 +600,7 @@ def(arrProto, "splice", function splice(start, deleteCount) {
     }
     O.length = len - actualDeleteCount + insertCount;
     return A;
-}, 2);
+});
 
 def(ArrayCtor, "of", function of() {
     const len = arguments.length;
@@ -619,7 +619,7 @@ function isConcatSpreadable(O) {
     return isArrayFn(O);
 }
 
-def(arrProto, "concat", function concat() {
+defFallback(arrProto, "concat", function concat() {
     if (this === null || this === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
     const O = ObjectCtor(this);
     const A = arraySpeciesCreate(O, 0);
@@ -652,9 +652,9 @@ def(arrProto, "concat", function concat() {
     }
     A.length = n;
     return A;
-}, 1);
+});
 
-def(ArrayCtor, "from", function from(items, mapfn, thisArg) {
+defFallback(ArrayCtor, "from", function from(items, mapfn, thisArg) {
     const C = this;
     const mapping = mapfn !== undefined;
     if (mapping && !isCallable(mapfn)) throw new TypeErrorCtor("mapfn must be a function");
@@ -687,4 +687,4 @@ def(ArrayCtor, "from", function from(items, mapfn, thisArg) {
     }
     A.length = len;
     return A;
-}, 1);
+});

@@ -113,7 +113,7 @@ impl Vm {
 
         enum Dispatch {
             Js { prog_id: usize, entry: usize, body_offset: usize, capture: GcRef, fn_type: u8, realm_id: u16 },
-            Native { id: u16, realm_id: u16, fb_mode: u16 },
+            Native { id: u16, realm_id: u16, fb_mode: u32 },
             Bound { target: GcRef, bound_this: JsValue, bound_args: Vec<JsValue> },
             PromiseResolver,
             Proxy { target: GcRef, handler: Option<GcRef> },
@@ -697,7 +697,7 @@ impl Vm {
         &self,
         cr: GcRef,
         id: u16,
-        mode: u16,
+        mode: u32,
         this_val: JsValue,
         arg_start: usize,
         arg_count: usize,
@@ -747,6 +747,7 @@ impl Vm {
             || (mode & FB_CTOR_ITERABLE != 0
                 && args.first().map_or(false, |v| !v.is_nullish())
                 && !(new_target == JsValue::from_obj(cr) && self.plain_iterable(id, args[0])));
+        let hit = hit || (mode & FB_NOT_PLAIN != 0 && !self.is_plain_call(cr, id, this_val, args));
         if !hit {
             return None;
         }
@@ -754,6 +755,125 @@ impl Vm {
             HeapObj::NativeFn(nf) => nf.fallback,
             _ => None,
         }
+    }
+
+    /// Whether a method can only do what it does with untouched built-ins, for the methods with `FB_NOT_PLAIN`.
+    fn is_plain_call(&self, method: GcRef, id: u16, this_val: JsValue, args: &[JsValue]) -> bool {
+        use crate::builtins::*;
+        use crate::heap::*;
+        // The checks are about the intrinsics of this realm
+        if matches!(self.heap.get(method), HeapObj::NativeFn(f) if f.realm_id != self.cur_realm_id) {
+            return false;
+        }
+        let object = |v: JsValue| v.as_obj().map(|r| self.heap.get(r));
+        let is_set = |v: JsValue| match object(v) {
+            Some(HeapObj::Set(s)) => s.proto == Some(self.realm.set_proto) && s.props.as_ref().map_or(true, |p| p.is_empty()),
+            _ => false,
+        };
+        match id {
+            B_SET_UNION | B_SET_INTERSECTION | B_SET_DIFFERENCE | B_SET_SYM_DIFF | B_SET_IS_SUBSET | B_SET_IS_SUPERSET
+            | B_SET_IS_DISJOINT => {
+                return matches!(object(this_val), Some(HeapObj::Set(_)))
+                    && args.first().is_some_and(|&v| is_set(v))
+                    && self.has_native_getter(self.realm.set_proto, PropKey::Str(self.wk.size), B_SET_SIZE_GET)
+                    && self.has_native(self.realm.set_proto, PropKey::Str(self.wk.has), B_SET_HAS)
+                    && self.has_native(self.realm.set_proto, PropKey::Str(self.wk.keys), B_SET_ITER)
+                    && self.has_native(self.realm.set_iterator_proto, PropKey::Str(self.wk.next), B_SET_ITER_NEXT);
+            }
+            B_ARRAY_FROM => {
+                let has_mapper = args.get(1).is_some_and(|v| !v.is_undefined());
+                return !has_mapper
+                    && self.is_native(this_val, B_ARRAY_CTOR)
+                    && args.first().is_some_and(|&v| match object(v) {
+                        Some(HeapObj::Array(a)) => {
+                            a.proto == Some(self.realm.array_proto) && is_plain_array(a) && self.has_builtin_array_iteration()
+                        }
+                        _ => {
+                            is_set(v)
+                                && self.has_native(self.realm.set_proto, PropKey::Sym(SYM_ITERATOR), B_SET_ITER)
+                                && self.has_native(self.realm.set_iterator_proto, PropKey::Str(self.wk.next), B_SET_ITER_NEXT)
+                        }
+                    });
+            }
+            _ => {}
+        }
+        let is_plain = |v: JsValue| match object(v) {
+            Some(HeapObj::Array(a)) => {
+                a.proto == Some(self.realm.array_proto)
+                    && a.extensible
+                    && a.sparse.is_none()
+                    && a.props.as_ref().map_or(true, |p| p.is_empty())
+            }
+            _ => false,
+        };
+        let is_index = |i: usize| args.get(i).map_or(true, |v| v.is_number() || v.is_undefined());
+        // Without elements on the prototypes, a missing element reads as undefined and can be made
+        if !is_plain(this_val) || self.inherits_indexes(Some(self.realm.array_proto)) {
+            return false;
+        }
+        match id {
+            B_ARRAY_AT | B_ARRAY_WITH => is_index(0),
+            B_ARRAY_TO_REVERSED => true,
+            B_ARRAY_INCLUDES | B_ARRAY_LAST_INDEX_OF => is_index(1),
+            B_ARRAY_FILL => is_index(1) && is_index(2),
+            B_ARRAY_COPY_WITHIN => is_index(0) && is_index(1) && is_index(2),
+            B_ARRAY_TO_SPLICED => is_index(0) && is_index(1),
+            B_ARRAY_SLICE | B_ARRAY_SPLICE => is_index(0) && is_index(1) && self.has_builtin_array_species(),
+            B_ARRAY_CONCAT => {
+                let spreads = |r: GcRef| {
+                    self.heap.own_props(r).is_some_and(|p| prop_list_get(p, PropKey::Sym(SYM_IS_CONCAT_SPREADABLE)).is_some())
+                };
+                self.has_builtin_array_species()
+                    && args.iter().all(|&v| !v.is_obj() || is_plain(v))
+                    && !spreads(self.realm.array_proto)
+                    && !spreads(self.realm.object_proto)
+            }
+            B_ARRAY_FLAT => {
+                is_index(0) && self.has_builtin_array_species() && {
+                    let depth = match args.first() {
+                        Some(v) if v.is_number() => v.to_f64(),
+                        _ => 1.0,
+                    };
+                    self.is_plain_to_flatten(this_val, depth, 0)
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the arrays in an array, down to `depth`, have only plain elements
+    fn is_plain_to_flatten(&self, array: JsValue, depth: f64, level: usize) -> bool {
+        let Some(HeapObj::Array(a)) = array.as_obj().map(|r| self.heap.get(r)) else { return false };
+        // Ends the run when it is too much
+        if !crate::limits::spend(a.elements.len() as u64 + 1) {
+            return true;
+        }
+        if !(depth >= 1.0) {
+            return true;
+        }
+        level < 500
+            && a.elements.iter().all(|&v| match v.as_obj().map(|r| self.heap.get(r)) {
+                Some(HeapObj::Array(inner)) => {
+                    crate::heap::is_plain_array(inner) && self.is_plain_to_flatten(v, depth - 1.0, level + 1)
+                }
+                Some(HeapObj::Proxy(_)) => false,
+                _ => true,
+            })
+    }
+
+    /// Whether ArraySpeciesCreate certainly makes an ordinary array for an array without a `constructor` of its own
+    fn has_builtin_array_species(&self) -> bool {
+        let constructor = PropKey::Str(self.wk.constructor);
+        self.has_native(self.realm.array_proto, constructor, crate::builtins::B_ARRAY_CTOR)
+            && self
+                .heap
+                .own_props(self.realm.array_proto)
+                .and_then(|p| prop_list_get(p, constructor))
+                .and_then(|d| match d.kind {
+                    PropKind::Data { value, .. } => value.as_obj(),
+                    _ => None,
+                })
+                .is_some_and(|c| self.has_native_getter(c, PropKey::Sym(crate::heap::SYM_SPECIES), crate::builtins::B_ITER_SELF))
     }
 
     /// Whether `new Map(v)` / `new Set(v)` can copy the array `v` without anyone noticing.

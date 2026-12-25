@@ -52,6 +52,19 @@ impl Vm {
             && self.has_native(self.realm.array_iterator_proto, PropKey::Str(self.wk.next), B_ITER_NEXT)
     }
 
+    /// Whether the value is the built-in function `id`.
+    pub(super) fn is_native(&self, v: JsValue, id: u16) -> bool {
+        matches!(v.as_obj().map(|r| self.heap.get(r)), Some(HeapObj::NativeFn(f)) if f.id == id)
+    }
+
+    /// Whether the own property `key` of `obj` is still an accessor with the built-in getter `id`.
+    pub(super) fn has_native_getter(&self, obj: GcRef, key: PropKey, id: u16) -> bool {
+        match self.heap.own_props(obj).and_then(|p| prop_list_get(p, key)).map(|d| d.kind) {
+            Some(PropKind::Accessor { get: Some(g), .. }) => self.is_native(JsValue::from_obj(g), id),
+            _ => false,
+        }
+    }
+
     /// Whether the own property `key` of `obj` is still the built-in function `id`.
     pub(super) fn has_native(&self, obj: GcRef, key: PropKey, id: u16) -> bool {
         self.heap.own_props(obj).and_then(|p| prop_list_get(p, key)).map_or(false, |d| match d.kind {

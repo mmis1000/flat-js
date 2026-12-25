@@ -108,15 +108,15 @@ function copySet(set) {
     return out;
 }
 
-def(setProto, "union", function union(other) {
+defFallback(setProto, "union", function union(other) {
     sizeOf(this);
     const keys = keysOf(getSetRecord(other));
     const out = copySet(this);
     eachKey(keys, function (v) { rApply(setAdd, out, [v]); });
     return out;
-}, 1);
+});
 
-def(setProto, "intersection", function intersection(other) {
+defFallback(setProto, "intersection", function intersection(other) {
     const O = this;
     sizeOf(O);
     const rec = getSetRecord(other);
@@ -131,9 +131,9 @@ def(setProto, "intersection", function intersection(other) {
         });
     }
     return out;
-}, 1);
+});
 
-def(setProto, "difference", function difference(other) {
+defFallback(setProto, "difference", function difference(other) {
     const O = this;
     sizeOf(O);
     const rec = getSetRecord(other);
@@ -146,9 +146,9 @@ def(setProto, "difference", function difference(other) {
         eachKey(keysOf(rec), function (v) { rApply(setDelete, out, [v]); });
     }
     return out;
-}, 1);
+});
 
-def(setProto, "symmetricDifference", function symmetricDifference(other) {
+defFallback(setProto, "symmetricDifference", function symmetricDifference(other) {
     const O = this;
     sizeOf(O);
     const keys = keysOf(getSetRecord(other));
@@ -157,14 +157,14 @@ def(setProto, "symmetricDifference", function symmetricDifference(other) {
         rApply(rApply(setHas, O, [v]) ? setDelete : setAdd, out, [v]);
     });
     return out;
-}, 1);
+});
 
-def(setProto, "isSubsetOf", function isSubsetOf(other) {
+defFallback(setProto, "isSubsetOf", function isSubsetOf(other) {
     sizeOf(this);
     const rec = getSetRecord(other);
     if (sizeOf(this) > rec.size) return false;
     return !eachInSet(this, function (v) { return !rApply(rec.has, rec.set, [v]); });
-}, 1);
+});
 
 // Whether some key of `rec` is (or is not) in `set`; closes the iterator when it finds one
 function someKey(rec, set, wanted) {
@@ -179,18 +179,18 @@ function someKey(rec, set, wanted) {
     }
 }
 
-def(setProto, "isSupersetOf", function isSupersetOf(other) {
+defFallback(setProto, "isSupersetOf", function isSupersetOf(other) {
     sizeOf(this);
     const rec = getSetRecord(other);
     return sizeOf(this) >= rec.size && !someKey(rec, this, false);
-}, 1);
+});
 
-def(setProto, "isDisjointFrom", function isDisjointFrom(other) {
+defFallback(setProto, "isDisjointFrom", function isDisjointFrom(other) {
     sizeOf(this);
     const rec = getSetRecord(other);
     if (sizeOf(this) > rec.size) return !someKey(rec, this, true);
     return !eachInSet(this, function (v) { return !!rApply(rec.has, rec.set, [v]); });
-}, 1);
+});
 
 // --- Map & WeakMap.prototype.{getOrInsert, getOrInsertComputed} (TC39 upsert) ---
 def(mapProto, "getOrInsert", function getOrInsert(key, value) {

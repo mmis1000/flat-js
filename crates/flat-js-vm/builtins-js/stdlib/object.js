@@ -114,35 +114,3 @@ if (typeof Symbol.toPrimitive !== "undefined") {
     });
 }
 
-// --- Object.values & Object.entries with ES262 EnumerableOwnPropertyNames (getters + dynamic enumerability) ---
-const objCtorSaved = Object;
-const objGetOwnPropNames = Object.getOwnPropertyNames;
-const objGetOwnPropDesc = Object.getOwnPropertyDescriptor;
-def(objCtorSaved, "values", function values(O) {
-    if (O === null || O === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
-    const obj = objCtorSaved(O);
-    const names = objGetOwnPropNames(obj);
-    const out = [];
-    for (let i = 0; i < names.length; i++) {
-        const k = names[i];
-        const desc = objGetOwnPropDesc(obj, k);
-        if (desc !== undefined && desc.enumerable) {
-            vmCall(arrPush, out, obj[k]);
-        }
-    }
-    return out;
-}, 1);
-def(objCtorSaved, "entries", function entries(O) {
-    if (O === null || O === undefined) throw new TypeErrorCtor("Cannot convert undefined or null to object");
-    const obj = objCtorSaved(O);
-    const names = objGetOwnPropNames(obj);
-    const out = [];
-    for (let i = 0; i < names.length; i++) {
-        const k = names[i];
-        const desc = objGetOwnPropDesc(obj, k);
-        if (desc !== undefined && desc.enumerable) {
-            vmCall(arrPush, out, [k, obj[k]]);
-        }
-    }
-    return out;
-}, 1);

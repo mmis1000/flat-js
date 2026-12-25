@@ -6,6 +6,14 @@ const taProto = (taProtoParent && taProtoParent !== Object.prototype) ? taProtoP
 if (taProto && taProto !== Object.prototype) {
     const validateTypedArray = __vm__.validateTA;
     const taInfo = __vm__.taInfo;
+    // (target, targetIndex, source, sourceIndex, count, forward): false if elements have to be copied one by one
+    const copyElements = __vm__.typedArrayCopy;
+    const fillElements = __vm__.typedArrayFill;
+    const reverseElements = __vm__.typedArrayReverse;
+    const joinElements = __vm__.typedArrayJoin;
+    // (array, value, from, to, mode); FIND_LAST goes down from `from`. Also in loops.rs
+    const findElement = __vm__.typedArrayFind;
+    const FIND_FIRST = 0, FIND_LAST = 1, FIND_NAN_TOO = 2;
     const holdsBigInt = (ta) => taInfo(ta, TA_HOLDS_BIGINT);
     const toElement = (ta, v) => taInfo(ta, TA_HOLDS_BIGINT) ? toBigInt(v) : +v;
     // Current length, 0 when the buffer is gone
@@ -204,14 +212,15 @@ if (taProto && taProto !== Object.prototype) {
         const len = validateTypedArray(this);
         const C = taDefaultCtor(this);
         const copy = new C(len);
-        for (let i = 0; i < len; i++) copy[i] = this[i];
+        copyElements(copy, 0, this, 0, len);
         return vmCall(taSort, copy, comparefn);
     }, 1);
     def(taProto, "toReversed", function toReversed() {
         const len = validateTypedArray(this);
         const C = taDefaultCtor(this);
         const copy = new C(len);
-        for (let i = 0; i < len; i++) copy[i] = this[len - 1 - i];
+        copyElements(copy, 0, this, 0, len);
+        reverseElements(copy);
         return copy;
     }, 0);
     def(taProto, "at", function at(index) {
@@ -230,7 +239,8 @@ if (taProto && taProto !== Object.prototype) {
         if (k < 0 || k >= curLen) throw new RangeErrorCtor("Invalid typed array index");
         const C = taDefaultCtor(this);
         const out = new C(len);
-        for (let i = 0; i < len; i++) out[i] = i === k ? val : this[i];
+        copyElements(out, 0, this, 0, len);
+        out[k] = val;
         return out;
     }, 2);
     def(taProto, "indexOf", function indexOf(searchElement, fromIndex) {
@@ -241,16 +251,14 @@ if (taProto && taProto !== Object.prototype) {
         let k = n >= 0 ? n : len + n;
         if (k < 0) k = 0;
         const end = mathMin(len, liveLength(this));
-        for (; k < end; k++) if (this[k] === searchElement) return k;
-        return -1;
+        return findElement(this, searchElement, k, end, FIND_FIRST);
     }, 1);
     def(taProto, "lastIndexOf", function lastIndexOf(searchElement, fromIndex) {
         const len = validateTypedArray(this);
         if (len === 0) return -1;
         const n = arguments.length >= 2 ? toIntOrInf(fromIndex) : len - 1;
-        let k = mathMin(n >= 0 ? (n < len - 1 ? n : len - 1) : len + n, liveLength(this) - 1);
-        for (; k >= 0; k--) if (this[k] === searchElement) return k;
-        return -1;
+        const k = mathMin(n >= 0 ? (n < len - 1 ? n : len - 1) : len + n, liveLength(this) - 1);
+        return k < 0 ? -1 : findElement(this, searchElement, k, 0, FIND_LAST);
     }, 1);
     def(taProto, "includes", function includes(searchElement, fromIndex) {
         const len = validateTypedArray(this);
@@ -259,15 +267,17 @@ if (taProto && taProto !== Object.prototype) {
         if (n >= len) return false;
         let k = n >= 0 ? n : len + n;
         if (k < 0) k = 0;
-        for (; k < len; k++) {
-            const v = this[k];
-            if (v === searchElement || (v !== v && searchElement !== searchElement)) return true;
-        }
-        return false;
+        // Elements that a conversion above removed read as undefined
+        if (searchElement === undefined) return mathMax(k, liveLength(this)) < len;
+        return findElement(this, searchElement, k, len, FIND_NAN_TOO) >= 0;
     }, 1);
     def(taProto, "join", function join(separator) {
         const len = validateTypedArray(this);
         const sep = separator === undefined ? "," : toStr(separator);
+        if (liveLength(this) === len) {
+            const text = joinElements(this, sep);
+            if (text !== undefined) return text;
+        }
         let out = "";
         for (let i = 0; i < len; i++) {
             if (i > 0) out += sep;
@@ -277,14 +287,8 @@ if (taProto && taProto !== Object.prototype) {
         return out;
     }, 1);
     def(taProto, "reverse", function reverse() {
-        const len = validateTypedArray(this, true);
-        const mid = (len / 2) | 0;
-        for (let i = 0; i < mid; i++) {
-            const j = len - 1 - i;
-            const tmp = this[i];
-            this[i] = this[j];
-            this[j] = tmp;
-        }
+        validateTypedArray(this, true);
+        reverseElements(this);
         return this;
     }, 0);
     def(taProto, "fill", function fill(value, start, end) {
@@ -296,7 +300,7 @@ if (taProto && taProto !== Object.prototype) {
         fin = fin < 0 ? mathMax(len + fin, 0) : mathMin(fin, len);
         const curLen = validateTypedArray(this);
         if (fin > curLen) fin = curLen;
-        for (; k < fin; k++) this[k] = val;
+        if (k < fin) fillElements(this, val, k, fin);
         return this;
     }, 1);
     def(taProto, "copyWithin", function copyWithin(target, start, end) {
@@ -312,11 +316,7 @@ if (taProto && taProto !== Object.prototype) {
             const curLen = validateTypedArray(this);
             if (from + count > curLen) count = curLen - from;
             if (to + count > curLen) count = curLen - to;
-            if (count > 0) {
-                const tmp = rawList();
-                for (let i = 0; i < count; i++) tmp[i] = this[from + i];
-                for (let i = 0; i < count; i++) this[to + i] = tmp[i];
-            }
+            if (count > 0) copyElements(this, to, this, from, count);
         }
         return this;
     }, 2);
@@ -342,8 +342,8 @@ if (taProto && taProto !== Object.prototype) {
         const out = taSpeciesCreate(this, count);
         if (count > 0) {
             const curLen = validateTypedArray(this);
-            for (let i = 0; i < count && k + i < curLen; i++) {
-                out[i] = this[k + i];
+            if (!copyElements(out, 0, this, k, count, true)) {
+                for (let i = 0; i < count && k + i < curLen; i++) out[i] = this[k + i];
             }
         }
         return out;
@@ -358,10 +358,7 @@ if (taProto && taProto !== Object.prototype) {
             const srcLen = validateTypedArray(source);
             if (holdsBigInt(this) !== holdsBigInt(source)) throw new TypeErrorCtor("Cannot mix BigInt and other types");
             if (srcLen + targetOffset > targetLen) throw new RangeErrorCtor("Source is too large");
-            // Read everything first, the two may share memory
-            const tmp = rawList();
-            for (let i = 0; i < srcLen; i++) tmp[i] = source[i];
-            for (let i = 0; i < srcLen; i++) this[targetOffset + i] = tmp[i];
+            copyElements(this, targetOffset, source, 0, srcLen);
         } else {
             const src = toObj(source);
             const srcLen = toLength(src.length);

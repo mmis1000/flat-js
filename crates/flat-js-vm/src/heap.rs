@@ -1254,36 +1254,38 @@ pub struct JsFn {
 
 /// Leaf native Rust builtin function.
 /// An argument is an object, a symbol or a BigInt.
-pub const FB_ARG_OBJ: u16 = 1;
+pub const FB_ARG_OBJ: u32 = 1;
 /// `this` is anything but a string, a number or a boolean.
-pub const FB_THIS_OBJ: u16 = 2;
+pub const FB_THIS_OBJ: u32 = 2;
 /// `this` is not an extensible array whose only own properties are its elements.
-pub const FB_THIS_NOT_ARRAY: u16 = 4;
+pub const FB_THIS_NOT_ARRAY: u32 = 4;
 /// Constructor argument 0 is not a plain array that untouched builtins would read as is.
-pub const FB_CTOR_ITERABLE: u16 = 8;
+pub const FB_CTOR_ITERABLE: u32 = 8;
 /// An element of the `this` array is an object or a symbol.
-pub const FB_ELEM_OBJ: u16 = 16;
+pub const FB_ELEM_OBJ: u32 = 16;
 /// Argument 1 (respectively 2) is an object other than an array.
-pub const FB_LIST_1: u16 = 32;
-pub const FB_LIST_2: u16 = 64;
+pub const FB_LIST_1: u32 = 32;
+pub const FB_LIST_2: u32 = 64;
 /// The `this` array has a hole, which reads through to the prototype.
-pub const FB_HOLES: u16 = 128;
+pub const FB_HOLES: u32 = 128;
 /// `this` is not an object.
-pub const FB_THIS_PRIM: u16 = 256;
+pub const FB_THIS_PRIM: u32 = 256;
 /// A BigInt argument needs no conversion.
-pub const FB_BIGINT_OK: u16 = 512;
+pub const FB_BIGINT_OK: u32 = 512;
 /// The result depends on the current time: `new Date()`, or `Date` called as a function.
-pub const FB_NOW: u16 = 1024;
+pub const FB_NOW: u32 = 1024;
 /// `this` is a promise whose species constructor may not be the intrinsic one.
-pub const FB_SPECIES: u16 = 2048;
+pub const FB_SPECIES: u32 = 2048;
 /// `this` is not a function whose `name` and `length` are plain data
-pub const FB_BIND: u16 = 4096;
+pub const FB_BIND: u32 = 4096;
 /// The first argument is not an object.
-pub const FB_ARG0_PRIM: u16 = 8192;
+pub const FB_ARG0_PRIM: u32 = 8192;
 /// The first argument is an object
-pub const FB_ARG0_OBJ: u16 = 16384;
+pub const FB_ARG0_OBJ: u32 = 16384;
 /// The first argument is the global object, and some of its properties are not made yet (see `lazyGlobal` in fallbacks.js)
-pub const FB_LAZY_GLOBALS: u16 = 32768;
+pub const FB_LAZY_GLOBALS: u32 = 32768;
+/// Not a call that `Vm::is_plain_call` allows: code of the script could notice or change what the method does.
+pub const FB_NOT_PLAIN: u32 = 65536;
 
 #[derive(Clone)]
 pub struct JsNativeFn {
@@ -1296,7 +1298,7 @@ pub struct JsNativeFn {
     /// JS version to run instead when a call matches `fb_mode` (`FB_*`). The native code cannot
     /// run user code, so it only handles operands that convert without any.
     pub fallback: Option<GcRef>,
-    pub fb_mode: u16,
+    pub fb_mode: u32,
 }
 
 /// ES262 `Map` (insertion-ordered SameValueZero key-value store).

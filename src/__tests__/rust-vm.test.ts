@@ -147,6 +147,66 @@ test.each([
     expect(JSON.stringify(start().evaluateSync(source))).toBe(JSON.stringify(runInNewContext(source)))
 })
 
+// The native versions of these methods have to notice when a program can tell the difference
+test.each([
+    // Species and constructors
+    '(()=>{class A extends Array{};const a=A.from([3,1,2]);return [a.slice(1),a.concat([1]),a.splice(0,1),a.flat(),a.toReversed(),a.with(0,1)].map(x=>x.constructor.name+x)})()',
+    '(()=>{const a=[1,2];a.constructor={[Symbol.species]:function(n){this.n=n}};return [a.slice(),a.splice(0,1),a.concat(3),a.flat()].map(x=>[x.n,Array.isArray(x)])})()',
+    '(()=>{const log=[];Object.defineProperty(Array,Symbol.species,{get(){log.push("s");return this}});return [[1].slice(),[1].concat(2),[[1]].flat(),[1].splice(0),log]})()',
+    '(()=>{Array.prototype.constructor=undefined;return [[1].slice(),[1].concat(2)]})()',
+    '(()=>{function C(...a){this.a=a};return [Array.from.call(C,[1,2]).a,Array.from.call(Object,[1])[0]]})()',
+    // Elements on the prototypes, holes and descriptors
+    '(()=>{Array.prototype[1]="p";const a=[1,,3];return [a.slice(),a.concat([4,,6]),a.includes("p"),a.lastIndexOf("p"),a.at(1),a.toReversed(),a.with(0,0),a.flat(),a.splice(0,2),JSON.stringify([1,,3])]})()',
+    '(()=>{const log=[];Object.defineProperty(Array.prototype,3,{set(v){log.push(v)},configurable:true});const a=[1,2,3];a.splice(1,0,9);const b=new Array(5).fill(7);return [log,a.length,b.length]})()',
+    '[new Array(3).fill(0),[1,,3].slice(),[1,,3].toSpliced(1,0,5),[1,,3].splice(1,1),0 in [,1].concat([,2]),[,[,1]].flat(),[,1].copyWithin(1,0)].map(a=>[a.length,Object.keys(a)])',
+    '(()=>{"use strict";const f=Object.freeze([1,2,3]);const t=g=>{try{return g()}catch(e){return e.name}};return [f.slice(),f.concat(4),f.includes(2),t(()=>f.fill(0)),t(()=>f.splice(0,1)),t(()=>f.copyWithin(0,1)),f]})()',
+    '[Object.keys(Object.freeze([7,8])),Object.values(Object.freeze([7,8])),Object.entries(Object.seal([7])),Object.getOwnPropertyNames(Object.freeze([7,8]))]',
+    '[new Uint8Array([5,6]),Object.assign(new Float64Array([1]),{x:1})].map(o=>[Object.keys(o),Object.values(o),Object.entries(o),Object.getOwnPropertyNames(o),JSON.stringify(o)])',
+    // Arguments that need a conversion, or that change the array
+    '(()=>{const a=[1,2,3,4];return [a.slice({valueOf(){a.length=2;return 0}}),a.fill(9,"1"),a.at("1"),a.includes(9,true),a.with("0",5)]})()',
+    '(()=>{try{return [1].slice(1n)}catch(e){return e.name}})()',
+    '[[1,2,3].slice(2**32),[1,2,3].slice(-(2**32)-1),[1,2].includes(1,2**32),[1,2,3].splice(-Infinity,Infinity),[1,2,3].toSpliced(),[1,2,3].splice(),[1,2,3].splice(undefined)]',
+    // Spreadable, arrays in proxies, arrays in themselves
+    '(()=>{const o={length:2,0:"a",1:"b",[Symbol.isConcatSpreadable]:true},n=[1];n[Symbol.isConcatSpreadable]=false;return [[0].concat(o),[0].concat(n).length,[0].concat(new Proxy([1,2],{}))]})()',
+    '(()=>{Array.prototype[Symbol.isConcatSpreadable]=false;return [1].concat([2]).length})()',
+    '(()=>{const a=[1];a.push(a);try{return a.flat(Infinity)}catch(e){return e.name}})()',
+    '[[1,[2,[3,[4]]]].flat(2),[1,[2]].flat(0),[1,[2]].flat(NaN),[[new Proxy([1,2],{})]].flat(2),[[],[[]]].flat()]',
+    // Sets
+    '(()=>{const log=[],has=Set.prototype.has;Set.prototype.has=function(x){log.push(x);return has.call(this,x)};return [[...new Set([1,2]).intersection(new Set([2,3,4]))],log]})()',
+    '(()=>{const s=new Set([1,2]);Object.defineProperty(s,"size",{value:0});return [[...new Set([2,3]).union(s)],[...new Set([2,3]).difference(s)]]})()',
+    '(()=>{class S extends Set{};const u=new S([1]).union(new S([2]));return [u.constructor===Set,[...u]]})()',
+    '(()=>{const a=new Set([NaN,-0,"a"+"b",1.0]),b=new Set([1,"ab",0,NaN,2]);return [[...a.symmetricDifference(b)],a.isSubsetOf(b),b.isSupersetOf(a),[...b.intersection(a)].map(String),[...a.difference(b)],a.isDisjointFrom(new Set([2]))]})()',
+    '(()=>{const a=new Set([1n,2n]),b=new Set([2n,3n]);return [[...a.union(b)],[...a.intersection(b)],[...a.symmetricDifference(b)]].map(String)})()',
+    '(()=>{Set.prototype[Symbol.iterator]=function*(){yield "x"};return [Array.from(new Set([1])),Array.from(new Map([[1,2]]))]})()',
+    '(()=>{Array.prototype[Symbol.iterator]=function*(){yield "x"};return Array.from([1,2])[0]})()',
+    // JSON
+    '(()=>{Object.prototype.toJSON=function(k){return "j"+k};return JSON.stringify({a:{}})+JSON.stringify([[]])})()',
+    '(()=>{class A{toJSON(){return 1}};class B{x=1};return JSON.stringify([new A,new B,{a:new Date(0)},Object.create({toJSON:()=>2})])})()',
+    '(()=>{const log=[];const o={get b(){log.push("b");return 1},a:new Proxy({z:1},{get(t,k){log.push(String(k));return t[k]}})};return [JSON.stringify(o),log]})()',
+    '[JSON.stringify({b:1,2:1,a:1,1:1}),JSON.stringify([undefined,()=>1,Symbol()]),JSON.stringify({a:undefined,b:()=>1}),JSON.stringify([new String("s"),new Number(1),Object(false),NaN,-0])]',
+    '[JSON.stringify({a:[1,{b:[]},{}],c:{d:null}},null,2),JSON.stringify([[1]],null,"--"),JSON.stringify({a:"\\ud800\\u2028\\"\\n"}," "),JSON.stringify({a:1,b:2},["b"])]',
+    '(()=>{const a={};a.a=a;const t=f=>{try{return f()}catch(e){return e.name}};return [t(()=>JSON.stringify(a)),t(()=>JSON.stringify({a:1n})),JSON.stringify([JSON.rawJSON("1e3")])]})()',
+    '(()=>{let a=[];for(let i=0;i<1500;i++)a=[a];return JSON.stringify(a).length})()',
+    // Strings
+    String.raw`[['a$1','$&$&','$$','$<a>',"$'",'$`+'\x60'+String.raw`'].map(r=>['xabab'.replace('ab',r),'xabab'.replaceAll('ab',r),'ab'.replaceAll('',r)]),'aaa'.replaceAll('aa','b'),'a'.replaceAll('b','c')]`,
+    '["\\ud800","a\\udc00","\\ud83d\\ude00","\\ude00\\ud83d","x"].map(s=>[s.isWellFormed(),s.toWellFormed(),["b",s].join("-")])',
+    // Typed arrays
+    '(()=>{class T extends Uint8Array{static get [Symbol.species](){return Uint16Array}};const t=new T([1,2,3]);return [t.slice(1).constructor.name,t.toReversed().constructor.name]})()',
+    '(()=>{const b=new ArrayBuffer(8),a=new Uint8Array(b);a.set([1,2,3,4,5,6,7,8]);a.constructor={[Symbol.species]:function(){return new Uint8Array(b,2)}};a.slice(0,6);return a.join()})()',
+    '(()=>{const a=new Uint8Array([1,2,3,4,5]);a.set(a.subarray(0,3),1);const f=new Float32Array([1.5,-1,300]);const c=new Uint8ClampedArray(3);c.set(f);return [a.join(),c.join(),new Int8Array(f).join(),new Uint8ClampedArray(2).fill(2.5).join()]})()',
+    '(()=>{const b=new ArrayBuffer(4,{maxByteLength:8}),a=new Uint8Array(b);const shrink=v=>({valueOf(){b.resize(2);return v},toString(){b.resize(1);return "-"}});return [a.includes(undefined,shrink(0)),a.fill(7,shrink(0)).join(),a.join(shrink())]})()',
+    '(()=>{const f=new Float64Array([NaN,-0,1]);return [f.includes(NaN),f.indexOf(NaN),f.indexOf(0),f.lastIndexOf(1,-1),f.indexOf("1"),new BigUint64Array([5n]).indexOf(2n**64n+5n),new BigInt64Array([-5n]).includes(-5n)]})()',
+])('native methods of plain objects: %s', (source) => {
+    expect(JSON.stringify(start().evaluateSync(source))).toBe(JSON.stringify(runInNewContext(source)))
+})
+
+test('native methods count their work', () => {
+    const grow = 'let a = [1, 2, 3, 4, 5, 6, 7, 8, 9]; for (let i = 0; i < 40; i++) a = [a, a];'
+    for (const source of [`${grow} JSON.stringify(a).length`, `${grow} a.flat(Infinity).length`]) {
+        expect(() => start({ limits: { timeMs: 300, memoryBytes: 100 * 2 ** 20 } }).evaluateSync(source)).toThrow()
+    }
+})
+
 test('getters and setters on Object.prototype do not reach what Node lacks', () => {
     expect(start().evaluateSync(`
         let log = ''

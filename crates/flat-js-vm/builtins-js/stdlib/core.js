@@ -87,6 +87,13 @@ function def(obj, name, fn, len) {
     vmDefineBuiltin(obj, name, fn, len, false);
 }
 
+// The native method stays, and `fn` runs only when the script could notice a difference (`Vm::is_plain_call`)
+const NOT_PLAIN = 65536;
+const vmSetFallback = __vm__.setFallback;
+function defFallback(obj, name, fn) {
+    vmSetFallback(obj[name], fn, NOT_PLAIN);
+}
+
 function toLength(v) {
     const n = +v;
     if (!(n > 0)) return 0;

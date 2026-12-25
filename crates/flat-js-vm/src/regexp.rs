@@ -631,15 +631,59 @@ pub fn regexp_scan(args: &[JsValue], heap: &mut Heap, strings: &mut StringPool, 
         return JsValue::from_str(s);
     }
     let replacement = args.get(3).and_then(|v| v.as_str()).map_or(&NO_TEXT, |r| strings.get(r));
-    if !limits::spend(ranges.len() as u64 * template.len() as u64) {
+    match substitute(text, replacement, &template, &ranges, &groups, group_count) {
+        Some(out) => JsValue::from_str(strings.intern_js(out)),
+        None => JsValue::UNDEFINED,
+    }
+}
+
+/// `__vm__.replaceText(string, search, replacement, all)`
+pub fn replace_text(args: &[JsValue], strings: &mut StringPool) -> JsValue {
+    let string = |i: usize| args.get(i).and_then(|v| v.as_str());
+    let (Some(s), Some(search), Some(replacement)) = (string(0), string(1), string(2)) else { return JsValue::UNDEFINED };
+    let all = args.get(3) == Some(&JsValue::TRUE);
+    let (text, search, replacement) = (strings.get(s), strings.get(search), strings.get(replacement));
+    if !limits::spend(text.len() as u64 / 8) {
         return JsValue::UNDEFINED;
+    }
+    let mut ranges: Vec<Range<usize>> = Vec::new();
+    let mut from = 0;
+    while let Some(at) = crate::builtins::find_units(text, search, from) {
+        ranges.push(at..at + search.len());
+        from = at + search.len().max(1);
+        if !all || from > text.len() {
+            break;
+        }
+    }
+    if ranges.is_empty() {
+        return JsValue::from_str(s);
+    }
+    let template = parse_template(replacement, &[], 0);
+    match substitute(text, replacement, &template, &ranges, &[], 0) {
+        Some(out) => JsValue::from_str(strings.intern_js(out)),
+        None => JsValue::UNDEFINED,
+    }
+}
+
+/// The text with every range replaced. `None` if that is too large for here.
+fn substitute(
+    text: &JsString,
+    replacement: &JsString,
+    template: &[Part],
+    ranges: &[Range<usize>],
+    groups: &[Option<Range<usize>>],
+    group_count: usize,
+) -> Option<JsString> {
+    let len = text.len();
+    if !limits::spend(ranges.len() as u64 * template.len() as u64) {
+        return None;
     }
     // Calls `emit` with each piece of the result: whether it is from the text or the replacement, and where it is
     let pieces = |emit: &mut dyn FnMut(bool, Range<usize>)| {
         let mut from = 0;
         for (i, g) in ranges.iter().enumerate() {
             emit(true, from..g.start);
-            for part in &template {
+            for part in template {
                 match part {
                     Part::Literal(r) => emit(false, r.clone()),
                     Part::Match => emit(true, g.clone()),
@@ -661,9 +705,9 @@ pub fn regexp_scan(args: &[JsValue], heap: &mut Heap, strings: &mut StringPool, 
     pieces(&mut |_, r| size = size.saturating_add(r.len()));
     // Ropes share the text, so the JS version may succeed; if not, it throws the right error
     if size > MAX_STRING_LEN || !limits::fits(size.saturating_mul(4)) || !limits::spend(size as u64 / 8) {
-        return JsValue::UNDEFINED;
+        return None;
     }
-    let out = match (text, replacement) {
+    Some(match (text, replacement) {
         (JsString::Latin1(t), JsString::Latin1(r)) => {
             let mut out: Vec<u8> = Vec::with_capacity(size);
             pieces(&mut |in_text, range| out.extend_from_slice(&(if in_text { t } else { r })[range]));
@@ -675,8 +719,7 @@ pub fn regexp_scan(args: &[JsValue], heap: &mut Heap, strings: &mut StringPool, 
             pieces(&mut |in_text, range| out.extend_from_slice(&(if in_text { &t } else { &r })[range]));
             JsString::from_utf16(&out)
         }
-    };
-    JsValue::from_str(strings.intern_js(out))
+    })
 }
 
 static NO_TEXT: JsString = JsString::Latin1(Vec::new());

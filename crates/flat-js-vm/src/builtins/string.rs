@@ -375,7 +375,7 @@ pub(super) fn call_string(
 }
 
 /// First position at or after `from` where `needle` occurs in `hay`, in code units.
-pub(super) fn find_units(hay: &crate::heap::JsString, needle: &crate::heap::JsString, from: usize) -> Option<usize> {
+pub(crate) fn find_units(hay: &crate::heap::JsString, needle: &crate::heap::JsString, from: usize) -> Option<usize> {
     use crate::heap::JsString::{Latin1, Utf16};
     fn find<T: PartialEq + Copy>(h: &[T], n: &[T], from: usize) -> Option<usize> {
         let Some(&first) = n.first() else { return (from <= h.len()).then_some(from) };

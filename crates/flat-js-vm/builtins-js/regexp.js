@@ -34,6 +34,8 @@
     const rxScan = __vm__.regexpScan;
     // The flags R was compiled with, or undefined when R is not a RegExp
     const rxFlags = __vm__.regexpFlags;
+    // (string, search, replacement, all) => string, or undefined if the result is too large
+    const replaceText = __vm__.replaceText;
     // Reads a property without running getters
     const peek = __vm__.peek;
     const nativeSplit = strProto.split;
@@ -460,6 +462,10 @@
         const search = toStr(searchValue);
         const functional = isCallable(replaceValue);
         const repl = functional ? "" : toStr(replaceValue);
+        if (!functional) {
+            const out = replaceText(S, search, repl, false);
+            if (out !== undefined) return out;
+        }
         const pos = vmCall(strIndexOf, S, search);
         if (pos < 0) return S;
         const replacement = functional
@@ -475,6 +481,10 @@
         const search = toStr(searchValue);
         const functional = isCallable(replaceValue);
         const repl = functional ? "" : toStr(replaceValue);
+        if (!functional) {
+            const out = replaceText(S, search, repl, true);
+            if (out !== undefined) return out;
+        }
         const step = mathMax(search.length, 1);
         let end = 0;
         let out = "";

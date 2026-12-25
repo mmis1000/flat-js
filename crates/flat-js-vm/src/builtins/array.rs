@@ -81,6 +81,9 @@ pub(super) fn call_array(
             Ok(JsValue::ZERO)
         }
         B_ARRAY_SLICE => {
+            if !has_room(this_val, args, heap) {
+                return Ok(JsValue::UNDEFINED);
+            }
             let mut out = JsArray::new(Some(realm.array_proto));
             if let Some(r) = this_val.as_obj() {
                 if let HeapObj::Array(arr) = heap.get(r) {
@@ -103,6 +106,9 @@ pub(super) fn call_array(
             Ok(JsValue::from_obj(heap.alloc(HeapObj::Array(out))))
         }
         B_ARRAY_SPLICE => {
+            if !has_room(this_val, args, heap) {
+                return Ok(JsValue::UNDEFINED);
+            }
             let mut removed = JsArray::new(Some(realm.array_proto));
             if let Some(r) = this_val.as_obj() {
                 let start_f = if args.is_empty() { 0.0 } else { value_to_f64(arg(0), strings) };
@@ -122,6 +128,9 @@ pub(super) fn call_array(
             Ok(JsValue::from_obj(heap.alloc(HeapObj::Array(removed))))
         }
         B_ARRAY_CONCAT => {
+            if !has_room(this_val, args, heap) {
+                return Ok(JsValue::UNDEFINED);
+            }
             let mut out = JsArray::new(Some(realm.array_proto));
             if let Some(r) = this_val.as_obj() {
                 if let HeapObj::Array(arr) = heap.get(r) {
@@ -147,24 +156,14 @@ pub(super) fn call_array(
             } else {
                 value_to_string(arg(0), heap, strings, wk)
             };
-            let sep = strings.get(sep_sr).to_rust_string();
-            let mut out = String::new();
-            if let Some(r) = this_val.as_obj() {
-                let elems = match heap.get(r) {
-                    HeapObj::Array(arr) => arr.elements.clone(),
-                    _ => Vec::new(),
-                };
-                for (i, el) in elems.into_iter().enumerate() {
-                    if i > 0 {
-                        out.push_str(&sep);
-                    }
-                    if !el.is_nullish() {
-                        let s = value_to_string(el, heap, strings, wk);
-                        out.push_str(&strings.get(s).to_rust_string());
-                    }
-                }
-            }
-            Ok(JsValue::from_str(strings.intern_str(&out)))
+            let elems = match this_val.as_obj().map(|r| heap.get(r)) {
+                Some(HeapObj::Array(arr)) => arr.elements.clone(),
+                _ => Vec::new(),
+            };
+            Ok(match join(elems, sep_sr, heap, strings, wk) {
+                Some(text) => JsValue::from_str(strings.intern_js(text)),
+                None => return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Invalid string length")),
+            })
         }
         B_ARRAY_INDEX_OF => {
             let search = arg(0);
@@ -204,6 +203,7 @@ pub(super) fn call_array(
                     } else {
                         0
                     };
+                    crate::limits::scan(arr.elements.len() * 2);
                     for i in from..arr.elements.len() {
                         let el = arr.elements[i];
                         let v = if el.is_empty() { JsValue::UNDEFINED } else { el };
@@ -224,6 +224,9 @@ pub(super) fn call_array(
             Ok(this_val)
         }
         B_ARRAY_FILL => {
+            if !has_room(this_val, args, heap) {
+                return Ok(JsValue::UNDEFINED);
+            }
             let val = arg(0);
             let start_opt = if args.len() >= 2 && !arg(1).is_undefined() { Some(value_to_f64(arg(1), strings) as i64) } else { None };
             let end_opt = if args.len() >= 3 && !arg(2).is_undefined() { Some(value_to_f64(arg(2), strings) as i64) } else { None };
@@ -240,6 +243,9 @@ pub(super) fn call_array(
             Ok(this_val)
         }
         B_ARRAY_FROM => {
+            if !has_room(JsValue::UNDEFINED, args, heap) {
+                return Ok(JsValue::UNDEFINED);
+            }
             let src = arg(0);
             let mut elems = Vec::new();
             if let Some(sr) = src.as_str() {
@@ -280,7 +286,7 @@ pub(super) fn call_array(
                     let mut k = if idx_f.is_nan() { 0 } else { idx_f.trunc() as i64 };
                     if k < 0 { k += len; }
                     if k >= 0 && k < len {
-                        return Ok(a.elements[k as usize]);
+                        return Ok(present(a.elements[k as usize]));
                     }
                 }
             }
@@ -305,6 +311,9 @@ pub(super) fn call_array(
             Ok(JsValue::from_obj(heap.alloc(HeapObj::Array(JsArray::from_vec(out, Some(realm.array_proto))))))
         }
         B_ARRAY_COPY_WITHIN => {
+            if !has_room(this_val, args, heap) {
+                return Ok(JsValue::UNDEFINED);
+            }
             if let Some(r) = this_val.as_obj() {
                 if let HeapObj::Array(a) = heap.get_mut(r) {
                     let len = a.elements.len() as i64;
@@ -329,21 +338,29 @@ pub(super) fn call_array(
             Ok(this_val)
         }
         B_ARRAY_TO_REVERSED => {
+            if !has_room(this_val, args, heap) {
+                return Ok(JsValue::UNDEFINED);
+            }
             let mut elems = if let Some(r) = this_val.as_obj() {
-                match heap.get(r) { HeapObj::Array(a) => a.elements.clone(), _ => Vec::new() }
+                match heap.get(r) { HeapObj::Array(a) => a.elements.iter().map(|&v| present(v)).collect(), _ => Vec::new() }
             } else { Vec::new() };
             elems.reverse();
             Ok(JsValue::from_obj(heap.alloc(HeapObj::Array(JsArray::from_vec(elems, Some(realm.array_proto))))))
         }
         B_ARRAY_TO_SPLICED => {
+            if !has_room(this_val, args, heap) {
+                return Ok(JsValue::UNDEFINED);
+            }
             let mut elems = if let Some(r) = this_val.as_obj() {
-                match heap.get(r) { HeapObj::Array(a) => a.elements.clone(), _ => Vec::new() }
+                match heap.get(r) { HeapObj::Array(a) => a.elements.iter().map(|&v| present(v)).collect(), _ => Vec::new() }
             } else { Vec::new() };
             let len = elems.len() as i64;
             let sf = value_to_f64(arg(0), strings);
             let si = if sf.is_nan() { 0 } else { sf.trunc() as i64 };
             let start = (if si < 0 { (len + si).max(0) } else { si.min(len) }) as usize;
-            let del = if args.len() < 2 {
+            let del = if args.is_empty() {
+                0
+            } else if args.len() < 2 {
                 elems.len().saturating_sub(start)
             } else {
                 let df = value_to_f64(arg(1), strings);
@@ -354,8 +371,11 @@ pub(super) fn call_array(
             Ok(JsValue::from_obj(heap.alloc(HeapObj::Array(JsArray::from_vec(elems, Some(realm.array_proto))))))
         }
         B_ARRAY_WITH => {
+            if !has_room(this_val, args, heap) {
+                return Ok(JsValue::UNDEFINED);
+            }
             let mut elems = if let Some(r) = this_val.as_obj() {
-                match heap.get(r) { HeapObj::Array(a) => a.elements.clone(), _ => Vec::new() }
+                match heap.get(r) { HeapObj::Array(a) => a.elements.iter().map(|&v| present(v)).collect(), _ => Vec::new() }
             } else { Vec::new() };
             let len = elems.len() as i64;
             let idx_f = value_to_f64(arg(0), strings);
@@ -397,6 +417,7 @@ pub(super) fn call_array(
                         if i < 0 { len + i } else { i.min(len - 1) }
                     } else { len - 1 };
                     let needle = arg(0);
+                    crate::limits::scan(a.elements.len() * 2);
                     let mut idx = from;
                     while idx >= 0 {
                         let el = a.elements[idx as usize];
@@ -411,6 +432,72 @@ pub(super) fn call_array(
         }
         _ => unreachable!(),
     }
+}
+
+/// `None` if the text is too long
+fn join(elements: Vec<JsValue>, separator: StrRef, heap: &mut Heap, strings: &mut StringPool, wk: &WellKnownStrings) -> Option<crate::heap::JsString> {
+    use crate::heap::{JsString, MAX_STRING_LEN};
+    use crate::limits;
+    let separator = strings.get(separator).clone();
+    let mut out = JsString::Latin1(Vec::new());
+    let mut append = |piece: &JsString| {
+        if let (JsString::Latin1(text), JsString::Utf16(_)) = (&out, piece) {
+            out = JsString::Utf16(text.iter().map(|&c| c as u16).collect());
+        }
+        match (&mut out, piece) {
+            (JsString::Latin1(text), JsString::Latin1(piece)) => text.extend_from_slice(piece),
+            (JsString::Utf16(text), JsString::Utf16(piece)) => text.extend_from_slice(piece),
+            (JsString::Utf16(text), JsString::Latin1(piece)) => text.extend(piece.iter().map(|&c| c as u16)),
+            _ => {}
+        }
+        out.len()
+    };
+    let mut len = 0;
+    for (i, el) in elements.into_iter().enumerate() {
+        if len > MAX_STRING_LEN {
+            return None;
+        }
+        if !limits::spend(2 + separator.len() as u64 / 8) {
+            break;
+        }
+        if !limits::fits(len.saturating_mul(4)) {
+            limits::exceed(limits::Exceeded::Memory);
+            break;
+        }
+        if i > 0 {
+            len = append(&separator);
+        }
+        if !el.is_nullish() && !el.is_empty() {
+            let s = value_to_string(el, heap, strings, wk);
+            limits::scan(strings.get(s).len());
+            len = append(strings.get(s));
+        }
+    }
+    (len <= MAX_STRING_LEN).then_some(out)
+}
+
+/// A missing element reads as undefined.
+fn present(v: JsValue) -> JsValue {
+    if v.is_empty() { JsValue::UNDEFINED } else { v }
+}
+
+/// Counts the work for copying `this` and the arrays in the arguments. False means that the run is over.
+fn has_room(this_val: JsValue, args: &[JsValue], heap: &Heap) -> bool {
+    use crate::limits;
+    let size = |v: &JsValue| match v.as_obj().map(|r| heap.get(r)) {
+        Some(HeapObj::Array(a)) => a.elements.len(),
+        Some(HeapObj::Set(s)) => s.entries.len(),
+        _ => 1,
+    };
+    let len = args.iter().map(size).sum::<usize>().saturating_add(size(&this_val));
+    if !limits::spend(len as u64 / 8) {
+        return false;
+    }
+    if !limits::fits(len.saturating_mul(size_of::<JsValue>())) {
+        limits::exceed(limits::Exceeded::Memory);
+        return false;
+    }
+    true
 }
 
 /// Whether a prototype chain certainly has no property with an integer name
@@ -444,7 +531,8 @@ pub(super) fn resolve_slice_index(idx: i64, len: usize) -> usize {
     if idx < 0 {
         (len as i64 + idx).max(0) as usize
     } else {
-        (idx as usize).min(len)
+        // Not `idx as usize`, which cuts off the upper half
+        idx.min(len as i64) as usize
     }
 }
 
@@ -476,7 +564,9 @@ pub(super) fn flatten_array_into(elems: &[JsValue], depth: usize, level: usize, 
                 }
             }
         }
-        out.push(e);
+        if !e.is_empty() {
+            out.push(e);
+        }
     }
     true
 }

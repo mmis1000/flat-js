@@ -457,6 +457,23 @@ pub const B_TEXT_DECODE: u16 = 385;
 pub const B_TEXT_TO_BASE64: u16 = 386;
 pub const B_TEXT_FROM_BASE64: u16 = 387;
 pub const B_VM_IS_CONSTRUCTOR: u16 = 388;
+// See loops.rs
+/// `jsonText(value, gap)`
+pub const B_VM_JSON_TEXT: u16 = 403;
+/// `wellFormed(string)`
+pub const B_VM_WELL_FORMED: u16 = 404;
+/// `typedArrayCopy(target, targetIndex, source, sourceIndex, count, forward)`
+pub const B_VM_TYPED_ARRAY_COPY: u16 = 405;
+/// `typedArrayFill(array, value, from, to)` with a value of the right type
+pub const B_VM_TYPED_ARRAY_FILL: u16 = 406;
+/// `typedArrayFind(array, value, from, to, mode)` with one of the modes `FIND_*`
+pub const B_VM_TYPED_ARRAY_FIND: u16 = 407;
+/// `typedArrayReverse(array)`
+pub const B_VM_TYPED_ARRAY_REVERSE: u16 = 408;
+/// `typedArrayJoin(array, separator)`: undefined if the text is too long for here
+pub const B_VM_TYPED_ARRAY_JOIN: u16 = 409;
+/// `replaceText(string, search, replacement, all)`: undefined if the result is too large
+pub const B_VM_REPLACE_TEXT: u16 = 410;
 pub const B_VM_SLOT_OF: u16 = 467;
 pub const B_SAB_GROWABLE_GET: u16 = 468;
 pub const B_SAB_MAX_BYTE_LENGTH_GET: u16 = 469;

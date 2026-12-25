@@ -127,7 +127,7 @@ pub(super) fn call_internal(
             let fb = arg(1).as_obj();
             if let Some(HeapObj::NativeFn(nf)) = arg(0).as_obj().map(|r| heap.get_mut(r)) {
                 nf.fallback = fb;
-                nf.fb_mode = arg(2).to_i32_fast() as u16;
+                nf.fb_mode = arg(2).to_i32_fast() as u32;
             }
             Ok(JsValue::UNDEFINED)
         }
@@ -459,6 +459,14 @@ pub fn make_stdlib_internals(
     def_method(heap, strings, function_proto, obj, "regexpSetInput", B_VM_REGEXP_SET_INPUT, 1);
     def_method(heap, strings, function_proto, obj, "regexpInit", B_VM_REGEXP_INIT, 3);
     def_method(heap, strings, function_proto, obj, "regexpIsLegacy", B_VM_REGEXP_IS_LEGACY, 1);
+    def_method(heap, strings, function_proto, obj, "jsonText", B_VM_JSON_TEXT, 2);
+    def_method(heap, strings, function_proto, obj, "wellFormed", B_VM_WELL_FORMED, 1);
+    def_method(heap, strings, function_proto, obj, "typedArrayCopy", B_VM_TYPED_ARRAY_COPY, 6);
+    def_method(heap, strings, function_proto, obj, "typedArrayFill", B_VM_TYPED_ARRAY_FILL, 4);
+    def_method(heap, strings, function_proto, obj, "typedArrayFind", B_VM_TYPED_ARRAY_FIND, 5);
+    def_method(heap, strings, function_proto, obj, "typedArrayReverse", B_VM_TYPED_ARRAY_REVERSE, 1);
+    def_method(heap, strings, function_proto, obj, "typedArrayJoin", B_VM_TYPED_ARRAY_JOIN, 2);
+    def_method(heap, strings, function_proto, obj, "replaceText", B_VM_REPLACE_TEXT, 4);
     def_method(heap, strings, function_proto, obj, "isConstructor", B_VM_IS_CONSTRUCTOR, 1);
     obj
 }

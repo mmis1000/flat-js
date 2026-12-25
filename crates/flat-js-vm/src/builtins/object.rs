@@ -867,8 +867,10 @@ pub(super) fn call_object(
                             })
                             .collect(),
                         HeapObj::Array(a) => {
+                            let described = described_indices(a, strings);
                             let mut v: Vec<(StrRef, JsValue)> = a
                                 .present()
+                                .filter(|(i, _)| !described.contains(i))
                                 .map(|(i, val)| (strings.intern_str(&i.to_string()), val))
                                 .collect();
                             if let Some(props) = &a.props {
@@ -882,20 +884,22 @@ pub(super) fn call_object(
                             }
                             v
                         }
-                        _ => heap
-                            .own_props(r)
-                            .map(|props| {
-                                props
-                                    .iter()
-                                    .filter(|(_, d)| d.enumerable)
-                                    .filter_map(|(k, d)| match (k, d.kind) {
-                                        (PropKey::Str(sr), PropKind::Data { value, .. }) => Some((*sr, value)),
-                                        (PropKey::Str(sr), PropKind::Accessor { .. }) if id == B_OBJECT_KEYS => Some((*sr, JsValue::UNDEFINED)),
-                                        _ => None,
-                                    })
-                                    .collect()
-                            })
-                            .unwrap_or_default(),
+                        other => {
+                            let elements = match other {
+                                HeapObj::TypedArray(t) => t.effective_length(heap).unwrap_or(0),
+                                _ => 0,
+                            };
+                            let mut v: Vec<(StrRef, JsValue)> =
+                                (0..elements).map(|i| (strings.intern_str(&i.to_string()), JsValue::UNDEFINED)).collect();
+                            v.extend(heap.own_props(r).into_iter().flatten().filter(|(_, d)| d.enumerable).filter_map(|(k, d)| {
+                                match (k, d.kind) {
+                                    (PropKey::Str(sr), PropKind::Data { value, .. }) => Some((*sr, value)),
+                                    (PropKey::Str(sr), PropKind::Accessor { .. }) if id == B_OBJECT_KEYS => Some((*sr, JsValue::UNDEFINED)),
+                                    _ => None,
+                                }
+                            }));
+                            v
+                        }
                     }
                 };
                 if is_module_ns {
@@ -1064,16 +1068,29 @@ pub(super) fn call_object(
             }
             if let Some(r) = arg(0).as_obj() {
                 let mut str_keys: Vec<(StrRef, ())> = Vec::new();
-                if let HeapObj::Array(a) = heap.get(r) {
-                    for (i, _) in a.present() {
-                        str_keys.push((strings.intern_str(&i.to_string()), ()));
+                let mut is_array = false;
+                match heap.get(r) {
+                    HeapObj::Array(a) => {
+                        let described = described_indices(a, strings);
+                        for (i, _) in a.present().filter(|(i, _)| !described.contains(i)) {
+                            str_keys.push((strings.intern_str(&i.to_string()), ()));
+                        }
+                        str_keys.push((wk.length, ()));
+                        is_array = true;
                     }
-                    str_keys.push((wk.length, ()));
+                    HeapObj::TypedArray(t) => {
+                        for i in 0..t.effective_length(heap).unwrap_or(0) {
+                            str_keys.push((strings.intern_str(&i.to_string()), ()));
+                        }
+                    }
+                    _ => {}
                 }
                 if let Some(props) = heap.own_props(r).cloned() {
                     for (k, _) in props {
                         if let PropKey::Str(sr) = k {
-                            str_keys.push((sr, ()));
+                            if !(is_array && sr == wk.length) {
+                                str_keys.push((sr, ()));
+                            }
                         }
                     }
                 }
@@ -1174,6 +1191,15 @@ pub(super) fn call_object(
 
 pub(super) fn sort_module_ns_str_keys<T>(items: &mut Vec<(StrRef, T)>, strings: &StringPool) {
     items.sort_by(|(a, _), (b, _)| strings.get(*a).to_utf16().cmp(&strings.get(*b).to_utf16()));
+}
+
+/// Elements of an array that also have an entry in its properties, because they are read-only for example
+fn described_indices(a: &JsArray, strings: &StringPool) -> std::collections::HashSet<usize> {
+    let index = |k: &PropKey| match k {
+        PropKey::Str(s) => strings.get(*s).array_index(),
+        PropKey::Sym(_) => None,
+    };
+    a.props.iter().flat_map(|p| p.iter()).filter_map(|(k, _)| index(k)).collect()
 }
 
 pub(super) fn sort_ordinary_str_keys<T>(items: &mut Vec<(StrRef, T)>, strings: &StringPool) {

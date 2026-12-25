@@ -4,6 +4,7 @@
 const rawJsonSet = new WeakMap();
 const nativeJsonParse = JSON.parse;
 const nativeJsonStringify = JSON.stringify;
+const vmJsonText = __vm__.jsonText;
 
 def(JSON, "rawJSON", function rawJSON(text) {
     const jsonString = toStr(text);
@@ -83,6 +84,10 @@ def(JSON, "stringify", function stringify(value, replacer, space) {
         for (let i = 0; i < n; i++) gap += " ";
     } else if (typeof space === "string" || slotOf(space) === "String") {
         gap = vmCall(strSlice, toStr(space), 0, 10);
+    }
+    if (replacerFn === null && propList === null) {
+        const text = vmJsonText(value, gap);
+        if (text !== undefined) return text;
     }
     const stack = [];
     function ser(holder, key, indent) {

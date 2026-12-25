@@ -63,8 +63,10 @@ input. In this order:
 | `isWellFormed`, `toWellFormed` | 4.7 ms | under 1 µs | 6,000 characters |
 | `Array.from` with a `Set`, and the `Set` methods such as `union` | 1.5–9.8 ms | 1–15 µs | 1,000 items |
 
-- [ ] Encoding comes first: it takes up to 15 µs per character, so 1 MB of text would need about 15 s.
-- [ ] Keep the benchmark as `scripts/bench-rust-vm.cjs`, so that the next slow one is easy to find (6.2).
+- [x] Encoding comes first: it takes up to 15 µs per character, so 1 MB of text would need about 15 s.
+- [x] The rest of the table. With the same input: `JSON.stringify` 28 µs, array methods 1–14 µs, typed arrays 3–10 µs
+  (`join` 44 µs), `replaceAll` 41 µs, `isWellFormed` 2 µs, `Array.from` with a `Set` 3 µs, `union` 144 µs.
+- [x] Keep the benchmark as `scripts/bench-rust-vm.cjs`, so that the next slow one is easy to find (6.2).
 
 No work needed: `JSON.parse`, `split`, array `join` and `indexOf`, `Object.keys`, and spread are within about 45 times of
 Node and take 60 µs or less for such input.
@@ -93,6 +95,8 @@ Node and take 60 µs or less for such input.
 
 ## Later, if someone needs it
 
+- **Lookup by hash in `Map`, `Set` and objects.** They search from the start for every key, so large ones get slow:
+  filling a `Map` with 16,000 strings and reading them back takes 0.5 s, and four times as many take about 16 times as long.
 - **Limit on real memory (1.2).** `memoryBytes` counts live allocations; fragmentation can take more. Worth measuring first.
 - **Budget in instructions (1.1).** Useful for repeatable limits, but `totalMs` closes the actual gap.
 - **Fuzzing (1.4).** 400 runs of randomly damaged bytecode never harmed more than their own session. The README says to

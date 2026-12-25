@@ -421,39 +421,7 @@ pub(super) fn call_collection(
                 HeapObj::Set(s) => s.live().collect(),
                 _ => return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Set method argument must be a Set-like object")),
             };
-            match id {
-                B_SET_UNION => {
-                    let mut out = lhs;
-                    for v in rhs {
-                        if !crate::limits::scanned(&out).iter().any(|&ev| same_value_zero_heap(ev, v, heap)) { out.push(v); }
-                    }
-                    Ok(JsValue::from_obj(heap.alloc(HeapObj::Set(JsSet { entries: out, ..JsSet::new(Some(realm.set_proto)) }))))
-                }
-                B_SET_INTERSECTION => {
-                    let out: Vec<JsValue> = lhs.into_iter().filter(|&v| crate::limits::scanned(&rhs).iter().any(|&rv| same_value_zero_heap(v, rv, heap))).collect();
-                    Ok(JsValue::from_obj(heap.alloc(HeapObj::Set(JsSet { entries: out, ..JsSet::new(Some(realm.set_proto)) }))))
-                }
-                B_SET_DIFFERENCE => {
-                    let out: Vec<JsValue> = lhs.into_iter().filter(|&v| !crate::limits::scanned(&rhs).iter().any(|&rv| same_value_zero_heap(v, rv, heap))).collect();
-                    Ok(JsValue::from_obj(heap.alloc(HeapObj::Set(JsSet { entries: out, ..JsSet::new(Some(realm.set_proto)) }))))
-                }
-                B_SET_SYM_DIFF => {
-                    let mut out: Vec<JsValue> = lhs.iter().copied().filter(|&v| !crate::limits::scanned(&rhs).iter().any(|&rv| same_value_zero_heap(v, rv, heap))).collect();
-                    for v in rhs {
-                        if !crate::limits::scanned(&lhs).iter().any(|&lv| same_value_zero_heap(v, lv, heap)) { out.push(v); }
-                    }
-                    Ok(JsValue::from_obj(heap.alloc(HeapObj::Set(JsSet { entries: out, ..JsSet::new(Some(realm.set_proto)) }))))
-                }
-                B_SET_IS_SUBSET => {
-                    Ok(JsValue::from_bool(lhs.iter().all(|&v| crate::limits::scanned(&rhs).iter().any(|&rv| same_value_zero_heap(v, rv, heap)))))
-                }
-                B_SET_IS_SUPERSET => {
-                    Ok(JsValue::from_bool(rhs.iter().all(|&v| crate::limits::scanned(&lhs).iter().any(|&lv| same_value_zero_heap(v, lv, heap)))))
-                }
-                _ => {
-                    Ok(JsValue::from_bool(!crate::limits::scanned(&lhs).iter().any(|&v| crate::limits::scanned(&rhs).iter().any(|&rv| same_value_zero_heap(v, rv, heap)))))
-                }
-            }
+            Ok(set_operation(id, lhs, rhs, heap, realm))
         }
         B_SET_CLEAR => {
             let Some(HeapObj::Set(s)) = this_val.as_obj().map(|r| heap.get_mut(r)) else {
@@ -480,4 +448,67 @@ pub(super) fn call_collection(
         }
         _ => unreachable!(),
     }
+}
+
+/// The values of a set, to look them up quickly. Objects and strings are the same if their references are.
+struct Lookup {
+    simple: std::collections::HashSet<u64>,
+    bigints: Vec<JsValue>,
+}
+
+impl Lookup {
+    fn new(values: &[JsValue]) -> Self {
+        Lookup {
+            simple: values.iter().filter(|v| !v.is_bigint()).map(|&v| Self::key(v)).collect(),
+            bigints: values.iter().copied().filter(|v| v.is_bigint()).collect(),
+        }
+    }
+
+    fn key(v: JsValue) -> u64 {
+        // -0 becomes +0, and an integer has the same key as a double
+        if v.is_number() { JsValue::from_f64(v.to_f64() + 0.0).0 } else { v.0 }
+    }
+
+    fn has(&self, v: JsValue, heap: &Heap) -> bool {
+        if v.is_bigint() {
+            crate::limits::scanned(&self.bigints).iter().any(|&b| same_value_zero_heap(b, v, heap))
+        } else {
+            self.simple.contains(&Self::key(v))
+        }
+    }
+}
+
+/// `union`, `isSubsetOf` and so on, for the values of two sets
+fn set_operation(id: u16, lhs: Vec<JsValue>, rhs: Vec<JsValue>, heap: &mut Heap, realm: &Realm) -> JsValue {
+    use crate::limits;
+    let len = lhs.len() + rhs.len();
+    if !limits::spend(len as u64 * 8) {
+        return JsValue::UNDEFINED;
+    }
+    if !limits::fits(len * 4 * size_of::<JsValue>()) {
+        limits::exceed(limits::Exceeded::Memory);
+        return JsValue::UNDEFINED;
+    }
+    let (left, right) = (Lookup::new(&lhs), Lookup::new(&rhs));
+    let heap_ref: &Heap = heap;
+    let in_left = |v: &JsValue| left.has(*v, heap_ref);
+    let in_right = |v: &JsValue| right.has(*v, heap_ref);
+    let entries: Vec<JsValue> = match id {
+        B_SET_UNION => {
+            let new: Vec<JsValue> = rhs.iter().copied().filter(|v| !in_left(v)).collect();
+            lhs.iter().copied().chain(new).collect()
+        }
+        // In the order of the smaller set
+        B_SET_INTERSECTION if lhs.len() <= rhs.len() => lhs.iter().copied().filter(in_right).collect(),
+        B_SET_INTERSECTION => rhs.iter().copied().filter(in_left).collect(),
+        B_SET_DIFFERENCE => lhs.iter().copied().filter(|v| !in_right(v)).collect(),
+        B_SET_SYM_DIFF => {
+            let new: Vec<JsValue> = rhs.iter().copied().filter(|v| !in_left(v)).collect();
+            lhs.iter().copied().filter(|v| !in_right(v)).chain(new).collect()
+        }
+        B_SET_IS_SUBSET => return JsValue::from_bool(lhs.iter().all(in_right)),
+        B_SET_IS_SUPERSET => return JsValue::from_bool(rhs.iter().all(in_left)),
+        _ => return JsValue::from_bool(!lhs.iter().any(in_right)),
+    };
+    JsValue::from_obj(heap.alloc(HeapObj::Set(JsSet { entries, ..JsSet::new(Some(realm.set_proto)) })))
 }
