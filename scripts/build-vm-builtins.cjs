@@ -5,30 +5,40 @@ const path = require('node:path')
 const { compile } = require('../lib/compiler')
 const { checkBuiltins } = require('./check-vm-builtins.cjs')
 
-const srcPaths = [
-    path.resolve(__dirname, '../crates/flat-js-vm/builtins-js/stdlib.js'),
-    path.resolve(__dirname, '../crates/flat-js-vm/builtins-js/fallbacks.js'),
-    path.resolve(__dirname, '../crates/flat-js-vm/builtins-js/regexp.js'),
-    path.resolve(__dirname, '../crates/flat-js-vm/builtins-js/annexb.js'),
-    path.resolve(__dirname, '../crates/flat-js-vm/builtins-js/temporal.js'),
-    path.resolve(__dirname, '../crates/flat-js-vm/builtins-js/intl.js'),
+const dir = path.resolve(__dirname, '../crates/flat-js-vm/builtins-js')
+const read = (name) => ({ path: path.join(dir, name), text: fs.readFileSync(path.join(dir, name), 'utf8') })
+
+// The files in `stdlib` share one scope: together they are the body of one function. The order matters, because a file
+// may capture what an earlier one defines.
+const STDLIB = [
+    'core', 'array', 'string', 'collections', 'iterator', 'typed-array', 'buffer', 'module', 'promise', 'json', 'object',
+    'disposable', 'proxy',
 ]
-// Intl is a partial implementation that doesn't follow this rule yet
-const unchecked = []
+const scopes = [
+    { files: STDLIB.map((name) => read(`stdlib/${name}.js`)), shared: true },
+    ...['fallbacks', 'regexp', 'annexb', 'temporal', 'intl'].map((name) => ({ files: [read(`${name}.js`)] })),
+]
+
 let problemCount = 0
-for (const p of srcPaths) {
-    if (unchecked.includes(path.basename(p))) continue
-    for (const { line, kind, text } of checkBuiltins(p, fs.readFileSync(p, 'utf8'))) {
-        console.error(`${p}:${line}: user code can change this ${kind}: ${text}`)
+const sources = scopes.map(({ files, shared }) => {
+    const text = files.map((file) => file.text.replace(/\n?$/, '\n')).join('')
+    for (const { line, kind, text: code } of checkBuiltins(files[0].path, text)) {
+        let start = 1
+        const file = files.find((file) => {
+            const count = file.text.replace(/\n?$/, '\n').split('\n').length - 1
+            if (line < start + count) return true
+            start += count
+        })
+        console.error(`${file.path}:${line - start + 1}: user code can change this ${kind}: ${code}`)
         problemCount++
     }
-}
+    return shared ? `(function () {\n"use strict";\n${text}})();\n` : text
+})
 if (problemCount > 0) process.exit(1)
 
 const outPath = path.resolve(__dirname, '../crates/flat-js-vm/src/precompiled_builtins.bin')
 
-const src = srcPaths.map(p => fs.readFileSync(p, 'utf8')).join('\n')
-const [words] = compile(src)
+const [words] = compile(sources.join('\n'))
 
 // Read by `Vm::boot_precompiled_builtins`: one little-endian i32 per word
 const bytes = Buffer.alloc(words.length * 4)

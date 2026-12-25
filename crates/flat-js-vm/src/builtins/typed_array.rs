@@ -2,6 +2,12 @@
 
 use super::*;
 
+// Fields of `__vm__.taInfo`, as in `stdlib/core.js`; TA_HOLDS_BIGINT is any other number
+const TA_LENGTH: i32 = 0;
+const TA_BYTE_OFFSET: i32 = 1;
+const TA_TRACKS_LENGTH: i32 = 2;
+const TA_IMMUTABLE: i32 = 4;
+
 /// `DataView`
 pub(super) fn call_data_view(
     id: u16,
@@ -501,10 +507,10 @@ pub(super) fn call_typed_array(
             }
             let Some(HeapObj::TypedArray(t)) = arg(0).as_obj().map(|r| heap.get(r)) else { return Ok(JsValue::UNDEFINED) };
             Ok(match value_to_f64(arg(1), strings) as i32 {
-                0 => t.effective_length(heap).map_or(JsValue::from_i32(-1), |n| JsValue::from_i32(n as i32)),
-                1 => JsValue::from_i32(t.byte_offset as i32),
-                2 => JsValue::from_bool(t.length_tracking),
-                4 => JsValue::from_bool(t.is_immutable(heap)),
+                TA_LENGTH => t.effective_length(heap).map_or(JsValue::from_i32(-1), |n| JsValue::from_i32(n as i32)),
+                TA_BYTE_OFFSET => JsValue::from_i32(t.byte_offset as i32),
+                TA_TRACKS_LENGTH => JsValue::from_bool(t.length_tracking),
+                TA_IMMUTABLE => JsValue::from_bool(t.is_immutable(heap)),
                 _ => JsValue::from_bool(matches!(t.kind, TypedArrayKind::BigInt64 | TypedArrayKind::BigUint64)),
             })
         }

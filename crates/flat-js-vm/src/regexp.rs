@@ -386,18 +386,27 @@ fn note_match(home: Option<GcRef>, s: StrRef, spans: LastSpans, heap: &mut Heap,
     }
 }
 
-/// `__vm__.regexpLast(which)`: see `legacy` in `annexb.js`.
+// What `__vm__.regexpLast` can return, as in `annexb.js`
+const LAST_INPUT: usize = 0;
+const LAST_MATCH: usize = 1;
+const LAST_PAREN: usize = 2;
+const LAST_LEFT_CONTEXT: usize = 3;
+const LAST_RIGHT_CONTEXT: usize = 4;
+/// Plus the number of the group, from 1
+const LAST_GROUP: usize = 10;
+
+/// `__vm__.regexpLast(which)`
 pub fn last_match(which: JsValue, heap: &Heap, strings: &mut StringPool, wk: &WellKnownStrings, realm: &Realm) -> JsValue {
     let empty = JsValue::from_str(wk.empty);
     let Some(m) = heap.last_matches.iter().find(|m| m.home == realm.regexp_proto) else { return empty };
     let (start, end) = m.spans.whole;
     let span = match crate::builtins::value_to_f64(which, strings) as usize {
-        0 => return JsValue::from_str(m.input),
-        1 => Some((start, end)),
-        2 => m.spans.last_paren,
-        3 => Some((0, start)),
-        4 => Some((end, strings.len_of(m.subject) as u32)),
-        n => m.spans.groups.get(n.wrapping_sub(11)).copied().flatten(),
+        LAST_INPUT => return JsValue::from_str(m.input),
+        LAST_MATCH => Some((start, end)),
+        LAST_PAREN => m.spans.last_paren,
+        LAST_LEFT_CONTEXT => Some((0, start)),
+        LAST_RIGHT_CONTEXT => Some((end, strings.len_of(m.subject) as u32)),
+        n => m.spans.groups.get(n.wrapping_sub(LAST_GROUP + 1)).copied().flatten(),
     };
     span.map_or(empty, |(a, b)| slice(strings, m.subject, a as usize..b as usize))
 }
@@ -530,7 +539,12 @@ fn groups_object(names: &[(String, Vec<usize>)], values: &[JsValue], heap: &mut 
     JsValue::from_obj(heap.alloc(HeapObj::Object(obj)))
 }
 
-/// `__vm__.regexpScan(R, S, mode, arg)`: see the `SCAN_*` constants in `regexp.js`.
+// Modes of `__vm__.regexpScan`, explained in `regexp.js`
+const SCAN_STRINGS: u32 = 0;
+const SCAN_REPLACE: u32 = 1;
+const SCAN_SPLIT: u32 = 2;
+
+/// `__vm__.regexpScan(R, S, mode, arg)`
 pub fn regexp_scan(args: &[JsValue], heap: &mut Heap, strings: &mut StringPool, realm: &Realm) -> JsValue {
     let (Some(HeapObj::RegExp(re)), Some(s)) =
         (args.first().and_then(|v| v.as_obj()).map(|r| heap.get(r)), args.get(1).and_then(|v| v.as_str()))
@@ -539,13 +553,13 @@ pub fn regexp_scan(args: &[JsValue], heap: &mut Heap, strings: &mut StringPool, 
     };
     let home = re.legacy_home;
     let mut last: Option<LastSpans> = None;
-    let mode = args.get(2).map_or(0, |v| crate::builtins::value_to_f64(*v, strings) as u32);
+    let mode = args.get(2).map_or(SCAN_STRINGS, |v| crate::builtins::value_to_f64(*v, strings) as u32);
     let text = strings.get(s);
     let len = text.len();
     let array = |heap: &mut Heap, v: Vec<JsValue>| {
         JsValue::from_obj(heap.alloc(HeapObj::Array(JsArray::from_vec(v, Some(realm.array_proto)))))
     };
-    if mode == 2 {
+    if mode == SCAN_SPLIT {
         let limit = args.get(3).map_or(u32::MAX as f64, |v| crate::builtins::value_to_f64(*v, strings)) as usize;
         let mut parts: Vec<Option<Range<usize>>> = Vec::new();
         let mut p = 0;
@@ -591,7 +605,7 @@ pub fn regexp_scan(args: &[JsValue], heap: &mut Heap, strings: &mut StringPool, 
         }
         end = m.end();
         last = Some(LastSpans::new(&m.range(), &m.captures));
-        if mode == 1 && ranges.is_empty() {
+        if mode == SCAN_REPLACE && ranges.is_empty() {
             group_count = m.captures.len();
             template = parse_template(replacement, &re.names, group_count);
             uses_groups = template.iter().any(|p| matches!(p, Part::Group(_)));
@@ -606,7 +620,7 @@ pub fn regexp_scan(args: &[JsValue], heap: &mut Heap, strings: &mut StringPool, 
         note_match(home, s, spans, heap, realm);
     }
     let text = strings.get(s);
-    if mode == 0 {
+    if mode == SCAN_STRINGS {
         if ranges.is_empty() {
             return JsValue::NULL;
         }

@@ -1,4 +1,4 @@
-// ES262 Annex B: features kept for old web pages. (`__proto__`, `__defineGetter__` and `trimLeft` are in stdlib.js.)
+// ES262 Annex B: features kept for old web pages. (`__proto__`, `__defineGetter__` and `trimLeft` are in stdlib.)
 (function () {
     "use strict";
     // Captured before user code can replace them; see scripts/check-vm-builtins.cjs
@@ -173,6 +173,13 @@
 
     // --- Properties of RegExp about the last match ---
     const rxLast = __vm__.regexpLast;
+    // What `rxLast` can return, as in regexp.rs
+    const LAST_INPUT = 0;
+    const LAST_MATCH = 1;
+    const LAST_PAREN = 2;
+    const LAST_LEFT_CONTEXT = 3;
+    const LAST_RIGHT_CONTEXT = 4;
+    const LAST_GROUP = 10; // plus the number of the group
     const rxSetInput = __vm__.regexpSetInput;
     function legacy(names, which) {
         for (let i = 0; i < names.length; i++) {
@@ -182,7 +189,7 @@
                 return rxLast(which);
             };
             let set;
-            if (which === 0) {
+            if (which === LAST_INPUT) {
                 set = function (value) {
                     if (this !== RegExpCtor) throw new TypeErrorCtor("RegExp." + name + " setter called on another object");
                     rxSetInput(toStr(value));
@@ -191,10 +198,10 @@
             __vm__.defineAccessor(RegExpCtor, name, get, set);
         }
     }
-    legacy(["input", "$_"], 0);
-    legacy(["lastMatch", "$&"], 1);
-    legacy(["lastParen", "$+"], 2);
-    legacy(["leftContext", "$`"], 3);
-    legacy(["rightContext", "$'"], 4);
-    for (let n = 1; n <= 9; n++) legacy(["$" + n], 10 + n);
+    legacy(["input", "$_"], LAST_INPUT);
+    legacy(["lastMatch", "$&"], LAST_MATCH);
+    legacy(["lastParen", "$+"], LAST_PAREN);
+    legacy(["leftContext", "$`"], LAST_LEFT_CONTEXT);
+    legacy(["rightContext", "$'"], LAST_RIGHT_CONTEXT);
+    for (let n = 1; n <= 9; n++) legacy(["$" + n], LAST_GROUP + n);
 })();

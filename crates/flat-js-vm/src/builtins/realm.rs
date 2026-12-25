@@ -516,7 +516,7 @@ pub fn init_realm(
     def_method(heap, strings, function_proto, function_proto, "apply", B_FN_APPLY, 2);
     def_method(heap, strings, function_proto, function_proto, "bind", B_FN_BIND, 1);
     def_method(heap, strings, function_proto, function_proto, "toString", B_FN_PROTO_TO_STRING, 0);
-    // Function.prototype[Symbol.hasInstance] is defined non-writable/non-configurable in stdlib.js
+    // Function.prototype[Symbol.hasInstance] is defined non-writable/non-configurable in stdlib/object.js
 
     // %GeneratorFunction%, %AsyncFunction%, %AsyncGeneratorFunction% & prototypes
     let gen_fn_ctor = make_native_fn(heap, strings, function_ctor, B_GENERATOR_FUNCTION_CTOR, "GeneratorFunction", 1);
