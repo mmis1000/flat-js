@@ -6,7 +6,9 @@ import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { describeProgram, type Bytecode } from './embed/bytecode'
 import { compiler } from './embed/compiler'
-import { instantiate, loadImage, readSource, readText, saveImage, VM, VmStatus, writeIo, writeText, type VmExports } from './embed/image'
+import {
+    instantiate, loadImage, Program, readSource, readText, saveImage, VM, VmStatus, writeIo, writeText, writeWords, type VmExports,
+} from './embed/image'
 
 export const RUST_VM_STATUS_DONE = VmStatus.Done
 export const RUST_VM_STATUS_YIELD_FUEL = VmStatus.Yielded
@@ -120,7 +122,7 @@ export class RustVmSession {
     /** Load a script. Earlier scripts must have finished; what they defined stays. */
     loadSource(source: string): void {
         const code = compiler.script(source, 'script')
-        code.words.forEach((word, i) => this.exp.vm_put_extra_word(VM, i, word))
+        writeWords(this.exp, Program.Extra, code.words)
         const rc = this.exp.vm_prepare_extra(VM, code.words.length)
         if (rc !== 0) throw new Error(`Loading the script failed with code ${rc}`)
         this.describe(code)
@@ -213,7 +215,7 @@ export class RustVmSession {
             .filter(name => vm.vm_has_private_name(VM, writeText(vm, name)) !== 0)
         try {
             const code = compiler.eval(source, { flags, privateNames })
-            code.words.forEach((word, i) => vm.vm_compile_put_word(VM, i, word))
+            writeWords(vm, Program.Eval, code.words)
             if (vm.vm_compile_finish(VM, code.words.length) !== 0) throw new Error('vm_compile_finish failed')
             this.describe(code)
         } catch (error) {

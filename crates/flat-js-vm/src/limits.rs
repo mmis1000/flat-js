@@ -213,6 +213,54 @@ mod memory {
         LIVE.get()
     }
 
+    /// Overwrite freed memory with zeros, for snapshots.
+    ///
+    /// This walks the chunks of the standard library's allocator, dlmalloc: each has the size of a free chunk before
+    /// it, then its own size with two flags in the low bits, then its data. A free chunk keeps up to six words of its
+    /// own there. If the memory does not look like that, for example after an update of Rust, nothing is changed.
+    pub fn clear_free_memory() {
+        const HEADER: usize = 8;
+        const FREE_HEADER: usize = 32;
+        const PREVIOUS_IN_USE: usize = 1;
+        const IN_USE: usize = 2;
+        const FLAGS: usize = 7;
+        extern "C" {
+            /// Where the memory ends at the start, set by the linker. The allocator only uses what it adds.
+            static __heap_end: u8;
+        }
+        let start = (&raw const __heap_end) as usize;
+        let end = core::arch::wasm32::memory_size(0) * 65536;
+        // SAFETY: all addresses are inside of the memory. Only what the walk found to be free is written.
+        let walk = |visit: &dyn Fn(usize, usize)| -> bool {
+            let mut at = start;
+            let mut previous_in_use = true;
+            while at + HEADER <= end {
+                let head = unsafe { *((at + 4) as *const usize) };
+                let size = head & !FLAGS;
+                // Behind the last free chunk are some bytes that belong to no chunk. They have a size, but no flags.
+                if head & FLAGS == 0 && !previous_in_use {
+                    return at + size == end;
+                }
+                if size < 2 * HEADER || size > end - at || (head & PREVIOUS_IN_USE != 0) != previous_in_use {
+                    return false;
+                }
+                previous_in_use = head & IN_USE != 0;
+                if !previous_in_use {
+                    visit(at, size);
+                }
+                at += size;
+            }
+            false
+        };
+        if walk(&|_, _| {}) {
+            walk(&|at, size| unsafe {
+                if size > FREE_HEADER {
+                    core::ptr::write_bytes((at + FREE_HEADER) as *mut u8, 0, size - FREE_HEADER);
+                }
+            });
+        }
+    }
+
     pub fn allocation_failed() -> bool {
         FAILED.get()
     }
@@ -226,6 +274,7 @@ mod memory {
     pub fn allocation_failed() -> bool {
         false
     }
+    pub fn clear_free_memory() {}
 }
 
-pub use memory::{allocation_failed, live};
+pub use memory::{allocation_failed, clear_free_memory, live};

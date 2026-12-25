@@ -8,6 +8,7 @@ const WASM_PATH = path.join(ROOT, 'lib', 'wasm-lab', 'core-rust-linear.wasm')
 
 const { compile } = require(path.join(ROOT, 'lib', 'compiler'))
 const { RustVmSession } = require(path.join(ROOT, 'lib', 'rust-vm'))
+const { Program, writeWords } = require(path.join(ROOT, 'lib', 'embed', 'image'))
 
 const TEST_CASES = [
     { name: 'arith', code: '1 + 1', opts: { evalMode: true } },
@@ -112,7 +113,7 @@ ${bundleSource}
     const session = new RustVmSession(WASM_PATH)
     const exp = session.exp
     const h = session.handle
-    for (let i = 0; i < selfHostProgram.length; i++) exp.vm_put_word(h, i, selfHostProgram[i])
+    writeWords(exp, Program.Main, selfHostProgram, h)
     const prepRc = exp.vm_prepare(h, selfHostProgram.length)
     if (prepRc !== 0) {
         const errLen = exp.vm_format_vm_error(h)
@@ -137,7 +138,7 @@ ${bundleSource}
 })();
 `
     const [evalWords] = compile(evalSrc, { evalMode: true })
-    for (let i = 0; i < evalWords.length; i++) exp.vm_put_extra_word(h, i, evalWords[i])
+    writeWords(exp, Program.Extra, evalWords, h)
     const extraRc = exp.vm_prepare_extra(h, evalWords.length)
     if (extraRc !== 0) throw new Error('vm_prepare_extra failed: rc=' + extraRc)
     const t3 = Date.now()

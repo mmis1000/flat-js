@@ -1,7 +1,10 @@
 import { describeProgram, type Bytecode } from './bytecode'
 import { decode, decodeThrown, encode, GuestError, type Encoded } from './codec'
 import type { Compiler } from './compiler'
-import { instantiate, loadImage, readSource, readText, saveImage, VM, VmStatus, writeText, type VmExports } from './image'
+import {
+    instantiate, instantiateFrom, loadImage, prepare, Program, readSource, readText, saveImage, VM, VmStatus, writeText, writeWords,
+    type Prepared, type VmExports,
+} from './image'
 import { ModuleRegistry, type Graph, type ModuleHooks, type ModuleRecord, type ValueModule } from './modules'
 import { prelude } from './prelude'
 
@@ -200,8 +203,12 @@ export class Session {
             if (options.randomSeed !== undefined) vm.vm_seed_random(VM, options.randomSeed)
             this.#resume(state)
         } else {
-            this.#vm = instantiate(options.wasm)
-            this.#boot(this.#vm)
+            this.#vm = boot(options.wasm)
+            this.#applyLimits(this.#vm)
+            this.#vm.vm_seed_random(VM, options.randomSeed ?? crypto.getRandomValues(new BigUint64Array(1))[0])
+            const { globals } = options
+            const names = globals === true ? ALL_GLOBALS : globals || []
+            if (names.length > 0) this.#send(['globals', ...names])
         }
     }
 
@@ -215,30 +222,6 @@ export class Session {
     #applyLimits(vm: VmExports) {
         const { callDepth, memoryBytes, operationUnits } = this.#limits
         vm.vm_set_limits(VM, callDepth, Math.min(memoryBytes, 0xffff_ffff), operationUnits)
-    }
-
-    #boot(vm: VmExports) {
-        this.#applyLimits(vm)
-        vm.vm_seed_random(VM, this.#options.randomSeed ?? crypto.getRandomValues(new BigUint64Array(1))[0])
-        vm.vm_define_host_global(VM, writeText(vm, '__flatjs_host'), HOST_FUNCTION)
-        vm.vm_define_htmldda_marker(VM, writeText(vm, '__flatjs_mark_htmldda'))
-        vm.vm_define_unchecked_proxy(VM, writeText(vm, '__flatjs_unchecked_proxy'))
-        vm.vm_define_text_tools(VM, writeText(vm, '__flatjs_text'))
-        prelude.words.forEach((word, i) => vm.vm_put_extra_word(VM, i, word))
-        for (const i of prelude.negativeZeros) vm.vm_put_extra_word(VM, i, -0)
-        let status: number = vm.vm_prepare_extra(VM, prelude.words.length)
-        if (status === VmStatus.Done) {
-            do status = vm.vm_step(VM, FUEL)
-            while (status === VmStatus.Yielded)
-        }
-        if (status !== VmStatus.Done || vm.vm_install_bridge(VM) !== 0) {
-            const reason = status === VmStatus.Thrown ? readText(vm, vm.vm_format_error(VM)) : `status ${status}`
-            throw new Error(`The prelude failed: ${reason}`)
-        }
-        vm.vm_track_errors(VM, 1)
-        const { globals } = this.#options
-        const names = globals === true ? ALL_GLOBALS : globals || []
-        if (names.length > 0) this.#send(['globals', ...names])
     }
 
     #resume(state: SavedState) {
@@ -813,7 +796,7 @@ export class Session {
     /** Start a script. In the stage 'bindings' the VM has just made its private constants. */
     #start(vm: VmExports, job: Job, code: Bytecode) {
         const { words } = code
-        words.forEach((word, i) => vm.vm_put_extra_word(VM, i, word))
+        writeWords(vm, Program.Extra, words)
         const status = this.#stage === 'bindings' ? vm.vm_prepare_private(VM, words.length) : vm.vm_prepare_extra(VM, words.length)
         if (status !== 0) {
             this.#current = undefined
@@ -945,7 +928,7 @@ export class Session {
             if (status !== VmStatus.Yielded) this.#status = status
         }
         const finish = (vm: VmExports, code: Bytecode) => {
-            code.words.forEach((word, i) => vm.vm_compile_put_word(VM, i, word))
+            writeWords(vm, Program.Eval, code.words)
             if (vm.vm_compile_finish(VM, code.words.length) !== 0) return fail(vm, new Error('This is not valid bytecode'))
             describeProgram(vm, vm.vm_current_prog_id(VM), code)
         }
@@ -1008,6 +991,35 @@ export class Session {
         }
         return saveImage(this.#options.wasm, vm, JSON.stringify(state))
     }
+}
+
+/** The memory of a session that ran nothing yet. All sessions of a module start from a copy. */
+const booted = new WeakMap<WebAssembly.Module, Prepared>()
+
+function boot(module: WebAssembly.Module): VmExports {
+    const known = booted.get(module)
+    if (known) return instantiateFrom(module, known)
+    const vm = instantiate(module)
+    vm.vm_define_host_global(VM, writeText(vm, '__flatjs_host'), HOST_FUNCTION)
+    vm.vm_define_htmldda_marker(VM, writeText(vm, '__flatjs_mark_htmldda'))
+    vm.vm_define_unchecked_proxy(VM, writeText(vm, '__flatjs_unchecked_proxy'))
+    vm.vm_define_text_tools(VM, writeText(vm, '__flatjs_text'))
+    const words = Float64Array.from(prelude.words)
+    for (const i of prelude.negativeZeros) words[i] = -0
+    writeWords(vm, Program.Extra, words)
+    let status: number = vm.vm_prepare_extra(VM, prelude.words.length)
+    if (status === VmStatus.Done) {
+        do status = vm.vm_step(VM, FUEL)
+        while (status === VmStatus.Yielded)
+    }
+    if (status !== VmStatus.Done || vm.vm_install_bridge(VM) !== 0) {
+        const reason = status === VmStatus.Thrown ? readText(vm, vm.vm_format_error(VM)) : `status ${status}`
+        throw new Error(`The prelude failed: ${reason}`)
+    }
+    vm.vm_track_errors(VM, 1)
+    vm.vm_compact(VM)
+    booted.set(module, prepare(module, vm))
+    return vm
 }
 
 /** An error in a handler is a bug of the host. It must not stop the session half way. */

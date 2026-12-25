@@ -5,7 +5,7 @@
 
 import type { DebugInfo } from '../src/compiler'
 import { getProgramFunctionSpans, getProgramSource } from '../src/compiler/shared'
-import { decodeSource } from '../src/embed/image'
+import { decodeSource, Program, writeWords } from '../src/embed/image'
 import { compileModule, type CompiledModule, type ModuleRequest } from '../src/modules'
 import { resolveFile, type SourceFile } from './module-project'
 
@@ -56,9 +56,8 @@ export interface RustVmExports {
     memory: WebAssembly.Memory
     vm_new(): number
     vm_free(handle: number): void
-    vm_put_word(handle: number, idx: number, word: number): void
+    vm_put_words(handle: number, target: number, count: number): number
     vm_prepare(handle: number, end: number): number
-    vm_put_extra_word(handle: number, idx: number, word: number): void
     vm_prepare_extra(handle: number, end: number): number
     vm_set_program_source(handle: number, progId: number, srcLen: number, spanCount: number): void
     vm_seed_random(handle: number, seed: bigint): void
@@ -72,7 +71,6 @@ export interface RustVmExports {
     vm_compile_source(handle: number): number
     vm_compile_flags(handle: number): number
     vm_has_private_name(handle: number, len: number): number
-    vm_compile_put_word(handle: number, idx: number, word: number): void
     vm_compile_finish(handle: number, end: number): number
     vm_compile_fail(handle: number, msgLen: number): number
     vm_io_buf_ptr(handle: number): number
@@ -212,9 +210,7 @@ export class RustVmSession {
     }
 
     loadProgram(words: number[], source?: string, fnSpans?: Int32Array | number[]): number {
-        for (let i = 0; i < words.length; i++) {
-            this.exp.vm_put_word(this.handle, i, words[i])
-        }
+        writeWords(this.exp, Program.Main, words, this.handle)
         const st = this.exp.vm_prepare(this.handle, words.length)
         if (st === VM_STATUS.DONE) {
             this.setProgramSource(0, source, fnSpans)
@@ -223,9 +219,7 @@ export class RustVmSession {
     }
 
     loadExtraProgram(words: number[], source?: string, fnSpans?: Int32Array | number[]): number {
-        for (let i = 0; i < words.length; i++) {
-            this.exp.vm_put_extra_word(this.handle, i, words[i])
-        }
+        writeWords(this.exp, Program.Extra, words, this.handle)
         const st = this.exp.vm_prepare_extra(this.handle, words.length)
         if (st === VM_STATUS.DONE) {
             this.setProgramSource(this.getCurrentProgId(), source, fnSpans)
@@ -245,9 +239,7 @@ export class RustVmSession {
         source?: string,
         fnSpans?: Int32Array | number[]
     ): { status: number; progId: number } {
-        for (let i = 0; i < words.length; i++) {
-            this.exp.vm_put_extra_word(this.handle, i, words[i])
-        }
+        writeWords(this.exp, Program.Extra, words, this.handle)
         const status = this.exp.vm_module_load_bytecode(this.handle, modId, bodyOffset, words.length)
         const progId = this.exp.vm_module_prog_id(this.handle, modId)
         if (status === VM_STATUS.DONE) {
@@ -461,9 +453,7 @@ export class RustVmSession {
                 const len = this.writeIoString(name)
                 return this.exp.vm_has_private_name(this.handle, len) !== 0
             })
-            for (let i = 0; i < words.length; i++) {
-                this.exp.vm_compile_put_word(this.handle, i, words[i])
-            }
+            writeWords(this.exp, Program.Eval, words, this.handle)
             if (this.exp.vm_compile_finish(this.handle, words.length) === VM_STATUS.DONE) {
                 this.setProgramSource(this.getCurrentProgId(), getProgramSource(words), getProgramFunctionSpans(words))
             }
@@ -528,9 +518,7 @@ export class RustVmSession {
      * without disturbing the suspended execution state.
      */
     evalInFrame(frameIndex: number, words: number[]): { ok: true; value: string } | { ok: false; error: string } {
-        for (let i = 0; i < words.length; i++) {
-            this.exp.vm_put_extra_word(this.handle, i, words[i])
-        }
+        writeWords(this.exp, Program.Extra, words, this.handle)
         const enterStatus = this.exp.vm_debug_eval_enter(this.handle, frameIndex, words.length)
         if (enterStatus !== VM_STATUS.DONE) {
             return { ok: false, error: 'Failed to prepare REPL eval program' }

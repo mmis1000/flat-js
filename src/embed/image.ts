@@ -2,9 +2,8 @@
 export interface VmExports {
     memory: WebAssembly.Memory
     vm_new(): number
-    vm_put_word(vm: number, index: number, word: number): void
+    vm_put_words(vm: number, target: number, count: number): number
     vm_prepare(vm: number, length: number): number
-    vm_put_extra_word(vm: number, index: number, word: number): void
     vm_prepare_extra(vm: number, length: number): number
     vm_prepare_private(vm: number, length: number): number
     vm_set_program_source(vm: number, program: number, sourceLength: number, spanCount: number): void
@@ -21,7 +20,6 @@ export interface VmExports {
     vm_compile_source(vm: number): number
     vm_compile_flags(vm: number): number
     vm_has_private_name(vm: number, length: number): number
-    vm_compile_put_word(vm: number, index: number, word: number): void
     vm_compile_finish(vm: number, length: number): number
     vm_compile_fail(vm: number, messageLength: number): number
     vm_io_buf_ptr(vm: number): number
@@ -43,6 +41,7 @@ export interface VmExports {
     vm_gc_live_count(vm: number): number
     vm_set_limits(vm: number, callDepth: number, memoryBytes: number, operationUnits: number): void
     vm_memory_used(): number
+    vm_compact(vm: number): void
     vm_allocation_failed(): number
     vm_work_exceeded(): number
     vm_track_errors(vm: number, enabled: number): void
@@ -95,6 +94,19 @@ export function writeIo(vm: VmExports, ...parts: Uint8Array[]): void {
     }
 }
 
+/** Which program gets the words: `PROGRAM_*` in `bytecode.rs` */
+export const Program = { Main: 0, Extra: 1, Eval: 2 } as const
+
+/** Give the VM the words of a program. They stay doubles, because -0 is not 0. */
+export function writeWords(
+    vm: Pick<VmExports, 'memory' | 'vm_io_buf_alloc' | 'vm_put_words'>, target: number, words: ArrayLike<number>, handle = VM,
+): void {
+    const bytes = new Uint8Array(Float64Array.from(words).buffer)
+    const at = vm.vm_io_buf_alloc(handle, bytes.length)
+    new Uint8Array(vm.memory.buffer, at, bytes.length).set(bytes)
+    vm.vm_put_words(handle, target, words.length)
+}
+
 /** Write a string into the VM's I/O buffer and return its length in bytes. */
 export function writeText(vm: VmExports, text: string): number {
     const bytes = encoder.encode(text)
@@ -127,20 +139,28 @@ export function decodeSource(bytes: Uint8Array): string {
     return out + decoder.decode(bytes.subarray(start))
 }
 
+/** What an instance wrote into its memory, so that others can start from there instead of doing the same work */
+export interface Prepared {
+    byteLength: number
+    /** Parts that differ from the memory of a new instance, with their offsets */
+    parts: { at: number; words: Uint32Array }[]
+}
+
 const PAGE = 4096
 const WORDS = PAGE / 4
 const MAGIC = 0x4d494a46
-const VERSION = 1
+const VERSION = 2
 const HEADER_WORDS = 8
 
 /** Memory right after `vm_new`. It is the same for every instance of a module, so images leave it out. */
-const pristine = new WeakMap<WebAssembly.Module, { memory: Uint32Array; hash: [number, number] }>()
+const pristine = new WeakMap<WebAssembly.Module, { memory: Uint32Array; prepared: Prepared; hash: [number, number] }>()
 
 function pristineMemory(module: WebAssembly.Module) {
     let known = pristine.get(module)
     if (!known) {
-        const memory = new Uint32Array(instantiate(module).memory.buffer.slice(0))
-        known = { memory, hash: checksum(memory) }
+        const vm = instantiate(module)
+        const memory = new Uint32Array(vm.memory.buffer.slice(0))
+        known = { memory, prepared: prepare(module, vm), hash: checksum(memory) }
         pristine.set(module, known)
     }
     return known
@@ -164,11 +184,67 @@ function isSamePage(a: Uint32Array, b: Uint32Array, page: number): boolean {
     return true
 }
 
+/** Keep the memory of an instance that is not running. */
+export function prepare(module: WebAssembly.Module, vm: VmExports): Prepared {
+    const fresh = new Uint32Array((new WebAssembly.Instance(module).exports as unknown as VmExports).memory.buffer)
+    const memory = new Uint32Array(vm.memory.buffer)
+    const parts: Prepared['parts'] = []
+    for (let page = 0; page * WORDS < memory.length; page++) {
+        if (isSamePage(memory, fresh, page)) continue
+        const start = page
+        while ((page + 1) * WORDS < memory.length && !isSamePage(memory, fresh, page + 1)) page++
+        parts.push({ at: start * WORDS, words: memory.slice(start * WORDS, (page + 1) * WORDS) })
+    }
+    return { byteLength: memory.byteLength, parts }
+}
+
+/** A new instance with a prepared memory */
+export function instantiateFrom(module: WebAssembly.Module, prepared: Prepared): VmExports {
+    const vm = new WebAssembly.Instance(module).exports as unknown as VmExports
+    growTo(vm, prepared.byteLength)
+    const memory = new Uint32Array(vm.memory.buffer)
+    for (const { at, words } of prepared.parts) memory.set(words, at)
+    return vm
+}
+
+function growTo(vm: VmExports, byteLength: number) {
+    const missing = byteLength - vm.memory.buffer.byteLength
+    if (missing > 0) vm.memory.grow(missing / 65536)
+}
+
+/** Much of the memory is zero, so a page is stored as one bit for each word, and then the words that are not zero. */
+const BITMAP = WORDS / 32
+
+function packPages(memory: Uint32Array, pages: number[]): Uint32Array {
+    const out = new Uint32Array(pages.length * (BITMAP + WORDS))
+    let at = 0
+    for (const page of pages) {
+        const bits = at
+        at += BITMAP
+        for (let i = 0; i < WORDS; i++) {
+            const word = memory[page * WORDS + i]
+            if (word === 0) continue
+            out[bits + (i >> 5)] |= 1 << (i & 31)
+            out[at++] = word
+        }
+    }
+    return out.subarray(0, at)
+}
+
+/** Returns where the next page starts. */
+function unpackPage(words: Uint32Array, at: number, memory: Uint32Array, start: number): number {
+    const bits = at
+    at += BITMAP
+    for (let i = 0; i < WORDS; i++) memory[start + i] = words[bits + (i >> 5)] >>> (i & 31) & 1 ? words[at++] : 0
+    return at
+}
+
 /**
  * Save an instance that is not running. The image has everything: heap, stack, promises, pending calls.
  * `extra` is stored along with it.
  */
 export function saveImage(module: WebAssembly.Module, vm: VmExports, extra: string): Uint8Array {
+    vm.vm_compact(VM)
     const base = pristineMemory(module)
     const memory = new Uint32Array(vm.memory.buffer)
     const pages: number[] = []
@@ -177,15 +253,13 @@ export function saveImage(module: WebAssembly.Module, vm: VmExports, extra: stri
     }
     const text = encoder.encode(extra)
     const textWords = Math.ceil(text.length / 4)
-    const out = new Uint32Array(HEADER_WORDS + textWords + pages.length * (WORDS + 1))
+    const words = packPages(memory, pages)
+    const pagesAt = HEADER_WORDS + textWords
+    const out = new Uint32Array(pagesAt + pages.length + words.length)
     out.set([MAGIC, VERSION, ...base.hash, memory.length / WORDS, pages.length, text.length, 0])
     new Uint8Array(out.buffer, HEADER_WORDS * 4).set(text)
-    out.set(pages, HEADER_WORDS + textWords)
-    let at = HEADER_WORDS + textWords + pages.length
-    for (const page of pages) {
-        out.set(memory.subarray(page * WORDS, (page + 1) * WORDS), at)
-        at += WORDS
-    }
+    out.set(pages, pagesAt)
+    out.set(words, pagesAt + pages.length)
     const sum = checksum(out)
     const image = new Uint8Array(out.byteLength + 8)
     image.set(new Uint8Array(out.buffer))
@@ -209,17 +283,16 @@ export function loadImage(module: WebAssembly.Module, image: Uint8Array): { vm: 
     const [memoryPages, pageCount, textLength] = words.subarray(4, 7)
     const pagesAt = HEADER_WORDS + Math.ceil(textLength / 4)
     let at = pagesAt + pageCount
-    if (words.length !== at + pageCount * WORDS) throw damaged()
+    if (words.length < at) throw damaged()
 
-    const vm = instantiate(module)
-    const missing = memoryPages * PAGE - vm.memory.buffer.byteLength
-    if (missing > 0) vm.memory.grow(missing / 65536)
+    const vm = instantiateFrom(module, base.prepared)
+    growTo(vm, memoryPages * PAGE)
     const memory = new Uint32Array(vm.memory.buffer)
     for (const page of words.subarray(pagesAt, pagesAt + pageCount)) {
         if (page >= memoryPages) throw damaged()
-        memory.set(words.subarray(at, at + WORDS), page * WORDS)
-        at += WORDS
+        at = unpackPage(words, at, memory, page * WORDS)
     }
+    if (at !== words.length) throw damaged()
     const extra = decoder.decode(new Uint8Array(words.buffer, HEADER_WORDS * 4, textLength))
     return { vm, extra }
 }

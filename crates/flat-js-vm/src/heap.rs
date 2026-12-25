@@ -301,6 +301,9 @@ impl StringEntry {
 /// Strings are garbage collected together with the object heap: `Heap::collect` marks every
 /// reachable `StrRef` and then calls `sweep`. A `StrRef` held only in a Rust local is not a
 /// root, so it must not be kept across a GC safepoint.
+/// How many hash buckets the string pool has at least
+const MIN_BUCKETS: usize = 1024;
+
 pub struct StringPool {
     entries: Vec<StringEntry>,
     marks: Vec<bool>,
@@ -322,7 +325,7 @@ impl Default for StringPool {
         Self {
             entries: Vec::new(),
             marks: Vec::new(),
-            buckets: vec![NIL; 1024],
+            buckets: vec![NIL; MIN_BUCKETS],
             free_list: Vec::new(),
             live_count: 0,
             live_bytes: Cell::new(0),
@@ -374,6 +377,23 @@ impl StringPool {
         let b = self.bucket_of(self.entries[i as usize].hash);
         self.entries[i as usize].next = self.buckets[b];
         self.buckets[b] = i;
+    }
+
+    /// Give back the entries after the last string. Nothing refers to them.
+    pub fn trim(&mut self) {
+        let used = self.entries.iter().rposition(|entry| entry.live).map_or(0, |i| i + 1).max(self.pinned);
+        self.entries.truncate(used);
+        self.entries.shrink_to_fit();
+        self.marks.truncate(used);
+        self.marks.shrink_to_fit();
+        self.free_list.retain(|&i| (i as usize) < used);
+        self.free_list.shrink_to_fit();
+        self.mark_stack = Vec::new();
+        let buckets = self.live_count.next_power_of_two().max(MIN_BUCKETS);
+        if buckets < self.buckets.len() {
+            self.buckets = vec![NIL; buckets];
+            self.relink_all();
+        }
     }
 
     fn relink_all(&mut self) {
@@ -646,7 +666,8 @@ impl StringPool {
     /// Free every unmarked string and clear the marks.
     fn sweep(&mut self) {
         let mut freed = false;
-        for (i, mark) in self.marks.iter_mut().enumerate() {
+        // Backwards, so that the first free entries are used first
+        for (i, mark) in self.marks.iter_mut().enumerate().rev() {
             let e = &mut self.entries[i];
             if e.live && !*mark && i >= self.pinned {
                 self.live_count -= 1;
@@ -2737,6 +2758,24 @@ impl Heap {
         None
     }
 
+    /// Give back the slots after the last object. Nothing refers to them.
+    pub fn trim(&mut self) {
+        let used = self.slots.iter().rposition(|slot| slot.obj.is_some()).map_or(0, |i| i + 1);
+        self.slots.truncate(used);
+        self.slots.shrink_to_fit();
+        for slot in self.slots.iter_mut().filter(|slot| slot.obj.is_none() && slot.ext.is_none()) {
+            // SAFETY: the slot owns nothing. Its old content would only take space in a snapshot.
+            unsafe {
+                core::ptr::write_bytes(slot, 0, 1);
+                core::ptr::addr_of_mut!((*(slot as *mut HeapSlot)).obj).write(None);
+            }
+        }
+        self.free_list.retain(|&i| (i as usize) < used);
+        self.free_list.shrink_to_fit();
+        self.mark_stack = Vec::new();
+        self.weak = Vec::new();
+    }
+
     /// Run a full precise mark-and-sweep collection of objects and strings from the explicit
     /// root set. Strings and programs that are roots themselves must already be marked. Adds the programs in use to `marks`.
     pub(crate) fn collect(&mut self, strings: &mut StringPool, marks: &mut ProgramMarks, programs: &[CompiledProgram], root_refs: &[GcRef]) {
@@ -2778,7 +2817,8 @@ impl Heap {
         // Sweep: drop unmarked objects (running Rust Drop finalizers immediately).
         let mut live = 0usize;
         let mut dead_iters = Vec::new();
-        for (i, slot) in self.slots.iter_mut().enumerate() {
+        // Backwards, so that the first free slots are used first
+        for (i, slot) in self.slots.iter_mut().enumerate().rev() {
             if slot.obj.is_some() {
                 if slot.marked {
                     slot.marked = false;

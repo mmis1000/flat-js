@@ -37,6 +37,17 @@ async function until(isTrue: () => unknown) {
     while (!isTrue()) await sleep(1)
 }
 
+test('sessions start from the same memory, but share nothing', () => {
+    const [a, b] = [start({ randomSeed: 1n, globals: ['url'] }), start({ randomSeed: 2n })]
+    a.evaluateSync('globalThis.x = 1; Array.prototype.push = null')
+    for (const session of [b, start({ randomSeed: 2n })]) {
+        expect(session.evaluateSync('[typeof x, typeof URL, typeof Array.prototype.push]')).toEqual(['undefined', 'undefined', 'function'])
+    }
+    const random = (randomSeed: bigint) => start({ randomSeed }).evaluateSync('Math.random()')
+    expect(random(1n)).toBe(a.evaluateSync('Math.random()'))
+    expect(random(1n)).not.toBe(random(2n))
+})
+
 test('the prelude is current', () => {
     // If this fails, run `npm run build:embed-prelude`
     expect(readFileSync(output, 'utf8').replace(/\r\n/g, '\n')).toBe(generate(require('../compiler'), require('../compiler/module')))
@@ -849,6 +860,19 @@ describe('snapshots', () => {
         const copy = restoreSession(session.snapshot())
         open.push(copy)
         await expect(copy.unfinished[0]).resolves.toBe(42)
+    })
+
+    test('garbage takes no space', () => {
+        const fresh = start().snapshot().length
+        expect(fresh).toBeLessThan(2e6)
+        const session = start()
+        session.evaluateSync('globalThis.keep = 7; { const all = []; for (let i = 0; i < 1e5; i++) all.push({ i, text: "x" + i }) } new Uint8Array(3e7).fill(7); 0')
+        const image = session.snapshot()
+        expect(image.length).toBeLessThan(5e6) // instead of 50 MB
+        for (const one of [session, restoreSession(image)]) {
+            open.push(one)
+            expect(one.evaluateSync('[keep, Array.from({ length: 1e4 }, (_, i) => ({ i })).at(-1).i, "ab".repeat(2)]')).toEqual([7, 9999, 'abab'])
+        }
     })
 
     test('damaged ones are refused', () => {

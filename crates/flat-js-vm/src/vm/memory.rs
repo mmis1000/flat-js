@@ -130,6 +130,16 @@ impl Vm {
         crate::limits::collection_done();
     }
 
+    /// Collect garbage, and give back the memory that it needed.
+    pub fn compact(&mut self) {
+        self.collect_garbage();
+        self.heap.trim();
+        self.strings.trim();
+        self.root_refs_scratch = Vec::new();
+        // Values that were popped
+        self.stack[self.sp..].fill(JsValue(0));
+    }
+
     /// End the slice after a lot of native work, or the run after exceeding a limit.
     #[cold]
     pub(super) fn end_slice(&mut self) -> StepResult {

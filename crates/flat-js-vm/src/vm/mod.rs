@@ -29,7 +29,9 @@ mod update_ops;
 use std::collections::VecDeque;
 
 use crate::bigint::JsBigInt;
-use crate::bytecode::{eval_flag, fn_type, literal_kind, op, resolve_type, set_flag, var_type};
+use crate::bytecode::{
+    eval_flag, fn_type, literal_kind, op, resolve_type, set_flag, var_type, PROGRAM_EVAL, PROGRAM_EXTRA, PROGRAM_MAIN,
+};
 use crate::debug::DebugSavedState;
 use crate::builtins::{
     advance_builtin_iterator, call_leaf_builtin, init_realm, is_native_constructor, make_error_obj,

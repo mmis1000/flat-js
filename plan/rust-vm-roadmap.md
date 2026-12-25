@@ -73,13 +73,13 @@ Node and take 60 µs or less for such input.
 
 ## Phase 3: Start-up, snapshots and transfer
 
-- [ ] **Smaller snapshots (3.2).** A session that made 300,000 objects and dropped them saves 141 MB, a fresh one 3 MB.
+- [x] **Smaller snapshots (3.2).** A session that made 300,000 objects and dropped them saves 141 MB, a fresh one 3 MB.
   A collection before saving is not enough, because freed memory keeps its old content: it also has to be cleared.
   Compression is up to the host (the 3 MB become 0.4 MB with gzip); mention it in the README.
-- [ ] **Start from a prepared image (4.1).** A session takes about 5 ms to create, mostly the built-ins setting themselves
+- [x] **Start from a prepared image (4.1).** A session takes about 5 ms to create, mostly the built-ins setting themselves
   up. Copying a prepared memory instead took a quarter of that in a rough test, so expect 1 to 2 ms, not less than one. This also makes lazy
   `Intl` and `Temporal` unnecessary for speed.
-- [ ] **Load bytecode in one call (3.1)** instead of one call per word.
+- [x] **Load bytecode in one call (3.1)** instead of one call per word.
 - [ ] **Bytes without JSON (3.1).** Send typed arrays between host and guest as raw bytes. The rest of the message
   format stays.
 

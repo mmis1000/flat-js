@@ -1,7 +1,7 @@
 /** Loads module graphs and links them inside the VM. The VM evaluates them, including top-level `await`. */
 import { describeProgram, type Bytecode, type ModuleLink } from './bytecode'
 import { valueModule } from './prelude'
-import { readText, VM, VmStatus, writeIo, type VmExports } from './image'
+import { Program, readText, VM, VmStatus, writeIo, writeWords, type VmExports } from './image'
 
 export interface ModuleRecord {
     key: string
@@ -158,7 +158,7 @@ export class ModuleRegistry {
                     throw new SyntaxError(`Cannot read the data of ${code.name}`)
                 }
             }
-            code.words.forEach((word, i) => vm.vm_put_extra_word(VM, i, word))
+            writeWords(vm, Program.Extra, code.words)
             const status = vm.vm_module_load_bytecode(VM, id, link.bodyOffset, code.words.length)
             if (status === VmStatus.Thrown) throw new Error(readText(vm, vm.vm_format_error(VM)))
             if (status !== VmStatus.Done) throw new Error(`Cannot load the module ${code.name}`)

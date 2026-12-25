@@ -149,12 +149,15 @@ pub extern "C" fn vm_release_shared(id: u32) {
     agents::drop_parcel(id);
 }
 
+/// Take a program of `count` words, which are doubles in `io_buf` because a word can be -0. `target` is one of
+/// `PROGRAM_*` in `bytecode.rs`. Returns 0, or -1 if it can't be taken.
 #[no_mangle]
-pub extern "C" fn vm_put_word(handle: u32, idx: u32, word: f64) {
+pub extern "C" fn vm_put_words(handle: u32, target: u32, count: u32) -> i32 {
     unsafe {
-        if let Some(slot) = get_slot_mut(handle) {
-            slot.vm.put_word(idx as usize, word);
-        }
+        let Some(slot) = get_slot_mut(handle) else { return STATUS_ERROR };
+        let Some(bytes) = slot.io_buf.get(..count as usize * 8) else { return STATUS_ERROR };
+        let words = bytes.chunks_exact(8).map(|b| f64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]));
+        if slot.vm.put_words(target, words) { STATUS_DONE } else { STATUS_ERROR }
     }
 }
 
@@ -167,15 +170,6 @@ pub extern "C" fn vm_prepare(handle: u32, end: u32) -> i32 {
                 Err(_) => -1,
             },
             None => -1,
-        }
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn vm_put_extra_word(handle: u32, idx: u32, word: f64) {
-    unsafe {
-        if let Some(slot) = get_slot_mut(handle) {
-            slot.vm.put_extra_word(idx as usize, word);
         }
     }
 }
@@ -375,15 +369,6 @@ pub extern "C" fn vm_has_private_name(handle: u32, len: u32) -> i32 {
         let key_str = format!("[{name}]");
         let k = slot.vm.strings.intern_str(&key_str);
         if slot.vm.heap.env_resolve_opt(slot.vm.scope, k).is_some() { 1 } else { 0 }
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn vm_compile_put_word(handle: u32, idx: u32, word: f64) {
-    unsafe {
-        if let Some(slot) = get_slot_mut(handle) {
-            slot.vm.compile_put_word(idx as usize, word);
-        }
     }
 }
 
@@ -599,6 +584,19 @@ pub extern "C" fn vm_memory_used() -> f64 {
 }
 
 /// Whether the instance ran out of memory. If so, the trap that followed was that.
+/// Drop garbage and clear freed memory, so that an image of the memory has little to store. Only call this when the
+/// VM is not running, and not between a call that fills `io_buf` and reading it.
+#[no_mangle]
+pub extern "C" fn vm_compact(handle: u32) {
+    unsafe {
+        if let Some(slot) = get_slot_mut(handle) {
+            slot.io_buf = Vec::new();
+            slot.vm.compact();
+            limits::clear_free_memory();
+        }
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn vm_allocation_failed() -> i32 {
     limits::allocation_failed() as i32

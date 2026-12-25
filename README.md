@@ -276,6 +276,8 @@ copy.pendingHostCalls // answer these; the evaluations that waited for them are 
 
 A snapshot holds everything, including paused scripts, promises, timers and modules. Pass the same options again. Damaged snapshots are refused, but the check is not a signature: only restore snapshots from a source you trust. They work only with the same build of the VM.
 
+A new session takes about 0.6 MB. Garbage is collected first and takes little space. Snapshots are not compressed, so that you can choose how: gzip makes them about four times smaller.
+
 ### Browsers and bytecode
 
 Outside Node.js, pass the VM yourself: `createSession({ wasm: await WebAssembly.compileStreaming(fetch(url)) })`, where the file is `flat-js-next/wasm`.

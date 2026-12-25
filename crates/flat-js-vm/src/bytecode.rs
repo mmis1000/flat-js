@@ -424,3 +424,8 @@ pub mod eval_flag {
 pub const MODULE_VALUE_BYTES: u32 = 0;
 pub const MODULE_VALUE_TEXT: u32 = 1;
 pub const MODULE_VALUE_JSON: u32 = 2;
+
+/// Which program `vm_put_words` gives words to: the first one, the next script or module, or a running `eval`
+pub const PROGRAM_MAIN: u32 = 0;
+pub const PROGRAM_EXTRA: u32 = 1;
+pub const PROGRAM_EVAL: u32 = 2;

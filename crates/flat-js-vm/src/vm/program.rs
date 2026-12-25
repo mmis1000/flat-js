@@ -4,7 +4,7 @@ use super::*;
 
 impl Vm {
     #[inline]
-    pub fn put_word(&mut self, idx: usize, word: f64) {
+    fn put_word(&mut self, idx: usize, word: f64) {
         if idx >= self.code.len() {
             let next = (idx + 1).next_power_of_two();
             self.code.resize(next, 0);
@@ -14,10 +14,23 @@ impl Vm {
         self.negative_zero[idx] = word.to_bits() == 0x8000_0000_0000_0000;
     }
 
-    pub fn load_words(&mut self, words: &[f64]) -> Result<(), VmError> {
-        for (i, &w) in words.iter().enumerate() {
-            self.put_word(i, w);
+    /// Take the words of a program. See `vm_put_words`.
+    pub fn put_words(&mut self, target: u32, words: impl ExactSizeIterator<Item = f64>) -> bool {
+        if target == PROGRAM_MAIN {
+            words.enumerate().for_each(|(i, word)| self.put_word(i, word));
+            return true;
         }
+        let (code, negative_zero) = words.map(|word| (word as i32, word.to_bits() == (-0.0f64).to_bits())).unzip();
+        match (target, &mut self.pending_compile) {
+            (PROGRAM_EXTRA, _) => (self.staging_extra_code, self.staging_extra_neg_zero) = (code, negative_zero),
+            (PROGRAM_EVAL, Some(pending)) => (pending.staging_code, pending.staging_neg_zero) = (code, negative_zero),
+            _ => return false,
+        }
+        true
+    }
+
+    pub fn load_words(&mut self, words: &[f64]) -> Result<(), VmError> {
+        self.put_words(PROGRAM_MAIN, words.iter().copied());
         self.prepare(words.len())
     }
 
@@ -135,15 +148,6 @@ impl Vm {
         Ok(())
     }
 
-    pub fn put_extra_word(&mut self, idx: usize, word: f64) {
-        if idx >= self.staging_extra_code.len() {
-            self.staging_extra_code.resize(idx + 1, 0);
-            self.staging_extra_neg_zero.resize(idx + 1, false);
-        }
-        self.staging_extra_code[idx] = word as i32;
-        self.staging_extra_neg_zero[idx] = word.to_bits() == 0x8000_0000_0000_0000;
-    }
-
     pub(super) fn add_program(&mut self, code: Vec<i32>, negative_zero: Vec<bool>) -> usize {
         let program = CompiledProgram::new(code, negative_zero);
         if let Some(prog_id) = self.free_programs.pop() {
@@ -219,17 +223,6 @@ impl Vm {
 
     pub fn pending_compile_flags(&self) -> u32 {
         self.pending_compile.as_ref().map_or(0, |p| p.compile_flags)
-    }
-
-    pub fn compile_put_word(&mut self, idx: usize, word: f64) {
-        if let Some(p) = &mut self.pending_compile {
-            if idx >= p.staging_code.len() {
-                p.staging_code.resize(idx + 1, 0);
-                p.staging_neg_zero.resize(idx + 1, false);
-            }
-            p.staging_code[idx] = word as i32;
-            p.staging_neg_zero[idx] = word.to_bits() == 0x8000_0000_0000_0000;
-        }
     }
 
     pub fn compile_finish(&mut self, end: usize) -> Result<(), VmError> {

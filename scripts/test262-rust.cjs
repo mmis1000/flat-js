@@ -17,7 +17,7 @@ if (parentPort) {
     const mod = new WebAssembly.Module(wasmBytes)
     const exp = new WebAssembly.Instance(mod).exports
     const dec = new TextDecoder('utf-8', { ignoreBOM: true })
-    const { decodeSource } = require('../lib/embed/image.js')
+    const { decodeSource, Program, writeWords } = require('../lib/embed/image.js')
     const enc = new TextEncoder()
 
     function attachProgramSource(h, words, progId = exp.vm_current_prog_id(h)) {
@@ -99,7 +99,7 @@ $262.agent = {
             exp.vm_set_can_block(h, 1)
             defineAgentCall(h)
             const [words] = compile(agentPrelude + source, { evalMode: true })
-            words.forEach((word, i) => exp.vm_put_word(h, i, word))
+            writeWords(exp, Program.Main, words, h)
             if (exp.vm_prepare(h, words.length) !== 0) throw new Error('vm_prepare of an agent failed')
             agents.push(agent)
         }
@@ -381,7 +381,7 @@ $262.agent = {
                 }
                 for (const rec of newRecs) {
                     const prog = rec.compiled.program
-                    for (let i = 0; i < prog.length; i++) exp.vm_put_extra_word(h, i, prog[i])
+                    writeWords(exp, Program.Extra, prog, h)
                     const lrc = exp.vm_module_load_bytecode(h, rec.vmModId, rec.compiled.bodyOffset, prog.length)
                     if (lrc === 3) {
                         const len = exp.vm_format_error(h)
@@ -485,7 +485,7 @@ $262.agent = {
                 return null
             }
             if (preludeWords) {
-                for (let i = 0; i < preludeWords.length; i++) exp.vm_put_word(h, i, preludeWords[i])
+                writeWords(exp, Program.Main, preludeWords, h)
                 if (exp.vm_prepare(h, preludeWords.length) !== 0) {
                     return { ok: false, phase: 'runtime', error: 'vm_prepare prelude failed' }
                 }
@@ -520,7 +520,7 @@ $262.agent = {
                                     return exp.vm_has_private_name(h, b.length) !== 0
                                 },
                             })
-                            for (let i = 0; i < evalWords.length; i++) exp.vm_compile_put_word(h, i, evalWords[i])
+                            writeWords(exp, Program.Eval, evalWords, h)
                             if (exp.vm_compile_finish(h, evalWords.length) !== 0) {
                                 return { ok: false, phase: 'runtime', error: 'prelude vm_compile_finish failed' }
                             }
@@ -544,19 +544,19 @@ $262.agent = {
                     if (instErr) return instErr
                     // The VM evaluates the graph, as it does for `import()`
                     const [start] = compile(ROOT_IMPORT, { evalMode: true })
-                    for (let i = 0; i < start.length; i++) exp.vm_put_extra_word(h, i, start[i])
+                    writeWords(exp, Program.Extra, start, h)
                     if (exp.vm_prepare_extra(h, start.length) !== 0) {
                         return { ok: false, phase: 'runtime', error: 'vm_prepare_extra failed' }
                     }
                 } else {
-                    for (let i = 0; i < words.length; i++) exp.vm_put_extra_word(h, i, words[i])
+                    writeWords(exp, Program.Extra, words, h)
                     if (exp.vm_prepare_extra(h, words.length) !== 0) {
                         return { ok: false, phase: 'runtime', error: 'vm_prepare_extra failed' }
                     }
                     attachProgramSource(h, words)
                 }
             } else {
-                for (let i = 0; i < words.length; i++) exp.vm_put_word(h, i, words[i])
+                writeWords(exp, Program.Main, words, h)
                 if (exp.vm_prepare(h, words.length) !== 0) {
                     return { ok: false, phase: 'runtime', error: 'vm_prepare failed' }
                 }
@@ -689,7 +689,7 @@ $262.agent = {
                                 return exp.vm_has_private_name(h, b.length) !== 0
                             },
                         })
-                        for (let i = 0; i < evalWords.length; i++) exp.vm_compile_put_word(h, i, evalWords[i])
+                        writeWords(exp, Program.Eval, evalWords, h)
                         if (exp.vm_compile_finish(h, evalWords.length) !== 0) {
                             return { ok: false, phase: 'runtime', error: 'vm_compile_finish failed' }
                         }
