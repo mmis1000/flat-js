@@ -667,6 +667,8 @@ pub const B_AB_IMMUTABLE_GET: u16 = 485;
 pub const B_VM_NEW_REALM: u16 = 486;
 pub const B_VM_REALM_HOOK: u16 = 487;
 pub const B_VM_COMPILE_INFO: u16 = 488;
+pub const B_VM_SORT_TYPED_ARRAY: u16 = 489;
+pub const B_VM_SORT_PRIMITIVES: u16 = 490;
 pub const B_NUMBER_VALUE_OF: u16 = 460;
 pub const B_BOOL_VALUE_OF: u16 = 461;
 /// `moveArrayIterator(iterator, index)`: goes on with `index`
@@ -5985,6 +5987,16 @@ pub fn call_leaf_builtin(
             }
             Ok(arg(1))
         }
+        B_VM_SORT_TYPED_ARRAY => {
+            if let Some(r) = arg(0).as_obj() {
+                crate::sort::typed_array(heap, r);
+            }
+            Ok(JsValue::UNDEFINED)
+        }
+        B_VM_SORT_PRIMITIVES => {
+            let len = value_to_f64(arg(1), strings) as usize;
+            Ok(JsValue::from_bool(arg(0).as_obj().is_some_and(|r| crate::sort::primitives(heap, strings, wk, r, len))))
+        }
         B_TA_SUBARRAY | B_TA_SLICE => {
             let Some(r) = this_val.as_obj() else {
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "TypedArray method called on incompatible receiver"));
@@ -8398,6 +8410,8 @@ pub fn make_stdlib_internals(
     def_method(heap, strings, function_proto, obj, "markError", B_VM_MARK_ERROR, 1);
     def_method(heap, strings, function_proto, obj, "nextPresentIndex", B_VM_NEXT_PRESENT_INDEX, 3);
     def_method(heap, strings, function_proto, obj, "prevPresentIndex", B_VM_PREV_PRESENT_INDEX, 2);
+    def_method(heap, strings, function_proto, obj, "sortTypedArray", B_VM_SORT_TYPED_ARRAY, 1);
+    def_method(heap, strings, function_proto, obj, "sortPrimitives", B_VM_SORT_PRIMITIVES, 2);
     def_method(heap, strings, function_proto, obj, "boundTarget", B_VM_BOUND_TARGET, 1);
     def_method(heap, strings, function_proto, obj, "setFallback", B_VM_SET_FALLBACK, 3);
     def_method(heap, strings, function_proto, obj, "realmProto", B_VM_REALM_PROTO, 2);

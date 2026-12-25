@@ -117,6 +117,21 @@ test.each([
     expect(JSON.stringify(await start().evaluate(source))).toBe(JSON.stringify(await runInNewContext(source)))
 })
 
+test.each([
+    '[Int8Array,Uint8Array,Uint8ClampedArray,Int16Array,Uint16Array,Int32Array,Uint32Array,Float32Array,Float64Array].map(C=>new C([3,-1,70000,0,2.5,-3e9,1]).sort().join())',
+    '[BigInt64Array,BigUint64Array].map(C=>new C([3n,-1n,0n,1n<<40n,-(1n<<62n)]).sort().join())',
+    '[...new Float64Array([NaN,1,0,-0,-Infinity,NaN,Infinity,-0,-1]).sort()].map(x=>Object.is(x,-0)?"-0":String(x))',
+    '(()=>{const b=new ArrayBuffer(6),all=new Uint8Array(b);all.set([9,5,4,3,2,1]);new Uint8Array(b,1,3).sort();return [...all]})()',
+    '(()=>{const a=new Uint8Array([3,1,2]),b=a.toSorted();return [a.join(),b.join()]})()',
+    '[10,9,1,"1",true,null,undefined,-1,1.5,1e21,"","b","\\xe9","\\u{1f600}","\\uff5e","a"].sort()',
+    '["1",1,"1",1].sort().map(x=>typeof x)',
+    '[10n,9n,"1",2].sort().map(String)',
+    '(()=>{const log=[];const o=n=>({toString(){log.push(n);return n}});return [[o("b"),"a"].sort().map(String).join(),log.length>0]})()',
+    '(()=>{try{[1,Symbol()].sort()}catch(e){return e.name}})()',
+])('sort without a comparison function: %s', (source) => {
+    expect(JSON.stringify(start().evaluateSync(source))).toBe(JSON.stringify(runInNewContext(source)))
+})
+
 test('getters and setters on Object.prototype do not reach what Node lacks', () => {
     expect(start().evaluateSync(`
         let log = ''

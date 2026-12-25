@@ -83,6 +83,8 @@
     const vmDefineBuiltin = __vm__.defineBuiltin;
     const vmNextPresentIndex = __vm__.nextPresentIndex;
     const vmPrevPresentIndex = __vm__.prevPresentIndex;
+    const vmSortTypedArray = __vm__.sortTypedArray;
+    const vmSortPrimitives = __vm__.sortPrimitives;
 
     function def(obj, name, fn, len) {
         vmDefineBuiltin(obj, name, fn, len, false);
@@ -256,7 +258,10 @@
             if (v === undefined) undefCount++;
             else items[n++] = v;
         }
-        const list = mergeSort(items, n, isDefault ? defaultCompare : (a, b) => +comparefn(a, b));
+        // Only objects and symbols need the comparison function here: their text is up to the program
+        const list = isDefault && vmSortPrimitives(items, n)
+            ? items
+            : mergeSort(items, n, isDefault ? defaultCompare : (a, b) => +comparefn(a, b));
         for (let i = 0; i < undefCount; i++) list[n++] = undefined;
         list.length = n;
         return list;
@@ -1312,25 +1317,13 @@
                 throw new TypeErrorCtor("The comparison function must be either a function or undefined");
             }
             const len = validateTypedArray(this, true);
+            if (comparefn === undefined) {
+                vmSortTypedArray(this);
+                return this;
+            }
             let items = rawList();
             for (let i = 0; i < len; i++) items[i] = this[i];
-            const cmp = comparefn !== undefined
-                ? function (a, b) { return +comparefn(a, b); }
-                : function (a, b) {
-                    if (a !== a && b !== b) return 0;
-                    if (a !== a) return 1;
-                    if (b !== b) return -1;
-                    if (a < b) return -1;
-                    if (a > b) return 1;
-                    if (a === 0 && b === 0) {
-                        const aNeg = 1 / a === -Infinity;
-                        const bNeg = 1 / b === -Infinity;
-                        if (aNeg && !bNeg) return -1;
-                        if (!aNeg && bNeg) return 1;
-                    }
-                    return 0;
-                };
-            items = mergeSort(items, len, cmp);
+            items = mergeSort(items, len, (a, b) => +comparefn(a, b));
             for (let i = 0; i < len; i++) this[i] = items[i];
             return this;
         }, 1);

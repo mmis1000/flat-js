@@ -700,6 +700,8 @@ describe('limits', () => {
         ['work', 'BigInt("9".repeat(1e6))', {}],
         ['work', '"ab".repeat(2e5).lastIndexOf("ba".repeat(1e5) + "x")', { operationUnits: 1e7 }],
         ['work', 'const o = {}; for (let i = 0; i < 10000; i++) o["k" + i] = 1; ({ ...o })', { operationUnits: 5e6 }],
+        ['work', 'new Float64Array(1e6).sort()', { operationUnits: 1e7 }],
+        ['work', 'const x = "x".repeat(1e6); Array.from({ length: 300 }, (_, i) => x + i).sort()', { operationUnits: 1e7 }],
         ['memory', 'const all = []; while (true) all.push({ x: all.length })', { memoryBytes: 32e6 }],
         ['memory', 'const all = []; while (true) all.push(new Uint8Array(1e6))', { memoryBytes: 32e6 }],
     ] as const)('%s: %s', (code, source, limits) => ends(code, source, limits))
