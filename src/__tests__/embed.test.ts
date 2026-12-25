@@ -470,7 +470,7 @@ describe('host functions', () => {
         const result = session.evaluate('let log = []; Promise.resolve().then(() => log.push("callback")); log.push(host__ask()); log')
         await until(() => calls.length)
         expect(session.pendingHostCalls).toEqual(calls)
-        expect(() => session.evaluateSync('1')).toThrow(/busy/)
+        expect(session.evaluateSync('1')).toBe(1)
         const next = session.evaluate('log')
         session.resolveHostCall(calls[0].callId, 'answer')
         await expect(result).resolves.toEqual(['answer'])
@@ -851,5 +851,245 @@ describe('Atomics.waitAsync', () => {
         session.evaluateSync(`globalThis.log = []; ${wait('20')}.then(r => log.push(r)); ${wait('Infinity')}.then(r => log.push(r)); 0`)
         await session.idle()
         expect(session.evaluateSync('log.join()')).toBe('timed-out')
+    })
+})
+
+describe('object rest', () => {
+    // The host is the reference
+    const cases: Record<string, string> = {
+        'a proxy of an array': '(({ length, ...rest }) => [length, rest])(new Proxy([1, 2], {}))',
+        'a proxy of a proxy': '(({ a, ...rest }) => [a, rest])(new Proxy(new Proxy({ a: 1, b: 2, c: 3 }, {}), {}))',
+        'a proxy of a function': '(({ ...rest }) => rest)(new Proxy(Object.assign(() => {}, { x: 1 }), {}))',
+        'the order of the traps': `(() => {
+            const log = []
+            const handler = new Proxy({}, { get: (t, name) => (log.push(name), undefined) })
+            const { b, ...rest } = new Proxy({ a: 1, b: 2, get c() { return 3 } }, handler)
+            return [log, rest]
+        })()`,
+        'a missing own key': 'attempt(() => { const { ...r } = new Proxy(Object.freeze({ a: 1 }), { ownKeys: () => [] }); return r })',
+        'an extra key of a frozen target': 'attempt(() => { const { ...r } = new Proxy(Object.freeze({}), { ownKeys: () => ["x"] }); return r })',
+        'a duplicate key': 'attempt(() => { const { ...r } = new Proxy({}, { ownKeys: () => ["x", "x"] }); return r })',
+        'a key of a wrong type': 'attempt(() => { const { ...r } = new Proxy({}, { ownKeys: () => [1] }); return r })',
+        'a descriptor that contradicts the target': 'attempt(() => { const { ...r } = new Proxy({ a: 1 }, { getOwnPropertyDescriptor: () => ({ value: 1, enumerable: true, configurable: false }) }); return r })',
+        'a wrong value of a frozen property': 'attempt(() => { const { ...r } = new Proxy(Object.freeze({ a: 1 }), { get: () => 2 }); return r })',
+        'a revoked proxy': 'attempt(() => { const { proxy, revoke } = Proxy.revocable({}, {}); revoke(); const { ...r } = proxy; return r })',
+        'a trap that throws': 'attempt(() => { const { ...r } = new Proxy({ a: 1 }, { get() { throw new RangeError("no") } }); return r })',
+        'getters': `(() => {
+            const log = []
+            const { b, ...rest } = { get a() { log.push('a', this.d); return 1 }, get b() { log.push('b'); return 2 }, set c(v) {}, d: 4, 1: 5 }
+            return [b, rest, log, Object.getOwnPropertyDescriptor(rest, 'a')]
+        })()`,
+        'a getter that removes a later property': '(({ ...rest }) => rest)({ get a() { delete this.b; return 1 }, b: 2, c: 3 })',
+        'a getter that throws': 'attempt(() => { const { ...r } = { get a() { throw new RangeError("no") } }; return r })',
+        'primitives and exotic objects': '[(({ ...r }) => r)("ab"), (({ 0: a, ...r }) => [a, r])([1, 2, 3]), (({ ...r }) => r)(new Uint8Array([4, 5])), (({ ...r }) => r)(5), (function () { const { 0: a, ...r } = arguments; return [a, r] })(6, 7)]',
+        'computed names and symbols': '(() => { const s = Symbol(), k = "a"; const { [k]: a, [s]: b, ...r } = new Proxy({ a: 1, [s]: 2, c: 3 }, {}); return [a, b, r, Reflect.ownKeys(r).length] })()',
+    }
+    const attempt = 'const attempt = f => { try { return f() } catch (e) { return e.name } };\n'
+    test.each(Object.entries(cases))('%s', (_, source) => {
+        const text = `(() => { ${attempt} return ${source} })()`
+        expect(start().evaluateSync(text)).toEqual((0, eval)(text))
+    })
+})
+
+describe('weak references', () => {
+    // The collector runs on its own once enough was allocated
+    const churn = 'for (let i = 0; i < 60000; i++) ({ i });'
+
+    test('a WeakRef lets go of its target after the job', () => {
+        const session = start()
+        session.evaluateSync('globalThis.held = {}; globalThis.a = new WeakRef({}); globalThis.b = new WeakRef(held); 0')
+        session.evaluateSync(churn)
+        expect(session.evaluateSync('[a.deref(), b.deref() === held]')).toEqual([undefined, true])
+    })
+
+    test('a target stays during the job that has seen it', () => {
+        const session = start()
+        expect(session.evaluateSync(`const made = new WeakRef({}); ${churn} typeof made.deref()`)).toBe('object')
+        expect(session.evaluateSync(`globalThis.seen = new WeakRef({}); Promise.resolve().then(() => { ${churn} return seen.deref() === undefined })`)).toBe(true)
+    })
+
+    test('a FinalizationRegistry calls back once for each object that is gone', () => {
+        const session = start()
+        session.evaluateSync(`
+            globalThis.log = []; globalThis.kept = {}; globalThis.token = {}
+            globalThis.registry = new FinalizationRegistry(function (held) { log.push([held, this === undefined, arguments.length]) })
+            registry.register({}, 'gone')
+            registry.register({}, 'removed', token)
+            registry.register(kept, 'kept')
+            registry.register(Symbol('s'), 'symbol')
+            registry.register({}, 'also gone', {})
+            0`)
+        expect(session.evaluateSync('[registry.unregister(token), registry.unregister(token)]')).toEqual([true, false])
+        session.evaluateSync(churn)
+        session.evaluateSync(churn)
+        // It is "use strict" that decides about `this`
+        expect((session.evaluateSync('log') as unknown[][]).map(([held, , count]) => [held, count])).toEqual([['gone', 1], ['also gone', 1]])
+        session.evaluateSync('delete globalThis.kept; 0')
+        session.evaluateSync(churn)
+        session.evaluateSync(churn)
+        expect(session.evaluateSync('log.map(entry => entry[0])')).toEqual(['gone', 'also gone', 'kept'])
+    })
+
+    test('a callback that throws is reported, and the others still run', () => {
+        const errors: string[] = []
+        const session = start({ onUnhandledError: error => errors.push(error.message) })
+        session.evaluateSync(`globalThis.log = []
+            globalThis.registry = new FinalizationRegistry(held => { log.push(held); throw new Error('bad ' + held) })
+            for (const n of [1, 2]) registry.register({}, n); 0`)
+        session.evaluateSync(churn)
+        session.evaluateSync(churn)
+        expect(session.evaluateSync('log')).toEqual([1, 2])
+        expect(errors).toEqual(['bad 1', 'bad 2'])
+    })
+
+    test('a snapshot keeps them', () => {
+        const session = start()
+        session.evaluateSync(`globalThis.log = []; globalThis.ref = new WeakRef({})
+            globalThis.registry = new FinalizationRegistry(held => log.push(held)); registry.register({}, 'x'); 0`)
+        const copy = restoreSession(session.snapshot())
+        open.push(copy)
+        copy.evaluateSync(churn)
+        copy.evaluateSync(churn)
+        expect(copy.evaluateSync('[ref.deref(), log]')).toEqual([undefined, ['x']])
+    })
+
+    test('a WeakMap finds its entries among many, and forgets dead keys', () => {
+        const session = start()
+        expect(session.evaluateSync(`
+            const map = new WeakMap(), set = new WeakSet(), keys = Array.from({ length: 5000 }, (_, i) => i % 7 ? { i } : Symbol(i))
+            keys.forEach((key, i) => { map.set(key, i); set.add(key) })
+            for (let i = 0; i < 20000; i++) map.set({}, { i })
+            keys.forEach((key, i) => { if (i % 3 === 0) { map.delete(key); set.delete(key) } })
+            ${churn}
+            keys.filter((key, i) => map.has(key) !== (i % 3 !== 0) || set.has(key) !== map.has(key) || map.get(key) !== (i % 3 ? i : undefined)).length
+        `)).toBe(0)
+    })
+
+    test('a chain through a WeakMap stays alive', () => {
+        const session = start()
+        session.evaluateSync(`globalThis.map = new WeakMap(); globalThis.first = {}
+            { let key = first; for (let i = 0; i < 3000; i++) { const next = {}; map.set(key, next); key = next } } 0`)
+        session.evaluateSync(churn)
+        expect(session.evaluateSync('let n = 0, key = first; while (key = map.get(key)) n++; n')).toBe(3000)
+    })
+})
+
+describe('the guest during a sync host call', () => {
+    function nested(handler: (session: Session, call: HostCall) => unknown, options?: NodeOptions) {
+        const session = start(options)
+        session.injectHostFunction('call')
+        session.onHostCall(call => session.resolveHostCall(call.callId, handler(session, call)))
+        return session
+    }
+
+    test('the host can call the guest before it answers', () => {
+        const session = nested((s, { args }) => s.evaluateSync('callback(...__args__) + 1', { args }))
+        session.evaluateSync('globalThis.callback = (a, b) => a * b; 0')
+        expect(session.evaluateSync('const local = [5]; function f(x) { return x + host__call(3, 4) + local[0] } [f(100), f(200)]')).toEqual([118, 218])
+    })
+
+    test('calls nest, up to a limit', () => {
+        const session = nested((s, { args: [n] }) => s.evaluateSync('down(__args__[0])', { args: [n] }))
+        session.evaluateSync('globalThis.down = n => n === 0 ? 0 : 1 + host__call(n - 1); 0')
+        expect(session.evaluateSync('down(50)')).toBe(50)
+        expect(session.evaluateSync('try { down(1000) } catch (e) { e.name }')).toBe('RangeError')
+        expect(session.evaluateSync('down(50)')).toBe(50)
+    })
+
+    test('the outer code survives a collection', () => {
+        const session = nested(s => s.evaluateSync('for (let i = 0; i < 60000; i++) ({ i }); ({ n: 1 })'))
+        expect(session.evaluateSync(`
+            function* g() { const o = { a: [1] }; yield [o, host__call(), o.a] }
+            [{ x: 1 }, ...g(), [2].map(v => { const o = { v }; host__call(); return o })]
+        `)).toEqual([{ x: 1 }, [{ a: [1] }, { n: 1 }, [1]], [{ v: 2 }]])
+    })
+
+    test('errors pass through', () => {
+        const session = nested(s => s.evaluateSync('throw new TypeError("inner")'))
+        expect(session.evaluateSync('try { host__call() } catch (e) { [e.name, e.message] }')).toEqual(['TypeError', 'inner'])
+        expect(() => session.evaluateSync('host__call()')).toThrow('inner')
+    })
+
+    test('promise jobs wait for the outer code', () => {
+        const session = nested(s => s.evaluateSync('log.push("inner"); Promise.resolve().then(() => log.push("job")); 7'))
+        session.evaluateSync('globalThis.log = []; Promise.resolve().then(() => log.push("first")); host__call(); log.push("outer")')
+        expect(session.evaluateSync('log')).toEqual(['inner', 'outer', 'first', 'job'])
+    })
+
+    test('a promise cannot settle inside', () => {
+        const session = nested(s => s.evaluateSync('Promise.resolve(1)'))
+        expect(() => session.evaluateSync('host__call()')).toThrow(/did not settle/)
+        expect(session.evaluateSync('1')).toBe(1)
+    })
+
+    test('it also works while a call is answered later', async () => {
+        const session = start()
+        session.injectHostFunction('wait')
+        const calls: HostCall[] = []
+        session.onHostCall(call => { calls.push(call) })
+        const result = session.evaluate('globalThis.n = 1; const got = host__wait(); [got, n]')
+        await until(() => calls.length)
+        expect(session.evaluateSync('++n')).toBe(2)
+        // There is nobody to answer this one later
+        expect(() => session.evaluateSync('host__wait()')).toThrow(/right away/)
+        expect(session.pendingHostCalls.map(call => call.callId)).toEqual([calls[0].callId])
+        const copy = restoreSession(session.snapshot())
+        open.push(copy)
+        expect(copy.evaluateSync('++n')).toBe(3)
+        session.resolveHostCall(calls[0].callId, 'x')
+        expect(await result).toEqual(['x', 2])
+        copy.resolveHostCall(calls[0].callId, 'y')
+        expect(await copy.unfinished[0]).toEqual(['y', 3])
+    })
+
+    test('it works in a promise job and in another realm', () => {
+        const session = nested(s => s.evaluateSync('[1, 2, 3].length'))
+        expect(session.evaluateSync('Promise.resolve(4).then(x => x + host__call()).then(x => x * 2)')).toBe(14)
+    })
+
+    test('an outer call cannot be answered from inside', () => {
+        const session = start()
+        session.injectHostFunction('call')
+        let outer: number | undefined
+        session.onHostCall(({ callId }) => {
+            if (outer === undefined) {
+                outer = callId
+                session.resolveHostCall(callId, session.evaluateSync('try { host__call() } catch (e) { e.message }'))
+            } else {
+                session.resolveHostCall(outer, 1)
+            }
+        })
+        expect(session.evaluateSync('host__call()')).toMatch(/cannot be answered/)
+    })
+
+    test('other handlers cannot, and a snapshot has to wait', () => {
+        const errors: string[] = []
+        const note = (run: () => unknown) => { try { run() } catch (error) { errors.push((error as Error).message) } }
+        const session: Session = nested(s => { note(() => s.snapshot()); return s.evaluateSync('console.log(1); 2') }, {
+            globals: ['console'],
+            onConsole: () => note(() => session.evaluateSync('1')),
+        })
+        expect(session.evaluateSync('host__call()')).toBe(2)
+        expect(errors).toEqual(['The session is running', 'The session is busy; use evaluate()'])
+    })
+
+    test('the limits cover both', () => {
+        const session = nested(s => s.evaluateSync('for (;;);'), { limits: { timeMs: 100 } })
+        expect(() => session.evaluateSync('try { host__call() } catch {} 1')).toThrow(expect.objectContaining({ code: 'time' }))
+        expect(session.closed).toBe(true)
+        const deep = nested(s => s.evaluateSync('(function f(n) { try { return f(n + 1) } catch { return n } })(0)'), { limits: { callDepth: 100 } })
+        expect(deep.evaluateSync('const g = n => n ? g(n - 1) : host__call(); g(60)')).toBeLessThan(45)
+        expect(deep.evaluateSync('g(0)')).toBeGreaterThan(90)
+    })
+
+    test('the handler can close the session inside', () => {
+        let depth = 0
+        const session = start()
+        session.injectHostFunction('call')
+        session.onHostCall(({ callId }) => {
+            if (depth++) return session.close()
+            session.resolveHostCall(callId, session.evaluateSync('host__call()'))
+        })
+        expect(() => session.evaluateSync('host__call()')).toThrow(expect.objectContaining({ code: 'closed' }))
     })
 })

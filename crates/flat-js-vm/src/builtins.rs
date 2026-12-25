@@ -2,6 +2,7 @@
 
 use crate::agents::Bytes;
 use crate::bigint::JsBigInt;
+use crate::weak::Registry;
 use crate::heap::{
     CLS_ARGUMENTS, CLS_DATE, CLS_FIN_REG, CLS_NONE, CLS_RECORD, CLS_WEAKREF,
     prop_list_define, prop_list_delete, prop_list_get, prop_list_set_data, Heap, HeapObj, JsArray,
@@ -568,7 +569,8 @@ pub const B_ATOMICS_IS_LOCK_FREE: u16 = 359;
 pub const B_ATOMICS_WAIT: u16 = 360;
 pub const B_ATOMICS_NOTIFY: u16 = 361;
 pub const B_FIN_REG_CTOR: u16 = 362;
-pub const B_FIN_REG_NOOP: u16 = 363;
+pub const B_FIN_REG_REGISTER: u16 = 363;
+pub const B_FIN_REG_UNREGISTER: u16 = 382;
 pub const B_VM_LOCALE_TAG: u16 = 364;
 pub const B_VM_LIKELY_SUBTAGS: u16 = 365;
 pub const B_VM_LOCALE_DATA: u16 = 366;
@@ -669,6 +671,10 @@ pub const B_VM_MOVE_ARRAY_ITERATOR: u16 = 376;
 /// `peek(object, name)`: the value that `object[name]` gives, found without running code of the program.
 /// Undefined for a getter and for a proxy.
 pub const B_VM_PEEK: u16 = 377;
+/// ES262 CanBeHeldWeakly
+fn can_be_held_weakly(v: JsValue, symbols: &SymbolTable) -> bool {
+    v.is_obj() || v.as_sym().is_some_and(|id| symbols.key_for(id).is_none())
+}
 /// `isObj(value)` and `isCallable(value)`, which know objects that `typeof` calls "undefined"
 pub const B_VM_IS_OBJ: u16 = 378;
 pub const B_VM_IS_CALLABLE: u16 = 379;
@@ -1461,8 +1467,8 @@ pub fn init_realm(
     let fin_reg_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(object_proto))));
     let fin_reg_ctor = make_native_fn(heap, strings, function_proto, B_FIN_REG_CTOR, "FinalizationRegistry", 1);
     wire_ctor(heap, wk, fin_reg_ctor, fin_reg_proto);
-    def_method(heap, strings, function_proto, fin_reg_proto, "register", B_FIN_REG_NOOP, 2);
-    def_method(heap, strings, function_proto, fin_reg_proto, "unregister", B_FIN_REG_NOOP, 1);
+    def_method(heap, strings, function_proto, fin_reg_proto, "register", B_FIN_REG_REGISTER, 2);
+    def_method(heap, strings, function_proto, fin_reg_proto, "unregister", B_FIN_REG_UNREGISTER, 1);
     let s_fin_tag = strings.intern_str("FinalizationRegistry");
     heap.define_own_prop(fin_reg_proto, PropKey::Sym(SYM_TO_STRING_TAG), PropDesc::readonly(JsValue::from_str(s_fin_tag), false, true));
 
@@ -5157,10 +5163,10 @@ pub fn call_leaf_builtin(
         }
         B_WEAKREF_CTOR => {
             let target = arg(0);
-            let valid = target.is_obj() || target.as_sym().map_or(false, |sid| symbols.key_for(sid).is_none());
-            if !valid {
+            if !can_be_held_weakly(target, symbols) {
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Invalid value used as weak ref target"));
             }
+            heap.keep_for_job(target);
             let mut obj = JsObject::new_boxed(Some(realm.weakref_proto), target);
             obj.cls = CLS_WEAKREF;
             Ok(JsValue::from_obj(heap.alloc(HeapObj::Object(obj))))
@@ -5169,6 +5175,7 @@ pub fn call_leaf_builtin(
             if let Some(r) = this_val.as_obj() {
                 if let HeapObj::Object(o) = heap.get(r) {
                     if let (CLS_WEAKREF, Some(pv)) = (o.cls, o.primitive) {
+                        heap.keep_for_job(pv);
                         return Ok(pv);
                     }
                 }
@@ -5531,59 +5538,26 @@ pub fn call_leaf_builtin(
             Ok(JsValue::from_obj(heap.alloc(HeapObj::WeakMap(JsWeakMap::new(Some(realm.weakset_proto))))))
         }
         B_WEAKSET_ADD => {
-            let Some(r) = this_val.as_obj() else {
+            let Some(HeapObj::WeakMap(w)) = this_val.as_obj().map(|r| heap.get_mut(r)) else {
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Method WeakSet.prototype.add called on incompatible receiver"));
             };
-            if let Some(kr) = arg(0).as_obj() {
-                if let HeapObj::WeakMap(w) = heap.get_mut(r) {
-                    w.set(kr, JsValue::TRUE);
-                    return Ok(this_val);
-                }
-            } else if let Some(sid) = arg(0).as_sym() {
-                if symbols.key_for(sid).is_none() {
-                    if let HeapObj::WeakMap(w) = heap.get_mut(r) {
-                        w.set_sym(sid, JsValue::TRUE);
-                        return Ok(this_val);
-                    }
-                }
+            if let Some((table, id)) = w.place_mut(arg(0)).filter(|_| can_be_held_weakly(arg(0), symbols)) {
+                table.set(id, JsValue::TRUE);
+                return Ok(this_val);
             }
             Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Invalid value used in weak set"))
         }
         B_WEAKSET_HAS => {
-            let Some(r) = this_val.as_obj() else {
+            let Some(HeapObj::WeakMap(w)) = this_val.as_obj().map(|r| heap.get_mut(r)) else {
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Method WeakSet.prototype.has called on incompatible receiver"));
             };
-            let HeapObj::WeakMap(w) = heap.get(r) else {
-                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Method WeakSet.prototype.has called on incompatible receiver"));
-            };
-            if let Some(kr) = arg(0).as_obj() {
-                return Ok(JsValue::from_bool(w.has(kr)));
-            } else if let Some(sid) = arg(0).as_sym() {
-                if symbols.key_for(sid).is_none() {
-                    return Ok(JsValue::from_bool(w.has_sym(sid)));
-                }
-            }
-            Ok(JsValue::FALSE)
+            Ok(JsValue::from_bool(w.place(arg(0)).is_some_and(|(table, id)| table.get(id).is_some())))
         }
         B_WEAKSET_DELETE => {
-            let Some(r) = this_val.as_obj() else {
+            let Some(HeapObj::WeakMap(w)) = this_val.as_obj().map(|r| heap.get_mut(r)) else {
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Method WeakSet.prototype.delete called on incompatible receiver"));
             };
-            if !matches!(heap.get(r), HeapObj::WeakMap(_)) {
-                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Method WeakSet.prototype.delete called on incompatible receiver"));
-            }
-            if let Some(kr) = arg(0).as_obj() {
-                if let HeapObj::WeakMap(w) = heap.get_mut(r) {
-                    return Ok(JsValue::from_bool(w.delete(kr)));
-                }
-            } else if let Some(sid) = arg(0).as_sym() {
-                if symbols.key_for(sid).is_none() {
-                    if let HeapObj::WeakMap(w) = heap.get_mut(r) {
-                        return Ok(JsValue::from_bool(w.delete_sym(sid)));
-                    }
-                }
-            }
-            Ok(JsValue::FALSE)
+            Ok(JsValue::from_bool(w.place_mut(arg(0)).is_some_and(|(table, id)| table.delete(id))))
         }
         B_SET_CLEAR => {
             let Some(HeapObj::Set(s)) = this_val.as_obj().map(|r| heap.get_mut(r)) else {
@@ -5596,78 +5570,32 @@ pub fn call_leaf_builtin(
         // --- WeakMap ---
         B_WEAKMAP_CTOR => Ok(JsValue::from_obj(heap.alloc(HeapObj::WeakMap(JsWeakMap::new(Some(realm.weakmap_proto)))))),
         B_WEAKMAP_GET => {
-            let Some(r) = this_val.as_obj() else {
+            let Some(HeapObj::WeakMap(w)) = this_val.as_obj().map(|r| heap.get_mut(r)) else {
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Method WeakMap.prototype.get called on incompatible receiver"));
             };
-            let HeapObj::WeakMap(wm) = heap.get(r) else {
-                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Method WeakMap.prototype.get called on incompatible receiver"));
-            };
-            if let Some(kr) = arg(0).as_obj() {
-                return Ok(wm.get(kr));
-            } else if let Some(sid) = arg(0).as_sym() {
-                if symbols.key_for(sid).is_none() {
-                    return Ok(wm.get_sym(sid));
-                }
-            }
-            Ok(JsValue::UNDEFINED)
+            Ok(w.place(arg(0)).and_then(|(table, id)| table.get(id)).unwrap_or(JsValue::UNDEFINED))
         }
         B_WEAKMAP_SET => {
-            let Some(r) = this_val.as_obj() else {
+            let Some(HeapObj::WeakMap(w)) = this_val.as_obj().map(|r| heap.get_mut(r)) else {
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Method WeakMap.prototype.set called on incompatible receiver"));
             };
-            if !matches!(heap.get(r), HeapObj::WeakMap(_)) {
-                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Method WeakMap.prototype.set called on incompatible receiver"));
-            }
-            if let Some(kr) = arg(0).as_obj() {
-                if let HeapObj::WeakMap(wm) = heap.get_mut(r) {
-                    wm.set(kr, arg(1));
-                }
+            if let Some((table, id)) = w.place_mut(arg(0)).filter(|_| can_be_held_weakly(arg(0), symbols)) {
+                table.set(id, arg(1));
                 return Ok(this_val);
-            } else if let Some(sid) = arg(0).as_sym() {
-                if symbols.key_for(sid).is_none() {
-                    if let HeapObj::WeakMap(wm) = heap.get_mut(r) {
-                        wm.set_sym(sid, arg(1));
-                    }
-                    return Ok(this_val);
-                }
             }
             Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Invalid value used as weak map key"))
         }
         B_WEAKMAP_HAS => {
-            let Some(r) = this_val.as_obj() else {
+            let Some(HeapObj::WeakMap(w)) = this_val.as_obj().map(|r| heap.get_mut(r)) else {
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Method WeakMap.prototype.has called on incompatible receiver"));
             };
-            let HeapObj::WeakMap(wm) = heap.get(r) else {
-                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Method WeakMap.prototype.has called on incompatible receiver"));
-            };
-            if let Some(kr) = arg(0).as_obj() {
-                return Ok(JsValue::from_bool(wm.has(kr)));
-            } else if let Some(sid) = arg(0).as_sym() {
-                if symbols.key_for(sid).is_none() {
-                    return Ok(JsValue::from_bool(wm.has_sym(sid)));
-                }
-            }
-            Ok(JsValue::FALSE)
+            Ok(JsValue::from_bool(w.place(arg(0)).is_some_and(|(table, id)| table.get(id).is_some())))
         }
         B_WEAKMAP_DELETE => {
-            let Some(r) = this_val.as_obj() else {
+            let Some(HeapObj::WeakMap(w)) = this_val.as_obj().map(|r| heap.get_mut(r)) else {
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Method WeakMap.prototype.delete called on incompatible receiver"));
             };
-            if !matches!(heap.get(r), HeapObj::WeakMap(_)) {
-                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Method WeakMap.prototype.delete called on incompatible receiver"));
-            }
-            if let Some(kr) = arg(0).as_obj() {
-                if let HeapObj::WeakMap(wm) = heap.get_mut(r) {
-                    return Ok(JsValue::from_bool(wm.delete(kr)));
-                }
-            } else if let Some(sid) = arg(0).as_sym() {
-                if symbols.key_for(sid).is_none() {
-                    if let HeapObj::WeakMap(wm) = heap.get_mut(r) {
-                        return Ok(JsValue::from_bool(wm.delete_sym(sid)));
-                    }
-                }
-            }
-            Ok(JsValue::FALSE)
+            Ok(JsValue::from_bool(w.place_mut(arg(0)).is_some_and(|(table, id)| table.delete(id))))
         }
         B_FN_HAS_INSTANCE => {
             let Some(mut target_ref) = this_val.as_obj() else {
@@ -6821,11 +6749,41 @@ pub fn call_leaf_builtin(
             if !callable {
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "FinalizationRegistry: cleanup must be callable"));
             }
-            let mut obj = JsObject::new(Some(realm.fin_reg_proto));
+            let state = heap.alloc(HeapObj::Registry(Box::new(Registry::new(arg(0)))));
+            let mut obj = JsObject::new_boxed(Some(realm.fin_reg_proto), JsValue::from_obj(state));
             obj.cls = CLS_FIN_REG;
             Ok(JsValue::from_obj(heap.alloc(HeapObj::Object(obj))))
         }
-        B_FIN_REG_NOOP => Ok(JsValue::UNDEFINED),
+        B_FIN_REG_REGISTER | B_FIN_REG_UNREGISTER => {
+            let state = this_val.as_obj().and_then(|r| match heap.get(r) {
+                HeapObj::Object(o) if o.cls == CLS_FIN_REG => o.primitive.and_then(|v| v.as_obj()),
+                _ => None,
+            });
+            let fail = |heap: &mut Heap, strings: &mut StringPool, message: &str| Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", message));
+            let Some(state) = state else { return fail(heap, strings, "Receiver is not a FinalizationRegistry") };
+            if id == B_FIN_REG_UNREGISTER {
+                let token = arg(0);
+                if !can_be_held_weakly(token, symbols) {
+                    return fail(heap, strings, "Invalid unregister token");
+                }
+                let HeapObj::Registry(registry) = heap.get_mut(state) else { return Ok(JsValue::FALSE) };
+                return Ok(JsValue::from_bool(registry.unregister(token)));
+            }
+            let (target, held, token) = (arg(0), arg(1), arg(2));
+            if !can_be_held_weakly(target, symbols) {
+                return fail(heap, strings, "Invalid target for FinalizationRegistry.prototype.register");
+            }
+            if target.0 == held.0 {
+                return fail(heap, strings, "target and holdings must not be same");
+            }
+            if !token.is_undefined() && !can_be_held_weakly(token, symbols) {
+                return fail(heap, strings, "Invalid unregister token");
+            }
+            if let HeapObj::Registry(registry) = heap.get_mut(state) {
+                registry.register(target, held, token);
+            }
+            Ok(JsValue::UNDEFINED)
+        }
 
         // --- For temporal.js and intl.js ---
         B_VM_LOCALE_TAG => {

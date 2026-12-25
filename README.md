@@ -129,7 +129,7 @@ session.evaluateSync(`(() => {
 })()`)
 ```
 
-A sync call may also be answered later: the script stays paused, and only `evaluate` can be used. `rejectHostCall(callId, error)` throws the error in the script. `session.pendingHostCalls` lists the calls without an answer, and `await session.idle()` waits until nothing is pending. Arguments come from the script, so check them. Setup code should also keep the built-ins it uses in local constants, because later scripts can replace them. `fetch`, `crypto` and files are left to you.
+A sync call may also be answered later: the script stays paused until then, and what `evaluate` starts waits behind it. `rejectHostCall(callId, error)` throws the error in the script. `session.pendingHostCalls` lists the calls without an answer, and `await session.idle()` waits until nothing is pending. Arguments come from the script, so check them. Setup code should also keep the built-ins it uses in local constants, because later scripts can replace them. `fetch`, `crypto` and files are left to you.
 
 ### Private state and arguments
 
@@ -153,6 +153,23 @@ session.evaluateSync('__host__.trigger(__args__)', { privileged: true, args: [{ 
 The example is careful because the guest can change built-ins: `push`, array iterators or a setter on `Array.prototype` would reveal a normal array, and `handlers[i]()` would pass `handlers` as `this`. `handler(...args)` is not safe either, because the spread calls `Array.prototype[Symbol.iterator]`. A rest parameter such as `(...args) => {}` does not.
 
 `__host__.markHTMLDDA(object)` makes an object, function or proxy behave like `document.all` in browsers: `typeof` says `'undefined'`, it is falsy, and it equals `null` and `undefined` with `==`. Everything else still sees an object. The mark cannot be removed, and the host receives such an object as `undefined`.
+
+### Calling the script from a host call
+
+While a script waits for a sync host call, `evaluateSync` can run other code in the session, also from `onHostCall`. So the host can call a function of the script before it answers:
+
+```js
+session.injectHostFunction('sort')
+session.onHostCall(({ callId, args: [list] }) => {
+  const compare = (a, b) => session.evaluateSync('compare(...__args__)', { args: [a, b] })
+  session.resolveHostCall(callId, list.sort(compare))
+})
+session.evaluateSync('globalThis.compare = (a, b) => b - a; host__sort([1, 3, 2])') // [3, 2, 1]
+```
+
+- Promise jobs wait until the outer script is done, as they do in a callback in JavaScript. So no promise settles inside, and `evaluateSync` throws if the result is a promise.
+- Sync host calls of the inner code must be answered before `onHostCall` returns, and the inner calls before the outer ones.
+- The outer script and the inner code share `timeMs` and `callDepth`, and calls can nest 64 deep.
 
 ### Proxies that stand for host objects
 
@@ -193,6 +210,7 @@ session.evaluateSync('[settings.size, Object.isFrozen(settings)]') // [12, true]
 - It is a property of the new proxy, and nothing else changes. `new Proxy` and existing proxies are checked as always. A missing trap uses the target, `Array.isArray` looks at the target, and only a proxy of a function can be called.
 - Scripts can no longer rely on a frozen object staying the same if your traps change their answers, so return the same value for the same property every time.
 - Every trap above is a call to the host. Keep the answers for objects that cannot change.
+- To give the same host object the same proxy again, keep its proxies in `WeakRef`s, and let a `FinalizationRegistry` tell the host when it can forget an object. Both follow the garbage collector, which runs after enough allocations and not at a set time. The callbacks run after the promise jobs of a script.
 
 ### Limits
 

@@ -8,6 +8,8 @@ import { prelude } from './prelude'
 export type GlobalName = 'console' | 'timers' | 'queueMicrotask' | 'structuredClone' | 'encoding' | 'url'
 export type ConsoleLevel = 'debug' | 'log' | 'info' | 'warn' | 'error' | 'trace'
 
+/** The host may call the guest from a host call, which may call the host, and so on this many times. */
+const MAX_NESTING = 64
 const ALL_GLOBALS: GlobalName[] = ['console', 'timers', 'queueMicrotask', 'structuredClone', 'encoding', 'url']
 
 export interface Limits {
@@ -153,6 +155,8 @@ export class Session {
     #status: number | undefined
     #running = false
     #pumping = false
+    /** How many `evaluateSync` run while other code waits for a host call */
+    #nesting = 0
 
     #nextId = 1
     #results = new Map<number, Outcome>()
@@ -280,10 +284,15 @@ export class Session {
     /**
      * Like `evaluate`, but return the value right away. It fails if the script waits for the host: for a sync host
      * call that `onHostCall` did not answer, or for a promise that did not settle.
+     *
+     * While the guest waits for a sync host call, this runs inside of that call, also from `onHostCall`. Promise jobs
+     * then wait until the outer code is done.
      */
     evaluateSync(source: string | Bytecode, options: EvaluateOptions = {}): unknown {
         this.#assertAlive()
-        if (this.#running || this.#waiting) throw new Error('The session is busy; use evaluate()')
+        const isNested = this.#waiting?.kind === 'call'
+        if (!isNested && (this.#running || this.#waiting)) throw new Error('The session is busy; use evaluate()')
+        if (this.#nesting >= MAX_NESTING) throw new RangeError('Too many nested calls between the host and the guest')
         const bindings = bindingsOf(options)
         let code: Bytecode | Promise<Bytecode>
         try {
@@ -302,8 +311,12 @@ export class Session {
             reject: error => { outcome = { error } },
         })
         const job: Job = { kind: 'script', id, spent: 0, code, bindings }
-        this.#queue.push(job)
-        this.#run(Infinity)
+        if (isNested) {
+            this.#runNested(job)
+        } else {
+            this.#queue.push(job)
+            this.#run(Infinity)
+        }
         if (this.#queue.includes(job)) {
             this.#queue = this.#queue.filter(other => other !== job)
             this.#results.delete(id)
@@ -313,7 +326,7 @@ export class Session {
         const settled = outcome as { value: unknown } | { error: unknown } | undefined
         if (!settled) {
             this.#results.set(id, { resolve() {}, reject() {} })
-            throw new Error(this.#waiting ? 'The script waits for the host; use evaluate()' : 'The promise did not settle; use evaluate()')
+            throw new Error(this.#waiting && !isNested ? 'The script waits for the host; use evaluate()' : 'The promise did not settle; use evaluate()')
         }
         if ('error' in settled) throw settled.error
         return settled.value
@@ -434,6 +447,9 @@ export class Session {
         if (this.#dead) return
         const call = this.#calls.get(callId)
         if (!call) throw new Error(`There is no pending host call ${callId}`)
+        if (!call.deferred && !(this.#waiting?.kind === 'call' && this.#waiting.callId === callId)) {
+            throw new Error(`The host call ${callId} cannot be answered while evaluateSync runs inside of it`)
+        }
         const encoded = encode(value)
         this.#calls.delete(callId)
         if (call.deferred) {
@@ -708,6 +724,45 @@ export class Session {
         }
     }
 
+    /** Run a script while the current job waits for a sync host call. */
+    #runNested(job: Job) {
+        const outer = this.#current!
+        const [stage, waiting, running] = [this.#stage, this.#waiting, this.#running]
+        this.#guard(vm => { if (vm.vm_enter_nested(VM) !== 0) throw new Error('The VM is not ready') })
+        // One time limit is for all of them together
+        job.spent = outer.spent
+        this.#current = this.#waiting = undefined
+        this.#running = true
+        this.#nesting++
+        try {
+            this.#begin(job)
+            // The promise jobs are left to the outer code
+            while (!this.#dead && this.#current && this.#stage !== 'drain') {
+                const paused = this.#waiting as Waiting | undefined
+                if (paused?.kind === 'call') {
+                    const { name } = this.#calls.get(paused.callId)!
+                    this.#answer(paused.callId, false, new Error(`The host has to answer ${name} right away, because it called this code synchronously`))
+                } else {
+                    this.#handle(this.#status ?? this.#slice(job))
+                }
+            }
+        } catch (error) {
+            // The limit that ended the session is in the outcome
+            if (error !== this.#dead) throw error
+        } finally {
+            this.#nesting--
+            this.#running = running
+            if (!this.#dead) {
+                this.#guard(vm => vm.vm_leave_nested(VM))
+                outer.spent = job.spent
+                this.#current = outer
+                this.#stage = stage
+                this.#waiting = waiting
+                this.#status = undefined
+            }
+        }
+    }
+
     #begin(job: Job) {
         this.#stage = 'main'
         this.#guard(vm => {
@@ -875,6 +930,10 @@ export class Session {
             const privateNames = [...names].filter(name => vm.vm_has_private_name(VM, writeText(vm, name)) !== 0)
             const code = compiler.eval(source, { flags, privateNames })
             if (!isPromise(code)) return finish(vm, code)
+            if (this.#nesting > 0) {
+                code.catch(() => {})
+                throw new Error('The compiler is asynchronous; eval does not work inside of a sync host call')
+            }
             this.#waiting = { kind: 'compile' }
             const go = (next: () => void) => {
                 if (this.#dead) return

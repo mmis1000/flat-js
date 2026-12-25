@@ -5168,8 +5168,8 @@
             if (!reflSet(O, P, V, receiver)) throw new TypeErrorCtor("Cannot assign to a read only property");
         });
         __vm__.defineRootHook("[proxyDelete]", proxyDeleteStrict);
-        // `{ a, ...rest } = proxy` for an unchecked proxy
-        __vm__.defineRootHook("[proxyRest]", (from, excluded) => {
+        // `{ a, ...rest } = from`, unless `from` is an ordinary object without getters
+        __vm__.defineRootHook("[objectRest]", (from, excluded) => {
             const out = {};
             const skip = new SetCtor();
             for (let i = 0; i < excluded.length; i++) vmCall(setAdd, skip, excluded[i]);

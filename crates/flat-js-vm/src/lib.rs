@@ -11,12 +11,14 @@ pub mod limits;
 pub mod intl_data;
 pub mod locale;
 pub mod locale_data;
+mod nested;
 pub mod precompiled_builtins;
 pub mod regexp;
 pub mod temporal;
 pub mod time_data;
 pub mod value;
 pub mod vm;
+mod weak;
 
 use std::cell::UnsafeCell;
 
@@ -685,6 +687,22 @@ pub extern "C" fn vm_call_dispatcher(handle: u32, len: u32) -> i32 {
     }
 }
 
+/// Run other code before answering the pending host call: call this, run it, then call `vm_leave_nested`. It must not
+/// drain the promise jobs. Returns -1 if there is no pending host call.
+#[no_mangle]
+pub extern "C" fn vm_enter_nested(handle: u32) -> i32 {
+    unsafe { get_slot_mut(handle).map_or(-1, |slot| if slot.vm.enter_nested() { 0 } else { -1 }) }
+}
+
+#[no_mangle]
+pub extern "C" fn vm_leave_nested(handle: u32) {
+    unsafe {
+        if let Some(slot) = get_slot_mut(handle) {
+            slot.vm.leave_nested();
+        }
+    }
+}
+
 /// Answer the pending host call by throwing an error. `io_buf` holds its class and then its message.
 #[no_mangle]
 pub extern "C" fn vm_host_throw(handle: u32, class_len: u32, message_len: u32) -> i32 {
@@ -1084,7 +1102,7 @@ mod tests {
         assert!(!heap.is_live(val_dead));
 
         match heap.get(wm_ref) {
-            HeapObj::WeakMap(wm) => assert_eq!(wm.entries.len(), 2),
+            HeapObj::WeakMap(wm) => assert_eq!(wm.objects.entries().len(), 2),
             _ => unreachable!(),
         }
     }

@@ -555,44 +555,6 @@
         setFallback(native, function (uri) { return native(toStr(uri)); }, ARG_OBJ);
     }
 
-    // --- FinalizationRegistry: tokens are tracked, callbacks never run ---
-    if (typeof FinalizationRegistry === "function") {
-        const WeakMapCtor = WeakMap;
-        const wmGet = WeakMap.prototype.get;
-        const wmSet = WeakMap.prototype.set;
-        const wmDelete = WeakMap.prototype.delete;
-        const keyFor = Symbol.keyFor;
-        const tokens = new WeakMapCtor();
-        const heldWeakly = function (v) {
-            return isObj(v) || (typeof v === "symbol" && keyFor(v) === undefined);
-        };
-        const requireRegistry = function (v) {
-            if (slotOf(v) !== "FinalizationRegistry") throw new TypeErrorCtor("Receiver is not a FinalizationRegistry");
-        };
-        const frProto = FinalizationRegistry.prototype;
-        def(frProto, "register", function register(target, heldValue, unregisterToken) {
-            requireRegistry(this);
-            if (!heldWeakly(target)) throw new TypeErrorCtor("Invalid target for FinalizationRegistry.prototype.register");
-            if (target === heldValue) throw new TypeErrorCtor("target and holdings must not be same");
-            if (heldWeakly(unregisterToken)) {
-                let own = rApply(wmGet, tokens, [this]);
-                if (own === undefined) {
-                    own = new WeakMapCtor();
-                    rApply(wmSet, tokens, [this, own]);
-                }
-                rApply(wmSet, own, [unregisterToken, true]);
-            } else if (unregisterToken !== undefined) {
-                throw new TypeErrorCtor("Invalid unregister token");
-            }
-        }, 2);
-        def(frProto, "unregister", function unregister(unregisterToken) {
-            requireRegistry(this);
-            if (!heldWeakly(unregisterToken)) throw new TypeErrorCtor("Invalid unregister token");
-            const own = rApply(wmGet, tokens, [this]);
-            return own !== undefined && rApply(wmDelete, own, [unregisterToken]);
-        }, 1);
-    }
-
     // --- Globals that are made on first use, because their many objects make every start and collection slower ---
     // Until then the global is an accessor. The functions that would show this load all of them first.
     const markLazy = __vm__.markLazy;

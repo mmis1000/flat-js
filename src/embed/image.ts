@@ -37,6 +37,8 @@ export interface VmExports {
     vm_host_return_string(vm: number, length: number): number
     vm_host_return_f64(vm: number, value: number): number
     vm_host_throw(vm: number, classLength: number, messageLength: number): number
+    vm_enter_nested(vm: number): number
+    vm_leave_nested(vm: number): void
     vm_gc_live_count(vm: number): number
     vm_set_limits(vm: number, callDepth: number, memoryBytes: number, operationUnits: number): void
     vm_memory_used(): number

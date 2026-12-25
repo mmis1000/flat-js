@@ -517,17 +517,9 @@ impl Vm {
         out
     }
 
-    pub fn debug_eval_enter(&mut self, frame_index: usize, end: usize) -> Result<(), VmError> {
-        if self.debug_saved_state.is_some() {
-            return Err(VmError::InvalidProgram);
-        }
-        let target_scope = self
-            .collect_logical_frames()
-            .get(frame_index)
-            .map(|f| f.scope)
-            .unwrap_or(self.scope);
-
-        let saved = DebugSavedState {
+    /// Take what the VM needs to go on later, except for its stack.
+    pub(crate) fn take_running_state(&mut self) -> DebugSavedState {
+        DebugSavedState {
             prog_id: self.prog_id,
             pc: self.pc,
             scope: self.scope,
@@ -556,7 +548,20 @@ impl Vm {
             pending_new_target: self.pending_new_target.take(),
             cur_realm_id: self.cur_realm_id,
             debug_enabled: self.debug_enabled,
-        };
+        }
+    }
+
+    pub fn debug_eval_enter(&mut self, frame_index: usize, end: usize) -> Result<(), VmError> {
+        if self.debug_saved_state.is_some() {
+            return Err(VmError::InvalidProgram);
+        }
+        let target_scope = self
+            .collect_logical_frames()
+            .get(frame_index)
+            .map(|f| f.scope)
+            .unwrap_or(self.scope);
+
+        let saved = self.take_running_state();
         if let Err(e) = self.compile_staged_extra_program(end) {
             self.restore_debug_saved_state(saved);
             return Err(e);
@@ -585,7 +590,7 @@ impl Vm {
         }
     }
 
-    fn restore_debug_saved_state(&mut self, saved: DebugSavedState) {
+    pub(crate) fn restore_debug_saved_state(&mut self, saved: DebugSavedState) {
         self.prog_id = saved.prog_id;
         self.pc = saved.pc;
         self.scope = saved.scope;

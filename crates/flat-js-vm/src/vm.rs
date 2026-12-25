@@ -466,24 +466,6 @@ pub(crate) struct ApplyDecoratorsCont {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct ObjectRestCont {
-    pub src: JsValue,
-    pub out: GcRef,
-    pub pending: Vec<(PropKey, GcRef)>,
-    pub index: usize,
-    pub slot: usize,
-    pub next_pc: usize,
-    pub caller: Caller,
-    /// 0 = normal getters, 1 = proxy ownKeys, 2 = proxy gopd, 3 = proxy get
-    pub proxy_stage: u8,
-    pub proxy_target: Option<GcRef>,
-    pub proxy_handler: Option<GcRef>,
-    pub excluded: Vec<PropKey>,
-    pub proxy_keys: Vec<PropKey>,
-    pub proxy_key_idx: usize,
-}
-
-#[derive(Clone, Debug)]
 pub(crate) struct WithUnscopablesCont {
     pub wo: GcRef,
     pub name: StrRef,
@@ -617,7 +599,6 @@ pub(crate) enum NativeContinuation {
     ClassInit(ClassInitFrame),
     YieldStarNext(YieldStarCont),
     ArraySpread(ArraySpreadCont),
-    ObjectRest(ObjectRestCont),
     ApplyDecorators(ApplyDecoratorsCont),
     InstanceOfCheck(InstanceOfCont),
     WithUnscopables(WithUnscopablesCont),
@@ -804,10 +785,10 @@ pub struct Vm {
     pub(crate) continuations: Vec<NativeContinuation>,
     pub(crate) gen_callers: Vec<GenCallerFrame>,
     pub(crate) microtasks: VecDeque<Microtask>,
-    active_microtask_target: Option<GcRef>,
+    pub(crate) active_microtask_target: Option<GcRef>,
     /// The reject function for a thenable job that was interrupted
-    active_thenable_reject: Option<GcRef>,
-    active_microtask_running: bool,
+    pub(crate) active_thenable_reject: Option<GcRef>,
+    pub(crate) active_microtask_running: bool,
     disposables: Vec<(u32, Vec<(JsValue, Option<GcRef>, bool, bool)>)>,
     next_disposables_id: u32,
     decorations: Vec<(GcRef, DecorationState)>,
@@ -834,9 +815,9 @@ pub struct Vm {
     pub track_errors: bool,
     pub(crate) rejections: VecDeque<GcRef>,
     /// Calls may nest this deep.
-    max_depth: usize,
+    pub(crate) max_depth: usize,
     /// How deep `invoke_callable` is nested, for bound functions and proxies that wrap each other
-    native_depth: u32,
+    pub(crate) native_depth: u32,
     /// What `step` left of its fuel when it last finished
     fuel_left: u32,
     pub(crate) pending_host_call: Option<PendingHostCall>,
@@ -847,6 +828,8 @@ pub struct Vm {
     uncaught: Option<JsValue>,
     pub(crate) debug_enabled: bool,
     pub(crate) debug_saved_state: Option<Box<DebugSavedState>>,
+    /// What waits for a host call while the host runs other code; see `enter_nested`
+    pub(crate) outer_calls: Vec<crate::nested::OuterCall>,
 
     // Reusable scratch buffers
     name_scratch: Vec<StrRef>,
@@ -926,20 +909,6 @@ pub(crate) fn trace_suspended_state(
             }
             NativeContinuation::DisposeResource(dc) => {
                 dc.caller.trace(t);
-            }
-            NativeContinuation::ObjectRest(orc) => {
-                t.obj(orc.out);
-                orc.caller.trace(t);
-                t.val(orc.src);
-                for &(k, g) in &orc.pending {
-                    t.key(k);
-                    t.obj(g);
-                }
-                for &k in orc.excluded.iter().chain(&orc.proxy_keys) {
-                    t.key(k);
-                }
-                t.opt(orc.proxy_target);
-                t.opt(orc.proxy_handler);
             }
             NativeContinuation::InstanceOfCheck(ic) => {
                 ic.caller.trace(t);
@@ -1137,6 +1106,7 @@ impl Vm {
             no_index_state: std::cell::Cell::new(None),
             debug_enabled: false,
             debug_saved_state: None,
+            outer_calls: Vec::new(),
             name_scratch: Vec::with_capacity(16),
 
             flag_scratch: Vec::with_capacity(16),
@@ -1738,7 +1708,23 @@ impl Vm {
                 value,
             });
         }
+        if self.microtasks.is_empty() {
+            self.queue_finalizer();
+        }
+        // This ends the job in which the targets of a `WeakRef` had to stay
+        self.heap.release_kept();
         self.microtasks.pop_front()
+    }
+
+    /// Once everything else ran, call a `FinalizationRegistry` back for one object that is gone.
+    fn queue_finalizer(&mut self) {
+        let Some((callback, held)) = self.heap.next_finalized() else { return };
+        let target_promise = self.alloc_promise(0, JsValue::UNDEFINED);
+        self.microtasks.push_back(Microtask {
+            reaction: PromiseReaction::Then { target_promise, on_fulfilled: callback.as_obj(), on_rejected: None },
+            is_rejected: false,
+            value: held,
+        });
     }
 
     /// Resume after `StepResult::HostCall` by throwing a JS error value.
@@ -1927,6 +1913,9 @@ impl Vm {
 
     /// Forget whatever ran, so that something new can start.
     pub(crate) fn enter_idle_state(&mut self) {
+        if self.outer_calls.is_empty() {
+            self.heap.release_kept();
+        }
         self.private_scope = None;
         self.active_microtask_running = false;
         self.active_microtask_target = None;
@@ -2163,6 +2152,9 @@ impl Vm {
         );
         if let Some(s) = &self.debug_saved_state {
             s.trace_roots(&mut t);
+        }
+        for outer in &self.outer_calls {
+            outer.trace_roots(&mut t);
         }
         for &desc in self.symbols.descriptions.iter().flatten() {
             t.str(desc);
@@ -4038,11 +4030,6 @@ impl Vm {
                             NativeContinuation::UpdateOp(uc) => {
                                 self.restore_update_op_caller(&uc);
                             }
-                            NativeContinuation::ObjectRest(orc) => {
-                                self.restore_caller(orc.caller);
-                                self.pc = orc.next_pc;
-                                self.sp = orc.slot;
-                            }
                             NativeContinuation::ApplyDecorators(dc) => {
                                 self.restore_caller(dc.caller);
                                 self.pc = dc.next_pc;
@@ -4470,16 +4457,6 @@ impl Vm {
             }
             NativeContinuation::UpdateOp(uc) => {
                 self.resume_update_op(uc, ret_val);
-            }
-            NativeContinuation::ObjectRest(mut orc) => {
-                if orc.proxy_stage != 0 {
-                    self.resume_object_rest_proxy(orc, ret_val);
-                } else {
-                    let (k, _) = orc.pending[orc.index];
-                    self.heap.define_own_prop(orc.out, k, PropDesc::data(ret_val));
-                    orc.index += 1;
-                    self.drive_object_rest(orc);
-                }
             }
             NativeContinuation::ApplyDecorators(dc) => self.advance_apply_decorators(dc, ret_val),
             NativeContinuation::InstanceOfCheck(ic) => self.advance_instanceof(ic, ret_val),
@@ -6773,370 +6750,6 @@ impl Vm {
             }
             _ => {}
         }
-    }
-
-    fn finish_object_rest_ok(&mut self, orc: &ObjectRestCont) {
-        self.restore_caller(orc.caller);
-        self.pc = orc.next_pc;
-        self.sp = orc.slot;
-        self.ensure_stack(self.sp + 1);
-        self.stack[self.sp] = JsValue::from_obj(orc.out);
-        self.sp += 1;
-    }
-
-    fn finish_object_rest_err(&mut self, orc: &ObjectRestCont, err: JsValue) {
-        self.restore_caller(orc.caller);
-        self.pc = orc.next_pc;
-        self.sp = orc.slot;
-        if !self.throw_value(err) { self.last_error = err; }
-    }
-
-    fn extract_proxy_own_keys_list(&mut self, ret_val: JsValue) -> Result<Vec<PropKey>, JsValue> {
-        let Some(r) = ret_val.as_obj() else {
-            return Err(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "CreateListFromArrayLike called on non-object"));
-        };
-        let mut keys = Vec::new();
-        match self.heap.get(r) {
-            HeapObj::Array(arr) => {
-                let elems = arr.to_vec();
-                for v in elems {
-                    if let Some(sr) = v.as_str() {
-                        keys.push(PropKey::Str(sr));
-                    } else if let Some(sid) = v.as_sym() {
-                        keys.push(PropKey::Sym(sid));
-                    } else {
-                        return Err(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Proxy ownKeys trap returned non-string/symbol key"));
-                    }
-                }
-            }
-            _ => {
-                let len_v = match self.get_property_or_env(ret_val, JsValue::from_str(self.wk.length)) {
-                    Ok(PropGet::Value(v)) => v,
-                    Err(e) => return Err(e),
-                    _ => JsValue::UNDEFINED,
-                };
-                let len = len_v.to_i32_fast().max(0) as usize;
-                for i in 0..len {
-                    let iv = JsValue::from_i32(i as i32);
-                    let elem = match self.get_property_or_env(ret_val, iv) {
-                        Ok(PropGet::Value(v)) => v,
-                        Err(e) => return Err(e),
-                        _ => JsValue::UNDEFINED,
-                    };
-                    if let Some(sr) = elem.as_str() {
-                        keys.push(PropKey::Str(sr));
-                    } else if let Some(sid) = elem.as_sym() {
-                        keys.push(PropKey::Sym(sid));
-                    } else {
-                        return Err(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Proxy ownKeys trap returned non-string/symbol key"));
-                    }
-                }
-            }
-        }
-        Ok(keys)
-    }
-
-    fn resume_object_rest_proxy(&mut self, mut orc: ObjectRestCont, ret_val: JsValue) {
-        match orc.proxy_stage {
-            1 => {
-                match self.extract_proxy_own_keys_list(ret_val) {
-                    Ok(keys) => {
-                        orc.proxy_keys = keys;
-                        orc.proxy_key_idx = 0;
-                        orc.proxy_stage = 2;
-                        self.drive_object_rest_proxy(orc);
-                    }
-                    Err(err) => self.finish_object_rest_err(&orc, err),
-                }
-            }
-            2 => {
-                let is_enum = if let Some(dr) = ret_val.as_obj() {
-                    let k_enum = self.strings.intern_str("enumerable");
-                    match self.get_property_or_env(JsValue::from_obj(dr), JsValue::from_str(k_enum)) {
-                        Ok(PropGet::Value(v)) => self.is_truthy(v),
-                        _ => false,
-                    }
-                } else {
-                    false
-                };
-                if is_enum {
-                    orc.proxy_stage = 3;
-                } else {
-                    orc.proxy_key_idx += 1;
-                    orc.proxy_stage = 2;
-                }
-                self.drive_object_rest_proxy(orc);
-            }
-            3 => {
-                let k = orc.proxy_keys[orc.proxy_key_idx];
-                self.heap.define_own_prop(orc.out, k, PropDesc::data(ret_val));
-                orc.proxy_key_idx += 1;
-                orc.proxy_stage = 2;
-                self.drive_object_rest_proxy(orc);
-            }
-            _ => self.finish_object_rest_ok(&orc),
-        }
-    }
-
-    fn drive_object_rest_proxy(&mut self, mut orc: ObjectRestCont) {
-        let Some(p_target) = orc.proxy_target else { self.finish_object_rest_ok(&orc); return; };
-        let Some(p_handler) = orc.proxy_handler else {
-            let err = make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Cannot perform 'ownKeys' on a proxy that has been revoked");
-            self.finish_object_rest_err(&orc, err);
-            return;
-        };
-        loop {
-            match orc.proxy_stage {
-                1 => {
-                    let k_ok = self.strings.intern_str("ownKeys");
-                    let trap_val = match self.get_property_or_env(JsValue::from_obj(p_handler), JsValue::from_str(k_ok)) {
-                        Ok(PropGet::Value(v)) => v,
-                        Err(err) => { self.finish_object_rest_err(&orc, err); return; }
-                        _ => JsValue::UNDEFINED,
-                    };
-                    if !trap_val.is_nullish() {
-                        if !trap_val.as_obj().map_or(false, |r| self.is_callable_ref(r)) {
-                            let err = make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Proxy ownKeys trap is not a function");
-                            self.finish_object_rest_err(&orc, err);
-                            return;
-                        }
-                        let slot = orc.slot;
-                        self.ensure_stack(slot + 3);
-                        self.stack[slot] = JsValue::from_obj(p_target);
-                        self.sp = slot + 1;
-                        let saved_flen = self.frames.len();
-                        let saved_glen = self.gen_callers.len();
-                        match self.invoke_callable(trap_val, JsValue::from_obj(p_handler), slot, 1, slot, INVOKE_APPLY, false) {
-                            CallOutcome::EnteredFrame => {
-                                let cidx = self.continuations.len();
-                                self.continuations.push(NativeContinuation::ObjectRest(orc));
-                                self.attach_continuation(saved_flen, saved_glen, cidx);
-                                return;
-                            }
-                            CallOutcome::Returned => {
-                                let rv = self.stack[slot];
-                                match self.extract_proxy_own_keys_list(rv) {
-                                    Ok(keys) => {
-                                        orc.proxy_keys = keys;
-                                        orc.proxy_key_idx = 0;
-                                        orc.proxy_stage = 2;
-                                    }
-                                    Err(err) => { self.finish_object_rest_err(&orc, err); return; }
-                                }
-                            }
-                            CallOutcome::Throw(err) => { self.finish_object_rest_err(&orc, err); return; }
-                            _ => { self.finish_object_rest_ok(&orc); return; }
-                        }
-                    } else {
-                        let mut keys = Vec::new();
-                        if let Some(props) = self.heap.own_props(p_target).cloned() {
-                            let mut idx_keys: Vec<(u32, PropKey)> = Vec::new();
-                            let mut str_keys: Vec<PropKey> = Vec::new();
-                            let mut sym_keys: Vec<PropKey> = Vec::new();
-                            for (k, _) in props {
-                                match k {
-                                    PropKey::Str(ksr) => {
-                                        let s = self.strings.get(ksr).to_rust_string();
-                                        if let Ok(n) = s.parse::<u32>() {
-                                            if n < u32::MAX && n.to_string() == s {
-                                                idx_keys.push((n, k));
-                                                continue;
-                                            }
-                                        }
-                                        str_keys.push(k);
-                                    }
-                                    PropKey::Sym(_) => sym_keys.push(k),
-                                }
-                            }
-                            idx_keys.sort_by_key(|(n, _)| *n);
-                            for (_, k) in idx_keys { keys.push(k); }
-                            keys.extend(str_keys);
-                            keys.extend(sym_keys);
-                        }
-                        orc.proxy_keys = keys;
-                        orc.proxy_key_idx = 0;
-                        orc.proxy_stage = 2;
-                    }
-                }
-                2 => {
-                    while orc.proxy_key_idx < orc.proxy_keys.len() && crate::limits::scanned(&orc.excluded).contains(&orc.proxy_keys[orc.proxy_key_idx]) {
-                        orc.proxy_key_idx += 1;
-                    }
-                    if orc.proxy_key_idx >= orc.proxy_keys.len() {
-                        self.finish_object_rest_ok(&orc);
-                        return;
-                    }
-                    let k = orc.proxy_keys[orc.proxy_key_idx];
-                    let kv = match k {
-                        PropKey::Str(sr) => JsValue::from_str(sr),
-                        PropKey::Sym(sid) => JsValue::from_sym(sid),
-                    };
-                    let k_gopd = self.strings.intern_str("getOwnPropertyDescriptor");
-                    let trap_val = match self.get_property_or_env(JsValue::from_obj(p_handler), JsValue::from_str(k_gopd)) {
-                        Ok(PropGet::Value(v)) => v,
-                        Err(err) => { self.finish_object_rest_err(&orc, err); return; }
-                        _ => JsValue::UNDEFINED,
-                    };
-                    if !trap_val.is_nullish() {
-                        if !trap_val.as_obj().map_or(false, |r| self.is_callable_ref(r)) {
-                            let err = make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Proxy getOwnPropertyDescriptor trap is not a function");
-                            self.finish_object_rest_err(&orc, err);
-                            return;
-                        }
-                        let slot = orc.slot;
-                        self.ensure_stack(slot + 4);
-                        self.stack[slot] = JsValue::from_obj(p_target);
-                        self.stack[slot + 1] = kv;
-                        self.sp = slot + 2;
-                        let saved_flen = self.frames.len();
-                        let saved_glen = self.gen_callers.len();
-                        match self.invoke_callable(trap_val, JsValue::from_obj(p_handler), slot, 2, slot, INVOKE_APPLY, false) {
-                            CallOutcome::EnteredFrame => {
-                                let cidx = self.continuations.len();
-                                self.continuations.push(NativeContinuation::ObjectRest(orc));
-                                self.attach_continuation(saved_flen, saved_glen, cidx);
-                                return;
-                            }
-                            CallOutcome::Returned => {
-                                let rv = self.stack[slot];
-                                let is_enum = if let Some(dr) = rv.as_obj() {
-                                    let k_enum = self.strings.intern_str("enumerable");
-                                    match self.get_property_or_env(JsValue::from_obj(dr), JsValue::from_str(k_enum)) {
-                                        Ok(PropGet::Value(v)) => self.is_truthy(v),
-                                        _ => false,
-                                    }
-                                } else {
-                                    false
-                                };
-                                if is_enum {
-                                    orc.proxy_stage = 3;
-                                } else {
-                                    orc.proxy_key_idx += 1;
-                                }
-                            }
-                            CallOutcome::Throw(err) => { self.finish_object_rest_err(&orc, err); return; }
-                            _ => { orc.proxy_key_idx += 1; }
-                        }
-                    } else {
-                        let is_enum = self.heap.own_props(p_target).and_then(|p| prop_list_get(p, k)).map_or(false, |d| d.enumerable);
-                        if is_enum {
-                            orc.proxy_stage = 3;
-                        } else {
-                            orc.proxy_key_idx += 1;
-                        }
-                    }
-                }
-                3 => {
-                    let k = orc.proxy_keys[orc.proxy_key_idx];
-                    let kv = match k {
-                        PropKey::Str(sr) => JsValue::from_str(sr),
-                        PropKey::Sym(sid) => JsValue::from_sym(sid),
-                    };
-                    match self.get_property_or_env(orc.src, kv) {
-                        Ok(PropGet::Value(v)) => {
-                            self.heap.define_own_prop(orc.out, k, PropDesc::data(v));
-                            orc.proxy_key_idx += 1;
-                            orc.proxy_stage = 2;
-                        }
-                        Ok(PropGet::Getter(getter, recv)) => {
-                            let slot = orc.slot;
-                            self.ensure_stack(slot + 2);
-                            self.sp = slot;
-                            let saved_flen = self.frames.len();
-                            let saved_glen = self.gen_callers.len();
-                            match self.invoke_callable(JsValue::from_obj(getter), recv, slot, 0, slot, INVOKE_APPLY, false) {
-                                CallOutcome::EnteredFrame => {
-                                    let cidx = self.continuations.len();
-                                    self.continuations.push(NativeContinuation::ObjectRest(orc));
-                                    self.attach_continuation(saved_flen, saved_glen, cidx);
-                                    return;
-                                }
-                                CallOutcome::Returned => {
-                                    let v = self.stack[slot];
-                                    self.heap.define_own_prop(orc.out, k, PropDesc::data(v));
-                                    orc.proxy_key_idx += 1;
-                                    orc.proxy_stage = 2;
-                                }
-                                CallOutcome::Throw(err) => { self.finish_object_rest_err(&orc, err); return; }
-                                _ => { orc.proxy_key_idx += 1; orc.proxy_stage = 2; }
-                            }
-                        }
-                        Ok(PropGet::ProxyTrap { trap, target, handler, key, receiver }) => {
-                            let slot = orc.slot;
-                            self.ensure_stack(slot + 5);
-                            self.stack[slot] = JsValue::from_obj(target);
-                            self.stack[slot + 1] = key;
-                            self.stack[slot + 2] = receiver;
-                            self.sp = slot + 3;
-                            let saved_flen = self.frames.len();
-                            let saved_glen = self.gen_callers.len();
-                            match self.invoke_callable(JsValue::from_obj(trap), JsValue::from_obj(handler), slot, 3, slot, INVOKE_APPLY, false) {
-                                CallOutcome::EnteredFrame => {
-                                    let cidx = self.continuations.len();
-                                    self.continuations.push(NativeContinuation::ObjectRest(orc));
-                                    self.attach_continuation(saved_flen, saved_glen, cidx);
-                                    return;
-                                }
-                                CallOutcome::Returned => {
-                                    let v = self.stack[slot];
-                                    self.heap.define_own_prop(orc.out, k, PropDesc::data(v));
-                                    orc.proxy_key_idx += 1;
-                                    orc.proxy_stage = 2;
-                                }
-                                CallOutcome::Throw(err) => { self.finish_object_rest_err(&orc, err); return; }
-                                _ => { orc.proxy_key_idx += 1; orc.proxy_stage = 2; }
-                            }
-                        }
-                        Err(err) => { self.finish_object_rest_err(&orc, err); return; }
-                        _ => {
-                            orc.proxy_key_idx += 1;
-                            orc.proxy_stage = 2;
-                        }
-                    }
-                }
-                _ => { self.finish_object_rest_ok(&orc); return; }
-            }
-        }
-    }
-
-    fn drive_object_rest(&mut self, mut orc: ObjectRestCont) {
-        while orc.index < orc.pending.len() {
-            let (k, getter) = orc.pending[orc.index];
-            let slot = orc.slot;
-            self.ensure_stack(slot + 2);
-            self.sp = slot;
-            let saved_flen = self.frames.len();
-            let saved_glen = self.gen_callers.len();
-            match self.invoke_callable(JsValue::from_obj(getter), orc.src, slot, 0, slot, INVOKE_APPLY, false) {
-                CallOutcome::EnteredFrame => {
-                    let cidx = self.continuations.len();
-                    self.continuations.push(NativeContinuation::ObjectRest(orc));
-                    self.attach_continuation(saved_flen, saved_glen, cidx);
-                    return;
-                }
-                CallOutcome::Returned => {
-                    let val = self.stack[slot];
-                    self.heap.define_own_prop(orc.out, k, PropDesc::data(val));
-                    orc.index += 1;
-                }
-                CallOutcome::Throw(err) => {
-                    self.restore_caller(orc.caller);
-                    self.pc = orc.next_pc;
-                    self.sp = orc.slot;
-                    if !self.throw_value(err) { self.last_error = err; }
-                    return;
-                }
-                _ => {
-                    orc.index += 1;
-                }
-            }
-        }
-        self.restore_caller(orc.caller);
-        self.pc = orc.next_pc;
-        self.sp = orc.slot;
-        self.ensure_stack(self.sp + 1);
-        self.stack[self.sp] = JsValue::from_obj(orc.out);
-        self.sp += 1;
     }
 
     fn drive_array_spread(&mut self, mut sc: ArraySpreadCont) {
@@ -10481,7 +10094,7 @@ impl Vm {
             }
             // A script can queue callbacks forever, so running one costs something even if it is native.
             fuel = self.fuel_left.min(fuel).saturating_sub(20);
-            if (fuel == 0 || crate::limits::slice_is_over()) && !self.microtasks.is_empty() {
+            if (fuel == 0 || crate::limits::slice_is_over()) && (!self.microtasks.is_empty() || self.heap.has_finalized()) {
                 return self.end_slice();
             }
             self.fuel_left = fuel;
@@ -15192,7 +14805,6 @@ impl Vm {
                     }
                     let src = self.stack[sp - 1];
                     let mut out = JsObject::new(Some(self.realm.object_proto));
-                    let mut pending_getters: Vec<(PropKey, GcRef)> = Vec::new();
                     if src.is_str() {
                         let sr = src.as_str_unchecked();
                         let units: Vec<u16> = self.strings.get(sr).to_utf16();
@@ -15204,49 +14816,32 @@ impl Vm {
                             }
                         }
                     } else if let Some(sr) = src.as_obj() {
-                        if let HeapObj::Proxy(px) = self.heap.get(sr) {
-                            let (pt, ph) = (px.target, px.handler);
-                            if let (true, Some(hook)) = (px.unchecked, self.root_hook("[proxyRest]")) {
-                                let names = excluded.iter().map(|&k| match k {
-                                    PropKey::Str(s) => JsValue::from_str(s),
-                                    PropKey::Sym(s) => JsValue::from_sym(s),
-                                });
-                                let names = JsArray::from_vec(names.collect(), Some(self.realm.array_proto));
-                                let names = self.heap.alloc(HeapObj::Array(names));
-                                self.ensure_stack(sp + 2);
-                                self.stack[sp] = src;
-                                self.stack[sp + 1] = JsValue::from_obj(names);
-                                let (args, dst) = (sp, sp - 1);
-                                sp += 2;
-                                sync_to_self!();
-                                match self.invoke_callable(JsValue::from_obj(hook), JsValue::UNDEFINED, args, 2, dst, INVOKE_APPLY, false) {
-                                    CallOutcome::EnteredFrame | CallOutcome::Returned => sync_from_self!(),
-                                    CallOutcome::HostCall(id) => return StepResult::HostCall(id),
-                                    CallOutcome::CompileRequest => return StepResult::CompileRequest,
-                                    CallOutcome::Throw(err) => handle_throw!(err),
-                                }
-                                continue;
-                            }
-                            let out_ref = self.heap.alloc(HeapObj::Object(out));
-                            let slot = sp - 1;
-                            let orc = ObjectRestCont {
-                                src,
-                                out: out_ref,
-                                pending: Vec::new(),
-                                index: 0,
-                                slot,
-                                next_pc: pc,
-                                caller: Caller { scope, ..self.save_caller() },
-                                proxy_stage: 1,
-                                proxy_target: Some(pt),
-                                proxy_handler: ph,
-                                excluded,
-                                proxy_keys: Vec::new(),
-                                proxy_key_idx: 0,
-                            };
+                        // Only plain data properties can be copied here. The rest may run code, or is not in the property list.
+                        let is_plain = match self.heap.get(sr) {
+                            HeapObj::Object(o) => o.primitive.is_none() && o.mapped_args.is_none() && o.module_ns.is_none()
+                                && crate::limits::scanned(&o.props).iter().all(|(_, d)| matches!(d.kind, PropKind::Data { .. })),
+                            _ => false,
+                        };
+                        let hook = if is_plain { None } else { self.root_hook("[objectRest]") };
+                        if let Some(hook) = hook {
+                            let names = excluded.iter().map(|&k| match k {
+                                PropKey::Str(s) => JsValue::from_str(s),
+                                PropKey::Sym(s) => JsValue::from_sym(s),
+                            });
+                            let names = JsArray::from_vec(names.collect(), Some(self.realm.array_proto));
+                            let names = self.heap.alloc(HeapObj::Array(names));
+                            self.ensure_stack(sp + 2);
+                            self.stack[sp] = src;
+                            self.stack[sp + 1] = JsValue::from_obj(names);
+                            let (args, dst) = (sp, sp - 1);
+                            sp += 2;
                             sync_to_self!();
-                            self.drive_object_rest_proxy(orc);
-                            sync_from_self!();
+                            match self.invoke_callable(JsValue::from_obj(hook), JsValue::UNDEFINED, args, 2, dst, INVOKE_APPLY, false) {
+                                CallOutcome::EnteredFrame | CallOutcome::Returned => sync_from_self!(),
+                                CallOutcome::HostCall(id) => return StepResult::HostCall(id),
+                                CallOutcome::CompileRequest => return StepResult::CompileRequest,
+                                CallOutcome::Throw(err) => handle_throw!(err),
+                            }
                             continue;
                         }
                         if let Some(mut props) = self.heap.own_props(sr).cloned() {
@@ -15279,41 +14874,13 @@ impl Vm {
                                         PropKind::Data { value, .. } => {
                                             prop_list_set_data(&mut out.props, k, value);
                                         }
-                                        PropKind::Accessor { get, .. } => {
-                                            if let Some(g) = get {
-                                                pending_getters.push((k, g));
-                                            } else {
-                                                prop_list_set_data(&mut out.props, k, JsValue::UNDEFINED);
-                                            }
-                                        }
+                                        PropKind::Accessor { .. } => {}
                                     }
                                 }
                             }
                         }
                     }
                     let out_ref = self.heap.alloc(HeapObj::Object(out));
-                    if !pending_getters.is_empty() {
-                        let slot = sp - 1;
-                        let orc = ObjectRestCont {
-                            src,
-                            out: out_ref,
-                            pending: pending_getters,
-                            index: 0,
-                            slot,
-                            next_pc: pc,
-                            caller: Caller { scope, ..self.save_caller() },
-                            proxy_stage: 0,
-                            proxy_target: None,
-                            proxy_handler: None,
-                            excluded: Vec::new(),
-                            proxy_keys: Vec::new(),
-                            proxy_key_idx: 0,
-                        };
-                        sync_to_self!();
-                        self.drive_object_rest(orc);
-                        sync_from_self!();
-                        continue;
-                    }
                     self.stack[sp - 1] = JsValue::from_obj(out_ref);
                 }
                 // 76: ObjectSpread

@@ -3,7 +3,9 @@
 //! and WTF-16 / Latin-1 interned strings.
 
 use std::cell::{Cell, OnceCell};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+
+use crate::weak::{IdTable, Registry};
 
 use crate::bigint::JsBigInt;
 use crate::value::{GcRef, JsValue, StrRef};
@@ -1370,8 +1372,9 @@ impl JsSet {
 /// Ephemeron `WeakMap`: entries are retained only while their key `GcRef` is reachable.
 #[derive(Default)]
 pub struct JsWeakMap {
-    pub entries: Vec<(GcRef, JsValue)>,
-    pub sym_entries: Vec<(u32, JsValue)>,
+    pub objects: IdTable,
+    /// These stay, because symbols are never collected.
+    pub symbols: IdTable,
     pub proto: Option<GcRef>,
     pub props: Option<Box<PropList>>,
 }
@@ -1379,83 +1382,32 @@ pub struct JsWeakMap {
 impl JsWeakMap {
     pub fn new(proto: Option<GcRef>) -> Self {
         Self {
-            entries: Vec::new(),
-            sym_entries: Vec::new(),
+            objects: IdTable::default(),
+            symbols: IdTable::default(),
             proto,
             props: None,
         }
     }
 
+    /// The table and the number for a key that can be held weakly
+    pub fn place(&self, key: JsValue) -> Option<(&IdTable, u32)> {
+        match (key.as_obj(), key.as_sym()) {
+            (Some(r), _) => Some((&self.objects, r.0)),
+            (_, Some(id)) => Some((&self.symbols, id)),
+            _ => None,
+        }
+    }
+
+    pub fn place_mut(&mut self, key: JsValue) -> Option<(&mut IdTable, u32)> {
+        match (key.as_obj(), key.as_sym()) {
+            (Some(r), _) => Some((&mut self.objects, r.0)),
+            (_, Some(id)) => Some((&mut self.symbols, id)),
+            _ => None,
+        }
+    }
+
     pub fn set(&mut self, key: GcRef, val: JsValue) {
-        crate::limits::scan(self.entries.len());
-        for (k, v) in &mut self.entries {
-            if *k == key {
-                *v = val;
-                return;
-            }
-        }
-        self.entries.push((key, val));
-    }
-
-    pub fn get(&self, key: GcRef) -> JsValue {
-        crate::limits::scan(self.entries.len());
-        for &(k, v) in &self.entries {
-            if k == key {
-                return v;
-            }
-        }
-        JsValue::UNDEFINED
-    }
-
-    pub fn has(&self, key: GcRef) -> bool {
-        crate::limits::scan(self.entries.len());
-        self.entries.iter().any(|&(k, _)| k == key)
-    }
-
-    pub fn delete(&mut self, key: GcRef) -> bool {
-        crate::limits::scan(self.entries.len());
-        if let Some(pos) = self.entries.iter().position(|&(k, _)| k == key) {
-            self.entries.remove(pos);
-            true
-        } else {
-            false
-        }
-    }
-
-    pub fn set_sym(&mut self, key: u32, val: JsValue) {
-        crate::limits::scan(self.sym_entries.len());
-        for (k, v) in &mut self.sym_entries {
-            if *k == key {
-                *v = val;
-                return;
-            }
-        }
-        self.sym_entries.push((key, val));
-    }
-
-    pub fn get_sym(&self, key: u32) -> JsValue {
-        crate::limits::scan(self.sym_entries.len());
-        for &(k, v) in &self.sym_entries {
-            if k == key {
-                return v;
-            }
-        }
-        JsValue::UNDEFINED
-    }
-
-    pub fn has_sym(&self, key: u32) -> bool {
-        crate::limits::scan(self.sym_entries.len());
-        self.sym_entries.iter().any(|&(k, _)| k == key)
-    }
-
-    pub fn delete_sym(&mut self, key: u32) -> bool {
-        crate::limits::scan(self.sym_entries.len());
-        if let Some(pos) = self.sym_entries.iter().position(|&(k, _)| k == key) {
-            self.sym_entries.remove(pos);
-            true
-        } else {
-            false
-        }
+        self.objects.set(key.0, val);
     }
 }
 
@@ -1788,6 +1740,8 @@ pub enum HeapObj {
     DecoratorList(Vec<(JsValue, GcRef)>),
     SuperRef(JsSuperRef),
     Native(NativeFinalizer),
+    /// Belongs to a `FinalizationRegistry`, which has it as its `primitive`
+    Registry(Box<Registry>),
 }
 
 /// Receives everything directly reachable from a GC root or a heap object.
@@ -1921,7 +1875,7 @@ impl Tracer<'_> {
         }
     }
 
-    /// Trace the direct children of `obj`, except the ephemeron entries of a `WeakMap`.
+    /// Trace the direct children of `obj`, except those that a weak collection or a `WeakRef` holds weakly.
     fn children(&mut self, obj: &HeapObj) {
         match obj {
             HeapObj::Env(env) => {
@@ -1941,7 +1895,7 @@ impl Tracer<'_> {
             }
             HeapObj::Object(o) => {
                 self.opt(o.proto);
-                if let Some(pv) = o.primitive {
+                if let Some(pv) = o.primitive.filter(|_| o.cls != CLS_WEAKREF) {
                     self.val(pv);
                 }
                 if let Some(ma) = &o.mapped_args {
@@ -2011,7 +1965,7 @@ impl Tracer<'_> {
             }
             HeapObj::WeakMap(w) => {
                 self.opt(w.proto);
-                for &(_, v) in &w.sym_entries {
+                for &(_, v) in w.symbols.entries() {
                     self.val(v);
                 }
                 self.opt_props(&w.props);
@@ -2115,6 +2069,12 @@ impl Tracer<'_> {
                 self.val(sr.receiver);
                 self.opt(sr.proto);
             }
+            HeapObj::Registry(r) => {
+                self.val(r.callback);
+                for v in r.held() {
+                    self.val(v);
+                }
+            }
             HeapObj::Native(_) | HeapObj::BigInt(_) => {}
         }
     }
@@ -2164,7 +2124,13 @@ pub struct Heap {
     gc_threshold: usize,
     total_collections: usize,
     mark_stack: Vec<GcRef>,
-    weak_maps: Vec<GcRef>,
+    /// Reachable objects with weak contents, found while marking
+    weak: Vec<GcRef>,
+    /// Targets of `WeakRef` that were read or made in the current job. They have to stay until it ends.
+    kept: Vec<GcRef>,
+    kept_limit: usize,
+    /// Registries with callbacks to run
+    finalized: VecDeque<GcRef>,
     pub alloc_realm_id: u16,
     /// While set, safepoints never collect. Used when live VM state is parked in Rust locals.
     pub(crate) gc_suspended: bool,
@@ -2194,7 +2160,10 @@ impl Heap {
             gc_threshold: 8192,
             total_collections: 0,
             mark_stack: Vec::with_capacity(128),
-            weak_maps: Vec::new(),
+            weak: Vec::new(),
+            kept: Vec::new(),
+            kept_limit: 0,
+            finalized: VecDeque::new(),
             alloc_realm_id: 0,
             gc_suspended: false,
             zones: Default::default(),
@@ -2225,7 +2194,9 @@ impl Heap {
         self.live_count = 0;
         self.gc_threshold = 8192;
         self.mark_stack.clear();
-        self.weak_maps.clear();
+        self.weak.clear();
+        self.kept.clear();
+        self.finalized.clear();
     }
 
     #[inline(always)]
@@ -2672,6 +2643,9 @@ impl Heap {
     }
 
     fn drain_mark_stack(&mut self, strings: &mut StringPool, marks: &mut ProgramMarks, programs: &[CompiledProgram]) {
+        // Values of weak maps whose key is not marked yet: the last one for each key, and the one before each
+        let mut waiting: HashMap<u32, usize> = HashMap::new();
+        let mut values: Vec<(JsValue, usize)> = Vec::new();
         let mut child_refs: Vec<GcRef> = Vec::new();
         loop {
             let Some(r) = self.mark_stack.pop() else {
@@ -2696,8 +2670,27 @@ impl Heap {
                         }
                     }
                 }
-                if let HeapObj::WeakMap(_) = obj {
-                    self.weak_maps.push(r);
+                match obj {
+                    HeapObj::WeakMap(w) => {
+                        self.weak.push(r);
+                        for &(key, value) in w.objects.entries() {
+                            if self.slots[key as usize].marked {
+                                tracer.val(value);
+                            } else if value.as_gc_ref().is_some() || value.is_str() {
+                                values.push((value, waiting.insert(key, values.len()).unwrap_or(usize::MAX)));
+                            }
+                        }
+                    }
+                    HeapObj::Registry(_) => self.weak.push(r),
+                    HeapObj::Object(o) if o.cls == CLS_WEAKREF => self.weak.push(r),
+                    _ => {}
+                }
+                if !waiting.is_empty() {
+                    let mut next = waiting.remove(&r.0).unwrap_or(usize::MAX);
+                    while next != usize::MAX {
+                        tracer.val(values[next].0);
+                        next = values[next].1;
+                    }
                 }
             }
             for cr in child_refs.drain(..) {
@@ -2706,69 +2699,77 @@ impl Heap {
         }
     }
 
+    /// The job that runs has seen this target of a `WeakRef`, so it has to stay until the job ends.
+    pub fn keep_for_job(&mut self, target: JsValue) {
+        let Some(r) = target.as_obj() else { return };
+        if self.kept.last() == Some(&r) {
+            return;
+        }
+        self.kept.push(r);
+        if self.kept.len() > self.kept_limit {
+            self.kept.sort_unstable_by_key(|r| r.0);
+            self.kept.dedup();
+            self.kept_limit = (self.kept.len() * 2).max(1024);
+        }
+    }
+
+    pub fn release_kept(&mut self) {
+        self.kept.clear();
+    }
+
+    pub fn has_finalized(&self) -> bool {
+        !self.finalized.is_empty()
+    }
+
+    /// The callback of a `FinalizationRegistry` that has to run, and its argument
+    pub fn next_finalized(&mut self) -> Option<(JsValue, JsValue)> {
+        while let Some(&r) = self.finalized.front() {
+            if let HeapObj::Registry(reg) = self.get_mut(r) {
+                if let Some(held) = reg.next_gone() {
+                    return Some((reg.callback, held));
+                }
+            }
+            self.finalized.pop_front();
+        }
+        None
+    }
+
     /// Run a full precise mark-and-sweep collection of objects and strings from the explicit
     /// root set. Strings and programs that are roots themselves must already be marked. Adds the programs in use to `marks`.
     pub(crate) fn collect(&mut self, strings: &mut StringPool, marks: &mut ProgramMarks, programs: &[CompiledProgram], root_refs: &[GcRef]) {
         self.mark_stack.clear();
-        self.weak_maps.clear();
+        self.weak.clear();
 
         for &r in root_refs {
             self.mark_ref(r);
         }
+        for i in 0..self.kept.len() {
+            self.mark_ref(self.kept[i]);
+        }
+        for i in 0..self.finalized.len() {
+            self.mark_ref(self.finalized[i]);
+        }
         self.drain_mark_stack(strings, marks, programs);
 
-        // Ephemeron fixpoint loop for reachable WeakMaps.
-        if !self.weak_maps.is_empty() {
-            let mut changed = true;
-            while changed {
-                changed = false;
-                for i in 0..self.weak_maps.len() {
-                    let wm_ref = self.weak_maps[i];
-                    let entries_len = match self.slots[wm_ref.0 as usize].obj.as_ref() {
-                        Some(HeapObj::WeakMap(wm)) => wm.entries.len(),
-                        _ => 0,
-                    };
-                    for j in 0..entries_len {
-                        let (k, v) = match self.slots[wm_ref.0 as usize].obj.as_ref() {
-                            Some(HeapObj::WeakMap(wm)) => wm.entries[j],
-                            _ => unreachable!(),
-                        };
-                        if self.slots[k.0 as usize].marked {
-                            if let Some(sr) = v.as_str() {
-                                strings.mark(sr);
-                            } else if let Some(vr) = v.as_gc_ref() {
-                                if !self.slots[vr.0 as usize].marked {
-                                    self.mark_ref(vr);
-                                    changed = true;
-                                }
-                            }
-                        }
+        for r in core::mem::take(&mut self.weak) {
+            // Taken out, so that it can look at the other slots
+            let mut obj = self.slots[r.0 as usize].obj.take();
+            let is_live = |id: GcRef| self.slots[id.0 as usize].marked;
+            match &mut obj {
+                Some(HeapObj::WeakMap(w)) => w.objects.retain(|id| is_live(GcRef(id))),
+                Some(HeapObj::Registry(reg)) => {
+                    if reg.sweep(is_live) && !self.finalized.contains(&r) {
+                        self.finalized.push_back(r);
                     }
                 }
-                if changed {
-                    self.drain_mark_stack(strings, marks, programs);
-                }
-            }
-
-            // Prune unmarked keys from all reachable WeakMaps.
-            let weak_maps = core::mem::take(&mut self.weak_maps);
-            for wm_ref in weak_maps {
-                let mut keep = Vec::new();
-                if let Some(HeapObj::WeakMap(wm)) = self.slots[wm_ref.0 as usize].obj.as_ref() {
-                    keep.reserve(wm.entries.len());
-                    for &(k, _) in &wm.entries {
-                        keep.push(self.slots[k.0 as usize].marked);
+                Some(HeapObj::Object(o)) => {
+                    if o.primitive.and_then(|v| v.as_obj()).is_some_and(|target| !is_live(target)) {
+                        o.primitive = Some(JsValue::UNDEFINED);
                     }
                 }
-                if let Some(HeapObj::WeakMap(wm)) = self.slots[wm_ref.0 as usize].obj.as_mut() {
-                    let mut idx = 0;
-                    wm.entries.retain(|_| {
-                        let k = keep[idx];
-                        idx += 1;
-                        k
-                    });
-                }
+                _ => {}
             }
+            self.slots[r.0 as usize].obj = obj;
         }
 
         // Sweep: drop unmarked objects (running Rust Drop finalizers immediately).
