@@ -472,6 +472,7 @@ pub const B_BYTES_COPY: u16 = 389;
 pub const B_BYTES_TO_TEXT: u16 = 390;
 pub const B_BYTES_RECEIVED: u16 = 391;
 pub const B_KEEP_FOR_MODULE: u16 = 197;
+pub const B_CLONE_PLAIN: u16 = 198;
 pub const B_VM_IS_CONSTRUCTOR: u16 = 388;
 // See loops.rs
 /// `jsonText(value, gap)`

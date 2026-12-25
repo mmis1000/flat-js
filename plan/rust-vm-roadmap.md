@@ -88,9 +88,9 @@ Node and take 60 µs or less for such input.
 - [x] **`AbortSignal` for `evaluate` and `evaluateModule` (2.2).** Before the job starts, it is only removed. While it
   runs, the session ends, like at a time limit.
 - [x] **Host functions without a global (2.1).** Let modules import them: `import { fetch } from 'host:net'`.
-- [ ] **More web globals (4.3)**, each opt-in: `AbortController`, `EventTarget`, `Event`, `DOMException`,
+- [x] **More web globals (4.3)**, each opt-in: `AbortController`, `EventTarget`, `Event`, `DOMException`,
   `performance.now()` on the clock of the session, and `crypto.getRandomValues` and `randomUUID` from the host.
-- [ ] **`structuredClone` with `transfer` and `DataView` (4.3).**
+- [x] **`structuredClone` with `transfer` and `DataView` (4.3).**
 - [x] **Time zone of `Date` as an option (4.4)**, UTC by default. The data is already there.
 
 ## Later, if someone needs it

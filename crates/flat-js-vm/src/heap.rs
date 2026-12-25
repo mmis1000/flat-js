@@ -2577,6 +2577,11 @@ impl Heap {
         }
     }
 
+    /// Fill an object that was just made and that nothing has looked at.
+    pub(crate) fn replace_obj(&mut self, r: GcRef, obj: HeapObj) {
+        self.slots[r.0 as usize].obj = Some(obj);
+    }
+
     pub fn array_len(&self, r: GcRef) -> usize {
         match self.get(r) {
             HeapObj::Array(a) => a.len(),

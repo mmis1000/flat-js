@@ -1,8 +1,9 @@
-//! UTF-8, base64 and access to bytes for `src/embed/guest/kernel.js`
+//! UTF-8, base64, access to bytes and copies of plain objects for `src/embed/guest/kernel.js`
 
 use super::*;
-use crate::heap::{JsString, MAX_STRING_LEN};
+use crate::heap::{JsString, PropList, MAX_STRING_LEN};
 use crate::limits::scan;
+use std::collections::HashMap;
 
 const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
@@ -18,6 +19,7 @@ pub fn make_text_tools(heap: &mut Heap, strings: &mut StringPool, realm: &Realm)
     def_method(heap, strings, realm.function_proto, obj, "bytesToText", B_BYTES_TO_TEXT, 1);
     def_method(heap, strings, realm.function_proto, obj, "received", B_BYTES_RECEIVED, 1);
     def_method(heap, strings, realm.function_proto, obj, "keepForModule", B_KEEP_FOR_MODULE, 2);
+    def_method(heap, strings, realm.function_proto, obj, "clonePlain", B_CLONE_PLAIN, 1);
     obj
 }
 
@@ -219,8 +221,85 @@ pub(super) fn call_encoding(
             heap.kept_for_modules.push((strings.get(s).to_rust_string(), arg(1)));
             JsValue::UNDEFINED
         }
+        // clonePlain(value): a copy of a value that has only plain objects, arrays and primitives, or undefined
+        (B_CLONE_PLAIN, _) => {
+            let mut cloner = Cloner { heap, object_proto: realm.object_proto, array_proto: realm.array_proto, copies: HashMap::new() };
+            cloner.value(arg(0), 0).unwrap_or(JsValue::UNDEFINED)
+        }
         _ => JsValue::UNDEFINED,
     })
+}
+
+/// Objects that nest deeper are left to the kernel.
+const MAX_CLONE_DEPTH: usize = 500;
+
+/// Copies plain data for `structuredClone`. It gives up with `None` where it would have to run code of the script.
+struct Cloner<'a> {
+    heap: &'a mut Heap,
+    object_proto: GcRef,
+    array_proto: GcRef,
+    copies: HashMap<u32, GcRef>,
+}
+
+impl Cloner<'_> {
+    fn value(&mut self, value: JsValue, depth: usize) -> Option<JsValue> {
+        if value.as_sym().is_some() {
+            return None;
+        }
+        let Some(r) = value.as_obj() else { return Some(value) };
+        if let Some(&copy) = self.copies.get(&r.0) {
+            return Some(JsValue::from_obj(copy));
+        }
+        if depth > MAX_CLONE_DEPTH || self.heap.is_htmldda(value) {
+            return None;
+        }
+        // The copy is known before its content, because that may refer to it
+        match self.heap.get(r) {
+            HeapObj::Array(a) => {
+                if a.sparse.is_some() || a.props.as_ref().is_some_and(|p| !p.is_empty()) || !Self::fits(a.elements.len()) {
+                    return None;
+                }
+                let mut items = a.elements.clone();
+                let copy = self.heap.alloc(HeapObj::Array(JsArray::new(Some(self.array_proto))));
+                self.copies.insert(r.0, copy);
+                for item in &mut items {
+                    *item = self.value(*item, depth + 1)?;
+                }
+                self.heap.replace_obj(copy, HeapObj::Array(JsArray::from_vec(items, Some(self.array_proto))));
+                Some(JsValue::from_obj(copy))
+            }
+            HeapObj::Object(o) => {
+                let is_plain = o.cls == CLS_NONE && !o.is_error && o.primitive.is_none() && o.mapped_args.is_none() && o.module_ns.is_none();
+                if !is_plain || !Self::fits(o.props.len()) {
+                    return None;
+                }
+                let mut props = PropList::with_capacity(o.props.len());
+                for (key, prop) in &o.props {
+                    if !prop.enumerable || !matches!(key, PropKey::Str(_)) {
+                        continue;
+                    }
+                    let PropKind::Data { value, .. } = prop.kind else { return None };
+                    props.push((*key, PropDesc::data(value)));
+                }
+                let copy = self.heap.alloc(HeapObj::Object(JsObject::new(Some(self.object_proto))));
+                self.copies.insert(r.0, copy);
+                for (_, prop) in &mut props {
+                    if let PropKind::Data { value, .. } = &mut prop.kind {
+                        *value = self.value(*value, depth + 1)?;
+                    }
+                }
+                let mut object = JsObject::new(Some(self.object_proto));
+                object.props = props;
+                self.heap.replace_obj(copy, HeapObj::Object(object));
+                Some(JsValue::from_obj(copy))
+            }
+            _ => None,
+        }
+    }
+
+    fn fits(items: usize) -> bool {
+        crate::limits::spend(items as u64 * 8 + 16) && crate::limits::fits(items * size_of::<(PropKey, PropDesc)>())
+    }
 }
 
 /// A new `Uint8Array` with a buffer of its own

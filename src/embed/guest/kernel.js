@@ -53,8 +53,13 @@
     const bufferLength = getter(ArrayBuffer.prototype, 'byteLength')
     const viewTag = getter(TypedArrayProto, symTag), viewBuffer = getter(TypedArrayProto, 'buffer')
     const setBytes = uncurry(TypedArrayProto.set)
-    const dataViewBuffer = getter(DataView.prototype, 'buffer')
-    const { copyBytes, bytesToText, received, keepForModule } = textTools
+    const dataViewBuffer = getter(DataView.prototype, 'buffer'), dataViewOffset = getter(DataView.prototype, 'byteOffset')
+    const dataViewLength = getter(DataView.prototype, 'byteLength'), viewLength = getter(TypedArrayProto, 'length')
+    const isDetached = getter(ArrayBuffer.prototype, 'detached'), detachBuffer = uncurry(ArrayBuffer.prototype.transfer)
+    const isResizable = getter(ArrayBuffer.prototype, 'resizable'), maxLength = getter(ArrayBuffer.prototype, 'maxByteLength')
+    const sharedLength = getter(SharedArrayBuffer.prototype, 'byteLength')
+    const dateNow = Date.now, floor = Math.floor
+    const { copyBytes, bytesToText, received, keepForModule, clonePlain } = textTools
     const viewOffset = getter(TypedArrayProto, 'byteOffset'), viewBytes = getter(TypedArrayProto, 'byteLength')
     const regexpSource = getter(RegExp.prototype, 'source'), regexpFlags = getter(RegExp.prototype, 'flags')
     const promiseThen = uncurry(Promise.prototype.then)
@@ -359,6 +364,15 @@
         }
     }
 
+    function startTimer(callback, delay, args, repeat) {
+        if (!isCallable(callback)) throw new TypeErrorCtor('The callback must be a function')
+        const id = nextId++
+        const ms = NumberCtor(delay)
+        timers[id] = { __proto__: null, callback, args, repeat }
+        send('["timer",' + id + ',' + (ms > 0 && ms < 2147483648 ? ms : 0) + ',' + repeat + ']')
+        return id
+    }
+
     // --- Optional globals ---
 
     const installers = {
@@ -385,22 +399,14 @@
             defineHidden(globalObject, 'console', console)
         },
         timers() {
-            const add = (callback, delay, args, repeat) => {
-                if (!isCallable(callback)) throw new TypeErrorCtor('The callback must be a function')
-                const id = nextId++
-                const ms = NumberCtor(delay)
-                timers[id] = { __proto__: null, callback, args, repeat }
-                send('["timer",' + id + ',' + (ms > 0 && ms < 2147483648 ? ms : 0) + ',' + repeat + ']')
-                return id
-            }
             const remove = (value) => {
                 const id = NumberCtor(value)
                 if (timers[id] === undefined) return
                 delete timers[id]
                 send('["clear",' + id + ']')
             }
-            defineHidden(globalObject, 'setTimeout', function setTimeout(callback, delay, ...args) { return add(callback, delay, args, false) })
-            defineHidden(globalObject, 'setInterval', function setInterval(callback, delay, ...args) { return add(callback, delay, args, true) })
+            defineHidden(globalObject, 'setTimeout', function setTimeout(callback, delay, ...args) { return startTimer(callback, delay, args, false) })
+            defineHidden(globalObject, 'setInterval', function setInterval(callback, delay, ...args) { return startTimer(callback, delay, args, true) })
             defineHidden(globalObject, 'clearTimeout', function clearTimeout(id) { remove(id) })
             defineHidden(globalObject, 'clearInterval', function clearInterval(id) { remove(id) })
         },
@@ -412,28 +418,87 @@
             })
         },
         structuredClone() {
-            defineHidden(globalObject, 'structuredClone', function structuredClone(value) {
+            defineHidden(globalObject, 'structuredClone', function structuredClone(value, options = undefined) {
                 if (arguments.length === 0) throw new TypeErrorCtor('structuredClone needs a value')
-                return clone(value, new MapCtor(), 0)
+                const list = options === undefined || options === null ? undefined : options.transfer
+                return list === undefined ? clone(value, new MapCtor(), 0) : cloneAndTransfer(value, list)
             })
+            defineHidden(globalObject, 'DOMException', DOMException)
         },
         encoding() {
             defineHidden(globalObject, 'TextEncoder', TextEncoder)
             defineHidden(globalObject, 'TextDecoder', TextDecoder)
             defineHidden(globalObject, 'btoa', btoa)
             defineHidden(globalObject, 'atob', atob)
+            defineHidden(globalObject, 'DOMException', DOMException)
         },
         url() {
             defineHidden(globalObject, 'URL', URL)
             defineHidden(globalObject, 'URLSearchParams', URLSearchParams)
         },
+        events() {
+            defineHidden(globalObject, 'Event', Event)
+            defineHidden(globalObject, 'CustomEvent', CustomEvent)
+            defineHidden(globalObject, 'EventTarget', EventTarget)
+            defineHidden(globalObject, 'AbortController', AbortController)
+            defineHidden(globalObject, 'AbortSignal', AbortSignal)
+            defineHidden(globalObject, 'DOMException', DOMException)
+        },
+        performance() {
+            const performance = {}, start = dateNow()
+            defineHidden(performance, 'now', function now() { return dateNow() - start })
+            defineHidden(performance, 'timeOrigin', start)
+            defineHidden(performance, symTag, 'Performance')
+            defineHidden(globalObject, 'performance', performance)
+        },
+        crypto() {
+            const crypto = {}
+            defineHidden(crypto, 'getRandomValues', getRandomValues)
+            defineHidden(crypto, 'randomUUID', randomUUID)
+            defineHidden(crypto, symTag, 'Crypto')
+            defineHidden(globalObject, 'crypto', crypto)
+            defineHidden(globalObject, 'DOMException', DOMException)
+        },
+    }
+
+    const isBuffer = (value) => {
+        try { bufferLength(value); return true } catch (_) { return false }
+    }
+    const isShared = (value) => {
+        try { sharedLength(value); return true } catch (_) { return false }
+    }
+    const cloneError = (text) => new DOMException(text + ' could not be cloned.', 'DataCloneError')
+
+    function copyBuffer(buffer) {
+        if (isDetached(buffer)) throw cloneError('A detached ArrayBuffer')
+        const bytes = copyOf(buffer)
+        if (!isResizable(buffer)) return viewBuffer(bytes)
+        const copy = new ArrayBufferCtor(viewBytes(bytes), { __proto__: null, maxByteLength: maxLength(buffer) })
+        setBytes(new Bytes(copy), bytes)
+        return copy
+    }
+
+    function cloneAndTransfer(value, transfer) {
+        const list = [], seen = new MapCtor()
+        for (const item of transfer) push(list, item) // observable
+        for (let i = 0; i < list.length; i++) {
+            if (!isBuffer(list[i]) || mapHas(seen, list[i])) throw new DOMException('Only buffers can be transferred, and only once.', 'DataCloneError')
+            mapSet(seen, list[i], copyBuffer(list[i]))
+        }
+        const result = clone(value, seen, 0)
+        for (let i = 0; i < list.length; i++) detachBuffer(list[i])
+        return result
     }
 
     function clone(value, seen, depth) {
         if (isCallable(value) || typeof value === 'symbol') {
-            throw makeError('DataCloneError', errorText(typeof value === 'symbol' ? symToString(value) : value) + ' could not be cloned.')
+            throw cloneError(errorText(typeof value === 'symbol' ? symToString(value) : value))
         }
         if (!isObject(value)) return value
+        if (mapSize(seen) === 0) {
+            const copy = clonePlain(value)
+            if (copy !== undefined) return copy
+        }
         if (mapHas(seen, value)) return mapGet(seen, value)
         if (depth > 1000) throw new RangeErrorCtor('The value is nested too deeply')
         const keep = (copy) => { mapSet(seen, value, copy); return copy }
@@ -441,6 +506,8 @@
         const kind = isArray(value) ? 'Array' : kindOf(value)
         switch (kind) {
             case 'Array': case 'Object': {
+                // Both sides see the same memory
+                if (kind === 'Object' && getPrototypeOf(value) !== ObjectProto && isShared(value)) return value
                 const out = keep(kind === 'Array' ? new ArrayCtor(value.length) : {})
                 const keys = ownKeys(value)
                 for (let i = 0; i < keys.length; i++) {
@@ -463,14 +530,291 @@
             case 'Date': return keep(new DateCtor(dateValue(value)))
             case 'RegExp': return keep(new RegExpCtor(regexpSource(value), regexpFlags(value)))
             case 'Error': {
-                const out = keep(makeError(errorText(value.name), errorText(value.message)))
+                const name = errorText(value.name), message = errorText(value.message)
+                const out = keep(isPrototypeOf(DOMException.prototype, value) ? new DOMException(message, name) : makeError(name, message))
                 if (typeof value.stack === 'string') defineHidden(out, 'stack', value.stack)
                 if (getOwnPropertyDescriptor(value, 'cause') !== undefined) defineHidden(out, 'cause', each(value.cause))
                 return out
             }
-            default: return keep(fromBuffer(kind, viewBuffer(copyOf(value))))
+            case 'ArrayBuffer': return keep(copyBuffer(value))
+            case 'DataView': return keep(new DataViewCtor(each(dataViewBuffer(value)), dataViewOffset(value), dataViewLength(value)))
+            default: return keep(new typedArrays[kind](each(viewBuffer(value)), viewOffset(value), viewLength(value)))
         }
     }
+
+    // --- Events ---
+
+    const legacyCodes = {
+        __proto__: null, InvalidCharacterError: 5, NotSupportedError: 9, InvalidStateError: 11, SyntaxError: 12, TypeMismatchError: 17,
+        AbortError: 20, QuotaExceededError: 22, TimeoutError: 23, DataCloneError: 25,
+    }
+    class DOMException extends ErrorCtor {
+        #name = 'Error'
+        constructor(message = '', options = undefined) {
+            super(StringCtor(message))
+            if (isObject(options)) {
+                if (options.name !== undefined) this.#name = StringCtor(options.name)
+                if ('cause' in options) defineHidden(this, 'cause', options.cause)
+            } else if (options !== undefined) this.#name = StringCtor(options)
+        }
+        get name() { return #name in this ? this.#name : 'Error' }
+        get code() { return legacyCodes[this.#name] || 0 }
+        get [symTag]() { return 'DOMException' }
+    }
+
+    /** An error that no caller can get. The host hears of it like of a rejection without a handler. */
+    const reportError = (error) => { new PromiseCtor((_, reject) => { reject(error) }) }
+
+    /** Call the listeners of a target, and return whether nobody canceled the event. */
+    let dispatchTo
+    class Event {
+        #type
+        #bubbles
+        #cancelable
+        #composed
+        #time = dateNow()
+        #target = null
+        #current = null
+        #isRunning = false
+        #isStopped = false
+        #isEnded = false
+        #isPassive = false
+        #isCanceled = false
+        static {
+            dispatchTo = (event, target, listeners) => {
+                if (!isObject(event) || !(#type in event)) throw new TypeErrorCtor('The argument must be an Event')
+                if (event.#isRunning) throw new DOMException('The event is already being dispatched', 'InvalidStateError')
+                event.#isRunning = true
+                event.#target = event.#current = target
+                const list = []
+                for (let capture = 1; capture >= 0; capture--) {
+                    for (let i = 0; i < listeners.length; i++) {
+                        if (listeners[i].type === event.#type && listeners[i].capture === (capture === 1)) push(list, listeners[i])
+                    }
+                }
+                for (let i = 0; i < list.length && !event.#isEnded; i++) {
+                    const listener = list[i], callback = listener.callback
+                    if (listener.isRemoved || event.#isStopped && listener.capture !== list[0].capture) continue
+                    if (listener.once) removeListener(target, listener)
+                    event.#isPassive = listener.passive
+                    try {
+                        if (isCallable(callback)) apply(callback, target, [event])
+                        else apply(callback.handleEvent, callback, [event])
+                    } catch (error) {
+                        reportError(error)
+                    }
+                    event.#isPassive = false
+                }
+                event.#current = null
+                event.#isRunning = event.#isStopped = event.#isEnded = false
+                return !event.#isCanceled
+            }
+        }
+        constructor(type, options = undefined) {
+            if (arguments.length === 0) throw new TypeErrorCtor('An event needs a type')
+            this.#type = StringCtor(type)
+            const given = options === undefined || options === null ? create(null) : options
+            this.#bubbles = !!given.bubbles
+            this.#cancelable = !!given.cancelable
+            this.#composed = !!given.composed
+        }
+        get type() { return this.#type }
+        get target() { return this.#target }
+        get srcElement() { return this.#target }
+        get currentTarget() { return this.#current }
+        get eventPhase() { return this.#isRunning ? 2 : 0 }
+        get bubbles() { return this.#bubbles }
+        get cancelable() { return this.#cancelable }
+        get composed() { return this.#composed }
+        get defaultPrevented() { return this.#isCanceled }
+        get returnValue() { return !this.#isCanceled }
+        get isTrusted() { return false }
+        get timeStamp() { return this.#time }
+        preventDefault() { if (this.#cancelable && !this.#isPassive) this.#isCanceled = true }
+        stopPropagation() { this.#isStopped = true }
+        stopImmediatePropagation() { this.#isStopped = this.#isEnded = true }
+        composedPath() { return this.#current === null ? [] : [this.#current] }
+        get [symTag]() { return 'Event' }
+    }
+    const eventPhases = ['NONE', 'CAPTURING_PHASE', 'AT_TARGET', 'BUBBLING_PHASE']
+    for (let i = 0; i < 4; i++) {
+        const phase = { __proto__: null, value: i, writable: false, enumerable: true, configurable: false }
+        defineProperty(Event, eventPhases[i], phase)
+        defineProperty(Event.prototype, eventPhases[i], phase)
+    }
+
+    class CustomEvent extends Event {
+        #detail = null
+        constructor(type, options = undefined) {
+            super(type, options)
+            if (options !== undefined && options !== null && options.detail !== undefined) this.#detail = options.detail
+        }
+        get detail() { return this.#detail }
+        get [symTag]() { return 'CustomEvent' }
+    }
+
+    let findListener, removeListener, addListener, fire
+    class EventTarget {
+        #listeners = []
+        static {
+            findListener = (target, type, callback, capture) => {
+                const listeners = target.#listeners
+                for (let i = 0; i < listeners.length; i++) {
+                    if (listeners[i].type === type && listeners[i].callback === callback && listeners[i].capture === capture) return listeners[i]
+                }
+            }
+            addListener = (target, type, callback, capture, once, passive) => {
+                if (findListener(target, type, callback, capture) !== undefined) return undefined
+                const listener = { __proto__: null, type, callback, capture, once, passive, isRemoved: false }
+                push(target.#listeners, listener)
+                return listener
+            }
+            removeListener = (target, listener) => {
+                const kept = []
+                listener.isRemoved = true
+                for (let i = 0; i < target.#listeners.length; i++) {
+                    if (target.#listeners[i] !== listener) push(kept, target.#listeners[i])
+                }
+                target.#listeners = kept
+            }
+            fire = (target, event) => dispatchTo(event, target, target.#listeners)
+        }
+        removeEventListener(type, callback, options = undefined) {
+            const listener = findListener(this, StringCtor(type), callback, isObject(options) ? !!options.capture : !!options)
+            if (listener !== undefined) removeListener(this, listener)
+        }
+        addEventListener(type, callback, options = undefined) {
+            const name = StringCtor(type), given = isObject(options) ? options : { __proto__: null, capture: !!options }
+            const capture = !!given.capture, once = !!given.once, passive = !!given.passive, signal = given.signal
+            if (signal !== undefined && !isSignal(signal)) throw new TypeErrorCtor('The signal must be an AbortSignal')
+            if (callback === null || callback === undefined) return
+            if (!isObject(callback)) throw new TypeErrorCtor('The listener must be a function or an object')
+            if (signal !== undefined && isAborted(signal)) return
+            const listener = addListener(this, name, callback, capture, once, passive)
+            if (listener !== undefined && signal !== undefined) onAbort(signal, () => { removeListener(this, listener) })
+        }
+        dispatchEvent(event) { return dispatchTo(event, this, this.#listeners) }
+        get [symTag]() { return 'EventTarget' }
+    }
+
+    let isSignal, isAborted, abortSignal, onAbort
+    const SIGNAL_KEY = create(null)
+    const newSignal = () => new AbortSignal(SIGNAL_KEY)
+    class AbortSignal extends EventTarget {
+        #isAborted = false
+        #reason = undefined
+        /** What to do before the event */
+        #actions = []
+        /** The signals of controllers that a signal from `any` depends on, and the other way round */
+        #sources = []
+        #dependents = []
+        #handler = null
+        #hasHandler = false
+        static {
+            isSignal = (value) => isObject(value) && #isAborted in value
+            isAborted = (signal) => signal.#isAborted
+            onAbort = (signal, action) => { push(signal.#actions, action) }
+            abortSignal = (signal, reason) => {
+                if (signal.#isAborted) return
+                // All of them are aborted before the first listener runs
+                const all = [signal]
+                for (let i = 0; i < signal.#dependents.length; i++) {
+                    if (!signal.#dependents[i].#isAborted) push(all, signal.#dependents[i])
+                }
+                signal.#dependents = []
+                const given = reason === undefined ? new DOMException('This operation was aborted', 'AbortError') : reason
+                for (let i = 0; i < all.length; i++) {
+                    all[i].#isAborted = true
+                    all[i].#reason = given
+                }
+                for (let i = 0; i < all.length; i++) {
+                    const actions = all[i].#actions
+                    all[i].#actions = []
+                    for (let j = 0; j < actions.length; j++) {
+                        const action = actions[j]
+                        action()
+                    }
+                    fire(all[i], new Event('abort'))
+                }
+            }
+        }
+        constructor(key) {
+            if (key !== SIGNAL_KEY) throw new TypeErrorCtor('Illegal constructor')
+            super()
+        }
+        static abort(reason = undefined) {
+            const signal = newSignal()
+            abortSignal(signal, reason)
+            return signal
+        }
+        static timeout(milliseconds) {
+            const signal = newSignal()
+            startTimer(() => { abortSignal(signal, new DOMException('The operation timed out', 'TimeoutError')) }, milliseconds, [], false)
+            return signal
+        }
+        static any(signals) {
+            const list = [], result = newSignal()
+            for (const signal of signals) { // observable
+                if (!isSignal(signal)) throw new TypeErrorCtor('Every item must be an AbortSignal')
+                push(list, signal)
+            }
+            for (let i = 0; i < list.length; i++) {
+                if (list[i].#isAborted) {
+                    abortSignal(result, list[i].#reason)
+                    return result
+                }
+            }
+            for (let i = 0; i < list.length; i++) {
+                const sources = list[i].#sources.length > 0 ? list[i].#sources : [list[i]]
+                for (let j = 0; j < sources.length; j++) {
+                    push(result.#sources, sources[j])
+                    push(sources[j].#dependents, result)
+                }
+            }
+            return result
+        }
+        get aborted() { return this.#isAborted }
+        get reason() { return this.#reason }
+        throwIfAborted() { if (this.#isAborted) throw this.#reason }
+        get onabort() { return this.#handler }
+        set onabort(value) {
+            this.#handler = isObject(value) ? value : null
+            if (this.#hasHandler) return
+            this.#hasHandler = true
+            addListener(this, 'abort', (event) => { if (isCallable(this.#handler)) apply(this.#handler, this, [event]) }, false, false, false)
+        }
+        get [symTag]() { return 'AbortSignal' }
+    }
+
+    class AbortController {
+        #signal = newSignal()
+        get signal() { return this.#signal }
+        abort(reason = undefined) { abortSignal(this.#signal, reason) }
+        get [symTag]() { return 'AbortController' }
+    }
+
+    // --- Random numbers of the host ---
+
+    const randomBytes = (count) => send('["random",' + count + ']')
+    const { getRandomValues, randomUUID } = { __proto__: null, getRandomValues(array) {
+        const kind = viewTag(array)
+        if (kind === undefined || kind === 'Float16Array' || kind === 'Float32Array' || kind === 'Float64Array') {
+            throw new DOMException('The argument must be a typed array of integers', 'TypeMismatchError')
+        }
+        const length = viewBytes(array)
+        if (length > 65536) throw new DOMException('At most 65536 bytes can be requested', 'QuotaExceededError')
+        if (length > 0) setBytes(new Bytes(viewBuffer(array), viewOffset(array), length), randomBytes(length))
+        return array
+    }, randomUUID() {
+        const bytes = randomBytes(16)
+        let text = ''
+        for (let i = 0; i < 16; i++) {
+            const byte = i === 6 ? bytes[i] & 15 | 64 : i === 8 ? bytes[i] & 63 | 128 : bytes[i]
+            if (i === 4 || i === 6 || i === 8 || i === 10) text += '-'
+            text += lower(HEX[byte >> 4] + HEX[byte & 15])
+        }
+        return text
+    } }
 
     // --- Text encoding ---
 
@@ -542,12 +886,12 @@
 
     function btoa(value) {
         const text = toBase64(StringCtor(value))
-        if (text === null) throw makeError('InvalidCharacterError', 'The string contains characters outside of the Latin1 range')
+        if (text === null) throw new DOMException('The string contains characters outside of the Latin1 range', 'InvalidCharacterError')
         return checkLength(text)
     }
     function atob(value) {
         const text = fromBase64(StringCtor(value))
-        if (text === null) throw makeError('InvalidCharacterError', 'The string is not correctly encoded')
+        if (text === null) throw new DOMException('The string is not correctly encoded', 'InvalidCharacterError')
         return text
     }
 

@@ -555,7 +555,7 @@ describe('host functions', () => {
 
 describe('globals', () => {
     test('are not defined unless asked for', () => {
-        const names = ['console', 'setTimeout', 'queueMicrotask', 'structuredClone', 'TextEncoder', 'atob', 'URL']
+        const names = ['console', 'setTimeout', 'queueMicrotask', 'structuredClone', 'TextEncoder', 'atob', 'URL', 'EventTarget', 'AbortController', 'performance', 'crypto']
         const types = `[${names.map(name => `typeof ${name}`)}]`
         expect(start().evaluateSync(types)).toEqual(names.map(() => 'undefined'))
         expect(new Set(start({ globals: true }).evaluateSync(types) as string[])).toEqual(new Set(['object', 'function']))
@@ -602,6 +602,149 @@ describe('globals', () => {
             const failure = (() => { try { structuredClone({ f() {} }) } catch (e) { return e.name } })()
             ;[b !== a, b.self === b, 1 in b.list, [...b.map][0], [...b.bytes], b.error instanceof TypeError, failure]
         `)).toEqual([true, true, false, [{ k: 1 }, new Date(3)], [2, 3], true, 'DataCloneError'])
+    })
+
+    const agree = (source: string) => {
+        const program = `(() => { const out = []; const log = (...items) => out.push(items); ${source}; return JSON.stringify(out) })()`
+        const result = JSON.parse(start({ globals: true }).evaluateSync(program) as string)
+        expect(result).toEqual(JSON.parse(new Function(`return ${program}`)()))
+        return result as unknown[][]
+    }
+
+    test('structuredClone of buffers and views agrees with the host', () => {
+        expect(agree(`
+            const fails = f => { try { f(); return 'no error' } catch (e) { return e.name } }
+            const buffer = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]).buffer
+            const c = structuredClone({ a: new Uint16Array(buffer, 2, 2), b: new DataView(buffer, 4, 3), buffer })
+            log(c.a.buffer === c.buffer, c.b.buffer === c.buffer, c.a.byteOffset, c.a.length, c.b.byteOffset, c.b.byteLength, c.b.getUint8(0))
+            c.a[0] = 9
+            log([...new Uint8Array(buffer)], [...new Uint8Array(c.buffer)])
+            const view = new Uint8Array(buffer, 1, 3)
+            const moved = structuredClone({ view }, { transfer: [buffer] })
+            log(buffer.byteLength, view.length, [...moved.view], moved.view.byteOffset, moved.view.buffer.byteLength)
+            log(fails(() => structuredClone(buffer)), fails(() => structuredClone(1, { transfer: [buffer] })), fails(() => structuredClone(1, { transfer: [{}] })))
+            const twice = new ArrayBuffer(1)
+            log(fails(() => structuredClone(1, { transfer: [twice, twice] })), fails(() => structuredClone(() => 1, { transfer: [twice] })), twice.byteLength)
+            const growing = structuredClone(new ArrayBuffer(2, { maxByteLength: 9 }))
+            log(growing.resizable, growing.byteLength, growing.maxByteLength)
+        `)).toHaveLength(6)
+    })
+
+    test('structuredClone of plain data agrees with the host', () => {
+        expect(agree(`
+            class Point { x = 1 }
+            const shared = { n: 1 }
+            const value = { b: 1, a: [shared, shared, , 'text', null, undefined, 5n], 7: 1, point: new Point, [Symbol('s')]: 1, nan: NaN, zero: -0 }
+            Object.defineProperty(value, 'hidden', { value: 1 })
+            value.self = value
+            const c = structuredClone(value)
+            log(Object.keys(c), c.a[0] === c.a[1], c.a[0] !== shared, 2 in c.a, c.a.length, String(c.a[6]), c.self === c, Object.is(c.zero, -0))
+            log(Object.getPrototypeOf(c.point) === Object.getPrototypeOf(c), 'hidden' in c, Object.getOwnPropertySymbols(c).length)
+            let calls = 0
+            const read = structuredClone({ list: [1, { get x() { return ++calls } }] })
+            log(read, calls, structuredClone(Object.freeze([Object.freeze({ a: 1 })])).push(1))
+            let deep = 1
+            for (let i = 0; i < 700; i++) deep = [deep]
+            let copy = structuredClone(deep), depth = 0
+            while (Array.isArray(copy)) { copy = copy[0]; depth++ }
+            log(depth)
+            const e = structuredClone(new DOMException('m', 'AbortError'))
+            log(e.name, e.message, e.code, e instanceof DOMException, structuredClone([, 1]).length)
+        `)).toHaveLength(5)
+    })
+
+    test('events agree with the host', () => {
+        agree(`
+            const target = new EventTarget, order = name => () => { log(name) }
+            const twice = order('twice')
+            target.addEventListener('x', twice); target.addEventListener('x', twice); target.addEventListener('x', twice, true)
+            target.addEventListener('x', order('once'), { once: true })
+            target.addEventListener('x', { handleEvent(e) { log(this !== target, e.type, e.target === target) } })
+            target.addEventListener('x', function (e) { log(this === target); e.preventDefault() })
+            target.addEventListener('x', null)
+            log(target.dispatchEvent(new Event('x')), target.dispatchEvent(new Event('x', { cancelable: true })))
+            target.removeEventListener('x', twice)
+            const event = new CustomEvent('x', { detail: { a: 1 }, bubbles: true })
+            log(target.dispatchEvent(event), event.detail.a, event.bubbles, event.cancelable, event.defaultPrevented, event.currentTarget, event.eventPhase)
+            log(String(event), String(target), Event.AT_TARGET, event.isTrusted, new CustomEvent('y').detail)
+            const other = new EventTarget
+            other.addEventListener('y', e => { log(1); e.stopImmediatePropagation(); other.addEventListener('y', order('late')) })
+            other.addEventListener('y', order('never'))
+            other.dispatchEvent(new Event('y'))
+            class Mine extends EventTarget { constructor() { super(); this.addEventListener('q', () => log('mine')) } }
+            new Mine().dispatchEvent(new Event('q'))
+            for (const f of [() => new Event, () => target.dispatchEvent({}), () => target.addEventListener('x', 1), () => new AbortSignal]) {
+                try { f(); log('no error') } catch (error) { log(error.name) }
+            }
+        `)
+    })
+
+    test('an event knows where it is', () => {
+        expect(start({ globals: true }).evaluateSync(`
+            const target = new EventTarget, seen = []
+            for (let i = 0; i < 2; i++) target.addEventListener('x', e => { seen.push(e.currentTarget === target, e.eventPhase, e.composedPath().length) }, i === 1)
+            target.addEventListener('x', e => { try { target.dispatchEvent(e) } catch (error) { seen.push(error.name) } })
+            const e = new Event('x')
+            target.dispatchEvent(e)
+            ;[...seen, e.currentTarget, e.eventPhase, e.composedPath().length]
+        `)).toEqual([true, 2, 1, true, 2, 1, 'InvalidStateError', null, 0, 0])
+    })
+
+    test('AbortController agrees with the host', () => {
+        agree(`
+            const first = new AbortController, last = new AbortController, chain = AbortSignal.any([AbortSignal.any([first.signal]), last.signal])
+            chain.addEventListener('abort', () => log('chain', chain.reason))
+            last.abort(1); first.abort(2)
+            const a = new AbortController, b = new AbortController, target = new EventTarget
+            const any = AbortSignal.any([a.signal, b.signal])
+            any.onabort = function (e) { log('any', this === any, e.type, any.reason) }
+            a.signal.addEventListener('abort', () => { log('a', a.signal.aborted, any.aborted) })
+            target.addEventListener('x', () => log('x'), { signal: a.signal })
+            target.dispatchEvent(new Event('x'))
+            a.signal.throwIfAborted()
+            a.abort('first'); a.abort('second'); b.abort()
+            target.dispatchEvent(new Event('x'))
+            target.addEventListener('x', () => log('x'), { signal: a.signal })
+            target.dispatchEvent(new Event('x'))
+            log(a.signal.reason, any.reason, b.signal.reason.name, b.signal.reason.code, b.signal.reason instanceof DOMException)
+            try { a.signal.throwIfAborted() } catch (e) { log(e) }
+            log(AbortSignal.abort().aborted, AbortSignal.abort(3).reason, AbortSignal.any([AbortSignal.abort(4)]).reason, AbortSignal.any([]).aborted)
+            log(String(a), String(a.signal), a.signal.onabort)
+        `)
+    })
+
+    test('the host hears of an error in a listener, and signals can time out', async () => {
+        jest.useFakeTimers()
+        const errors: unknown[] = []
+        const session = start({ globals: true, onUnhandledError: error => errors.push(error.message) })
+        const result = session.evaluate(`
+            const target = new EventTarget
+            target.addEventListener('x', () => { throw new Error('in a listener') })
+            target.addEventListener('x', () => { globalThis.isSecondCalled = true })
+            target.dispatchEvent(new Event('x'))
+            new Promise(done => { const s = AbortSignal.timeout(10); s.onabort = () => done([s.reason.name, isSecondCalled]) })
+        `)
+        await pass(20)
+        expect(await result).toEqual(['TimeoutError', true])
+        expect(errors).toEqual(['in a listener'])
+    })
+
+    test('performance and crypto', () => {
+        let now = 5000
+        const asked: number[] = []
+        const session = start({ globals: true, now: () => now, randomBytes: length => { asked.push(length); return new Uint8Array(length).fill(255) } })
+        session.evaluateSync('0')
+        now = 5250
+        expect(session.evaluateSync('[performance.now(), performance.timeOrigin]')).toEqual([250, 5000])
+        expect(session.evaluateSync('const list = new Uint16Array(4); [crypto.getRandomValues(list.subarray(1, 3)).length, ...list]')).toEqual([2, 0, 65535, 65535, 0])
+        expect(session.evaluateSync('crypto.randomUUID()')).toBe('ffffffff-ffff-4fff-bfff-ffffffffffff')
+        expect(asked).toEqual([4, 16])
+        expect(session.evaluateSync(`[[1], new Float64Array(1), new Uint8Array(65537)].map(value => {
+            try { crypto.getRandomValues(value) } catch (error) { return error.name }
+        })`)).toEqual(['TypeMismatchError', 'TypeMismatchError', 'QuotaExceededError'])
+        const [a, b] = start({ globals: ['crypto'] }).evaluateSync('[crypto.randomUUID(), crypto.randomUUID()]') as string[]
+        expect(a).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
+        expect(a).not.toBe(b)
     })
 
     test('text and base64 agree with the host', () => {

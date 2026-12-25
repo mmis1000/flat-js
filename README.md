@@ -122,7 +122,7 @@ Run `node --js-immutable-arraybuffer scripts/test262-modules.js` on Node 26 afte
 const { createSession } = require('flat-js-next/embed')
 
 const session = createSession({
-  globals: true, // or some of 'console', 'timers', 'queueMicrotask', 'structuredClone', 'encoding', 'url'
+  globals: true, // or some of 'console', 'timers', 'queueMicrotask', 'structuredClone', 'encoding', 'url', 'events', 'performance', 'crypto'
   timeZone: 'Europe/Berlin', // of Date, Intl and Temporal.Now; UTC by default
   limits: { timeMs: 1000, memoryBytes: 64 * 1024 * 1024 },
 })
@@ -130,6 +130,8 @@ await session.evaluate('Promise.resolve(6 * 7)') // 42
 session.evaluateSync('[1, 2].map(x => x * 2)') // [2, 4]
 session.close()
 ```
+
+`'events'` stands for `EventTarget`, `Event`, `CustomEvent`, `AbortController` and `AbortSignal`. `performance.now()` counts from the first script on the session's clock, which the `now` option provides. `crypto` has `getRandomValues` and `randomUUID`; their bytes come from the host, or from the `randomBytes` option.
 
 Values are copied in both directions: plain objects, arrays, `Date`, `RegExp`, `Map`, `Set`, buffers, errors, BigInt and all other primitives except symbols. Errors that the script throws arrive as `GuestError` with the script's own stack.
 
@@ -301,6 +303,8 @@ Outside Node.js, pass the VM yourself: `createSession({ wasm: await WebAssembly.
 const bytes = serializeBytecode(compiler.script(source, 'name.js')) // from flat-js-next/embed
 new Session({ wasm }).evaluateSync(deserializeBytecode(bytes)) // from flat-js-next/embed/runtime
 ```
+
+Only run bytecode that you compiled yourself. The VM does not verify it, so bytecode from others can break the session, or do what no script can. Take source text from untrusted users, not bytecode.
 
 ---
 

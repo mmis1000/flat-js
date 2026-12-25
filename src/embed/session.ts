@@ -8,12 +8,14 @@ import {
 import { facade, ModuleRegistry, type Graph, type ModuleHooks, type ModuleRecord, type ValueModule } from './modules'
 import { prelude } from './prelude'
 
-export type GlobalName = 'console' | 'timers' | 'queueMicrotask' | 'structuredClone' | 'encoding' | 'url'
+export type GlobalName =
+    'console' | 'timers' | 'queueMicrotask' | 'structuredClone' | 'encoding' | 'url' | 'events' | 'performance' | 'crypto'
 export type ConsoleLevel = 'debug' | 'log' | 'info' | 'warn' | 'error' | 'trace'
 
 /** The host may call the guest from a host call, which may call the host, and so on this many times. */
 const MAX_NESTING = 64
-const ALL_GLOBALS: GlobalName[] = ['console', 'timers', 'queueMicrotask', 'structuredClone', 'encoding', 'url']
+const ALL_GLOBALS: GlobalName[] =
+    ['console', 'timers', 'queueMicrotask', 'structuredClone', 'encoding', 'url', 'events', 'performance', 'crypto']
 
 export interface Limits {
     /** Time that one script, module or callback may run, without the time it waits for the host. Default: no limit */
@@ -64,6 +66,8 @@ export interface SessionOptions {
     timeZone?: string
     /** Seed of `Math.random`. Default: random, or for a restored session the state it was saved with */
     randomSeed?: bigint
+    /** Random bytes for the guest's `crypto`. Default: `crypto.getRandomValues` of the host */
+    randomBytes?: (length: number) => Uint8Array
     onHostCall?: (call: HostCall) => void
     /** Default: the console of the host */
     onConsole?: (level: ConsoleLevel, args: unknown[]) => void
@@ -621,6 +625,13 @@ export class Session {
                 if (this.#isFull()) return
                 this.#reply()
                 this.#import(id, specifier, type, referrer, realm)
+                return
+            }
+            case 'random': {
+                const length = Math.min(Number(message[1]) || 0, 65536)
+                const random = (this.#options.randomBytes ?? (n => crypto.getRandomValues(new Uint8Array(n))))(length)
+                const { node, bytes } = encode(Uint8Array.from(random))
+                this.#reply([true, node], bytes)
                 return
             }
             case 'url':
