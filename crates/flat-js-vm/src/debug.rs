@@ -285,7 +285,7 @@ impl Vm {
                 }
                 HeapObj::TypedArray(t) => ("object", format!("TypedArray({})", t.length), true),
                 HeapObj::ArrayBuffer(ab) => ("object", format!("ArrayBuffer({})", ab.data.len()), false),
-                HeapObj::Proxy(_) => ("object", "Proxy".to_string(), false),
+                HeapObj::Proxy(_) => ("object", "Proxy".to_string(), true),
                 HeapObj::Env(_) => ("object", "[Scope]".to_string(), false),
                 _ => ("object", "{…}".to_string(), true),
             };
@@ -529,6 +529,16 @@ impl Vm {
                     self.write_value_descriptor_json(&mut out, v);
                     out.push('}');
                     count += 1;
+                }
+            }
+            HeapObj::Proxy(proxy) => {
+                let parts = [("[[Target]]", Some(proxy.target)), ("[[Handler]]", proxy.handler)];
+                for (name, part) in parts {
+                    if !first { out.push(','); }
+                    first = false;
+                    let _ = write!(out, "{{\"name\":\"{name}\",");
+                    self.write_value_descriptor_json(&mut out, part.map_or(JsValue::NULL, JsValue::from_obj));
+                    out.push('}');
                 }
             }
             _ => {}

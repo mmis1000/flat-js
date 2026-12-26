@@ -127,7 +127,7 @@ test('code for a paused frame can use what its class and function give it', () =
         function plain(c) { return new Other().run(c) }
         plain(new Counter)`
     const inputs = ['this.#count', '#count in this', 'this.#twice()', 'Counter.#made', 'super.hi()', 'new.target === undefined', 'this.#count += 4']
-    const outputs = ['3', 'true', '6', '1', 'base', 'true', '7']
+    const outputs = ['3', 'true', '6', '1', "'base'", 'true', '7']
     const unknown = /Undeclared private name/
 
     const session = createRustSession(wasm, api, true)

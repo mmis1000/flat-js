@@ -9,6 +9,7 @@ pub mod bytecode;
 pub mod debug;
 pub mod heap;
 mod index;
+mod inspect;
 pub mod limits;
 pub mod intl_data;
 pub mod locale;
@@ -333,6 +334,36 @@ pub extern "C" fn vm_format_error(handle: u32) -> u32 {
         slot.io_buf.clear();
         slot.io_buf.extend_from_slice(s.as_bytes());
         slot.io_buf.len() as u32
+    }
+}
+
+/// Text for a value as the console of a browser shows it. No code of the program runs for it.
+unsafe fn inspect(handle: u32, is_plain: bool, value_of: impl FnOnce(&vm::Vm) -> JsValue) -> u32 {
+    let Some(slot) = get_slot_mut(handle) else { return 0 };
+    let value = value_of(&slot.vm);
+    let text = slot.vm.inspect_value(value, is_plain);
+    slot.io_buf.clear();
+    slot.io_buf.extend_from_slice(text.as_bytes());
+    slot.io_buf.len() as u32
+}
+
+/// As `vm_format_result`, with the text of `inspect`
+#[no_mangle]
+pub extern "C" fn vm_inspect_result(handle: u32) -> u32 {
+    unsafe { inspect(handle, false, |vm| vm.last_result()) }
+}
+
+/// As `vm_format_error`, with the text of `inspect`
+#[no_mangle]
+pub extern "C" fn vm_inspect_error(handle: u32) -> u32 {
+    unsafe { inspect(handle, false, |vm| vm.last_error()) }
+}
+
+/// As `vm_host_call_arg_string`, with the text of `inspect`. Only strings inside of objects have quotes.
+#[no_mangle]
+pub extern "C" fn vm_inspect_arg(handle: u32, idx: u32) -> u32 {
+    unsafe {
+        inspect(handle, true, |vm| vm.pending_host_call().and_then(|hc| hc.args.get(idx as usize).copied()).unwrap_or(JsValue::UNDEFINED))
     }
 }
 

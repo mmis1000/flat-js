@@ -164,6 +164,7 @@ import {
     RustDebugScope,
     RustVmSession,
     VM_STATUS,
+    type RustHostHandler,
 } from './rust-vm-adapter'
 import { createRustSession, restoreRustSession, type RustHostApi } from './rust-host'
 import { loadPane, loadRepl, savePane, saveRepl, type SavedRepl } from './rust-repl-storage'
@@ -265,29 +266,10 @@ console.log([...range(1, 10)])
 ]
 
 const HOST_SETUP = `(host, publish) => {
-    const { stringify } = JSON
-    const toText = String
-    const { print, clear } = host
-    const format = value => {
-        if (typeof value === 'object' && value !== null) {
-            try { return stringify(value, null, 2) } catch {}
-        }
-        return toText(value)
-    }
-    // Later scripts can replace array methods and iterators, so this uses neither
-    const write = args => {
-        let text = ''
-        for (let i = 0; i < args.length; i++) text += (i > 0 ? ' ' : '') + format(args[i])
-        print(text)
-    }
+    const { clear, print, log, info, warn, error } = host
     publish('clear', clear)
-    publish('print', function print(...args) { write(args) })
-    publish('console', {
-        log(...args) { write(args) },
-        info(...args) { write(args) },
-        warn(...args) { write(args) },
-        error(...args) { write(args) },
-    })
+    publish('print', print)
+    publish('console', { log, info, warn, error })
 }`
 
 function sameSourceLoc(
@@ -643,17 +625,15 @@ export default defineComponent({
             return this.wasmModule ??= markRaw(await loadRustVmModule(wasmUrl))
         },
         hostApi(): RustHostApi {
-            return {
-                setup: HOST_SETUP,
-                functions: {
-                    print: ctx => {
-                        this.result += ctx.argString(0) + '\n'
-                    },
-                    clear: () => {
-                        this.result = ''
-                    },
-                },
+            const print: RustHostHandler = ctx => {
+                const texts = Array.from({ length: ctx.argc }, (_, i) => ctx.argInspect(i))
+                this.result += texts.join(' ') + '\n'
             }
+            const clear = () => {
+                this.result = ''
+            }
+            // A saved VM finds them by their position, so new ones go to the end
+            return { setup: HOST_SETUP, functions: { print, clear, log: print, info: print, warn: print, error: print } }
         },
         async getSession(): Promise<RustVmSession> {
             if (!this.session) this.session = markRaw(createRustSession(await this.loadWasm(), this.hostApi(), true))
@@ -690,12 +670,12 @@ export default defineComponent({
             }
         },
         /** Run the promise jobs. Kill can stop them. */
-        async runJobs(session: Pick<RustVmSession, 'drainMicrotasks' | 'formatError' | 'formatVmError' | 'stop'>, run: number) {
+        async runJobs(session: Pick<RustVmSession, 'drainMicrotasks' | 'inspectError' | 'formatVmError' | 'stop'>, run: number) {
             while (this.runId === run) {
                 const st = session.drainMicrotasks(50000)
                 if (st === VM_STATUS.DONE) return
                 if (st === VM_STATUS.THROWN) {
-                    this.result += `Uncaught (in promise): ${session.formatError()}\n`
+                    this.result += `Uncaught (in promise): ${session.inspectError()}\n`
                 } else if (st === VM_STATUS.ERROR) {
                     this.result += `VM Error: ${session.formatVmError()}\n`
                     session.stop()
@@ -738,7 +718,7 @@ export default defineComponent({
                 if (st === VM_STATUS.THROWN) {
                     const cur = this.moduleOrder[this.moduleIndex]
                     if (cur) session.moduleMarkFinished(cur.vmModId, true)
-                    this.result += `Uncaught: ${session.formatError()}\n`
+                    this.result += `Uncaught: ${session.inspectError()}\n`
                     return false
                 }
                 if (st === VM_STATUS.ERROR) {
@@ -787,7 +767,7 @@ export default defineComponent({
                 if (st === VM_STATUS.THROWN) {
                     const cur = this.moduleOrder[this.moduleIndex]
                     if (cur) session.moduleMarkFinished(cur.vmModId, true)
-                    this.result += `Uncaught: ${session.formatError()}\n`
+                    this.result += `Uncaught: ${session.inspectError()}\n`
                     done = true
                     break
                 }
@@ -846,7 +826,7 @@ export default defineComponent({
                         if (st === VM_STATUS.THROWN) {
                             const cur = this.moduleOrder[this.moduleIndex]
                             if (cur) session.moduleMarkFinished(cur.vmModId, true)
-                            this.result += `Uncaught: ${session.formatError()}\n`
+                            this.result += `Uncaught: ${session.inspectError()}\n`
                             finished = true
                             break
                         }
@@ -1009,7 +989,7 @@ export default defineComponent({
                         rs.stop()
                         break
                     }
-                    this.result += st === VM_STATUS.DONE ? rs.formatResult() + '\n' : `Uncaught: ${rs.formatError()}\n`
+                    this.result += st === VM_STATUS.DONE ? rs.inspectResult() + '\n' : `Uncaught: ${rs.inspectError()}\n`
                     await this.runJobs(rs, run)
                     break
                 }

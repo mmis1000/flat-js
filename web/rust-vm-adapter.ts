@@ -74,6 +74,9 @@ export interface RustVmExports {
     vm_format_result(handle: number): number
     vm_format_error(handle: number): number
     vm_format_vm_error(handle: number): number
+    vm_inspect_result(handle: number): number
+    vm_inspect_error(handle: number): number
+    vm_inspect_arg(handle: number, i: number): number
     vm_compile_source(handle: number): number
     vm_compile_flags(handle: number): number
     vm_has_private_name(handle: number, len: number): number
@@ -162,6 +165,8 @@ export type RustHostHandler = (ctx: {
     argBits(i: number): bigint
     argNumber(i: number): number
     argString(i: number): string
+    /** Text as in the console of a browser. No code of the program runs for it, as a getter or a trap of a proxy. */
+    argInspect(i: number): string
     returnUndefined(): void
     returnBoolean(b: boolean): void
     returnNumber(v: number): void
@@ -418,6 +423,15 @@ export class RustVmSession {
         return this.readIoString(this.exp.vm_format_error(this.handle))
     }
 
+    /** Text as in the console of a browser. No code of the program runs for it. */
+    inspectResult(): string {
+        return this.readIoString(this.exp.vm_inspect_result(this.handle))
+    }
+
+    inspectError(): string {
+        return this.readIoString(this.exp.vm_inspect_error(this.handle))
+    }
+
     formatVmError(): string {
         return this.readIoString(this.exp.vm_format_vm_error(this.handle))
     }
@@ -443,6 +457,7 @@ export class RustVmSession {
                 const len = this.exp.vm_host_call_arg_string(this.handle, i)
                 return this.readIoString(len)
             },
+            argInspect: (i: number) => this.readIoString(this.exp.vm_inspect_arg(this.handle, i)),
             returnUndefined: () => {
                 if (returned) return
                 returned = true
@@ -579,10 +594,10 @@ export class RustVmSession {
             while (true) {
                 const st = this.step(50000)
                 if (st === VM_STATUS.DONE) {
-                    return { ok: true, value: this.formatResult() }
+                    return { ok: true, value: this.inspectResult() }
                 }
                 if (st === VM_STATUS.THROWN) {
-                    return { ok: false, error: this.formatError() }
+                    return { ok: false, error: this.inspectError() }
                 }
                 if (st === VM_STATUS.ERROR) {
                     return { ok: false, error: this.formatVmError() }

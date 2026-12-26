@@ -87,15 +87,7 @@ pub(super) fn call_date(
             if !ms.is_finite() {
                 return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Invalid time value"));
             }
-            let (y, m, d, _, h, min, sec, milli) = split_utc_ms(ms);
-            let ystr = if (0..=9999).contains(&y) {
-                format!("{:04}", y)
-            } else if y < 0 {
-                format!("-{:06}", -y)
-            } else {
-                format!("+{:06}", y)
-            };
-            let s = format!("{}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z", ystr, m + 1, d, h, min, sec, milli);
+            let s = date_to_iso(ms).unwrap_or_default();
             Ok(JsValue::from_str(strings.intern_str(&s)))
         }
         B_DATE_TO_UTC_STRING | B_DATE_TO_STRING | B_DATE_TO_DATE_STRING | B_DATE_TO_TIME_STRING => {
@@ -143,6 +135,20 @@ pub(crate) fn time_clip(t: f64) -> f64 {
     }
     let tr = t.trunc();
     if tr == 0.0 { 0.0 } else { tr }
+}
+
+/// `None` for an invalid date
+pub(crate) fn date_to_iso(ms: f64) -> Option<String> {
+    if !ms.is_finite() {
+        return None;
+    }
+    let (y, m, d, _, h, min, sec, milli) = split_utc_ms(ms);
+    let year = match y {
+        0..=9999 => format!("{y:04}"),
+        _ if y < 0 => format!("-{:06}", -y),
+        _ => format!("+{y:06}"),
+    };
+    Some(format!("{year}-{:02}-{d:02}T{h:02}:{min:02}:{sec:02}.{milli:03}Z", m + 1))
 }
 
 pub(super) fn date_this_ms(
