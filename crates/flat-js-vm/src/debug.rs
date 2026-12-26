@@ -551,14 +551,23 @@ impl Vm {
         }
     }
 
+    fn debug_frame_scope(&self, frame_index: usize) -> GcRef {
+        self.collect_logical_frames().get(frame_index).map_or(self.scope, |frame| frame.scope)
+    }
+
+    /// `eval_flag` for code that will run in the scope of a frame
+    pub fn debug_eval_flags(&self, frame_index: usize) -> u32 {
+        self.eval_syntax_flags(self.debug_frame_scope(frame_index))
+    }
+
+    pub fn debug_has_private_name(&mut self, frame_index: usize, name: &str) -> bool {
+        self.has_private_name(self.debug_frame_scope(frame_index), name)
+    }
+
     /// Prepare to run a program in the scope of a frame, while the code that is paused waits. Its promise jobs come after those
     /// of that code.
     pub fn debug_eval_enter(&mut self, frame_index: usize, end: usize) -> Result<(), VmError> {
-        let target_scope = self
-            .collect_logical_frames()
-            .get(frame_index)
-            .map(|f| f.scope)
-            .unwrap_or(self.scope);
+        let target_scope = self.debug_frame_scope(frame_index);
         self.set_aside();
         if let Err(e) = self.prepare_extra(end) {
             self.leave_nested();

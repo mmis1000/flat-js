@@ -1,5 +1,5 @@
 import { SpecialVariable, STATIC_SLOT_NAMELESS } from "../compiler/shared"
-import { Fields, getScopeInternal, SCOPE_DEBUG_PTR, SCOPE_FLAGS, SCOPE_STATIC_SLOTS, SCOPE_STATIC_STORE, TDZ_VALUE, type Scope, type ScopeDebugEntry } from "./shared"
+import { Fields, getScopeInternal, privateFieldBrands, SCOPE_DEBUG_PTR, SCOPE_FLAGS, SCOPE_STATIC_SLOTS, SCOPE_STATIC_STORE, TDZ_VALUE, type Scope, type ScopeDebugEntry } from "./shared"
 
 export const isRuntimeInternalKey = (key: string | symbol) =>
     key === SCOPE_FLAGS
@@ -56,6 +56,25 @@ const readScopeBindingValueForDebug = (scope: Scope, name: string) => {
         throw new ReferenceError(`Cannot access '${name}' before initialization`)
     }
     return value
+}
+
+/**
+ * The options that code has to be compiled with to run in the scopes of a paused frame: the names and the syntax that its class or
+ * function gives it, such as `#private`, `super.x` and `new.target`
+ */
+export const frameCompileOptions = (scopes: readonly Scope[]) => {
+    const find = (name: string) => scopes.findLast(scope => hasScopeBindingForDebug(scope, name))
+    const initializer = find(SpecialVariable.This)
+    return {
+        evalMode: true,
+        allowDirectEvalNewTarget: find(SpecialVariable.NewTarget) !== undefined,
+        allowDirectEvalSuperProperty: find(SpecialVariable.SuperHomeObject) !== undefined,
+        inClassInitializer: initializer !== undefined && hasScopeBindingForDebug(initializer, SpecialVariable.FieldName),
+        hasPrivateName(name: string) {
+            const scope = find('[' + name + ']')
+            return scope !== undefined && privateFieldBrands.has(readScopeBindingValueForDebug(scope, '[' + name + ']') as object)
+        },
+    }
 }
 
 export const getScopeDebugEntries = (scope: Scope, debugNames: readonly string[] = []): ScopeDebugEntry[] =>

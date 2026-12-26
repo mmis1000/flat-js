@@ -113,3 +113,32 @@ test('stopping a program keeps the VM', () => {
     }
     expect(run(reopen(session, true), 'kept.a')).toBe('1')
 })
+
+test('code for a paused frame can use what its class and function give it', () => {
+    const code = `class Base { hi() { return "base" } }
+        class Counter extends Base {
+            #count = 3
+            static #made = 1
+            #twice() { return this.#count * 2 }
+            hi() { return "own" }
+            read() { return (() => { debugger; return this.#count })() }
+        }
+        class Other { #other = 1; run(c) { return c.read() } }
+        function plain(c) { return new Other().run(c) }
+        plain(new Counter)`
+    const inputs = ['this.#count', '#count in this', 'this.#twice()', 'Counter.#made', 'super.hi()', 'new.target === undefined', 'this.#count += 4']
+    const outputs = ['3', 'true', '6', '1', 'base', 'true', '7']
+    const unknown = /Undeclared private name/
+
+    const session = createRustSession(wasm, api, true)
+    start(session, code)
+    expect(session.step(1e6)).toBe(VM_STATUS.DEBUGGER_PAUSE)
+    const evaluate = (frame: number, text: string) => session.evalInFrame(frame, compile(text, session.frameCompileOptions(frame))[0])
+    expect(inputs.map(text => evaluate(0, text))).toEqual(outputs.map(value => ({ ok: true, value })))
+    const names = session.getFrames().map(frame => frame.name)
+    expect(evaluate(names.indexOf('run'), 'this.#other')).toEqual({ ok: true, value: '1' })
+    for (const [frame, text] of [[0, 'this.#other'], [names.indexOf('run'), 'c.#count'], [names.indexOf('plain'), 'c.#count']] as const) {
+        expect(() => evaluate(frame, text)).toThrow(unknown)
+    }
+    expect(() => evaluate(names.length - 1, 'super.hi()')).toThrow(SyntaxError)
+})

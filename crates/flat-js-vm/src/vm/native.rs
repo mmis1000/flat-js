@@ -52,18 +52,7 @@ impl Vm {
                         compile_flags |= eval_flag::STRICT;
                     }
                     if direct_eval {
-                        if self.heap.env_resolve_opt(self.scope, self.wk.special_new_target).map_or(false, |(er, _)| er != self.root_env) {
-                            compile_flags |= eval_flag::NEW_TARGET;
-                        }
-                        if self.heap.env_resolve_opt(self.scope, self.wk.special_super_home).is_some() {
-                            compile_flags |= eval_flag::SUPER_PROPERTY;
-                        }
-                        let k_ici = self.wk.special_in_class_init;
-                        if let Some((er, slot)) = self.heap.env_resolve_opt(self.scope, k_ici) {
-                            if self.heap.get_env(er).get_slot(slot) == JsValue::TRUE {
-                                compile_flags |= eval_flag::IN_CLASS_INITIALIZER;
-                            }
-                        }
+                        compile_flags |= self.eval_syntax_flags(self.scope);
                     }
                     self.compile_requests += 1;
                     self.pending_compile = Some(PendingCompile {

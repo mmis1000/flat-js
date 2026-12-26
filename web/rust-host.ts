@@ -1,4 +1,5 @@
 import { compile } from '../src'
+import { EvalFlag } from '../src/compiler/shared'
 import { boot } from '../src/embed/session'
 import { RustVmSession, VM_STATUS, type RustHostHandler } from './rust-vm-adapter'
 
@@ -16,11 +17,11 @@ function newSession(vm: ConstructorParameters<typeof RustVmSession>[0]): RustVmS
     return new RustVmSession(vm, (src, flags, hasPrivateName) => {
         const [words] = compile(src, {
             evalMode: true,
-            runtimeEval: (flags & 1) !== 0,
-            withStrict: (flags & 2) !== 0,
-            allowDirectEvalNewTarget: (flags & 4) !== 0,
-            allowDirectEvalSuperProperty: (flags & 8) !== 0,
-            inClassInitializer: (flags & 16) !== 0,
+            runtimeEval: (flags & EvalFlag.RuntimeEval) !== 0,
+            withStrict: (flags & EvalFlag.Strict) !== 0,
+            allowDirectEvalNewTarget: (flags & EvalFlag.NewTarget) !== 0,
+            allowDirectEvalSuperProperty: (flags & EvalFlag.SuperProperty) !== 0,
+            inClassInitializer: (flags & EvalFlag.InClassInitializer) !== 0,
             hasPrivateName,
         })
         return words

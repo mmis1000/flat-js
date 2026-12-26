@@ -226,6 +226,29 @@ impl Vm {
         self.pending_compile.as_ref().map_or(0, |p| p.compile_flags)
     }
 
+    /// What code that is evaluated in `scope` may use besides ordinary syntax, as `eval_flag`
+    pub(crate) fn eval_syntax_flags(&self, scope: GcRef) -> u32 {
+        let resolve = |name| self.heap.env_resolve_opt(scope, name);
+        let mut flags = 0;
+        if resolve(self.wk.special_new_target).is_some_and(|(env, _)| env != self.root_env) {
+            flags |= eval_flag::NEW_TARGET;
+        }
+        if resolve(self.wk.special_super_home).is_some() {
+            flags |= eval_flag::SUPER_PROPERTY;
+        }
+        if resolve(self.wk.special_in_class_init)
+            .is_some_and(|(env, slot)| self.heap.get_env(env).get_slot(slot) == JsValue::TRUE)
+        {
+            flags |= eval_flag::IN_CLASS_INITIALIZER;
+        }
+        flags
+    }
+
+    pub(crate) fn has_private_name(&mut self, scope: GcRef, name: &str) -> bool {
+        let key = self.strings.intern_str(&format!("[{name}]"));
+        self.heap.env_resolve_opt(scope, key).is_some()
+    }
+
     pub fn compile_finish(&mut self, end: usize) -> Result<(), VmError> {
         let pending = self.pending_compile.take().ok_or(VmError::TypeError)?;
         if end < 8 || end > pending.staging_code.len() {

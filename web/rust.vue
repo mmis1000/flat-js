@@ -958,9 +958,9 @@ export default defineComponent({
 
             let evalWords: number[]
             try {
-                [evalWords] = compile(text, { evalMode: true })
+                [evalWords] = compile(text, session.frameCompileOptions(this.selectedFrameIndex))
             } catch (err) {
-                this.printError(err)
+                this.result += String(err) + '\n'
                 return
             }
 

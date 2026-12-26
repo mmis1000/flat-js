@@ -240,7 +240,7 @@ import { ComponentPublicInstance, defineComponent, markRaw } from 'vue'
 import Monaco from './components/monaco.vue'
 import Debugger from './components/debugger.vue'
 import GameCanvas from './components/game-canvas.vue'
-import { Fields, FrameType, materializeScopeStaticBindings, Result, Stack } from '../src/runtime'
+import { Fields, FrameType, frameCompileOptions, materializeScopeStaticBindings, Result, Stack } from '../src/runtime'
 import { DebugInfo } from '../src/compiler'
 import { createSimulationSession, Sim, SimulationRunner, StageMode, TICKS_PER_SECOND } from './game/sim'
 import { CODE_SNIPPETS, CodeSnippet } from './game/code-snippets'
@@ -1098,23 +1098,22 @@ vmLastMovePoly`, { evalMode: true })
             const text = this.replText
             this.replText = ''
 
-            let programData: number[]
-
             this.result += '> ' + text + '\n'
+            const ex = this.execution
+            if (!ex) {
+                this.result += '(no VM)\n'
+                return
+            }
 
+            let programData: number[]
             try {
-                [programData] = compile(text, { evalMode: true })
+                [programData] = compile(text, frameCompileOptions(ex[Fields.scopes]))
             } catch (err) {
-                this.printError(err)
+                this.result += String(err) + '\n'
                 return
             }
 
             try {
-                const ex = this.execution
-                if (!ex) {
-                    this.result += '(no VM)\n'
-                    return
-                }
                 const redirects = this.vmHostRedirects ?? new WeakMap<Function, Function>()
                 const replScopes = [...ex[Fields.scopes]]
                 const frame = ex[Fields.stack][ex[Fields.stack].length - 1]

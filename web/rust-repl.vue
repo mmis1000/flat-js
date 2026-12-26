@@ -967,14 +967,16 @@ export default defineComponent({
             }
         },
         compileReplInput(text: string): number[] {
+            const options = this.state === 'paused' && this.session
+                ? this.session.frameCompileOptions(this.selectedFrameIndex) : { evalMode: true }
             try {
-                const [words] = compile(text, { evalMode: true })
+                const [words] = compile(text, options)
                 return words
             } catch (err) {
                 const trimmed = text.trim()
                 if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
                     try {
-                        const [words] = compile(`(${trimmed})`, { evalMode: true })
+                        const [words] = compile(`(${trimmed})`, options)
                         return words
                     } catch {
                         throw err
@@ -996,7 +998,7 @@ export default defineComponent({
             try {
                 evalWords = this.compileReplInput(text)
             } catch (err) {
-                this.printError(err)
+                this.result += String(err) + '\n'
                 return
             }
 

@@ -1,5 +1,5 @@
 import { compile, OpCode, SpecialVariable } from '../compiler'
-import { Fields, getExecution, getScopeDebugEntries, getScopeDebugPtr, isRuntimeInternalKey, materializeScopeStaticBindings, run } from '../runtime'
+import { Fields, frameCompileOptions, getExecution, getScopeDebugEntries, getScopeDebugPtr, isRuntimeInternalKey, materializeScopeStaticBindings, run } from '../runtime'
 
 test('compiler attaches scope debug names to enter ptr locations', () => {
     const [program, info] = compile(`
@@ -193,4 +193,42 @@ runner()
     const functionEntries = getScopeDebugEntries(functionScope, info.scopeDebugMap.get(functionPtr!) ?? [])
     expect(functionEntries.find(([name]) => name === 'local')?.[1]).toBe(5)
     expect(functionEntries.find(([name]) => name === 'replVar')?.[1]).toBe(7)
+})
+
+test('code for a paused frame can use what its class and function give it', () => {
+    const [program] = compile(`
+class Base { hi() { return "base" } }
+class Counter extends Base {
+    #count = 3
+    static #made = 1
+    #twice() { return this.#count * 2 }
+    hi() { return "own" }
+    read() { return (() => { debugger; return this.#count })() }
+}
+new Counter().read()
+`, { range: true })
+    let scopes: any[] = []
+    let execution: ReturnType<typeof getExecution>
+    execution = getExecution(program, 0, globalThis, [], undefined, [], () => () => {
+        scopes = execution[Fields.scopes].slice()
+    }, compile)
+    while (scopes.length === 0) {
+        if (execution[Fields.step](true)[Fields.done]) throw new Error('debugger statement was not reached')
+    }
+
+    const evaluate = (text: string) => {
+        const [code] = compile(text, frameCompileOptions(scopes))
+        const cleanups = scopes.map(materializeScopeStaticBindings)
+        try {
+            return run(code, 0, globalThis, [...scopes], undefined, [], compile)
+        } finally {
+            cleanups.reverse().forEach(cleanup => cleanup())
+        }
+    }
+    const texts = ['this.#count', '#count in this', 'this.#twice()', 'Counter.#made', 'super.hi()', 'new.target', 'this.#count += 4']
+    expect(texts.map(evaluate)).toEqual([3, true, 6, 1, 'base', undefined, 7])
+    expect(() => evaluate('this.#other')).toThrow('Undeclared private name')
+    scopes = [{}]
+    expect(() => evaluate('this.#count')).toThrow('Undeclared private name')
+    expect(() => evaluate('super.hi()')).toThrow(SyntaxError)
 })

@@ -3,8 +3,8 @@
  * including its native ES module FFI, debugger introspection, and REPL evaluation protocol.
  */
 
-import type { DebugInfo } from '../src/compiler'
-import { getProgramFunctionSpans, getProgramSource } from '../src/compiler/shared'
+import type { CompileOptions, DebugInfo } from '../src/compiler'
+import { EvalFlag, getProgramFunctionSpans, getProgramSource } from '../src/compiler/shared'
 import { decodeSource, Program, VM, writeWords, type VmExports } from '../src/embed/image'
 import { loadPortable, savePortable } from '../src/embed/portable'
 import { boot } from '../src/embed/session'
@@ -104,6 +104,8 @@ export interface RustVmExports {
     vm_debug_frames_json(handle: number): number
     vm_debug_scopes_json(handle: number, frameIndex: number): number
     vm_debug_object_props_json(handle: number, objId: number): number
+    vm_debug_eval_flags(handle: number, frameIndex: number): number
+    vm_debug_has_private_name(handle: number, frameIndex: number, len: number): number
     vm_debug_eval_enter(handle: number, frameIndex: number, end: number): number
     vm_debug_eval_exit(handle: number): void
 }
@@ -536,6 +538,21 @@ export class RustVmSession {
                 continue
             }
             return st
+        }
+    }
+
+    /**
+     * The options that code for `evalInFrame` has to be compiled with: the names and the syntax that the frame's class or function
+     * gives it, such as `#private`, `super.x` and `new.target`
+     */
+    frameCompileOptions(frameIndex: number): CompileOptions {
+        const flags = this.exp.vm_debug_eval_flags(this.handle, frameIndex)
+        return {
+            evalMode: true,
+            allowDirectEvalNewTarget: (flags & EvalFlag.NewTarget) !== 0,
+            allowDirectEvalSuperProperty: (flags & EvalFlag.SuperProperty) !== 0,
+            inClassInitializer: (flags & EvalFlag.InClassInitializer) !== 0,
+            hasPrivateName: name => this.exp.vm_debug_has_private_name(this.handle, frameIndex, this.writeIoString(name)) !== 0,
         }
     }
 

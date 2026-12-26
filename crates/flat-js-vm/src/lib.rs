@@ -380,13 +380,8 @@ pub extern "C" fn vm_has_private_name(handle: u32, len: u32) -> i32 {
     unsafe {
         let Some(slot) = get_slot_mut(handle) else { return 0; };
         let l = (len as usize).min(slot.io_buf.len());
-        let name = match core::str::from_utf8(&slot.io_buf[..l]) {
-            Ok(s) => s,
-            Err(_) => return 0,
-        };
-        let key_str = format!("[{name}]");
-        let k = slot.vm.strings.intern_str(&key_str);
-        if slot.vm.heap.env_resolve_opt(slot.vm.scope, k).is_some() { 1 } else { 0 }
+        let Ok(name) = core::str::from_utf8(&slot.io_buf[..l]) else { return 0; };
+        slot.vm.has_private_name(slot.vm.scope, name) as i32
     }
 }
 
@@ -1084,6 +1079,23 @@ pub extern "C" fn vm_debug_object_props_json(handle: u32, obj_id: u32) -> u32 {
         slot.io_buf.clear();
         slot.io_buf.extend_from_slice(s.as_bytes());
         slot.io_buf.len() as u32
+    }
+}
+
+/// What the compiler has to allow in code for `vm_debug_eval_enter`, as `vm_compile_flags`
+#[no_mangle]
+pub extern "C" fn vm_debug_eval_flags(handle: u32, frame_index: u32) -> u32 {
+    unsafe { get_slot_mut(handle).map_or(0, |slot| slot.vm.debug_eval_flags(frame_index as usize)) }
+}
+
+/// `vm_has_private_name` for the scope of a frame
+#[no_mangle]
+pub extern "C" fn vm_debug_has_private_name(handle: u32, frame_index: u32, len: u32) -> i32 {
+    unsafe {
+        let Some(slot) = get_slot_mut(handle) else { return 0; };
+        let l = (len as usize).min(slot.io_buf.len());
+        let Ok(name) = core::str::from_utf8(&slot.io_buf[..l]) else { return 0; };
+        slot.vm.debug_has_private_name(frame_index as usize, name) as i32
     }
 }
 

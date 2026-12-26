@@ -134,6 +134,7 @@ import { compile, type DebugInfo } from '../src/compiler'
 import {
     Fields,
     FrameType,
+    frameCompileOptions,
     getExecution,
     materializeScopeStaticBindings,
     run,
@@ -1185,7 +1186,7 @@ export default defineComponent({
                     this.replOutput += '(no VM)\n'
                     return
                 }
-                const [programData] = compile(text, { evalMode: true })
+                const [programData] = compile(text, frameCompileOptions(execution[Fields.scopes]))
                 const replScopes = [...execution[Fields.scopes]]
                 const frame = execution[Fields.stack][execution[Fields.stack].length - 1]
                 const variableEnvironmentScope = frame?.[Fields.variableEnvironment] ?? null
