@@ -147,6 +147,7 @@
 <script lang="ts">
 import { ComponentPublicInstance, defineComponent, markRaw, toRaw } from 'vue'
 import FileTabs from './components/file-tabs.vue'
+import { Breakpoints } from './breakpoints'
 import SiteHeader from './components/site-header.vue'
 import Monaco from './components/monaco.vue'
 import RustDebugger from './components/rust-debugger.vue'
@@ -447,15 +448,6 @@ export default defineComponent({
             if (!section) return null
             const [r1, c1, r2, c2] = pos
             return { file: section.name, range: [r1 + 1, c1 + 1, r2 + 1, c2 + 1] }
-        },
-        getBreakpointLinesInPos(progId: number, pos: [number, number, number, number] | undefined): string[] {
-            const mapped = this.mapSourcePos(progId, pos)
-            if (!mapped) return []
-            const targetFile = this.files.find(f => f.name === mapped.file)
-            if (!targetFile) return []
-            return targetFile.breakpoints
-                .filter(line => line >= mapped.range[0] && line <= mapped.range[2])
-                .map(line => mapped.file + ':' + line)
         },
         startCurrentModule(session: Pick<RustVmSession, 'moduleStartEvaluate'>): boolean {
             const mod = this.moduleOrder[this.moduleIndex]
@@ -812,12 +804,9 @@ export default defineComponent({
             this.state = 'play'
             this.canPause = true
 
-            const initialUserFrame = session.getFrames().find(f => this.progMap.has(f.progId))
-            let prevProgId = initialUserFrame ? initialUserFrame.progId : session.getCurrentProgId()
-            let prevPos = this.resolveVisiblePos(prevProgId, initialUserFrame ? initialUserFrame.pc : session.getCurrentPc())
-            const ignoredLines = new Set<string>(
-                resumedFromPause ? this.getBreakpointLinesInPos(prevProgId, prevPos) : []
-            )
+            // Where it stopped. That place cannot stop it again before it has left.
+            let leaving = resumedFromPause ? [session.getCurrentProgId(), session.getCurrentPc()] : null
+            const breakpoints = new Breakpoints()
 
             try {
                 let finished = false
@@ -826,28 +815,18 @@ export default defineComponent({
                     const checkBreakpoints = this.hasAnyBreakpoints()
 
                     while (this.runId === run && !finished && performance.now() - sliceStart < 12) {
-                        const st = session.step(checkBreakpoints ? 1 : 5000)
+                        if (checkBreakpoints || leaving) {
+                            const progId = session.getCurrentProgId()
+                            const pc = session.getCurrentPc()
+                            if (leaving && (leaving[0] !== progId || leaving[1] !== pc)) leaving = null
+                            if (!leaving && breakpoints.has(this.files, this.progMap.get(progId), pc)) {
+                                await this.pause()
+                                return
+                            }
+                        }
+                        const st = session.step(checkBreakpoints || leaving ? 1 : 5000)
                         if (st === VM_STATUS.DONE) {
                             if (this.advanceModuleOnDone(session)) {
-                                if (checkBreakpoints) {
-                                    const nextProgId = session.getCurrentProgId()
-                                    const nextPc = session.getCurrentPc()
-                                    if (!this.isInternalAtPc(nextProgId, nextPc)) {
-                                        const nextPos = this.getPosAtPc(nextProgId, nextPc)
-                                        if (nextPos && !sameSourceLoc(nextProgId, nextPos, prevProgId, prevPos)) {
-                                            const bpLines = this.getBreakpointLinesInPos(nextProgId, nextPos)
-                                            if (ignoredLines.size > 0 && !bpLines.some(l => ignoredLines.has(l))) {
-                                                ignoredLines.clear()
-                                            }
-                                            prevProgId = nextProgId
-                                            prevPos = nextPos
-                                            if (bpLines.some(l => !ignoredLines.has(l))) {
-                                                await this.pause()
-                                                return
-                                            }
-                                        }
-                                    }
-                                }
                                 continue
                             }
                             finished = true
@@ -866,28 +845,9 @@ export default defineComponent({
                             finished = true
                             break
                         }
-                        if (st === VM_STATUS.DEBUGGER_PAUSE) {
+                        if (st === VM_STATUS.DEBUGGER_PAUSE && !leaving) {
                             await this.pause()
                             return
-                        }
-                        if (checkBreakpoints) {
-                            const progId = session.getCurrentProgId()
-                            const pc = session.getCurrentPc()
-                            if (!this.isInternalAtPc(progId, pc)) {
-                                const pos = this.getPosAtPc(progId, pc)
-                                if (pos && !sameSourceLoc(progId, pos, prevProgId, prevPos)) {
-                                    const bpLines = this.getBreakpointLinesInPos(progId, pos)
-                                    if (ignoredLines.size > 0 && !bpLines.some(l => ignoredLines.has(l))) {
-                                        ignoredLines.clear()
-                                    }
-                                    prevProgId = progId
-                                    prevPos = pos
-                                    if (bpLines.some(l => !ignoredLines.has(l))) {
-                                        await this.pause()
-                                        return
-                                    }
-                                }
-                            }
                         }
                     }
 

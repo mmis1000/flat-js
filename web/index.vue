@@ -223,6 +223,7 @@
 
 <script lang="ts">
 import FileTabs from './components/file-tabs.vue'
+import { Breakpoints } from './breakpoints'
 import SiteHeader from './components/site-header.vue'
 import { useWorkspace } from './workspace'
 import { entryName, sourceFile, arenaExample, linkProject } from './module-project'
@@ -381,6 +382,8 @@ export default defineComponent({
             highlights: <[number, number, number, number][]>[],
             selectedDebugFrameIndex: null as number | null,
             debugPausePtr: null as number | null,
+            /** A `debugger` statement that execution stands on when it resumes */
+            skipDebuggerPtr: null as number | null,
             sim: null as Sim | null,
             simRunner: null as SimulationRunner | null,
             /** Coalesce Monaco/debug updates to one paint per frame (avoids freezing at high tick rates). */
@@ -604,13 +607,6 @@ export default defineComponent({
             }
             this.currentFile.breakpoints = [...points].sort((a, b) => a - b)
         },
-        getBreakpointLinesInPos(pos: [number, number, number, number] | undefined): string[] {
-            const program = this.execution?.[Fields.stack].at(-1)?.[Fields.programSection]
-            const name = program && this.sections.get(program)?.name
-            const file = this.files.find(item => item.name === name)
-            if (!pos || !file) return []
-            return file.breakpoints.filter(line => line > pos[0] && line <= pos[2] + 1).map(line => name + ':' + line)
-        },
         cancelDebugHighlightRaf() {
             if (this.highlightRafId) {
                 cancelAnimationFrame(this.highlightRafId)
@@ -677,6 +673,7 @@ export default defineComponent({
         },
         getDebugPauseCallback() {
             return (ptr?: number) => {
+                if (ptr !== undefined && ptr === this.skipDebuggerPtr) return
                 this.pause(typeof ptr === 'number' ? ptr : null)
             }
         },
@@ -808,6 +805,7 @@ export default defineComponent({
         },
         async runExecution() {
             const resumedFromPause = this.state === 'paused'
+            const pausePtr = this.debugPausePtr
             this.debugPausePtr = null
             this.state = 'play'
             const execution = this.execution
@@ -828,9 +826,10 @@ export default defineComponent({
 
             let prevPos = getPos()
             let previousProgram = execution[Fields.stack].at(-1)?.[Fields.programSection]
-            const ignoredBreakpointLines = new Set(
-                resumedFromPause ? this.getBreakpointLinesInPos(prevPos) : []
-            )
+            // Where it stopped. That place cannot stop it again before it has left.
+            let leaving = resumedFromPause ? { program: previousProgram, ptr: execution[Fields.ptr] } : null
+            this.skipDebuggerPtr = leaving && (pausePtr ?? leaving.ptr) === leaving.ptr ? leaving.ptr : null
+            const breakpoints = new Breakpoints()
             const TICK_MS = 1000 / TICKS_PER_SECOND
             // Browsers clamp setTimeout to ~4ms; below that, batch multiple sim ticks per wake.
             const MIN_TIMER_MS = 4
@@ -879,7 +878,16 @@ export default defineComponent({
                             && !highlightChanged
                             && !sim.vmBarrierBlocksExecution()
                         ) {
+                            const startProgram = execution[Fields.stack].at(-1)?.[Fields.programSection]
+                            const startPtr = execution[Fields.ptr]
+                            if (leaving && (leaving.program !== startProgram || leaving.ptr !== startPtr)) leaving = null
+                            if (!leaving && breakpoints.has(this.files, startProgram && this.sections.get(startProgram), startPtr)) {
+                                highlightChanged = true
+                                this.pause()
+                                break
+                            }
                             result = execution[Fields.step]()
+                            this.skipDebuggerPtr = null
                             if (sim.vmBarrierBlocksExecution()) {
                                 break
                             }
@@ -888,19 +896,7 @@ export default defineComponent({
                             const program = execution[Fields.stack].at(-1)?.[Fields.programSection]
                             if ((program !== previousProgram || !sameSourceMapPos(pos, prevPos)) && !this.getInternalsAtPtr(execution)) {
                                 previousProgram = program
-                                const breakpointLinesInPos = this.getBreakpointLinesInPos(pos)
-                                if (
-                                    ignoredBreakpointLines.size > 0
-                                    && !breakpointLinesInPos.some(line => ignoredBreakpointLines.has(line))
-                                ) {
-                                    ignoredBreakpointLines.clear()
-                                }
                                 prevPos = pos
-                                if (breakpointLinesInPos.some(line => !ignoredBreakpointLines.has(line))) {
-                                    highlightChanged = true
-                                    this.pause()
-                                    break
-                                }
                                 highlightChanged = true
                                 highlightChangedBatch = true
                                 this.scheduleDebugHighlight()

@@ -411,6 +411,8 @@ export default defineComponent({
             highlights: [] as [number, number, number, number][],
             selectedDebugFrameIndex: null as number | null,
             debugPausePtr: null as number | null,
+            /** A `debugger` statement that execution stands on when it resumes */
+            skipDebuggerPtr: null as number | null,
         })<{
             highlightRafId: number
         }>()
@@ -696,6 +698,7 @@ export default defineComponent({
         },
         getDebugPauseCallback() {
             return (ptr?: number) => {
+                if (ptr !== undefined && ptr === this.skipDebuggerPtr) return
                 this.pause(typeof ptr === 'number' ? ptr : null)
             }
         },
@@ -710,6 +713,8 @@ export default defineComponent({
             if (this.snapshotHistory) {
                 this.historyRuntimeDirty = true
             }
+            const ptr = execution[Fields.ptr]
+            this.skipDebuggerPtr = (this.debugPausePtr ?? ptr) === ptr ? ptr : null
             this.debugPausePtr = null
             this.state = 'running'
             this.statusText = 'Running'
@@ -720,6 +725,7 @@ export default defineComponent({
                 let guard = 0
                 while (this.state === 'running') {
                     if (session && (!this.moduleProject || this.moduleProject.project.atEntry)) {
+                        this.skipDebuggerPtr = null
                         const result = continueVmAsyncSession(session)
                         if (result.paused) {
                             return
@@ -741,6 +747,7 @@ export default defineComponent({
                     }
 
                     const result = execution[Fields.step](true)
+                    this.skipDebuggerPtr = null
                     this.ensureSynchronousResult(result)
                     if (result[Fields.done]) {
                         this.state = 'done'

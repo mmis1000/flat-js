@@ -199,7 +199,7 @@ export function generateSegment(
             bodyScopeEnter,
         ])
 
-    const functionDeclarationNodes = ctx.functionDeclarations.map((declaration) => {
+    const functionDeclarationNodes = markInternals(ctx.functionDeclarations.map((declaration) => {
         const bindingName = declaration.name?.text ?? anonymousDefault
         const runtimeName = (!declaration.name && anonymousDefault) || (anonymousDefault && declaration.name?.text === anonymousDefault)
             ? 'default'
@@ -216,7 +216,7 @@ export function generateSegment(
             op(OpCode.Set),
             op(OpCode.Pop)
         ]
-    }).flat()
+    }).flat())
 
     const entry: Op[] = []
 
