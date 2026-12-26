@@ -10,10 +10,13 @@
                 type="button"
                 class="stack-frame"
                 :class="{ active: activeFrameIndex === frame.index }"
+                :disabled="frame.isBuiltin"
+                :title="frame.isBuiltin ? 'Built-in, so there is no code or scope to show' : undefined"
                 @click="$emit('select-frame', frame.index)"
             >
                 <span>{{ getFrameLabel(frame) }}</span>
-                <span class="frame-pc">pc {{ frame.pc }}</span>
+                <span v-if="frame.isBuiltin" class="frame-pc">built-in</span>
+                <span v-else class="frame-pc">pc {{ frame.pc }}</span>
             </button>
             <div v-if="frames.length === 0" class="empty-note">No active frames</div>
         </div>
@@ -47,7 +50,8 @@
 
 <script lang="ts">
 import { defineComponent, PropType } from 'vue'
-import type { RustDebugBinding, RustDebugFrame, RustDebugScope } from '../rust-vm-adapter'
+import type { ListedFrame } from '../rust-debug-frames'
+import type { RustDebugBinding, RustDebugScope } from '../rust-vm-adapter'
 import RustDebuggerBinding from './rust-debugger-binding.vue'
 import { isExpanded, toggled, type Expansion } from './rust-debugger-expansion'
 
@@ -56,7 +60,7 @@ export default defineComponent({
     components: { RustDebuggerBinding },
     props: {
         frames: {
-            type: Array as PropType<RustDebugFrame[]>,
+            type: Array as PropType<ListedFrame[]>,
             default: () => [],
         },
         scopes: {
@@ -87,7 +91,7 @@ export default defineComponent({
     },
     emits: ['select-frame', 'update:expansion'],
     methods: {
-        getFrameLabel(frame: RustDebugFrame): string {
+        getFrameLabel(frame: ListedFrame): string {
             if (frame.isTopLevel) return 'entry'
             return frame.active ? `Current: ${frame.name}` : frame.name
         },

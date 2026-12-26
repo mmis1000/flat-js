@@ -160,12 +160,12 @@ import {
     linkAndLoadRustModules,
     loadRustVmModule,
     RustDebugBinding,
-    RustDebugFrame,
     RustDebugScope,
     RustVmSession,
     VM_STATUS,
     type RustHostHandler,
 } from './rust-vm-adapter'
+import { listFrames, type ListedFrame } from './rust-debug-frames'
 import { createRustSession, restoreRustSession, type RustHostApi } from './rust-host'
 import { loadPane, loadRepl, savePane, saveRepl, type SavedRepl } from './rust-repl-storage'
 import wasmUrl from '../lib/wasm-lab/core-rust-linear.wasm'
@@ -330,7 +330,7 @@ export default defineComponent({
             saveProblem: '',
             saveTimer: 0,
             saving: Promise.resolve(),
-            debugFrames: [] as RustDebugFrame[],
+            debugFrames: [] as ListedFrame[],
             debugScopes: [] as RustDebugScope[],
             debugExpansion: pane.expansion,
             selectedFrameIndex: 0,
@@ -471,9 +471,8 @@ export default defineComponent({
                 this.refreshKey = Math.random()
                 return
             }
-            const allFrames = session.getFrames()
-            const userFrames = allFrames.filter(f => this.progMap.has(f.progId))
-            this.debugFrames = userFrames
+            this.debugFrames = listFrames(session.getFrames(), this.progMap)
+            const userFrames = this.debugFrames.filter(f => !f.isBuiltin)
             let activeFrame = userFrames.find(f => f.index === this.selectedFrameIndex)
             if (!activeFrame) {
                 activeFrame = userFrames[0]
@@ -736,7 +735,7 @@ export default defineComponent({
             if (!session) return
 
             const allFrames = session.getFrames()
-            const topUserFrame = allFrames.find(f => this.progMap.has(f.progId))
+            const topUserFrame = allFrames.find(f => !f.isNative && this.progMap.has(f.progId))
             const startProgId = topUserFrame ? topUserFrame.progId : session.getCurrentProgId()
             const startPc = topUserFrame ? topUserFrame.pc : session.getCurrentPc()
             const startPos = this.resolveVisiblePos(startProgId, startPc)

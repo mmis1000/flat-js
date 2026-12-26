@@ -244,11 +244,11 @@ import {
     LoadedRustModule,
     loadRustVmModule,
     RustDebugBinding,
-    RustDebugFrame,
     RustDebugScope,
     RustVmSession,
     VM_STATUS,
 } from './rust-vm-adapter'
+import { listFrames, type ListedFrame } from './rust-debug-frames'
 import wasmUrl from '../lib/wasm-lab/core-rust-linear.wasm'
 
 type State = 'play' | 'paused' | 'idle'
@@ -306,7 +306,7 @@ export default defineComponent({
             state: 'idle' as State,
             refreshKey: Math.random(),
             highlights: [] as [number, number, number, number][],
-            debugFrames: [] as RustDebugFrame[],
+            debugFrames: [] as ListedFrame[],
             debugScopes: [] as RustDebugScope[],
             debugExpansion: {} as Expansion,
             selectedFrameIndex: 0,
@@ -458,9 +458,8 @@ export default defineComponent({
                 this.highlights = []
                 return
             }
-            const allFrames = session.getFrames()
-            const userFrames = allFrames.filter(f => this.progMap.has(f.progId))
-            this.debugFrames = userFrames
+            this.debugFrames = listFrames(session.getFrames(), this.progMap)
+            const userFrames = this.debugFrames.filter(f => !f.isBuiltin)
             let activeFrame = userFrames.find(f => f.index === this.selectedFrameIndex)
             if (!activeFrame) {
                 activeFrame = userFrames[0]
@@ -662,7 +661,7 @@ export default defineComponent({
             }
 
             const allFrames = session.getFrames()
-            const topUserFrame = allFrames.find(f => this.progMap.has(f.progId))
+            const topUserFrame = allFrames.find(f => !f.isNative && this.progMap.has(f.progId))
             const startProgId = topUserFrame ? topUserFrame.progId : session.getCurrentProgId()
             const startPc = topUserFrame ? topUserFrame.pc : session.getCurrentPc()
             const startPos = this.resolveVisiblePos(startProgId, startPc)
@@ -742,7 +741,7 @@ export default defineComponent({
                 return
             }
 
-            const initialUserFrame = session.getFrames().find(f => this.progMap.has(f.progId))
+            const initialUserFrame = session.getFrames().find(f => !f.isNative && this.progMap.has(f.progId))
             let prevProgId = initialUserFrame ? initialUserFrame.progId : session.getCurrentProgId()
             let prevPos = this.resolveVisiblePos(prevProgId, initialUserFrame ? initialUserFrame.pc : session.getCurrentPc())
             // Where it stopped. That place cannot stop it again before it has left.

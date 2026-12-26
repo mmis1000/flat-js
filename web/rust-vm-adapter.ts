@@ -54,6 +54,8 @@ export interface RustDebugFrame {
     scopeId: number
     active: boolean
     isTopLevel: boolean
+    /** Native code that works for the function under it. It has no code of its own. */
+    isNative: boolean
     name: string
 }
 

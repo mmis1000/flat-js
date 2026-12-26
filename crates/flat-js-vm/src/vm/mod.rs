@@ -91,10 +91,10 @@ pub(crate) struct Caller {
     pub scope: GcRef,
     arg_base: usize,
     arg_count: usize,
-    is_top_level: bool,
+    pub is_top_level: bool,
     is_eval: bool,
     this_val: JsValue,
-    callee: JsValue,
+    pub callee: JsValue,
     invoke_type: u8,
     strict: bool,
     try_base: usize,
@@ -164,13 +164,14 @@ pub(crate) struct Microtask {
 pub(crate) struct GenCallerFrame {
     pub(crate) gen_ref: GcRef,
     gen_sp_base: usize,
-    gen_frame_base: usize,
+    /// How many frames are under the generator
+    pub(crate) gen_frame_base: usize,
     gen_try_base: usize,
     ret_dst: usize,
-    caller_pc: usize,
+    pub(crate) caller_pc: usize,
     pub(crate) caller: Caller,
     stop_at_pc: usize,
-    cont_idx: Option<usize>,
+    pub(crate) cont_idx: Option<usize>,
 }
 
 

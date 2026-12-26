@@ -1137,3 +1137,63 @@ impl Vm {
         }
     }
 }
+
+impl NativeContinuation {
+    /// The function that the native code works for, and where it goes on
+    pub(crate) fn caller(&self) -> (&Caller, usize) {
+        match self {
+            NativeContinuation::ArrayCallback(c) => (&c.caller, c.caller_pc),
+            NativeContinuation::ClassInit(c) => (&c.caller, c.caller_pc),
+            NativeContinuation::YieldStarNext(c) => (&c.caller, c.next_pc),
+            NativeContinuation::ArraySpread(c) => (&c.caller, c.next_pc),
+            NativeContinuation::ApplyDecorators(c) => (&c.caller, c.next_pc),
+            NativeContinuation::InstanceOfCheck(c) => (&c.caller, c.next_pc),
+            NativeContinuation::WithUnscopables(c) => (&c.caller, c.next_pc),
+            NativeContinuation::ReflectSet(c) => (&c.caller, c.caller_pc),
+            NativeContinuation::IterClose(c) => (&c.caller, c.next_pc),
+            // These two run the instruction again
+            NativeContinuation::ToPrimitive(c) => (&c.caller, c.op_pc + 1),
+            NativeContinuation::DisposeResource(c) => (&c.caller, c.op_pc + 1),
+            NativeContinuation::ProxyCallTrap(c) => (&c.caller, c.caller_pc),
+            NativeContinuation::CreateClassProto(c) => (&c.caller, c.next_pc),
+            NativeContinuation::CallAfterGet(c) => (&c.caller, c.next_pc),
+            NativeContinuation::SettleThenGetter(c) => (&c.caller, c.caller_pc),
+            NativeContinuation::PromiseResolveCtor(c) => (&c.caller, c.next_pc),
+            NativeContinuation::DisposableMethod(c) => (&c.caller, c.next_pc),
+            NativeContinuation::UpdateOp(c) => (&c.caller, c.next_pc),
+        }
+    }
+
+    /// What the debugger shows for the native code
+    pub(crate) fn debug_name(&self) -> &'static str {
+        match self {
+            NativeContinuation::ArrayCallback(c) => match c.builtin_id {
+                B_ARRAY_MAP => "map",
+                B_ARRAY_FILTER => "filter",
+                B_ARRAY_REDUCE => "reduce",
+                B_ARRAY_FOR_EACH => "forEach",
+                B_ARRAY_SOME => "some",
+                B_ARRAY_EVERY => "every",
+                B_ARRAY_FIND => "find",
+                B_ARRAY_FIND_INDEX => "findIndex",
+                _ => "array callback",
+            },
+            NativeContinuation::ClassInit(_) => "class fields",
+            NativeContinuation::YieldStarNext(_) => "yield*",
+            NativeContinuation::ArraySpread(_) => "spread",
+            NativeContinuation::ApplyDecorators(_) => "decorators",
+            NativeContinuation::InstanceOfCheck(_) => "instanceof",
+            NativeContinuation::WithUnscopables(_) => "with",
+            NativeContinuation::ReflectSet(_) => "set",
+            NativeContinuation::IterClose(_) => "close iterator",
+            NativeContinuation::ToPrimitive(_) => "convert to primitive",
+            NativeContinuation::ProxyCallTrap(_) => "proxy call",
+            NativeContinuation::CreateClassProto(_) => "class extends",
+            NativeContinuation::CallAfterGet(_) => "get iterator",
+            NativeContinuation::SettleThenGetter(_) => "resolve promise",
+            NativeContinuation::PromiseResolveCtor(_) => "await",
+            NativeContinuation::DisposableMethod(_) | NativeContinuation::DisposeResource(_) => "using",
+            NativeContinuation::UpdateOp(c) => if c.is_inc { "++" } else { "--" },
+        }
+    }
+}

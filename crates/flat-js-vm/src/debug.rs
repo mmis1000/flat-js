@@ -11,7 +11,7 @@ use std::fmt::Write as _;
 use crate::heap::{prop_list_get, HeapObj, PropDesc, PropKey, PropKind, Tracer, ENV_GLOBAL};
 use crate::value::{GcRef, JsValue, StrRef};
 use crate::vm::{
-    trace_suspended_state, CallFrame, FrameType, GenCallerFrame, Microtask, NativeContinuation, PendingHostCall,
+    trace_suspended_state, CallFrame, Caller, FrameType, GenCallerFrame, Microtask, NativeContinuation, PendingHostCall,
     TryFrame, Vm, VmError,
 };
 
@@ -100,14 +100,36 @@ fn push_json_escaped(out: &mut String, s: &str) {
     out.push('"');
 }
 
+#[derive(Clone, Copy)]
 struct LogicalFrameInfo {
+    /// How many functions are under it
     stack_index: usize,
     prog_id: usize,
+    /// The instruction that runs, or that called the next function
     pc: usize,
     scope: GcRef,
     callee: JsValue,
     is_top_level: bool,
     active: bool,
+    /// The name of native code. It works for the function under it, and has no code or scope of its own.
+    native: Option<&'static str>,
+}
+
+/// In place of an instruction: the function called a promise job or a module, and has nothing left to do
+const NOTHING_LEFT: usize = usize::MAX;
+
+/// The call before the place where a function goes on
+fn call_pc(return_pc: usize) -> usize {
+    if return_pc == NOTHING_LEFT { NOTHING_LEFT } else { return_pc.saturating_sub(1) }
+}
+
+fn push_frames(out: &mut Vec<LogicalFrameInfo>, native: Option<&'static str>, mut frame: LogicalFrameInfo) {
+    // Native code counts as a part of the function under it
+    frame.stack_index = out.last().map_or(0, |above| above.stack_index.saturating_sub(1));
+    if native.is_some() {
+        out.push(LogicalFrameInfo { native, ..frame });
+    }
+    out.push(frame);
 }
 
 impl Vm {
@@ -127,12 +149,9 @@ impl Vm {
         self.pc
     }
 
+    /// Each frame holds what a function that called another one goes on with, also if native code is between them.
     pub fn frame_count(&self) -> usize {
-        1 + self
-            .frames
-            .iter()
-            .filter(|f| !matches!(f.kind, FrameType::NativeContinuation(_)))
-            .count()
+        1 + self.frames.len() + self.gen_callers.len()
     }
 
     #[inline]
@@ -141,32 +160,62 @@ impl Vm {
     }
 
     fn collect_logical_frames(&self) -> Vec<LogicalFrameInfo> {
-        let mut out = Vec::new();
-        out.push(LogicalFrameInfo {
-            stack_index: self.frames.len(),
+        let mut out = vec![LogicalFrameInfo {
+            stack_index: self.frame_count() - 1,
             prog_id: self.prog_id,
             pc: self.pc,
             scope: self.scope,
             callee: self.callee,
             is_top_level: self.is_top_level,
             active: true,
-        });
-        for (i, f) in self.frames.iter().enumerate().rev() {
-            if matches!(f.kind, FrameType::NativeContinuation(_)) {
-                continue;
+            native: None,
+        }];
+        let mut generators = self.gen_callers.iter().rev().peekable();
+        for position in (0..=self.frames.len()).rev() {
+            while let Some(g) = generators.next_if(|g| g.gen_frame_base >= position) {
+                self.push_caller(&mut out, g.cont_idx, (&g.caller, g.caller_pc));
             }
-            let parked_pc = if f.pc > 0 && f.pc != usize::MAX { f.pc - 1 } else { 0 };
-            out.push(LogicalFrameInfo {
-                stack_index: i,
+            let Some(f) = position.checked_sub(1).map(|i| &self.frames[i]) else { continue };
+            let native = match f.kind {
+                FrameType::NativeContinuation(cont_idx) => match self.continuations.get(cont_idx) {
+                    Some(cont) => {
+                        self.push_caller(&mut out, Some(cont_idx), cont.caller());
+                        continue;
+                    }
+                    None => None,
+                },
+                FrameType::PromiseExecutor(..) => Some("Promise"),
+                _ => None,
+            };
+            push_frames(&mut out, native, LogicalFrameInfo {
+                stack_index: 0,
                 prog_id: f.prog_id,
-                pc: parked_pc,
+                pc: call_pc(f.pc),
                 scope: f.scope,
                 callee: f.callee,
                 is_top_level: f.is_top_level,
                 active: false,
+                native: None,
             });
         }
+        out.retain(|frame| frame.active || frame.pc != NOTHING_LEFT);
         out
+    }
+
+    /// A function whose state is not in a frame, and the native code that runs for it, if any
+    fn push_caller(&self, out: &mut Vec<LogicalFrameInfo>, cont_idx: Option<usize>, caller: (&Caller, usize)) {
+        let cont = cont_idx.and_then(|i| self.continuations.get(i));
+        let (caller, return_pc) = cont.map_or(caller, |cont| cont.caller());
+        push_frames(out, cont.map(|cont| cont.debug_name()), LogicalFrameInfo {
+            stack_index: 0,
+            prog_id: caller.prog_id,
+            pc: call_pc(return_pc),
+            scope: caller.scope,
+            callee: caller.callee,
+            is_top_level: caller.is_top_level,
+            active: false,
+            native: None,
+        });
     }
 
     fn debug_callee_name(&self, callee: JsValue, is_top_level: bool) -> String {
@@ -311,16 +360,17 @@ impl Vm {
             if idx > 0 {
                 out.push(',');
             }
-            let name = self.debug_callee_name(f.callee, f.is_top_level);
+            let name = f.native.map_or_else(|| self.debug_callee_name(f.callee, f.is_top_level), str::to_string);
             let _ = write!(
                 out,
-                "{{\"index\":{idx},\"stackIndex\":{},\"progId\":{},\"pc\":{},\"scopeId\":{},\"active\":{},\"isTopLevel\":{},\"name\":",
+                "{{\"index\":{idx},\"stackIndex\":{},\"progId\":{},\"pc\":{},\"scopeId\":{},\"active\":{},\"isTopLevel\":{},\"isNative\":{},\"name\":",
                 f.stack_index,
                 f.prog_id,
                 f.pc,
                 f.scope.0,
                 if f.active { "true" } else { "false" },
-                if f.is_top_level { "true" } else { "false" },
+                if f.is_top_level && f.native.is_none() { "true" } else { "false" },
+                if f.native.is_some() { "true" } else { "false" },
             );
             push_json_escaped(&mut out, &name);
             out.push('}');
