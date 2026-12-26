@@ -2131,6 +2131,7 @@ export const getExecution = (
                 case OpCode.BreakInTryCatchFinally:
                 case OpCode.ExitTryCatchFinally:
                 case OpCode.Debugger:
+                case OpCode.AfterDebugger:
                 case OpCode.Await: {
                     const result = handleControlOpcode(command, opcodeContext)
                     if (result === BREAK_COMMAND) {

@@ -326,6 +326,8 @@ pub mod op {
     pub const RESOLVE_FUNCTION_VAR: i32 = 163;
     /// Tests for exactly `null` or `undefined`, as `??` and `?.` do. `== null` also accepts an object like `document.all`.
     pub const IS_NULLISH: i32 = 164;
+    /// Does nothing. A program that stops at a `debugger` statement is here, so it did not leave the statement yet.
+    pub const AFTER_DEBUGGER: i32 = 165;
 
     /// `++` rather than `--`
     pub fn is_increment(op: i32) -> bool {

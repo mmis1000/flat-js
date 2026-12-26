@@ -278,6 +278,8 @@ export const handleControlOpcode = (command: OpCode, ctx: RuntimeOpcodeContext):
             }
         }
             break
+        case OpCode.AfterDebugger:
+            break
         case OpCode.Await: {
             const value = ctx[OpcodeContextField.popCurrentFrameStack]()
             return {

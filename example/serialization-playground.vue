@@ -789,8 +789,11 @@ export default defineComponent({
                 let result: Result
                 let guard = 0
 
+                // A `debugger` statement that it already stands on does not stop it again
+                this.skipDebuggerPtr = execution[Fields.ptr]
                 do {
                     result = execution[Fields.step](true)
+                    this.skipDebuggerPtr = null
                     this.ensureSynchronousResult(result)
 
                     if (!skipping) {

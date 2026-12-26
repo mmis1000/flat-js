@@ -743,7 +743,8 @@ export default defineComponent({
             const startDepth = topUserFrame ? topUserFrame.stackIndex + 1 : session.getFrameCount()
             let done = false
 
-            while (true) {
+            // A `debugger` statement that it already stands on does not stop it again
+            for (let isFirst = true; ; isFirst = false) {
                 const st = session.step(1)
                 if (st === VM_STATUS.DONE) {
                     if (this.advanceModuleOnDone(session)) {
@@ -771,7 +772,7 @@ export default defineComponent({
                     done = true
                     break
                 }
-                if (st === VM_STATUS.DEBUGGER_PAUSE) {
+                if (st === VM_STATUS.DEBUGGER_PAUSE && !isFirst) {
                     break
                 }
                 const progId = session.getCurrentProgId()
@@ -837,7 +838,7 @@ export default defineComponent({
                             break
                         }
                         if (st === VM_STATUS.DEBUGGER_PAUSE && !leaving) {
-                            await this.pause(true)
+                            await this.pause()
                             return
                         }
                     }
@@ -862,13 +863,11 @@ export default defineComponent({
             if (this.locked) return
             if (await this.setupExecution()) await this.pause()
         },
-        /** After a `debugger` statement it stops right there. What follows can be the end of the function or the program. */
-        async pause(atDebugger = false) {
+        async pause() {
             this.runId++
             this.state = 'paused'
             try {
-                const isInUserCode = this.session !== null && this.progMap.has(this.session.getCurrentProgId())
-                if (!(atDebugger && isInUserCode) && !this.advanceToNextVisibleUserCode()) {
+                if (!this.advanceToNextVisibleUserCode()) {
                     await this.finishRun()
                     return
                 }

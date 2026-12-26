@@ -669,7 +669,8 @@ export default defineComponent({
             const startDepth = topUserFrame ? topUserFrame.stackIndex + 1 : session.getFrameCount()
             let done = false
 
-            while (true) {
+            // A `debugger` statement that it already stands on does not stop it again
+            for (let isFirst = true; ; isFirst = false) {
                 const st = session.step(1)
                 if (sim.vmBarrierBlocksExecution()) {
                     drainVmBarrier()
@@ -707,7 +708,7 @@ export default defineComponent({
                     done = true
                     break
                 }
-                if (st === VM_STATUS.DEBUGGER_PAUSE) {
+                if (st === VM_STATUS.DEBUGGER_PAUSE && !isFirst) {
                     break
                 }
                 const progId = session.getCurrentProgId()
@@ -836,7 +837,7 @@ export default defineComponent({
                             }
                             if (st === VM_STATUS.DEBUGGER_PAUSE && !leaving) {
                                 highlightChanged = true
-                                this.pause(true)
+                                this.pause()
                                 break
                             }
                             const progId = session.getCurrentProgId()
@@ -896,12 +897,10 @@ export default defineComponent({
             this.advanceToNextVisibleUserCode()
             this.pause()
         },
-        /** After a `debugger` statement it stops right there. What follows can be the end of the function or the program. */
-        pause(atDebugger = false) {
+        pause() {
             this.state = 'paused'
             if (this.session && !this.sim?.vmBarrierBlocksExecution()) {
-                const isInUserCode = this.progMap.has(this.session.getCurrentProgId())
-                if (!(atDebugger && isInUserCode) && !this.advanceToNextVisibleUserCode()) {
+                if (!this.advanceToNextVisibleUserCode()) {
                     this.state = 'idle'
                     if (this.sim) this.scoreHistory.push(this.sim.view.tick)
                     this.releaseVmExecution()

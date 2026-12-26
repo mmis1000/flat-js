@@ -113,7 +113,7 @@ impl Vm {
             // Arms finish with `continue`. Falling out of the match, before changing any state,
             // hands the instruction to `step_slow`.
             match op {
-                op::NOP => continue,
+                op::NOP | op::AFTER_DEBUGGER => continue,
                 op::LITERAL => {
                     let word = code[pc];
                     let v = if word > 0 {

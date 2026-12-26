@@ -750,8 +750,11 @@ export default defineComponent({
                 let skipping = false
                 let firstIgnored = false
 
+                // A `debugger` statement that it already stands on does not stop it again
+                this.skipDebuggerPtr = execution[Fields.ptr]
                 do {
                     result = execution[Fields.step](true)
+                    this.skipDebuggerPtr = null
 
                     if (sim.vmBarrierBlocksExecution()) {
                         drainVmBarrier()
@@ -777,7 +780,8 @@ export default defineComponent({
 
                     maxStack = Math.min(maxStack, getCurrentStackLength())
                 } while (
-                    (
+                    // Another one does
+                    this.debugPausePtr === null && (
                         (execution[Fields.stack].at(-1)?.[Fields.programSection] === originalProgram && sameSourceMapPos(getPos(), originalPos)) ||
                         this.getInternalsAtPtr(execution) ||
                         skipping

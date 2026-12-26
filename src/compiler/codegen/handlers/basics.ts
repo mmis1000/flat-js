@@ -281,6 +281,6 @@ export function generateBasics(node: ts.Node, flag: number, ctx: CodegenContext)
     }
 
     if (ts.isDebuggerStatement(node)) {
-        return [op(OpCode.Debugger)]
+        return [op(OpCode.Debugger), op(OpCode.AfterDebugger)]
     }
 }

@@ -1078,6 +1078,13 @@ export const enum OpCode {
      * Result: boolean
      */
     IsNullish,
+    /**
+     * Does nothing. It follows each `Debugger`, so that a program that stops there still is at the `debugger` statement,
+     * and not at the statement after it, or at the end of the function.
+     * Stack (bottom to top): <empty>
+     * Result: no stack result.
+     */
+    AfterDebugger,
 }
 
 export const enum ResolveType {
