@@ -676,6 +676,25 @@ function isWebCompatFunctionCallAssignmentDiagnostic(sourceNode: ts.SourceFile, 
         && isWebCompatFunctionCallAssignmentOperator(target.parent.operatorToken.kind)
 }
 
+/** TypeScript only reports `await` outside of async functions for modules, where another parser checks it. */
+function validateAwaitContext(sourceNode: ts.SourceFile, locationMap: Map<number, [number, number]>) {
+    const visit = (node: ts.Node, isAsync: boolean) => {
+        if (!isAsync && (ts.isAwaitExpression(node) || (ts.isForOfStatement(node) && node.awaitModifier))) {
+            const [line, column] = locationMap.get(node.getStart(sourceNode))!
+            throw new SyntaxError(`at ${line + 1}, ${column + 1} await is only valid in async functions and modules`)
+        }
+        // Names, decorators and heritage clauses belong to what is around them
+        const isBodyAsync = ts.isFunctionLike(node) ? isAsyncFunctionLike(node as ts.FunctionLikeDeclarationBase) : false
+        node.forEachChild(child => {
+            const isInside = ts.isFunctionLike(node) ? !ts.isPropertyName(child) && !ts.isDecorator(child)
+                : ts.isPropertyDeclaration(node) ? child === node.initializer
+                : ts.isClassStaticBlockDeclaration(node)
+            visit(child, isInside ? isBodyAsync : isAsync)
+        })
+    }
+    visit(sourceNode, false)
+}
+
 function throwPatternSyntaxError(message: string): never {
     throw new SyntaxError(message)
 }
@@ -2005,6 +2024,7 @@ export function compile(src: string, {
         )) throw new SyntaxError('Static imports and exports require a module')
         sourceNode = validateSyntax(sourceNode, locationMap, withStrict, allowDirectEvalNewTarget, allowDirectEvalSuperProperty, allowDirectEvalSuperCall)
     }
+    if (!moduleBody) validateAwaitContext(sourceNode, locationMap)
     validateCoalesceSyntax(sourceNode)
     validateObjectLiteralSyntax(sourceNode)
     if (inClassInitializer && containsClassFieldArgumentsReference(sourceNode)) {

@@ -107,7 +107,7 @@ Some of them add `DOMException` as well. `fetch` and files are left to you, as [
 - Scripts share the global scope, so a later one sees the `let`, `const` and functions of an earlier one. Modules have their own scope.
 - What `evaluate` starts runs in order. While one waits for a promise, the next can run. While one waits for a sync host call, the others wait too.
 - Both also take [bytecode](compiler.md#compile-ahead-of-time) instead of source.
-- Use a module or an async function for `await`. The result of a script with top-level `await` is lost.
+- Scripts have no top-level `await`. Use a module or an async function.
 - `debugger` statements do nothing.
 - Aborting while the code waits for its turn, its compiler or its modules only removes it, and the promise fails with the reason of the signal. Once the code started, aborting ends the session.
 
@@ -345,7 +345,7 @@ session.close()
 
 - `timeMs` and `totalMs` count only the time that the VM runs, not the time that a script waits for the host.
 - Set `totalMs` if the code has timers, because it can start one after the other.
-- Keep the results of scripts below `messageBytes` too. A longer one is lost: `evaluateSync` returns `undefined` or throws an error, and the promise of `evaluate` may never settle.
+- `messageBytes` counts for results as well. If one is longer, `evaluate` and `evaluateSync` fail with a `RangeError`, and the session goes on.
 - Other sessions are not affected when one ends.
 - A script is removed from memory once nothing it created is in use. Modules stay until the session closes, because later code can import them.
 

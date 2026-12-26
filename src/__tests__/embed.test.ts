@@ -1031,6 +1031,28 @@ describe('bytes', () => {
         await expect(answered.unfinished[0]).resolves.toBe(256)
     })
 
+    test.each([
+        ['"a".repeat(5000)', 'The message to the host is too long'],
+        ['new Uint8Array(5000)', 'The message to the host is too long'],
+        ['Promise.resolve("a".repeat(5000))', 'The message to the host is too long'],
+        ['Promise.resolve(new Uint8Array(5000))', 'The message to the host is too long'],
+        ['Promise.reject("a".repeat(5000))', 'The message to the host is too long'],
+        ['Promise.reject({ get a() { throw 1 } })', 'The guest threw something that cannot be described'],
+    ])('a result that cannot be sent is an error: %s', async (source, message) => {
+        const unhandled: unknown[] = []
+        const session = start({ limits: { messageBytes: 1000 }, onUnhandledError: error => { unhandled.push(error) } })
+        await expect(session.evaluate(source)).rejects.toThrow(message)
+        expect(() => session.evaluateSync(source)).toThrow(message)
+        expect(session.evaluateSync('1 + 1')).toBe(2)
+        expect(unhandled).toEqual([])
+    })
+
+    test('the exports of a module are not sent to the host', async () => {
+        const session = start({ limits: { messageBytes: 1000 } })
+        await expect(session.evaluateModule('export const text = "a".repeat(5000)')).resolves.toBeUndefined()
+        await expect(session.evaluateModule('throw new TypeError("no")')).rejects.toThrow('no')
+    })
+
     test('count for the length of messages, and user code cannot get in between', () => {
         const session = start({ limits: { messageBytes: 1000 } })
         session.injectHostFunction('take')

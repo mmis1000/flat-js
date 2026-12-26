@@ -317,9 +317,20 @@
         send('["settled",' + id + ',true,' + text + ']', writer.parcels)
         return '["p"]'
     }
+    /** Whoever waits for the result must always get an answer, so if it cannot be sent, only that is. */
     function settle(id, ok, value) {
         const writer = newWriter(!ok, [])
-        send('["settled",' + id + ',' + ok + ',' + (ok ? encodeResult(value, writer) : encode(value, writer)) + ']', writer.parcels)
+        let text
+        try {
+            text = ok ? encodeResult(value, writer) : encode(value, writer)
+        } catch (_) {
+            return send('["settled",' + id + ',false]')
+        }
+        try {
+            send('["settled",' + id + ',' + ok + ',' + text + ']', writer.parcels)
+        } catch (_) {
+            send('["settled",' + id + ']')
+        }
     }
     function encodeResult(value, writer) {
         try { return encode(value, writer) } catch (_) { return '["u"]' }
@@ -344,7 +355,8 @@
             case 'module': {
                 const token = 'flat-js:module/' + id
                 readyModules[token] = id
-                return import(token)
+                // The host does not want the exports
+                return promiseThen(import(token), () => {})
             }
             case 'fire': {
                 const timer = timers[id]

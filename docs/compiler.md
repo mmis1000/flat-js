@@ -17,7 +17,7 @@ If you only call `session.evaluate(source)`, you need none of them, because a se
 - Current JavaScript, with decorators, auto-accessors, `using` and `await using`. Nothing is lowered to older syntax.
 - Invalid source throws a `SyntaxError`. Its message has the line and column, both counted from 1, and usually the code and text of a TypeScript diagnostic.
 - Scripts and modules are different: `import` and `export` declarations need the module functions.
-- **Top-level `await` belongs in modules.** The compiler does not refuse it in a script yet, but the TypeScript runtime then throws an error, and a session loses the result. Use an async function there.
+- Scripts can only use `await` in async functions. At the top level it needs a module.
 - **TypeScript is not supported.** Scripts are parsed with the TypeScript parser, so some type annotations are ignored instead of refused. Others fail, and so do `interface` and `enum`. Remove types before you compile.
 
 ## `compile`

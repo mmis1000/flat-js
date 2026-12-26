@@ -58,7 +58,7 @@ The other parameters are internal, and so are `self` and `args` for a script.
 
 - The result is only there if the program was compiled with `evalMode`.
 - Errors of the script are thrown as they are, so the host catches the same object.
-- Async functions work, with promises of the host. Top-level `await` in a script does not.
+- Async functions work, with promises of the host.
 
 ## Replacing functions
 

@@ -572,7 +572,8 @@ export class Session {
             if (total <= this.#limits.messageBytes) bytes.push(readIo(vm, size))
         }
         if (total > this.#limits.messageBytes) {
-            const [name, message] = ['RangeError', 'The message to the host is too long'].map(s => new TextEncoder().encode(s))
+            const { name: errorName, message: text } = tooLong()
+            const [name, message] = [errorName, text].map(s => new TextEncoder().encode(s))
             const bytes = new Uint8Array([...name, ...message])
             new Uint8Array(vm.memory.buffer, vm.vm_io_buf_alloc(VM, bytes.length), bytes.length).set(bytes)
             const status = vm.vm_host_throw(VM, name.length, message.length)
@@ -603,7 +604,10 @@ export class Session {
             case 'settled': {
                 const [, id, ok, value] = message
                 this.#reply()
-                if (this.#results.has(id)) this.#settle(id, ok, (ok ? decode : decodeThrown)({ node: value, bytes }))
+                if (!this.#results.has(id)) return
+                if (ok === undefined) this.#settle(id, false, tooLong())
+                else if (value === undefined) this.#settle(id, false, indescribable())
+                else this.#settle(id, ok, (ok ? decode : decodeThrown)({ node: value, bytes }))
                 return
             }
             case 'console': {
@@ -962,7 +966,7 @@ export class Session {
                 case VmStatus.Thrown:
                     // Describing the error may itself fail
                     if (this.#stage === 'error' || this.#stage === 'rejection') {
-                        return this.#finishError(new GuestError('Error', 'The guest threw something that cannot be described', ''))
+                        return this.#finishError(indescribable())
                     }
                     this.#stage = this.#stage === 'drain' ? 'rejection' : 'error'
                     return this.#dispatch(vm, job, ['error'])
@@ -990,7 +994,8 @@ export class Session {
             case 'result': {
                 const node = this.#readMessage(vm)
                 // A promise is reported by a message once it settles
-                if (!(Array.isArray(node) && node[0] === 'p')) this.#settle(job.id, true, node === undefined ? undefined : decode({ node, bytes: [] }))
+                if (node === undefined) this.#settle(job.id, false, tooLong())
+                else if (!(Array.isArray(node) && node[0] === 'p')) this.#settle(job.id, true, decode({ node, bytes: [] }))
                 this.#stage = 'drain'
                 return
             }
@@ -1179,6 +1184,10 @@ function bindingsOf({ args, privileged = false }: EvaluateOptions): Message | un
     const { node, bytes } = encode(args ?? [])
     return { text: JSON.stringify(['bind', privileged, node]), bytes }
 }
+
+/** For anything that exceeds `messageBytes` */
+const tooLong = () => new GuestError('RangeError', 'The message to the host is too long', '')
+const indescribable = () => new GuestError('Error', 'The guest threw something that cannot be described', '')
 
 function isPromise<T>(value: T | Promise<T>): value is Promise<T> {
     return value instanceof Promise
