@@ -54,6 +54,7 @@ export const compiler = {
         withStrict: (flags & EvalFlag.Strict) !== 0,
         allowDirectEvalNewTarget: (flags & EvalFlag.NewTarget) !== 0,
         allowDirectEvalSuperProperty: (flags & EvalFlag.SuperProperty) !== 0,
+        allowDirectEvalSuperCall: (flags & EvalFlag.SuperCall) !== 0,
         inClassInitializer: (flags & EvalFlag.InClassInitializer) !== 0,
         hasPrivateName: name => privateNames.includes(name),
     }),

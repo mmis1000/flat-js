@@ -1523,6 +1523,7 @@ export const getExecution = (
             withStrict: includesLocalScope && !!currentFrame[Fields.strict],
             allowDirectEvalNewTarget: hasLocalBinding(SpecialVariable.NewTarget),
             allowDirectEvalSuperProperty: hasLocalBinding(SpecialVariable.SuperHomeObject),
+            allowDirectEvalSuperCall: !!thisScope && hasBinding(thisScope, SpecialVariable.InitializerOwner),
         })
 
         const result = run(

@@ -1102,6 +1102,8 @@ export const enum EvalFlag {
     NewTarget = 4,
     SuperProperty = 8,
     InClassInitializer = 16,
+    /** The code is in a derived constructor, so it may call `super()`. */
+    SuperCall = 32,
 }
 
 export const enum FunctionTypes {

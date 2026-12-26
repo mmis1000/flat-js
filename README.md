@@ -49,7 +49,7 @@ API of the TypeScript runtime (`src/index.ts`): `compile`, `run`, `getExecution`
 The 20 failures are `%AbstractModuleSource%`, which does not exist (16), the plural rules of Manx (2) and the name of the era before the Islamic calendar (2). Known limits:
 
 - `Intl` has the data of 45 languages. Others fall back to English.
-- `import source` is not supported, and neither is `super()` inside of direct `eval`.
+- `import source` is not supported.
 
 ### TypeScript runtime
 

@@ -31,6 +31,8 @@ export type CompileOptions = {
     allowDirectEvalNewTarget?: boolean
     /** direct eval inherited a lexical super binding from its caller */
     allowDirectEvalSuperProperty?: boolean
+    /** direct eval runs in a derived constructor, or in an arrow function of one */
+    allowDirectEvalSuperCall?: boolean
     /** Direct eval inherits the private environment and class initialization context. */
     hasPrivateName?: (name: string) => boolean
     inClassInitializer?: boolean
@@ -422,7 +424,8 @@ function isSuperCallReference(node: ts.Node): boolean {
 function isAllowedSuperDiagnostic(
     sourceNode: ts.SourceFile,
     diagnostic: ts.Diagnostic,
-    allowDirectEvalSuperProperty: boolean
+    allowDirectEvalSuperProperty: boolean,
+    allowDirectEvalSuperCall: boolean
 ): boolean {
     if (![2335, 2337, 2660].includes(diagnostic.code) || diagnostic.start == null) {
         return false
@@ -433,21 +436,17 @@ function isAllowedSuperDiagnostic(
         return false
     }
 
-    if (allowDirectEvalSuperProperty && isSuperPropertyReference(node)) {
-        return true
-    }
-
     const lexicalTarget = getLexicalSuperTarget(node)
+    if (lexicalTarget == null) {
+        return isSuperPropertyReference(node) ? allowDirectEvalSuperProperty : allowDirectEvalSuperCall && isSuperCallReference(node)
+    }
     if (
-        lexicalTarget == null
-        || (
-            !ts.isPropertyDeclaration(lexicalTarget)
-            && !ts.isClassStaticBlockDeclaration(lexicalTarget)
-            && !ts.isMethodDeclaration(lexicalTarget)
-            && !ts.isConstructorDeclaration(lexicalTarget)
-            && !ts.isGetAccessorDeclaration(lexicalTarget)
-            && !ts.isSetAccessorDeclaration(lexicalTarget)
-        )
+        !ts.isPropertyDeclaration(lexicalTarget)
+        && !ts.isClassStaticBlockDeclaration(lexicalTarget)
+        && !ts.isMethodDeclaration(lexicalTarget)
+        && !ts.isConstructorDeclaration(lexicalTarget)
+        && !ts.isGetAccessorDeclaration(lexicalTarget)
+        && !ts.isSetAccessorDeclaration(lexicalTarget)
     ) {
         return false
     }
@@ -499,7 +498,8 @@ function validateSyntax(
     locationMap: Map<number, [number, number]>,
     withStrict: boolean,
     allowDirectEvalNewTarget: boolean,
-    allowDirectEvalSuperProperty: boolean
+    allowDirectEvalSuperProperty: boolean,
+    allowDirectEvalSuperCall: boolean
 ) {
     const validationSourceNode = ts.createSourceFile(
         'output.ts',
@@ -559,7 +559,7 @@ function validateSyntax(
             javascriptEarlyErrorSemanticDiagnosticCodes.has(diagnostic.code)
             && !isNonStrictOnlySemanticDiagnostic(sourceNode, diagnostic, withStrict)
             && !isAllowedNewTargetDiagnostic(sourceNode, diagnostic, allowDirectEvalNewTarget)
-            && !isAllowedSuperDiagnostic(sourceNode, diagnostic, allowDirectEvalSuperProperty)
+            && !isAllowedSuperDiagnostic(sourceNode, diagnostic, allowDirectEvalSuperProperty, allowDirectEvalSuperCall)
             && !isAllowedStaticConstructorDiagnostic(sourceNode, diagnostic)
             && !isWebCompatFunctionCallAssignmentDiagnostic(validationSourceNode, diagnostic)
             && !isSloppyForInInitializerDiagnostic(sourceNode, diagnostic, withStrict)
@@ -1963,6 +1963,7 @@ export function compile(src: string, {
     withStrict = moduleBody,
     allowDirectEvalNewTarget = false,
     allowDirectEvalSuperProperty = false,
+    allowDirectEvalSuperCall = false,
     hasPrivateName,
     inClassInitializer = false,
 }: CompileOptions = {}): [number[], DebugInfo] {
@@ -2002,7 +2003,7 @@ export function compile(src: string, {
             ts.isImportDeclaration(statement) || ts.isExportDeclaration(statement) || ts.isExportAssignment(statement)
             || (ts.canHaveModifiers(statement) && ts.getModifiers(statement)?.some(m => m.kind === ts.SyntaxKind.ExportKeyword))
         )) throw new SyntaxError('Static imports and exports require a module')
-        sourceNode = validateSyntax(sourceNode, locationMap, withStrict, allowDirectEvalNewTarget, allowDirectEvalSuperProperty)
+        sourceNode = validateSyntax(sourceNode, locationMap, withStrict, allowDirectEvalNewTarget, allowDirectEvalSuperProperty, allowDirectEvalSuperCall)
     }
     validateCoalesceSyntax(sourceNode)
     validateObjectLiteralSyntax(sourceNode)

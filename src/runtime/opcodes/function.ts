@@ -5,13 +5,11 @@ import {
     Fields,
     Frame,
     FrameType,
-    FunctionFrame,
     GeneratorResumeKind,
     generatorResult,
     GeneratorState,
     HOST_FUNCTION,
     initializeInstanceFields,
-    instanceInitializers,
     IDENTIFIER_REFERENCE_FRAME,
     IDENTIFIER_REFERENCE_SCOPE,
     Scope,
@@ -64,23 +62,12 @@ const isObjectEnvironmentScope = (scope: Scope) =>
 const isObjectLike = (value: unknown): value is object =>
     (typeof value === 'object' && value !== null) || typeof value === 'function'
 
-const getActiveSuperConstructorFrame = (ctx: RuntimeOpcodeContext): FunctionFrame | undefined => {
-    for (let i = ctx[OpcodeContextField.stack].length - 1; i >= 0; i--) {
-        const frame = ctx[OpcodeContextField.stack][i]
-        if (frame[Fields.type] !== FrameType.Function) {
-            continue
-        }
-
-        const functionFrame = frame as FunctionFrame
-        const descriptor = functionDescriptors.get(functionFrame[Fields.function] as any)
-        if (
-            descriptor?.[Fields.type] === FunctionTypes.Constructor
-            || descriptor?.[Fields.type] === FunctionTypes.DerivedConstructor
-        ) {
-            return functionFrame
-        }
-    }
-    return undefined
+/** The derived constructor that the running code is written in, which may be around an arrow function or `eval` */
+const getSuperCallOwner = (ctx: RuntimeOpcodeContext): Function | undefined => {
+    const scope = ctx[OpcodeContextField.findScope](ctx[OpcodeContextField.currentFrame], SpecialVariable.This)
+    return scope && ctx[OpcodeContextField.hasBinding](scope, SpecialVariable.InitializerOwner)
+        ? ctx[OpcodeContextField.readBindingValue](scope, SpecialVariable.InitializerOwner) as Function
+        : undefined
 }
 
 type ConstructTarget = { new(...args: any[]): any, prototype?: unknown }
@@ -737,8 +724,8 @@ export const handleFunctionOpcode = (command: OpCode, ctx: RuntimeOpcodeContext)
                     ? undefined
                     : createConstructThis(newTarget, ctx[OpcodeContextField.currentFrame][Fields.globalThis])
                 initializeVariableBindings(activationScope, bindingScope, name, fn, instance, newTarget)
-                // super() may execute in an arrow that closes over this binding.
-                if (functionType === FunctionTypes.DerivedConstructor && instanceInitializers.has(fn as Function)) {
+                // super() may execute in an arrow or an eval that finds the constructor by this binding.
+                if (functionType === FunctionTypes.DerivedConstructor) {
                     ctx[OpcodeContextField.defineVariable](activationScope, SpecialVariable.InitializerOwner, VariableType.Var, false)
                     ctx[OpcodeContextField.initializeBindingValue](activationScope, SpecialVariable.InitializerOwner, fn)
                 }
@@ -1012,8 +999,8 @@ export const handleFunctionOpcode = (command: OpCode, ctx: RuntimeOpcodeContext)
 
             let fn = ctx[OpcodeContextField.popCurrentFrameStack]<(...args: any[]) => any>()
             const newTarget = ctx[OpcodeContextField.popCurrentFrameStack]<any>()
-            const activeFunction = getActiveSuperConstructorFrame(ctx)?.[Fields.function]
-            if (activeFunction != null && (typeof activeFunction === 'object' || typeof activeFunction === 'function')) {
+            const activeFunction = getSuperCallOwner(ctx)
+            if (activeFunction !== undefined) {
                 fn = Reflect.getPrototypeOf(activeFunction) as (...args: any[]) => any
             }
 

@@ -236,6 +236,12 @@ impl Vm {
         if resolve(self.wk.special_super_home).is_some() {
             flags |= eval_flag::SUPER_PROPERTY;
         }
+        // An ordinary function in the constructor has its own `this`, an arrow function does not
+        if let (Some((this_env, _)), Some((ctor_env, _))) = (resolve(self.wk.special_this), resolve(self.wk.special_derived_ctor)) {
+            if this_env == ctor_env {
+                flags |= eval_flag::SUPER_CALL;
+            }
+        }
         if resolve(self.wk.special_in_class_init)
             .is_some_and(|(env, slot)| self.heap.get_env(env).get_slot(slot) == JsValue::TRUE)
         {

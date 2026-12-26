@@ -69,6 +69,7 @@ export const frameCompileOptions = (scopes: readonly Scope[]) => {
         evalMode: true,
         allowDirectEvalNewTarget: find(SpecialVariable.NewTarget) !== undefined,
         allowDirectEvalSuperProperty: find(SpecialVariable.SuperHomeObject) !== undefined,
+        allowDirectEvalSuperCall: initializer !== undefined && hasScopeBindingForDebug(initializer, SpecialVariable.InitializerOwner),
         inClassInitializer: initializer !== undefined && hasScopeBindingForDebug(initializer, SpecialVariable.FieldName),
         hasPrivateName(name: string) {
             const scope = find('[' + name + ']')

@@ -420,6 +420,8 @@ pub mod eval_flag {
     pub const NEW_TARGET: u32 = 4;
     pub const SUPER_PROPERTY: u32 = 8;
     pub const IN_CLASS_INITIALIZER: u32 = 16;
+    /// The code is in a derived constructor, so it may call `super()`.
+    pub const SUPER_CALL: u32 = 32;
 }
 
 // What `vm_module_set_value` gets, as `ModuleValue` in `src/embed/modules.ts`

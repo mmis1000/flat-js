@@ -1406,8 +1406,8 @@ impl Vm {
                     effective_this
                 };
                 env.push_binding(this_key, init_this, 0);
+                env.push_binding(nt_key, nt_val, 0);
             }
-            env.push_binding(nt_key, nt_val, 0);
             // Only direct eval reads this, so the `arguments` analysis covers it too.
             if fn_type < fn_type::FUNCTION_DECLARATION || binds_arguments {
                 env.push_binding(k_ici, if callee_in_class_init { JsValue::TRUE } else { JsValue::FALSE }, 0);

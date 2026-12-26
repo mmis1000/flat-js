@@ -512,6 +512,7 @@ $262.agent = {
                                 withStrict: (cflags & 2) !== 0,
                                 allowDirectEvalNewTarget: (cflags & 4) !== 0,
                                 allowDirectEvalSuperProperty: (cflags & 8) !== 0,
+                                allowDirectEvalSuperCall: (cflags & 32) !== 0,
                                 inClassInitializer: (cflags & 16) !== 0,
                                 hasPrivateName: (name) => {
                                     if (typeof exp.vm_has_private_name !== 'function') return false
@@ -681,6 +682,7 @@ $262.agent = {
                             withStrict: (cflags & 2) !== 0,
                             allowDirectEvalNewTarget: (cflags & 4) !== 0,
                             allowDirectEvalSuperProperty: (cflags & 8) !== 0,
+                            allowDirectEvalSuperCall: (cflags & 32) !== 0,
                             inClassInitializer: (cflags & 16) !== 0,
                             hasPrivateName: (name) => {
                                 if (typeof exp.vm_has_private_name !== 'function') return false

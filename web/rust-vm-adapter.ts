@@ -492,11 +492,11 @@ export class RustVmSession {
         }
     }
 
-    private handleCompileRequest(): void {
+    /** Gives `THROWN` if the code was refused and nothing in the VM catches the error. The VM must not run on then. */
+    private handleCompileRequest(): VmStepStatus {
         if (!this.compileFn) {
             const len = this.writeIoString('Dynamic eval compiler not configured')
-            this.exp.vm_compile_fail(this.handle, len)
-            return
+            return this.exp.vm_compile_fail(this.handle, len) as VmStepStatus
         }
         const srcLen = this.exp.vm_compile_source(this.handle)
         const src = decodeSource(new Uint8Array(this.exp.memory.buffer, this.exp.vm_io_buf_ptr(this.handle), srcLen))
@@ -510,10 +510,11 @@ export class RustVmSession {
             if (this.exp.vm_compile_finish(this.handle, words.length) === VM_STATUS.DONE) {
                 this.setProgramSource(this.getCurrentProgId(), getProgramSource(words), getProgramFunctionSpans(words))
             }
+            return VM_STATUS.YIELD_FUEL
         } catch (err) {
             const msg = err instanceof Error ? err.message : String(err)
             const len = this.writeIoString(msg)
-            this.exp.vm_compile_fail(this.handle, len)
+            return this.exp.vm_compile_fail(this.handle, len) as VmStepStatus
         }
     }
 
@@ -540,7 +541,8 @@ export class RustVmSession {
                 continue
             }
             if (st === VM_STATUS.COMPILE_REQUEST) {
-                this.handleCompileRequest()
+                const status = this.handleCompileRequest()
+                if (status !== VM_STATUS.YIELD_FUEL) return status
                 continue
             }
             return st
@@ -559,7 +561,8 @@ export class RustVmSession {
                 continue
             }
             if (st === VM_STATUS.COMPILE_REQUEST) {
-                this.handleCompileRequest()
+                const status = this.handleCompileRequest()
+                if (status !== VM_STATUS.YIELD_FUEL) return status
                 continue
             }
             return st
@@ -576,6 +579,7 @@ export class RustVmSession {
             evalMode: true,
             allowDirectEvalNewTarget: (flags & EvalFlag.NewTarget) !== 0,
             allowDirectEvalSuperProperty: (flags & EvalFlag.SuperProperty) !== 0,
+            allowDirectEvalSuperCall: (flags & EvalFlag.SuperCall) !== 0,
             inClassInitializer: (flags & EvalFlag.InClassInitializer) !== 0,
             hasPrivateName: name => this.exp.vm_debug_has_private_name(this.handle, frameIndex, this.writeIoString(name)) !== 0,
         }
