@@ -12,7 +12,7 @@ use crate::heap::{HeapObj, PropKey, PropKind, Tracer, ENV_GLOBAL};
 use crate::value::{GcRef, JsValue, StrRef};
 use crate::vm::{
     trace_suspended_state, CallFrame, FrameType, GenCallerFrame, Microtask, NativeContinuation, PendingHostCall,
-    TryFrame, Vm, VmError, INVOKE_APPLY,
+    TryFrame, Vm, VmError,
 };
 
 /// Saved live execution state while a debugger REPL expression executes.
@@ -551,46 +551,33 @@ impl Vm {
         }
     }
 
+    /// Prepare to run a program in the scope of a frame, while the code that is paused waits. Its promise jobs come after those
+    /// of that code.
     pub fn debug_eval_enter(&mut self, frame_index: usize, end: usize) -> Result<(), VmError> {
-        if self.debug_saved_state.is_some() {
-            return Err(VmError::InvalidProgram);
-        }
         let target_scope = self
             .collect_logical_frames()
             .get(frame_index)
             .map(|f| f.scope)
             .unwrap_or(self.scope);
-
-        let saved = self.take_running_state();
-        if let Err(e) = self.compile_staged_extra_program(end) {
-            self.restore_debug_saved_state(saved);
+        self.set_aside();
+        if let Err(e) = self.prepare_extra(end) {
+            self.leave_nested();
             return Err(e);
         }
-        self.debug_saved_state = Some(Box::new(saved));
         self.scope = target_scope;
-        self.is_top_level = true;
         self.is_eval = true;
-        self.next_eval_is_script = false;
-        self.is_script_eval = false;
-        self.strict = false;
-        self.try_base = 0;
-        self.this_val = JsValue::from_obj(self.realm.global_obj);
-        self.callee = JsValue::UNDEFINED;
-        self.invoke_type = INVOKE_APPLY;
-        self.eval_result = JsValue::UNDEFINED;
         self.last_result = JsValue::UNDEFINED;
-        self.last_error = JsValue::UNDEFINED;
         self.debug_enabled = false;
         Ok(())
     }
 
     pub fn debug_eval_exit(&mut self) {
-        if let Some(saved) = self.debug_saved_state.take() {
-            self.restore_debug_saved_state(*saved);
+        if !self.outer_calls.is_empty() {
+            self.leave_nested();
         }
     }
 
-    pub(crate) fn restore_debug_saved_state(&mut self, saved: DebugSavedState) {
+    pub(crate) fn restore_running_state(&mut self, saved: DebugSavedState) {
         self.prog_id = saved.prog_id;
         self.pc = saved.pc;
         self.scope = saved.scope;

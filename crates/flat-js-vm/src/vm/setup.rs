@@ -92,7 +92,6 @@ impl Vm {
             uncaught: None,
             no_index_state: std::cell::Cell::new(None),
             debug_enabled: false,
-            debug_saved_state: None,
             outer_calls: Vec::new(),
             name_scratch: Vec::with_capacity(16),
 

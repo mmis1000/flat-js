@@ -1,4 +1,5 @@
 import { compile } from '../src'
+import { boot } from '../src/embed/session'
 import { RustVmSession, VM_STATUS, type RustHostHandler } from './rust-vm-adapter'
 
 export interface RustHostApi {
@@ -11,9 +12,8 @@ export interface RustHostApi {
     setup: string
 }
 
-/** Create a VM whose only additional globals are the ones that `setup` publishes. */
-export function createRustSession(wasmModule: WebAssembly.Module, { functions, setup }: RustHostApi): RustVmSession {
-    const session = new RustVmSession(new WebAssembly.Instance(wasmModule), (src, flags, hasPrivateName) => {
+function newSession(vm: ConstructorParameters<typeof RustVmSession>[0]): RustVmSession {
+    return new RustVmSession(vm, (src, flags, hasPrivateName) => {
         const [words] = compile(src, {
             evalMode: true,
             runtimeEval: (flags & 1) !== 0,
@@ -25,6 +25,18 @@ export function createRustSession(wasmModule: WebAssembly.Module, { functions, s
         })
         return words
     })
+}
+
+/** Continue from a snapshot of a session that had the same functions. */
+export function restoreRustSession(wasmModule: WebAssembly.Module, { functions }: RustHostApi, image: Uint8Array): RustVmSession {
+    const session = newSession(boot(wasmModule))
+    session.restore(image, Object.values(functions))
+    return session
+}
+
+/** Create a VM whose only additional globals are the ones that `setup` publishes. Only a `saveable` one has snapshots. */
+export function createRustSession(wasmModule: WebAssembly.Module, { functions, setup }: RustHostApi, saveable = false): RustVmSession {
+    const session = newSession(saveable ? boot(wasmModule) : new WebAssembly.Instance(wasmModule))
     try {
         for (const [name, handler] of Object.entries(functions)) session.registerHostFunction(name, handler)
 
@@ -40,7 +52,7 @@ export function createRustSession(wasmModule: WebAssembly.Module, { functions, s
             }
             ;(${setup})(host, publish)
         })()`, { evalMode: true })
-        if (session.loadProgram(program) !== VM_STATUS.DONE) throw new Error('Failed to load the host setup')
+        if (session.loadExtraProgram(program) !== VM_STATUS.DONE) throw new Error('Failed to load the host setup')
         for (;;) {
             const status = session.step(50000)
             if (status === VM_STATUS.DONE) return session

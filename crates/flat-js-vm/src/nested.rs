@@ -1,4 +1,4 @@
-//! Code that the host runs while other code waits for the answer of a host call.
+//! Code that the host runs while other code waits for the answer of a host call, or is paused by the debugger.
 
 use crate::debug::DebugSavedState;
 use crate::heap::Tracer;
@@ -37,6 +37,13 @@ impl Vm {
         if self.pending_host_call.is_none() {
             return false;
         }
+        self.set_aside();
+        self.switch_realm(0);
+        true
+    }
+
+    /// Keep what runs for `leave_nested`, and be idle in the same realm.
+    pub(crate) fn set_aside(&mut self) {
         let mut outer = OuterCall {
             stack: core::mem::take(&mut self.stack),
             private_scope: self.private_scope.take(),
@@ -53,12 +60,10 @@ impl Vm {
         // The limit is for all of them together
         self.max_depth -= (outer.state.frames.len() + outer.state.gen_callers.len()).min(self.max_depth);
         self.outer_calls.push(outer);
-        self.switch_realm(0);
         self.enter_idle_state();
-        true
     }
 
-    /// Go back to the code that `enter_nested` set aside. It still waits for its answer.
+    /// Go back to the code that was set aside. If it waited for an answer, it still does.
     pub fn leave_nested(&mut self) {
         self.enter_idle_state();
         let Some(mut outer) = self.outer_calls.pop() else { return };
@@ -73,6 +78,6 @@ impl Vm {
         self.temp_roots = outer.temp_roots;
         self.pending_instance_proto = outer.instance_proto;
         self.max_depth = outer.max_depth;
-        self.restore_debug_saved_state(outer.state);
+        self.restore_running_state(outer.state);
     }
 }

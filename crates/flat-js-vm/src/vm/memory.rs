@@ -44,9 +44,6 @@ impl Vm {
             &self.microtasks,
             self.pending_host_call.as_ref(),
         );
-        if let Some(s) = &self.debug_saved_state {
-            s.trace_roots(&mut t);
-        }
         for outer in &self.outer_calls {
             outer.trace_roots(&mut t);
         }

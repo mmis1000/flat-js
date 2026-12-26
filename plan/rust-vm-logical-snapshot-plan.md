@@ -145,8 +145,8 @@ Stop and reconsider if one of them fails; until here nothing depends on them.
 - [x] **Paused native operations** and frames inside of built-ins, with the hash of the built-in bytecode. *Done when* they
   work in a VM with other Rust code, and are refused by one with other built-ins.
 - [x] **ShadowRealms.** Boot the same number of realms, then use paths within each.
-- [x] **Refuse for good**, with a clear error: memory shared between several VMs, a pending `Atomics.waitAsync`, and a
-  stopped debugger.
+- [x] **Refuse for good**, with a clear error: memory shared between several VMs, a pending `Atomics.waitAsync`, and
+  code that the host runs while other code waits.
 
 *Done when* the script that saves and restores at every host call gives the same result as an uninterrupted run, in the
 same build and across both.

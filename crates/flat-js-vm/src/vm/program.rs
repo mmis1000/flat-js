@@ -119,8 +119,9 @@ impl Vm {
     /// Whether the `EnterFunction` at `pc` of the current program must create `arguments`.
     #[inline]
     pub(super) fn needs_arguments(&mut self, pc: usize) -> bool {
-        // A paused debugger can evaluate any name in any frame.
-        if self.debug_enabled {
+        // A paused debugger can evaluate any name in any frame of a script. The built-ins stay the same with one,
+        // because portable snapshots compare them.
+        if self.debug_enabled && !(1..=self.stdlib_prog_count).contains(&self.prog_id) {
             return true;
         }
         let (code, unused) = if self.prog_id == 0 {

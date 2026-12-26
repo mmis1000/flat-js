@@ -76,6 +76,7 @@ portable_fields! {
         active_microtask_target, active_thenable_reject, active_microtask_running, disposables, next_disposables_id, decorations, scope,
         pc, arg_base, arg_count, is_top_level, this_val, callee, invoke_type, strict, try_base, eval_result, temp_roots, private_scope,
         track_errors, rejections, native_depth, pending_host_call, last_result, last_error, uncaught,
+        debug_enabled,
     }
     not_saved {
         // `portable::snapshot` saves these itself
@@ -88,7 +89,7 @@ portable_fields! {
         no_index_state, staging_extra_code, staging_extra_neg_zero, last_vm_error, max_depth, fuel_left, name_scratch, flag_scratch,
         root_refs_scratch, #[cfg(feature = "gc-stress")] gc_stress_tick, arg_scratch, global_cache,
         // Snapshots are refused if these are in use
-        debug_enabled, debug_saved_state, outer_calls,
+        outer_calls,
     }
 }
 
@@ -144,12 +145,17 @@ impl Vm {
         self.stack.fill(JsValue::UNDEFINED);
     }
 
+    /// Give up whatever runs, and the promise jobs that wait. Everything else stays as it is.
+    pub(crate) fn stop(&mut self) {
+        self.switch_realm(0);
+        self.microtasks.clear();
+        self.forget_last_run();
+    }
+
     /// Why this state can't be saved
     pub(crate) fn unsaveable(&self) -> Option<&'static str> {
-        if self.debug_enabled || self.debug_saved_state.is_some() {
-            Some("The session is being debugged")
-        } else if !self.outer_calls.is_empty() {
-            Some("The session runs code inside of a host call")
+        if !self.outer_calls.is_empty() {
+            Some("The session runs code while other code waits")
         } else if self.code_len > 0 {
             Some("The VM has a main program")
         } else if crate::agents::has_ended(self.heap.agent) {

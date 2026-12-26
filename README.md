@@ -358,7 +358,7 @@ npm run serve-web    # static server for dist-web/
 |---|---|
 | `index.html` | TypeScript runtime: debugger and robot arena |
 | `rust.html` | Rust VM: debugger and robot arena |
-| `rust-repl.html` | Rust VM: debugger and REPL |
+| `rust-repl.html` | Rust VM: debugger and REPL. Scripts and the input line share one VM, which only **Reset VM** replaces. The files, the output and the VM are saved whenever the VM is idle or paused, and a refresh of the tab brings them back, also in the middle of a paused function. Top-level variables of modules belong to their module, so use `globalThis` to share them |
 
 ### Multi-file playgrounds
 

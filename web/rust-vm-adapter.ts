@@ -5,7 +5,9 @@
 
 import type { DebugInfo } from '../src/compiler'
 import { getProgramFunctionSpans, getProgramSource } from '../src/compiler/shared'
-import { decodeSource, Program, writeWords } from '../src/embed/image'
+import { decodeSource, Program, VM, writeWords, type VmExports } from '../src/embed/image'
+import { loadPortable, savePortable } from '../src/embed/portable'
+import { boot } from '../src/embed/session'
 import { compileModule, type CompiledModule, type ModuleRequest } from '../src/modules'
 import { resolveFile, type SourceFile } from './module-project'
 
@@ -56,6 +58,7 @@ export interface RustVmExports {
     memory: WebAssembly.Memory
     vm_new(): number
     vm_free(handle: number): void
+    vm_stop(handle: number): void
     vm_put_words(handle: number, target: number, count: number): number
     vm_prepare(handle: number, end: number): number
     vm_prepare_extra(handle: number, end: number): number
@@ -174,18 +177,37 @@ export class RustVmSession {
     private readonly compileFn?: (src: string, flags: number, hasPrivate: (name: string) => boolean) => number[]
     private hostYieldCheck: (() => boolean) | null = null
 
+    /** `vm` is an instance without a VM, or the exports of one that `boot` of the embedding API made. */
     constructor(
-        instance: WebAssembly.Instance,
+        private readonly vm: WebAssembly.Instance | VmExports,
         compileFn?: (src: string, flags: number, hasPrivate: (name: string) => boolean) => number[]
     ) {
-        this.exp = instance.exports as unknown as RustVmExports
-        this.handle = this.exp.vm_new()
+        this.exp = (vm instanceof WebAssembly.Instance ? vm.exports : vm) as unknown as RustVmExports
+        this.handle = vm instanceof WebAssembly.Instance ? this.exp.vm_new() : VM
         this.compileFn = compileFn
         this.exp.vm_seed_random(this.handle, crypto.getRandomValues(new BigUint64Array(1))[0])
     }
 
     dispose(): void {
         this.exp.vm_free(this.handle)
+    }
+
+    /** Give up what runs, and the promise jobs that wait. The globals and everything else stay. */
+    stop(): void {
+        this.exp.vm_stop(this.handle)
+    }
+
+    /** Save the VM, if it was made by `boot`. `isIdle` means that no code is paused. */
+    snapshot(module: WebAssembly.Module, isIdle: boolean): Uint8Array {
+        if (this.vm instanceof WebAssembly.Instance) throw new Error('This VM has no snapshots')
+        return savePortable(module, this.vm, isIdle, '', () => boot(module))
+    }
+
+    /** Continue from a snapshot, in a VM that did nothing yet. Host functions need the same order as in the saved one. */
+    restore(image: Uint8Array, hostFunctions: RustHostHandler[]): void {
+        if (this.vm instanceof WebAssembly.Instance) throw new Error('This VM has no snapshots')
+        loadPortable(this.vm, image)
+        for (const handler of hostFunctions) this.hostHandlers.set(this.nextHostId++, handler)
     }
 
     private readIoString(len: number): string {
@@ -246,6 +268,10 @@ export class RustVmSession {
             this.setProgramSource(progId, source, fnSpans)
         }
         return { status, progId }
+    }
+
+    moduleProgId(modId: number): number {
+        return this.exp.vm_module_prog_id(this.handle, modId)
     }
 
     moduleBindImport(modId: number, targetModId: number, localName: string, exportName: string | null): void {

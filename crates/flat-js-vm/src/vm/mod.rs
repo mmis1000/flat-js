@@ -33,7 +33,6 @@ use crate::bigint::JsBigInt;
 use crate::bytecode::{
     eval_flag, fn_type, literal_kind, op, resolve_type, set_flag, var_type, PROGRAM_EVAL, PROGRAM_EXTRA, PROGRAM_MAIN,
 };
-use crate::debug::DebugSavedState;
 use crate::builtins::{
     advance_builtin_iterator, call_leaf_builtin, init_realm, is_native_constructor, make_error_obj,
     value_to_f64, value_to_string, Realm, WellKnownStrings, B_ARRAY_EVERY, B_ARRAY_FILTER, B_ARRAY_FIND,
@@ -943,8 +942,7 @@ pub struct Vm {
     /// it, so `step` looks here.
     uncaught: Option<JsValue>,
     pub(crate) debug_enabled: bool,
-    pub(crate) debug_saved_state: Option<Box<DebugSavedState>>,
-    /// What waits for a host call while the host runs other code; see `enter_nested`
+    /// What waits while the host runs other code; see `set_aside`
     pub(crate) outer_calls: Vec<crate::nested::OuterCall>,
 
     // Reusable scratch buffers

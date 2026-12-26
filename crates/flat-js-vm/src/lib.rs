@@ -840,6 +840,16 @@ pub extern "C" fn vm_drain_microtasks(handle: u32, fuel: u32) -> i32 {
     }
 }
 
+/// Stop a script half way. The VM can run others afterwards.
+#[no_mangle]
+pub extern "C" fn vm_stop(handle: u32) {
+    unsafe {
+        if let Some(slot) = get_slot_mut(handle) {
+            slot.vm.stop();
+        }
+    }
+}
+
 /// Make a realm current, so that modules can be put into it. Returns the realm to switch back to.
 #[no_mangle]
 pub extern "C" fn vm_switch_realm(handle: u32, realm: u32) -> u32 {
