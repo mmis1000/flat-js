@@ -93,10 +93,13 @@ Node and take 60 µs or less for such input.
 - [x] **`structuredClone` with `transfer` and `DataView` (4.3).**
 - [x] **Time zone of `Date` as an option (4.4)**, UTC by default. The data is already there.
 
+## After the plan
+
+- [x] **Lookup by hash in `Map`, `Set` and objects.** They searched from the start for every key. Now the time for one
+  key does not depend on how many there are, also for deletion, `for…in` and private fields.
+
 ## Later, if someone needs it
 
-- **Lookup by hash in `Map`, `Set` and objects.** They search from the start for every key, so large ones get slow:
-  filling a `Map` with 16,000 strings and reading them back takes 0.5 s, and four times as many take about 16 times as long.
 - **Limit on real memory (1.2).** `memoryBytes` counts live allocations; fragmentation can take more. Worth measuring first.
 - **Budget in instructions (1.1).** Useful for repeatable limits, but `totalMs` closes the actual gap.
 - **Fuzzing (1.4).** 400 runs of randomly damaged bytecode never harmed more than their own session. The README says to

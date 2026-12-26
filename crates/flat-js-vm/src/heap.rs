@@ -5,7 +5,11 @@
 use std::cell::{Cell, OnceCell};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
+use crate::builtins::same_value_zero_heap;
+use crate::index::{hash_value, Entries, Entry};
 use crate::weak::{IdTable, Registry};
+
+pub use crate::index::PropList;
 
 use crate::bigint::JsBigInt;
 use crate::value::{GcRef, JsValue, StrRef};
@@ -949,53 +953,33 @@ impl PropDesc {
     }
 }
 
-pub type PropList = Vec<(PropKey, PropDesc)>;
-
 /// Whether every element is there and is an ordinary data property.
 pub fn is_plain_array(a: &JsArray) -> bool {
     a.props.is_none() && a.sparse.is_none() && a.elements.iter().all(|e| !e.is_empty())
 }
 
+#[inline]
 pub fn prop_list_get(props: &PropList, key: PropKey) -> Option<&PropDesc> {
-    crate::limits::scan(props.len());
-    for (k, d) in props {
-        if *k == key {
-            return Some(d);
-        }
-    }
-    None
+    props.get(key)
 }
 
+#[inline]
 pub fn prop_list_get_mut(props: &mut PropList, key: PropKey) -> Option<&mut PropDesc> {
-    crate::limits::scan(props.len());
-    for (k, d) in props.iter_mut() {
-        if *k == key {
-            return Some(d);
-        }
-    }
-    None
+    props.get_mut(key)
 }
 
 pub fn prop_list_set_data(props: &mut PropList, key: PropKey, value: JsValue) {
-    crate::limits::scan(props.len());
-    for (k, d) in props.iter_mut() {
-        if *k == key {
-            d.kind = PropKind::Data { value, writable: true };
-            return;
-        }
+    match props.get_mut(key) {
+        Some(d) => d.kind = PropKind::Data { value, writable: true },
+        None => props.push((key, PropDesc::data(value))),
     }
-    props.push((key, PropDesc::data(value)));
 }
 
 pub fn prop_list_define(props: &mut PropList, key: PropKey, desc: PropDesc) {
-    crate::limits::scan(props.len());
-    for (k, d) in props.iter_mut() {
-        if *k == key {
-            *d = desc;
-            return;
-        }
+    match props.get_mut(key) {
+        Some(d) => *d = desc,
+        None => props.push((key, desc)),
     }
-    props.push((key, desc));
 }
 
 /// How many properties were removed so far. Together with the length of a list, which otherwise only grows,
@@ -1003,9 +987,8 @@ pub fn prop_list_define(props: &mut PropList, key: PropKey, desc: PropDesc) {
 pub static REMOVED_PROPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 pub fn prop_list_delete(props: &mut PropList, key: PropKey) -> bool {
-    crate::limits::scan(props.len());
-    if let Some(pos) = props.iter().position(|(k, _)| *k == key) {
-        if !props[pos].1.configurable {
+    if let Some(pos) = props.position(key) {
+        if !props.at(pos).is_some_and(|p| p.1.configurable) {
             return false;
         }
         props.remove(pos);
@@ -1040,7 +1023,7 @@ impl JsObject {
     pub fn new(proto: Option<GcRef>) -> Self {
         Self {
             proto,
-            props: Vec::new(),
+            props: PropList::new(),
             extensible: true,
             is_error: false,
             cls: CLS_NONE,
@@ -1053,7 +1036,7 @@ impl JsObject {
     pub fn new_boxed(proto: Option<GcRef>, primitive: JsValue) -> Self {
         Self {
             proto,
-            props: Vec::new(),
+            props: PropList::new(),
             extensible: true,
             is_error: false,
             cls: CLS_NONE,
@@ -1324,70 +1307,65 @@ pub struct JsNativeFn {
 
 /// ES262 `Map` (insertion-ordered SameValueZero key-value store).
 pub struct JsMap {
-    /// While an iterator may still be on the map, deleted entries stay with an `EMPTY` key.
-    pub entries: Vec<(JsValue, JsValue)>,
+    pub entries: Entries<(JsValue, JsValue)>,
     pub proto: Option<GcRef>,
     pub props: Option<Box<PropList>>,
-    /// Number of deleted entries still in `entries`.
-    pub dead: usize,
-    /// Upper bound on the number of unfinished iterators.
-    pub iters: usize,
 }
 
 /// ES262 `Set` (insertion-ordered SameValueZero value store).
 pub struct JsSet {
-    /// While an iterator may still be on the set, deleted entries stay as `EMPTY`.
-    pub entries: Vec<JsValue>,
+    pub entries: Entries<JsValue>,
     pub proto: Option<GcRef>,
     pub props: Option<Box<PropList>>,
-    pub dead: usize,
-    pub iters: usize,
 }
 
 impl JsMap {
     pub fn new(proto: Option<GcRef>) -> Self {
-        Self { entries: Vec::new(), proto, props: None, dead: 0, iters: 0 }
+        Self { entries: Entries::new(), proto, props: None }
     }
 
     pub fn len(&self) -> usize {
-        self.entries.len() - self.dead
+        self.entries.len()
     }
 
     pub fn live(&self) -> impl Iterator<Item = (JsValue, JsValue)> + '_ {
-        self.entries.iter().copied().filter(|(k, _)| !k.is_empty())
+        self.entries.iter()
     }
 
-    pub fn clear(&mut self) {
-        if self.iters == 0 {
-            self.entries.clear();
-            self.dead = 0;
-        } else {
-            self.entries.fill((JsValue::EMPTY, JsValue::UNDEFINED));
-            self.dead = self.entries.len();
+    pub fn position(&self, key: JsValue, heap: &Heap) -> Option<usize> {
+        self.entries.find(heap.hash_value(key), |k| same_value_zero_heap(k, key, heap))
+    }
+
+    /// `heap` is only for BigInts.
+    pub fn set(&mut self, key: JsValue, value: JsValue, heap: &Heap) {
+        match self.position(key, heap) {
+            Some(i) => self.entries.replace(i, (key, value)),
+            None => self.entries.push((key, value), heap.hash_value(key)),
         }
     }
 }
 
 impl JsSet {
     pub fn new(proto: Option<GcRef>) -> Self {
-        Self { entries: Vec::new(), proto, props: None, dead: 0, iters: 0 }
+        Self { entries: Entries::new(), proto, props: None }
     }
 
     pub fn len(&self) -> usize {
-        self.entries.len() - self.dead
+        self.entries.len()
     }
 
     pub fn live(&self) -> impl Iterator<Item = JsValue> + '_ {
-        self.entries.iter().copied().filter(|v| !v.is_empty())
+        self.entries.iter()
     }
 
-    pub fn clear(&mut self) {
-        if self.iters == 0 {
-            self.entries.clear();
-            self.dead = 0;
-        } else {
-            self.entries.fill(JsValue::EMPTY);
-            self.dead = self.entries.len();
+    pub fn position(&self, value: JsValue, heap: &Heap) -> Option<usize> {
+        self.entries.find(heap.hash_value(value), |v| same_value_zero_heap(v, value, heap))
+    }
+
+    /// `heap` is only for BigInts.
+    pub fn add(&mut self, value: JsValue, heap: &Heap) {
+        if self.position(value, heap).is_none() {
+            self.entries.push(value, heap.hash_value(value));
         }
     }
 }
@@ -1668,7 +1646,8 @@ pub struct JsProxy {
 
 /// Private field / method / accessor brand storage (`#name`).
 pub struct JsPrivateBrand {
-    pub entries: Vec<(GcRef, JsValue)>,
+    /// The values by object. Objects are not kept alive by being here.
+    pub entries: IdTable,
     pub is_method_or_accessor: bool,
     pub method: Option<GcRef>,
     pub get: Option<GcRef>,
@@ -1976,7 +1955,7 @@ impl Tracer<'_> {
             }
             HeapObj::Map(m) => {
                 self.opt(m.proto);
-                for &(k, v) in &m.entries {
+                for (k, v) in m.live() {
                     self.val(k);
                     self.val(v);
                 }
@@ -1984,7 +1963,7 @@ impl Tracer<'_> {
             }
             HeapObj::Set(s) => {
                 self.opt(s.proto);
-                self.vals(&s.entries);
+                s.live().for_each(|v| self.val(v));
                 self.opt_props(&s.props);
             }
             HeapObj::WeakMap(w) => {
@@ -2071,10 +2050,6 @@ impl Tracer<'_> {
             }
             HeapObj::ProxyRevoker(pr) => self.obj(*pr),
             HeapObj::PrivateBrand(pb) => {
-                for &(k, v) in &pb.entries {
-                    self.obj(k);
-                    self.val(v);
-                }
                 self.opt(pb.method);
                 self.opt(pb.get);
                 self.opt(pb.set);
@@ -2201,7 +2176,7 @@ impl Heap {
             gc_suspended: false,
             zones: Default::default(),
             random_state: 0,
-            resolver_props: Vec::new(),
+            resolver_props: PropList::new(),
             last_matches: Vec::new(),
             agent: 0,
             can_block: false,
@@ -2269,8 +2244,8 @@ impl Heap {
             HeapObj::Iterator(it) => {
                 if let Some(r) = it.collection() {
                     match self.get_mut(r) {
-                        HeapObj::Map(m) => m.iters += 1,
-                        HeapObj::Set(s) => s.iters += 1,
+                        HeapObj::Map(m) => m.entries.iters += 1,
+                        HeapObj::Set(s) => s.entries.iters += 1,
                         _ => {}
                     }
                 }
@@ -2297,71 +2272,64 @@ impl Heap {
         }
     }
 
+    pub fn hash_value(&self, key: JsValue) -> u32 {
+        hash_value(key, || match self.get(key.as_bigint()?) {
+            HeapObj::BigInt(b) => Some(b),
+            _ => None,
+        })
+    }
+
     /// An iterator over the map or set `r` finished or was collected.
     pub fn release_collection_iter(&mut self, r: GcRef) {
+        fn release<E: Entry>(entries: &mut Entries<E>) {
+            entries.iters = entries.iters.saturating_sub(1);
+            entries.tidy();
+        }
         match self.slots[r.0 as usize].obj.as_mut() {
-            Some(HeapObj::Map(m)) => {
-                m.iters = m.iters.saturating_sub(1);
-                if m.iters == 0 && m.dead > 0 {
-                    m.entries.retain(|(k, _)| !k.is_empty());
-                    m.dead = 0;
-                }
-            }
-            Some(HeapObj::Set(s)) => {
-                s.iters = s.iters.saturating_sub(1);
-                if s.iters == 0 && s.dead > 0 {
-                    s.entries.retain(|v| !v.is_empty());
-                    s.dead = 0;
-                }
-            }
+            Some(HeapObj::Map(m)) => release(&mut m.entries),
+            Some(HeapObj::Set(s)) => release(&mut s.entries),
             _ => {}
         }
     }
 
-    /// Delete entry `idx` of the map or set `r` without making its iterators skip an entry.
-    pub fn delete_collection_entry(&mut self, r: GcRef, idx: usize) {
+    /// Delete an entry of the map or set `r`, or all of them, without making its iterators skip an entry.
+    pub fn delete_collection_entry(&mut self, r: GcRef, position: Option<usize>) {
+        fn delete<E: Entry>(entries: &mut Entries<E>, position: Option<usize>, slots: usize) -> bool {
+            match position {
+                Some(i) => entries.delete(i),
+                None => entries.clear(),
+            }
+            entries.has_much_garbage(slots)
+        }
         let slots = self.slots.len();
-        let (dead, len) = match self.get_mut(r) {
-            HeapObj::Map(m) if m.iters == 0 => {
-                m.entries.remove(idx);
-                return;
-            }
-            HeapObj::Set(s) if s.iters == 0 => {
-                s.entries.remove(idx);
-                return;
-            }
-            HeapObj::Map(m) => {
-                m.entries[idx] = (JsValue::EMPTY, JsValue::UNDEFINED);
-                m.dead += 1;
-                (m.dead, m.entries.len())
-            }
-            HeapObj::Set(s) => {
-                s.entries[idx] = JsValue::EMPTY;
-                s.dead += 1;
-                (s.dead, s.entries.len())
-            }
-            _ => return,
+        let has_much_garbage = match self.get_mut(r) {
+            HeapObj::Map(m) => delete(&mut m.entries, position, slots),
+            HeapObj::Set(s) => delete(&mut s.entries, position, slots),
+            _ => false,
         };
         // Abandoned iterators keep `iters` up until the next collection. Compacting walks the whole
         // heap, so wait until the deleted entries are worth it.
-        if dead > 64 && dead * 2 > len && dead > slots / 16 {
+        if has_much_garbage {
             self.compact_collection(r);
         }
     }
 
     #[cold]
     fn compact_collection(&mut self, r: GcRef) {
-        let mut live_before = Vec::new();
-        let mut live = 0usize;
-        let mut count = |empty: bool| {
-            live_before.push(live);
-            live += !empty as usize;
-        };
-        match self.get(r) {
-            HeapObj::Map(m) => m.entries.iter().for_each(|(k, _)| count(k.is_empty())),
-            HeapObj::Set(s) => s.entries.iter().for_each(|v| count(v.is_empty())),
-            _ => return,
+        /// For every position, the number of entries before it
+        fn before<E: Entry>(entries: &Entries<E>) -> Vec<usize> {
+            let mut live = 0;
+            (0..entries.end()).map(|i| (live, live += !entries.at(i).key().is_empty() as usize).0).collect()
         }
+        fn compact<E: Entry>(entries: &mut Entries<E>, iters: usize) {
+            entries.compact();
+            entries.iters = iters;
+        }
+        let (live_before, live) = match self.get(r) {
+            HeapObj::Map(m) => (before(&m.entries), m.len()),
+            HeapObj::Set(s) => (before(&s.entries), s.len()),
+            _ => return,
+        };
         let mut iters = 0;
         for slot in &mut self.slots {
             if let Some(HeapObj::Iterator(it)) = slot.obj.as_mut() {
@@ -2372,16 +2340,8 @@ impl Heap {
             }
         }
         match self.get_mut(r) {
-            HeapObj::Map(m) => {
-                m.entries.retain(|(k, _)| !k.is_empty());
-                m.dead = 0;
-                m.iters = iters;
-            }
-            HeapObj::Set(s) => {
-                s.entries.retain(|v| !v.is_empty());
-                s.dead = 0;
-                s.iters = iters;
-            }
+            HeapObj::Map(m) => compact(&mut m.entries, iters),
+            HeapObj::Set(s) => compact(&mut s.entries, iters),
             _ => {}
         }
     }
@@ -2539,17 +2499,17 @@ impl Heap {
         }
         match self.get_mut(r) {
             HeapObj::Object(o) => Some(&mut o.props),
-            HeapObj::Array(a) => Some(a.props.get_or_insert_with(|| Box::new(Vec::new()))),
-            HeapObj::TypedArray(t) => Some(t.props.get_or_insert_with(|| Box::new(Vec::new()))),
-            HeapObj::DataView(dv) => Some(dv.props.get_or_insert_with(|| Box::new(Vec::new()))),
-            HeapObj::Fn(f) => Some(f.props.get_or_insert_with(|| Box::new(Vec::new()))),
-            HeapObj::NativeFn(f) => Some(f.props.get_or_insert_with(|| Box::new(Vec::new()))),
-            HeapObj::BoundFn(f) => Some(f.props.get_or_insert_with(|| Box::new(Vec::new()))),
-            HeapObj::RegExp(re) => Some(re.props.get_or_insert_with(|| Box::new(Vec::new()))),
-            HeapObj::Map(m) => Some(m.props.get_or_insert_with(|| Box::new(Vec::new()))),
-            HeapObj::Set(s) => Some(s.props.get_or_insert_with(|| Box::new(Vec::new()))),
-            HeapObj::WeakMap(w) => Some(w.props.get_or_insert_with(|| Box::new(Vec::new()))),
-            HeapObj::Promise(p) => Some(p.props.get_or_insert_with(|| Box::new(Vec::new()))),
+            HeapObj::Array(a) => Some(a.props.get_or_insert_with(|| Box::new(PropList::new()))),
+            HeapObj::TypedArray(t) => Some(t.props.get_or_insert_with(|| Box::new(PropList::new()))),
+            HeapObj::DataView(dv) => Some(dv.props.get_or_insert_with(|| Box::new(PropList::new()))),
+            HeapObj::Fn(f) => Some(f.props.get_or_insert_with(|| Box::new(PropList::new()))),
+            HeapObj::NativeFn(f) => Some(f.props.get_or_insert_with(|| Box::new(PropList::new()))),
+            HeapObj::BoundFn(f) => Some(f.props.get_or_insert_with(|| Box::new(PropList::new()))),
+            HeapObj::RegExp(re) => Some(re.props.get_or_insert_with(|| Box::new(PropList::new()))),
+            HeapObj::Map(m) => Some(m.props.get_or_insert_with(|| Box::new(PropList::new()))),
+            HeapObj::Set(s) => Some(s.props.get_or_insert_with(|| Box::new(PropList::new()))),
+            HeapObj::WeakMap(w) => Some(w.props.get_or_insert_with(|| Box::new(PropList::new()))),
+            HeapObj::Promise(p) => Some(p.props.get_or_insert_with(|| Box::new(PropList::new()))),
             _ => None,
         }
     }
@@ -2620,7 +2580,7 @@ impl Heap {
         // The functions of a promise share their initial properties
         let shared = match self.get(r) {
             HeapObj::PromiseResolver(_) if self.slots[r.0 as usize].ext.is_none() => self.resolver_props.clone(),
-            _ => Vec::new(),
+            _ => PropList::new(),
         };
         self.slots[r.0 as usize].ext.get_or_insert_with(|| Box::new(SlotExt { non_extensible: false, props: shared, class: None }))
     }
@@ -2654,7 +2614,7 @@ impl Heap {
                     len = i + 1;
                 }
             }
-            props.retain(|(k, _)| index(k).map_or(true, |i| i < len));
+            props.retain(|k| index(k).map_or(true, |i| i < len));
             REMOVED_PROPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         a.resize(len);
@@ -2709,9 +2669,9 @@ impl Heap {
                     }
                 }
                 match obj {
-                    HeapObj::WeakMap(w) => {
+                    HeapObj::WeakMap(JsWeakMap { objects, .. }) | HeapObj::PrivateBrand(JsPrivateBrand { entries: objects, .. }) => {
                         self.weak.push(r);
-                        for &(key, value) in w.objects.entries() {
+                        for &(key, value) in objects.entries() {
                             if self.slots[key as usize].marked {
                                 tracer.val(value);
                             } else if value.as_gc_ref().is_some() || value.is_str() {
@@ -2813,6 +2773,7 @@ impl Heap {
             let is_live = |id: GcRef| self.slots[id.0 as usize].marked;
             match &mut obj {
                 Some(HeapObj::WeakMap(w)) => w.objects.retain(|id| is_live(GcRef(id))),
+                Some(HeapObj::PrivateBrand(pb)) => pb.entries.retain(|id| is_live(GcRef(id))),
                 Some(HeapObj::Registry(reg)) => {
                     if reg.sweep(is_live) && !self.finalized.contains(&r) {
                         self.finalized.push_back(r);

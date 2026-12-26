@@ -908,7 +908,7 @@ describe('limits', () => {
         ['work', 'let n = 3n ** 200000n; (n * n * n).toString()', { operationUnits: 1e7 }],
         ['work', 'BigInt("9".repeat(1e6))', {}],
         ['work', '"ab".repeat(2e5).lastIndexOf("ba".repeat(1e5) + "x")', { operationUnits: 1e7 }],
-        ['work', 'const o = {}; for (let i = 0; i < 10000; i++) o["k" + i] = 1; ({ ...o })', { operationUnits: 5e6 }],
+        ['work', 'const o = {}; for (let i = 0; i < 100000; i++) o["k" + i] = 1; ({ ...o })', { operationUnits: 1e5 }],
         ['work', 'new Float64Array(1e6).sort()', { operationUnits: 1e7 }],
         ['work', 'const x = "x".repeat(1e6); Array.from({ length: 300 }, (_, i) => x + i).sort()', { operationUnits: 1e7 }],
         ['memory', 'const all = []; while (true) all.push({ x: all.length })', { memoryBytes: 32e6 }],
@@ -1142,6 +1142,57 @@ describe('host modules', () => {
         expect((await failure(() => session.evaluateModule('import "host:net/now"'))).message).toBe('no host:net/now')
         expect((await failure(() => session.evaluate('new ShadowRealm().importValue("host:net", "now")'))).name).toBe('TypeError')
         expect((await failure(() => session.evaluateModule('', { url: 'host:net' }))).message).toContain('module of the host')
+    })
+})
+
+describe('many keys', () => {
+    // With a search from the start for every key, these take minutes.
+    test('in Map, Set and objects', () => {
+        expect(start().evaluateSync(`
+            const n = 100_000, map = new Map, set = new Set, object = {}
+            for (let i = 0; i < n; i++) { map.set('k' + i, i); set.add(i / 4); object['k' + i] = i }
+            let found = 0
+            for (let i = 0; i < n; i++) found += map.get('k' + i) === i && set.has(i / 4) && object['k' + i] === i && !map.has(i)
+            for (let i = 0; i < n; i += 2) { map.delete('k' + i); set.delete(i / 4); delete object['k' + i] }
+            let visited = 0
+            for (const name in object) visited += name === 'k' + (2 * visited + 1)
+            ;[found, map.size, set.size, Object.keys(object).length, visited, map.keys().next().value, set.values().next().value]
+        `)).toEqual([100_000, 50_000, 50_000, 50_000, 50_000, 'k1', 0.25])
+    })
+
+    test('keys that are equal by value', () => {
+        expect(start().evaluateSync(`
+            const map = new Map
+            for (let i = 0; i < 50; i++) map.set(i, 'int').set(BigInt(i) << 70n, 'big').set(-i - 0.5, 'half')
+            map.set(-0, 'zero').set(0 / 0, 'nan')
+            ;[map.size, map.get(0), Object.is([...map.keys()][0], 0), map.get(NaN), map.get(BigInt(2 ** 40) << 32n), map.get(98 / 2), map.get(1n), map.get('1')]
+        `)).toEqual([151, 'zero', true, 'nan', 'big', 'int', undefined, undefined])
+    })
+
+    test('a queue in a Map, with iterators that are never finished', () => {
+        expect(start().evaluateSync(`
+            const queue = new Map
+            for (let i = 0; i < 20_000; i++) queue.set(i, i)
+            for (let i = 0; i < 100_000; i++) { queue.delete(queue.keys().next().value); queue.set(20_000 + i, i) }
+            ;[queue.size, queue.keys().next().value]
+        `)).toEqual([20_000, 100_000])
+    })
+
+    test('objects with private fields', () => {
+        const session = start()
+        expect(session.evaluateSync(`
+            class Counter { #count = 0; next() { return ++this.#count } static is(value) { return #count in value } }
+            let list = []
+            for (let i = 0; i < 100_000; i++) list.push(new Counter)
+            let sum = 0
+            for (const counter of list) sum += counter.next()
+            const kept = list[5]
+            list = undefined
+            ;[sum, Counter.is(kept), Counter.is({})]
+        `)).toEqual([100_000, true, false])
+        // The class does not keep its instances
+        expect(session.snapshot().length).toBeLessThan(8_000_000)
+        expect(session.evaluateSync('kept.next()')).toBe(2)
     })
 })
 

@@ -1,7 +1,7 @@
 //! UTF-8, base64, access to bytes and copies of plain objects for `src/embed/guest/kernel.js`
 
 use super::*;
-use crate::heap::{JsString, PropList, MAX_STRING_LEN};
+use crate::heap::{JsString, MAX_STRING_LEN};
 use crate::limits::scan;
 use std::collections::HashMap;
 
@@ -283,7 +283,7 @@ impl Cloner<'_> {
                 }
                 let copy = self.heap.alloc(HeapObj::Object(JsObject::new(Some(self.object_proto))));
                 self.copies.insert(r.0, copy);
-                for (_, prop) in &mut props {
+                for (_, prop) in props.iter_mut() {
                     if let PropKind::Data { value, .. } = &mut prop.kind {
                         *value = self.value(*value, depth + 1)?;
                     }

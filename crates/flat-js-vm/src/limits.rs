@@ -64,6 +64,14 @@ fn scan_long(len: usize) {
     }
 }
 
+/// Count a copy of all entries of a list or an object. If it is too much, the run ends after the copy.
+#[inline]
+pub fn copied(len: usize) {
+    if len >= LONG {
+        spend(len as u64 * 8);
+    }
+}
+
 #[inline(always)]
 pub fn scanned<T>(list: &[T]) -> &[T] {
     scan(list.len());

@@ -49,7 +49,7 @@ use crate::heap::{
     ENV_PARAM, ENV_VAR, Heap, HeapObj, JsArray,
     JsAutoAccessorFn, JsEnv, JsFn, JsGenerator, JsIterKind, JsIterator, JsObject, JsPrivateBrand,
     JsPromise, JsPromiseResolver, JsProxy, JsRegExp, JsSuperRef,
-    PromiseReaction, PropDesc, PropKey, PropKind, StringPool, SymbolTable, ProgramMarks, Tracer, TypedArrayKind, MAX_STRING_LEN,
+    PromiseReaction, PropDesc, PropKey, PropKind, PropList, StringPool, SymbolTable, ProgramMarks, Tracer, TypedArrayKind, MAX_STRING_LEN,
     GEN_COMPLETED, GEN_EXECUTING,
     GEN_RESUME_NEXT, GEN_RESUME_RETURN, GEN_RESUME_THROW, GEN_SUSPENDED_START,
     GEN_SUSPENDED_YIELD, PROMISE_FULFILLED, PROMISE_PENDING, PROMISE_REJECTED, SLOT_FN_NAME,

@@ -278,7 +278,7 @@ pub(crate) fn make_native_fn(
     let n = strings.intern_str(name);
     let k_len = strings.intern_str("length");
     let k_name = strings.intern_str("name");
-    let props = vec![
+    let props = [
         (PropKey::Str(k_len), PropDesc::readonly(JsValue::from_i32(length as i32), false, true)),
         (PropKey::Str(k_name), PropDesc::readonly(JsValue::from_str(n), false, true)),
     ];
@@ -288,7 +288,7 @@ pub(crate) fn make_native_fn(
         name: n,
         length,
         proto: Some(function_proto),
-        props: Some(Box::new(props)),
+        props: Some(Box::new(PropList::from_iter(props))),
         fallback: None,
         fb_mode: 0,
     }))
@@ -1278,7 +1278,7 @@ pub(super) fn apply_builtin_fn_meta(
                 f.fn_type = fn_type::METHOD_DECLARATION;
             }
         }
-        let props = f.props.get_or_insert_with(|| Box::new(Vec::new()));
+        let props = f.props.get_or_insert_with(|| Box::new(PropList::new()));
         if let Some(ns) = name_opt {
             prop_list_define(props, PropKey::Str(wk.name), PropDesc {
                 kind: PropKind::Data { value: JsValue::from_str(ns), writable: false },
@@ -1294,7 +1294,7 @@ pub(super) fn apply_builtin_fn_meta(
             });
         }
         if ctor_opt == Some(false) {
-            props.retain(|(k, _)| *k != PropKey::Str(wk.prototype));
+            props.retain(|k| *k != PropKey::Str(wk.prototype));
         }
     }
 }

@@ -77,7 +77,7 @@ pub(super) fn call_function(
                     .unwrap_or_default(),
             };
             let bound_name = strings.intern_str(&format!("bound {target_name}"));
-            let mut bprops = Vec::with_capacity(2);
+            let mut bprops = PropList::with_capacity(2);
             prop_list_define(&mut bprops, PropKey::Str(wk.length), PropDesc::readonly(JsValue::from_i32(bound_len), false, true));
             prop_list_define(&mut bprops, PropKey::Str(wk.name), PropDesc::readonly(JsValue::from_str(bound_name), false, true));
             let bf = heap.alloc(HeapObj::BoundFn(JsBoundFn {

@@ -190,7 +190,7 @@ pub fn advance_builtin_iterator(
                                 }
                                 _ => {}
                             }
-                            if let Some(d) = heap.own_props(tr).and_then(|ps| ps.iter().find(|(k, _)| *k == pk).map(|(_, d)| d)) {
+                            if let Some(d) = heap.own_props(tr).and_then(|props| props.get(pk)) {
                                 exists = d.enumerable;
                                 break;
                             }
@@ -321,8 +321,8 @@ pub fn advance_builtin_iterator(
         Action::Collection(cr) => {
             // Skip entries deleted since the last step
             let found = match heap.get(cr) {
-                HeapObj::Map(m) => (idx..m.entries.len()).find(|&i| !m.entries[i].0.is_empty()).map(|i| (i, m.entries[i])),
-                HeapObj::Set(s) => (idx..s.entries.len()).find(|&i| !s.entries[i].is_empty()).map(|i| (i, (s.entries[i], s.entries[i]))),
+                HeapObj::Map(m) => m.entries.next(idx),
+                HeapObj::Set(s) => s.entries.next(idx).map(|(i, v)| (i, (v, v))),
                 _ => None,
             };
             match found {

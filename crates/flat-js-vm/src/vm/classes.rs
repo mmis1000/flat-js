@@ -278,10 +278,10 @@ impl Vm {
                     return Err(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Cannot add private member to a non-extensible object"));
                 }
                 if let HeapObj::PrivateBrand(pb) = self.heap.get_mut(brand_ref) {
-                    if crate::limits::scanned(&pb.entries).iter().any(|(k, _)| *k == receiver) {
+                    if pb.entries.get(receiver.0).is_some() {
                         return Err(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Cannot initialize private field twice on the same object"));
                     }
-                    pb.entries.push((receiver, val));
+                    pb.entries.set(receiver.0, val);
                 }
             } else {
                 let k = self.to_property_key(*name);
@@ -433,10 +433,10 @@ impl Vm {
                     }
                     let dup = match self.heap.get_mut(brand) {
                         HeapObj::PrivateBrand(pb) => {
-                            if crate::limits::scanned(&pb.entries).iter().any(|(k, _)| *k == cif.receiver) {
+                            if pb.entries.get(cif.receiver.0).is_some() {
                                 true
                             } else {
-                                pb.entries.push((cif.receiver, JsValue::UNDEFINED));
+                                pb.entries.set(cif.receiver.0, JsValue::UNDEFINED);
                                 false
                             }
                         }
@@ -598,7 +598,7 @@ impl Vm {
             cr
         } else {
             let cname = resolved_cname;
-            let mut props = Vec::with_capacity(3);
+            let mut props = PropList::with_capacity(3);
             prop_list_define(
                 &mut props,
                 PropKey::Str(self.wk.length),

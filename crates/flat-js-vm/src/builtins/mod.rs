@@ -10,7 +10,7 @@ use crate::heap::{
     CLS_ARGUMENTS, CLS_DATE, CLS_FIN_REG, CLS_NONE, CLS_RECORD, CLS_WEAKREF,
     prop_list_define, prop_list_delete, prop_list_get, prop_list_set_data, Heap, HeapObj, JsArray,
     JsArrayBuffer, JsBoundFn, JsDataView, JsIterKind, JsIterator, JsMap, JsNativeFn, JsObject,
-    JsRegExp, JsSet, JsTypedArray, JsWeakMap, PropDesc, PropKey, PropKind, StringPool, SymbolTable,
+    JsRegExp, JsSet, JsTypedArray, JsWeakMap, PropDesc, PropKey, PropKind, PropList, StringPool, SymbolTable,
     TypedArrayKind, SYM_ASYNC_DISPOSE, SYM_ASYNC_ITERATOR, SYM_DISPOSE, SYM_HAS_INSTANCE,
     SYM_IS_CONCAT_SPREADABLE, SYM_ITERATOR, SYM_MATCH, SYM_MATCH_ALL, SYM_METADATA, SYM_REPLACE, SYM_SEARCH,
     SYM_SPECIES, SYM_SPLIT, SYM_TO_PRIMITIVE, SYM_TO_STRING_TAG, SYM_UNSCOPABLES,

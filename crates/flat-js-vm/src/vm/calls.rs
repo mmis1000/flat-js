@@ -157,8 +157,8 @@ impl Vm {
                 if is_setter {
                     let v = if arg_count >= 1 { self.stack[arg_start] } else { JsValue::UNDEFINED };
                     if let HeapObj::PrivateBrand(pb) = self.heap.get_mut(storage) {
-                        if let Some(entry) = crate::limits::scanned_mut(&mut pb.entries).iter_mut().find(|(k, _)| *k == tr) {
-                            entry.1 = v;
+                        if pb.entries.get(tr.0).is_some() {
+                            pb.entries.set(tr.0, v);
                             self.sp = ret_dst;
                             self.ensure_stack(self.sp + 1);
                             self.stack[self.sp] = JsValue::UNDEFINED;
@@ -169,7 +169,7 @@ impl Vm {
                     return CallOutcome::Throw(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Invalid accessor receiver"));
                 } else {
                     if let HeapObj::PrivateBrand(pb) = self.heap.get(storage) {
-                        if let Some(&(_, v)) = crate::limits::scanned(&pb.entries).iter().find(|(k, _)| *k == tr) {
+                        if let Some(v) = pb.entries.get(tr.0) {
                             self.sp = ret_dst;
                             self.ensure_stack(self.sp + 1);
                             self.stack[self.sp] = v;

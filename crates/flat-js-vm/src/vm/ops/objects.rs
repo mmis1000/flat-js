@@ -102,7 +102,7 @@ impl Vm {
                     if let Some(br) = left.as_obj() {
                         if let HeapObj::PrivateBrand(pb) = self.heap.get(br) {
                             sp -= 1;
-                            let has = crate::limits::scanned(&pb.entries).iter().any(|(k, _)| *k == rr);
+                            let has = pb.entries.get(rr.0).is_some();
                             self.stack[sp - 1] = JsValue::from_bool(has);
                             continue;
                         }
@@ -537,7 +537,7 @@ impl Vm {
                         // Only plain data properties can be copied here. The rest may run code, or is not in the property list.
                         let is_plain = match self.heap.get(sr) {
                             HeapObj::Object(o) => o.primitive.is_none() && o.mapped_args.is_none() && o.module_ns.is_none()
-                                && crate::limits::scanned(&o.props).iter().all(|(_, d)| matches!(d.kind, PropKind::Data { .. })),
+                                && o.props.iter().all(|(_, d)| matches!(d.kind, PropKind::Data { .. })),
                             _ => false,
                         };
                         let hook = if is_plain { None } else { self.root_hook("[objectRest]") };
@@ -562,31 +562,23 @@ impl Vm {
                             }
                             continue;
                         }
-                        if let Some(mut props) = self.heap.own_props(sr).cloned() {
+                        if let Some(props) = self.heap.own_props(sr).cloned() {
                             // ES262 OrdinaryOwnPropertyKeys: ascending canonical array indices -> string keys -> symbol keys
                             let mut idx_props: Vec<(u32, PropKey, PropDesc)> = Vec::new();
                             let mut str_props: Vec<(PropKey, PropDesc)> = Vec::new();
                             let mut sym_props: Vec<(PropKey, PropDesc)> = Vec::new();
-                            for (k, d) in props.drain(..) {
+                            crate::limits::copied(props.len());
+                            for (k, d) in props {
                                 match k {
-                                    PropKey::Str(ksr) => {
-                                        let s = self.strings.get(ksr).to_rust_string();
-                                        if let Ok(n) = s.parse::<u32>() {
-                                            if n < u32::MAX && n.to_string() == s {
-                                                idx_props.push((n, k, d));
-                                                continue;
-                                            }
-                                        }
-                                        str_props.push((k, d));
-                                    }
+                                    PropKey::Str(ksr) => match self.strings.get(ksr).array_index() {
+                                        Some(n) => idx_props.push((n as u32, k, d)),
+                                        None => str_props.push((k, d)),
+                                    },
                                     PropKey::Sym(_) => sym_props.push((k, d)),
                                 }
                             }
                             idx_props.sort_by_key(|(n, _, _)| *n);
-                            for (_, k, d) in idx_props { props.push((k, d)); }
-                            props.extend(str_props);
-                            props.extend(sym_props);
-                            for (k, d) in props {
+                            for (k, d) in idx_props.into_iter().map(|(_, k, d)| (k, d)).chain(str_props).chain(sym_props) {
                                 if d.enumerable && !crate::limits::scanned(&excluded).contains(&k) {
                                     match d.kind {
                                         PropKind::Data { value, .. } => {
@@ -627,6 +619,7 @@ impl Vm {
                                         .collect(),
                                     _ => Vec::new(),
                                 };
+                                crate::limits::copied(copied.len());
                                 if let Some(props) = self.heap.own_props_mut(tr) {
                                     for (k, v) in copied {
                                         prop_list_define(props, k, PropDesc::data(v));
@@ -747,8 +740,8 @@ impl Vm {
                     let mut raw = JsArray::new(Some(self.realm.array_proto));
                     cooked.extensible = false;
                     raw.extensible = false;
-                    let mut cooked_props = Vec::with_capacity(count + 2);
-                    let mut raw_props = Vec::with_capacity(count + 1);
+                    let mut cooked_props = PropList::with_capacity(count + 2);
+                    let mut raw_props = PropList::with_capacity(count + 1);
                     for i in 0..count {
                         let cv = self.stack[cooked_start + i];
                         let rv = self.stack[raw_start + i];

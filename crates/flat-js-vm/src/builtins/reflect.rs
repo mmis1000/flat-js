@@ -292,19 +292,22 @@ pub(super) fn call_reflect(
                 }
                 _ => {}
             }
-            if let Some(props) = heap.own_props(r).cloned() {
-                for (k, _) in props {
+            if let Some(props) = heap.own_props(r) {
+                crate::limits::copied(props.len());
+                let has_elements = !str_keys.is_empty();
+                let mut seen = crate::index::Names::default();
+                str_keys.iter().for_each(|k| {
+                    seen.insert(k.0);
+                });
+                for &(k, _) in props {
                     match k {
                         PropKey::Str(sr) => {
-                            if !crate::limits::scanned(&str_keys).iter().any(|(existing, _)| *existing == sr) {
+                            // An element that is no plain data is also a property
+                            if !has_elements || seen.insert(sr) {
                                 str_keys.push((sr, ()));
                             }
                         }
-                        PropKey::Sym(id) => {
-                            if !crate::limits::scanned(&sym_keys).contains(&id) {
-                                sym_keys.push(id);
-                            }
-                        }
+                        PropKey::Sym(id) => sym_keys.push(id),
                     }
                 }
             }

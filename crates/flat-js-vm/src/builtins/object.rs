@@ -542,7 +542,7 @@ pub(super) fn call_integrity(
                 match heap.get_mut(r) {
                     HeapObj::Object(o) => {
                         o.extensible = false;
-                        for (_, d) in &mut o.props {
+                        for (_, d) in o.props.iter_mut() {
                             d.configurable = false;
                             if let PropKind::Data { writable, .. } = &mut d.kind {
                                 *writable = false;
@@ -553,7 +553,7 @@ pub(super) fn call_integrity(
                         a.extensible = false;
                         let elems: Vec<(usize, JsValue)> = a.present().collect();
                         let len = a.len();
-                        let props = a.props.get_or_insert_with(|| Box::new(Vec::new()));
+                        let props = a.props.get_or_insert_with(|| Box::new(PropList::new()));
                         for (_, d) in props.iter_mut() {
                             d.configurable = false;
                             if let PropKind::Data { writable, .. } = &mut d.kind {
@@ -683,7 +683,7 @@ pub(super) fn call_integrity(
                     HeapObj::Array(a) => {
                         a.extensible = false;
                         let elems: Vec<(usize, JsValue)> = a.present().collect();
-                        let props = a.props.get_or_insert_with(|| Box::new(Vec::new()));
+                        let props = a.props.get_or_insert_with(|| Box::new(PropList::new()));
                         for (_, d) in props.iter_mut() {
                             d.configurable = false;
                         }
@@ -834,7 +834,7 @@ pub(super) fn call_object(
                 let mut items: Vec<(StrRef, JsValue)> = if is_module_ns {
                     let (props_snap, mns_snap) = match heap.get(r) {
                         HeapObj::Object(o) => (o.props.clone(), o.module_ns.as_deref().cloned().unwrap_or_default()),
-                        _ => (Vec::new(), Vec::new()),
+                        _ => (PropList::new(), Vec::new()),
                     };
                     let mut v = Vec::new();
                     for (k, d) in props_snap.iter().filter(|(_, d)| d.enumerable) {
@@ -943,6 +943,7 @@ pub(super) fn call_object(
                             .collect(),
                         _ => Vec::new(),
                     };
+                    crate::limits::copied(copied.len());
                     if let Some(props) = heap.own_props_mut(tr) {
                         for (k, v) in copied {
                             prop_list_set_data(props, k, v);

@@ -301,7 +301,7 @@ impl Vm {
                     let storage = if op == op::DEFINE_AUTO_ACCESSOR {
                         // DefineAutoAccessor: allocate private storage + getter/setter pair
                         let slots = self.heap.alloc(HeapObj::PrivateBrand(JsPrivateBrand {
-                            entries: Vec::new(),
+                            entries: Default::default(),
                             is_method_or_accessor: false,
                             method: None,
                             get: None,
@@ -325,7 +325,7 @@ impl Vm {
                             }
                             if is_static {
                                 if let HeapObj::PrivateBrand(pb) = self.heap.get_mut(br) {
-                                    pb.entries.push((ctor_ref, JsValue::UNDEFINED));
+                                    pb.entries.set(ctor_ref.0, JsValue::UNDEFINED);
                                 }
                             } else {
                                 self.register_class_init(ctor_ref, false, ClassInitItem::PrivateBrandInstall { brand: br }, true);
@@ -404,7 +404,7 @@ impl Vm {
                     sp -= 1;
                     let name = self.to_str_key(self.stack[sp]);
                     let brand = self.heap.alloc(HeapObj::PrivateBrand(JsPrivateBrand {
-                        entries: Vec::new(),
+                        entries: Default::default(),
                         is_method_or_accessor: false,
                         method: None,
                         get: None,
@@ -465,7 +465,7 @@ impl Vm {
                             if !already_installed {
                                 if is_static {
                                     if let HeapObj::PrivateBrand(pb) = self.heap.get_mut(br) {
-                                        pb.entries.push((ctor_ref, JsValue::UNDEFINED));
+                                        pb.entries.set(ctor_ref.0, JsValue::UNDEFINED);
                                     }
                                 } else {
                                     self.register_class_init(

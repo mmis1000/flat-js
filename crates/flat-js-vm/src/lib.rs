@@ -8,6 +8,7 @@ pub mod builtins;
 pub mod bytecode;
 pub mod debug;
 pub mod heap;
+mod index;
 pub mod limits;
 pub mod intl_data;
 pub mod locale;

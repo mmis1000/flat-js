@@ -62,7 +62,7 @@ impl JsRegExp {
         let regex = regress::Regex::from_unicode(pattern.iter().copied(), flags)
             .map_err(|e| format!("Invalid regular expression: {e}"))?;
         let canon_flags: String = "dgimsuvy".chars().zip(seen).filter(|f| f.1).map(|f| f.0).collect();
-        let mut props = Vec::with_capacity(1);
+        let mut props = PropList::with_capacity(1);
         let last_index = PropKey::Str(strings.intern_str("lastIndex"));
         prop_list_define(&mut props, last_index, PropDesc {
             kind: PropKind::Data { value: JsValue::from_i32(0), writable: true },
@@ -97,7 +97,7 @@ impl JsRegExp {
     }
 
     pub fn last_index(&self) -> (JsValue, bool) {
-        match self.props.as_ref().and_then(|p| p.first()).map(|p| p.1.kind) {
+        match self.props.as_ref().and_then(|p| p.first()).map(|p| p.kind) {
             Some(PropKind::Data { value, writable }) => (value, writable),
             _ => (JsValue::from_i32(0), true),
         }
@@ -105,7 +105,7 @@ impl JsRegExp {
 
     pub fn set_last_index(&mut self, v: JsValue, set_writable: Option<bool>) {
         if let Some(p) = self.props.as_mut().and_then(|p| p.first_mut()) {
-            if let PropKind::Data { value, writable } = &mut p.1.kind {
+            if let PropKind::Data { value, writable } = &mut p.kind {
                 *value = v;
                 *writable = set_writable.unwrap_or(*writable);
             }

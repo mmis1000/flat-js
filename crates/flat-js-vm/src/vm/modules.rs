@@ -202,7 +202,7 @@ impl Vm {
         let Some(ns_ref) = self.modules[idx].namespace else {
             return;
         };
-        let mut props = Vec::with_capacity(entries.len() + 1);
+        let mut props = PropList::with_capacity(entries.len() + 1);
         let mut mns = Vec::with_capacity(entries.len());
         for ((ename, tmod, tlocal), deferred) in entries.iter().zip(deferred) {
             let esr = self.strings.intern_str(ename);

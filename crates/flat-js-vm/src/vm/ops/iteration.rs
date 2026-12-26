@@ -44,13 +44,13 @@ impl Vm {
                         continue;
                     }
                     let mut keys: Vec<StrRef> = Vec::new();
-                    let mut seen: Vec<StrRef> = Vec::new();
+                    let mut seen = crate::index::Names::default();
                     let mut mns_tdz_err: Option<StrRef> = None;
                     if target.is_str() {
                         let slen = self.strings.get(target.as_str_unchecked()).len();
                         for i in 0..slen {
                             let ks = self.strings.intern_str(&i.to_string());
-                            seen.push(ks);
+                            seen.insert(ks);
                             keys.push(ks);
                         }
                     } else if let Some(mut cur) = target.as_obj() {
@@ -78,8 +78,7 @@ impl Vm {
                                     let present: Vec<u32> = arr.present().map(|(i, _)| i as u32).collect();
                                     for i in present {
                                         let ks = self.strings.intern_str(&i.to_string());
-                                        if !crate::limits::scanned(&seen).contains(&ks) {
-                                            seen.push(ks);
+                                        if seen.insert(ks) {
                                             idx_keys.push((i, ks));
                                         }
                                     }
@@ -88,8 +87,7 @@ impl Vm {
                                     let live_len = ta.effective_length(&self.heap).unwrap_or(0);
                                     for i in 0..live_len {
                                         let ks = self.strings.intern_str(&i.to_string());
-                                        if !crate::limits::scanned(&seen).contains(&ks) {
-                                            seen.push(ks);
+                                        if seen.insert(ks) {
                                             idx_keys.push((i as u32, ks));
                                         }
                                     }
@@ -100,8 +98,7 @@ impl Vm {
                                             let slen = self.strings.get(pv.as_str_unchecked()).len();
                                             for i in 0..slen {
                                                 let ks = self.strings.intern_str(&i.to_string());
-                                                if !crate::limits::scanned(&seen).contains(&ks) {
-                                                    seen.push(ks);
+                                                if seen.insert(ks) {
                                                     idx_keys.push((i as u32, ks));
                                                 }
                                             }
@@ -112,22 +109,16 @@ impl Vm {
                             }
                             let is_mns = matches!(self.heap.get(cur), HeapObj::Object(o) if o.module_ns.is_some());
                             if let Some(props) = self.heap.own_props(cur) {
+                                crate::limits::copied(props.len());
                                 for (k, d) in props {
                                     if let PropKey::Str(sr) = k {
-                                        if seen.contains(sr) {
-                                            continue;
-                                        }
-                                        seen.push(*sr);
-                                        if !d.enumerable {
+                                        if !seen.insert(*sr) || !d.enumerable {
                                             continue;
                                         }
                                         if !is_mns {
-                                            let s = self.strings.get(*sr).to_rust_string();
-                                            if let Ok(n) = s.parse::<u32>() {
-                                                if n < u32::MAX && n.to_string() == s {
-                                                    idx_keys.push((n, *sr));
-                                                    continue;
-                                                }
+                                            if let Some(n) = self.strings.get(*sr).array_index() {
+                                                idx_keys.push((n as u32, *sr));
+                                                continue;
                                             }
                                         }
                                         str_keys.push(*sr);

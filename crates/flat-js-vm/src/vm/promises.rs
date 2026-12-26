@@ -200,10 +200,10 @@ impl Vm {
     pub(super) fn alloc_resolvers(&mut self, promise: GcRef) -> (GcRef, GcRef) {
         if self.heap.resolver_props.is_empty() {
             let hidden = |v| PropDesc::readonly(v, false, true);
-            self.heap.resolver_props = vec![
+            self.heap.resolver_props = PropList::from_iter([
                 (PropKey::Str(self.wk.length), hidden(JsValue::from_i32(1))),
                 (PropKey::Str(self.wk.name), hidden(JsValue::from_str(self.wk.empty))),
-            ];
+            ]);
         }
         let proto = Some(self.realm.function_proto);
         let new = |is_reject, partner| {

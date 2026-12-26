@@ -189,7 +189,7 @@ pub(super) fn call_collection(
     match id {
         // --- Map ---
         B_MAP_CTOR => {
-            let mut entries = Vec::new();
+            let mut map = JsMap::new(Some(realm.map_proto));
             if args.len() >= 1 && !arg(0).is_nullish() {
                 if let Some(ir) = arg(0).as_obj() {
                     let k0 = PropKey::Str(strings.intern_str("0"));
@@ -241,17 +241,13 @@ pub(super) fn call_collection(
                         }
                         _ => Vec::new(),
                     };
+                    crate::limits::copied(pairs.len());
                     for (k, v) in pairs {
-                        let k = canonical_key(k);
-                        if let Some(e) = crate::limits::scanned_mut(&mut *entries).iter_mut().find(|(ek, _)| same_value_zero_heap(*ek, k, heap)) {
-                            e.1 = v;
-                        } else {
-                            entries.push((k, v));
-                        }
+                        map.set(canonical_key(k), v, heap);
                     }
                 }
             }
-            Ok(JsValue::from_obj(heap.alloc(HeapObj::Map(JsMap { entries, ..JsMap::new(Some(realm.map_proto)) }))))
+            Ok(JsValue::from_obj(heap.alloc(HeapObj::Map(map))))
         }
         B_MAP_GET => {
             let Some(r) = this_val.as_obj() else {
@@ -261,10 +257,7 @@ pub(super) fn call_collection(
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Method Map.prototype.get called on incompatible receiver"));
             };
             let k = arg(0);
-            for &(ek, ev) in &m.entries {
-                if same_value_zero_heap(ek, k, heap) { return Ok(ev); }
-            }
-            Ok(JsValue::UNDEFINED)
+            Ok(m.position(k, heap).map_or(JsValue::UNDEFINED, |i| m.entries.at(i).1))
         }
         B_MAP_SET => {
             let Some(r) = this_val.as_obj() else {
@@ -275,14 +268,12 @@ pub(super) fn call_collection(
             }
             let k = canonical_key(arg(0));
             let v = arg(1);
-            let pos = if let HeapObj::Map(m) = heap.get(r) {
-                crate::limits::scanned(&m.entries).iter().position(|&(ek, _)| same_value_zero_heap(ek, k, heap))
-            } else { None };
+            let hash = heap.hash_value(k);
+            let pos = if let HeapObj::Map(m) = heap.get(r) { m.position(k, heap) } else { None };
             if let HeapObj::Map(m) = heap.get_mut(r) {
-                if let Some(idx) = pos {
-                    m.entries[idx].1 = v;
-                } else {
-                    m.entries.push((k, v));
+                match pos {
+                    Some(i) => m.entries.replace(i, (k, v)),
+                    None => m.entries.push((k, v), hash),
                 }
             }
             Ok(this_val)
@@ -295,7 +286,7 @@ pub(super) fn call_collection(
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Method Map.prototype.has called on incompatible receiver"));
             };
             let k = arg(0);
-            Ok(JsValue::from_bool(crate::limits::scanned(&m.entries).iter().any(|&(ek, _)| same_value_zero_heap(ek, k, heap))))
+            Ok(JsValue::from_bool(m.position(k, heap).is_some()))
         }
         B_MAP_DELETE => {
             let Some(r) = this_val.as_obj() else {
@@ -305,28 +296,25 @@ pub(super) fn call_collection(
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Method Map.prototype.delete called on incompatible receiver"));
             }
             let k = arg(0);
-            let pos = if let HeapObj::Map(m) = heap.get(r) {
-                crate::limits::scanned(&m.entries).iter().position(|&(ek, _)| same_value_zero_heap(ek, k, heap))
-            } else { None };
-            if let Some(idx) = pos {
-                heap.delete_collection_entry(r, idx);
-                return Ok(JsValue::TRUE);
+            let pos = if let HeapObj::Map(m) = heap.get(r) { m.position(k, heap) } else { None };
+            if pos.is_some() {
+                heap.delete_collection_entry(r, pos);
             }
-            Ok(JsValue::FALSE)
+            Ok(JsValue::from_bool(pos.is_some()))
         }
         B_MAP_CLEAR => {
             let Some(r) = this_val.as_obj() else {
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Method Map.prototype.clear called on incompatible receiver"));
             };
-            let HeapObj::Map(m) = heap.get_mut(r) else {
+            let HeapObj::Map(_) = heap.get(r) else {
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Method Map.prototype.clear called on incompatible receiver"));
             };
-            m.clear();
+            heap.delete_collection_entry(r, None);
             Ok(JsValue::UNDEFINED)
         }
         // --- Set ---
         B_SET_CTOR => {
-            let mut entries = Vec::new();
+            let mut set = JsSet::new(Some(realm.set_proto));
             if args.len() >= 1 && !arg(0).is_nullish() {
                 if let Some(sr) = arg(0).as_str() {
                     let s = strings.get(sr).to_rust_string();
@@ -334,9 +322,7 @@ pub(super) fn call_collection(
                         let mut buf = [0u8; 4];
                         let cs = ch.encode_utf8(&mut buf);
                         let v = JsValue::from_str(strings.intern_str(cs));
-                        if !crate::limits::scanned(&entries).iter().any(|&ev| same_value_zero_heap(ev, v, heap)) {
-                            entries.push(v);
-                        }
+                        set.add(v, heap);
                     }
                 } else if let Some(ir) = arg(0).as_obj() {
                     let vals: Vec<JsValue> = match heap.get(ir) {
@@ -352,15 +338,13 @@ pub(super) fn call_collection(
                         }
                         _ => Vec::new(),
                     };
+                    crate::limits::copied(vals.len());
                     for v in vals {
-                        let v = canonical_key(v);
-                        if !crate::limits::scanned(&entries).iter().any(|&ev| same_value_zero_heap(ev, v, heap)) {
-                            entries.push(v);
-                        }
+                        set.add(canonical_key(v), heap);
                     }
                 }
             }
-            Ok(JsValue::from_obj(heap.alloc(HeapObj::Set(JsSet { entries, ..JsSet::new(Some(realm.set_proto)) }))))
+            Ok(JsValue::from_obj(heap.alloc(HeapObj::Set(set))))
         }
         B_SET_ADD => {
             let Some(r) = this_val.as_obj() else {
@@ -370,11 +354,10 @@ pub(super) fn call_collection(
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Method Set.prototype.add called on incompatible receiver"));
             }
             let v = canonical_key(arg(0));
-            let exists = if let HeapObj::Set(s) = heap.get(r) {
-                crate::limits::scanned(&s.entries).iter().any(|&ev| same_value_zero_heap(ev, v, heap))
-            } else { false };
+            let hash = heap.hash_value(v);
+            let exists = matches!(heap.get(r), HeapObj::Set(s) if s.position(v, heap).is_some());
             if !exists {
-                if let HeapObj::Set(s) = heap.get_mut(r) { s.entries.push(v); }
+                if let HeapObj::Set(s) = heap.get_mut(r) { s.entries.push(v, hash); }
             }
             Ok(this_val)
         }
@@ -386,7 +369,7 @@ pub(super) fn call_collection(
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Method Set.prototype.has called on incompatible receiver"));
             };
             let v = arg(0);
-            Ok(JsValue::from_bool(crate::limits::scanned(&s.entries).iter().any(|&ev| same_value_zero_heap(ev, v, heap))))
+            Ok(JsValue::from_bool(s.position(v, heap).is_some()))
         }
         B_SET_DELETE => {
             let Some(r) = this_val.as_obj() else {
@@ -396,14 +379,11 @@ pub(super) fn call_collection(
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Method Set.prototype.delete called on incompatible receiver"));
             }
             let v = arg(0);
-            let pos = if let HeapObj::Set(s) = heap.get(r) {
-                crate::limits::scanned(&s.entries).iter().position(|&ev| same_value_zero_heap(ev, v, heap))
-            } else { None };
-            if let Some(idx) = pos {
-                heap.delete_collection_entry(r, idx);
-                return Ok(JsValue::TRUE);
+            let pos = if let HeapObj::Set(s) = heap.get(r) { s.position(v, heap) } else { None };
+            if pos.is_some() {
+                heap.delete_collection_entry(r, pos);
             }
-            Ok(JsValue::FALSE)
+            Ok(JsValue::from_bool(pos.is_some()))
         }
         B_SET_UNION | B_SET_INTERSECTION | B_SET_DIFFERENCE | B_SET_SYM_DIFF
         | B_SET_IS_SUBSET | B_SET_IS_SUPERSET | B_SET_IS_DISJOINT => {
@@ -424,10 +404,10 @@ pub(super) fn call_collection(
             Ok(set_operation(id, lhs, rhs, heap, realm))
         }
         B_SET_CLEAR => {
-            let Some(HeapObj::Set(s)) = this_val.as_obj().map(|r| heap.get_mut(r)) else {
+            let Some(r) = this_val.as_obj().filter(|&r| matches!(heap.get(r), HeapObj::Set(_))) else {
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Method Set.prototype.clear called on incompatible receiver"));
             };
-            s.clear();
+            heap.delete_collection_entry(r, None);
             Ok(JsValue::UNDEFINED)
         }
         B_MAP_SIZE_GET => {
@@ -510,5 +490,7 @@ fn set_operation(id: u16, lhs: Vec<JsValue>, rhs: Vec<JsValue>, heap: &mut Heap,
         B_SET_IS_SUPERSET => return JsValue::from_bool(rhs.iter().all(in_left)),
         _ => return JsValue::from_bool(!lhs.iter().any(in_right)),
     };
-    JsValue::from_obj(heap.alloc(HeapObj::Set(JsSet { entries, ..JsSet::new(Some(realm.set_proto)) })))
+    let mut set = JsSet::new(Some(realm.set_proto));
+    entries.into_iter().for_each(|v| set.entries.push(v, heap_ref.hash_value(v)));
+    JsValue::from_obj(heap.alloc(HeapObj::Set(set)))
 }

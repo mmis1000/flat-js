@@ -486,7 +486,7 @@ fn has_room(this_val: JsValue, args: &[JsValue], heap: &Heap) -> bool {
     use crate::limits;
     let size = |v: &JsValue| match v.as_obj().map(|r| heap.get(r)) {
         Some(HeapObj::Array(a)) => a.elements.len(),
-        Some(HeapObj::Set(s)) => s.entries.len(),
+        Some(HeapObj::Set(s)) => s.len(),
         _ => 1,
     };
     let len = args.iter().map(size).sum::<usize>().saturating_add(size(&this_val));

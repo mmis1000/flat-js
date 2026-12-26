@@ -511,7 +511,7 @@ impl Vm {
                 let Some(tr) = target.as_obj() else {
                     return Err(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Invalid private field receiver"));
                 };
-                if let Some(&(_, v)) = crate::limits::scanned(&pb.entries).iter().find(|(k, _)| *k == tr) {
+                if let Some(v) = pb.entries.get(tr.0) {
                     if !pb.is_method_or_accessor {
                         return Ok(PropGet::Value(v));
                     }
@@ -969,9 +969,9 @@ impl Vm {
             if matches!(self.heap.get(br), HeapObj::PrivateBrand(_)) {
                 let (is_ma, set_fn, found) = match self.heap.get_mut(br) {
                     HeapObj::PrivateBrand(pb) => {
-                        if let Some(entry) = crate::limits::scanned_mut(&mut pb.entries).iter_mut().find(|(k, _)| *k == r) {
+                        if pb.entries.get(r.0).is_some() {
                             if !pb.is_method_or_accessor {
-                                entry.1 = val;
+                                pb.entries.set(r.0, val);
                                 return Ok(PropSet::Done);
                             }
                             (true, pb.set, true)

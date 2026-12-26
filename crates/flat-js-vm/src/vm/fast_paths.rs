@@ -51,12 +51,12 @@ impl Vm {
         }
         let HeapObj::Object(global) = self.heap.get(self.realm.global_obj) else { return None };
         let key = PropKey::Str(name);
-        let desc = match global.props.get(hint.prop as usize) {
+        let desc = match global.props.at(hint.prop as usize) {
             Some((k, d)) if *k == key => d,
             _ => {
-                let i = global.props.iter().position(|(k, _)| *k == key)?;
+                let i = global.props.position(key)?;
                 hint.prop = i as u32;
-                &global.props[i].1
+                &global.props.at(i)?.1
             }
         };
         match desc.kind {

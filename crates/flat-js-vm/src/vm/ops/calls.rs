@@ -46,7 +46,7 @@ impl Vm {
                     } else {
                         self.wk.empty
                     };
-                    let mut fn_props = Vec::with_capacity(3);
+                    let mut fn_props = PropList::with_capacity(3);
                     prop_list_define(
                         &mut fn_props,
                         PropKey::Str(self.wk.length),
