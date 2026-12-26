@@ -1508,6 +1508,16 @@ describe('weak references', () => {
         expect(session.evaluateSync('log.map(entry => entry[0])')).toEqual(['gone', 'also gone', 'kept'])
     })
 
+    test('unregister finds each of many tokens once', () => {
+        const session = start()
+        expect(session.evaluateSync(`
+            const registry = new FinalizationRegistry(() => {}), tokens = []
+            for (let i = 0; i < 20000; i++) { const token = {}; tokens[i] = token; registry.register(token, i, token); registry.register(token, -i, token) }
+            let found = 0
+            for (const token of tokens) if (registry.unregister(token) && !registry.unregister(token)) found++
+            found`)).toBe(20000)
+    })
+
     test('a callback that throws is reported, and the others still run', () => {
         const errors: string[] = []
         const session = start({ onUnhandledError: error => errors.push(error.message) })

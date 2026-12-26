@@ -92,12 +92,8 @@ impl SymbolTable {
     }
 
     pub fn key_for(&self, id: u32) -> Option<StrRef> {
-        for (&k, &v) in &self.global_registry {
-            if v == id {
-                return Some(k);
-            }
-        }
-        None
+        // The key is also the description
+        self.description(id).filter(|key| self.global_registry.get(key) == Some(&id))
     }
 
     pub fn description(&self, id: u32) -> Option<StrRef> {

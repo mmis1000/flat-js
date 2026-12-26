@@ -1,6 +1,6 @@
 //! What `WeakMap`, `WeakSet` and `FinalizationRegistry` store.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 use crate::value::{GcRef, JsValue};
 
@@ -109,61 +109,138 @@ impl IdTable {
     }
 }
 
+/// The end of a list of registrations with the same token
+const NONE: u32 = u32::MAX;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Stage {
+    Watched,
+    /// The target is gone, and the callback did not run yet
+    Gone,
+    /// Unregistered, or called back
+    Done,
+}
+
 /// An object that a `FinalizationRegistry` watches
-pub struct Watched {
+struct Registration {
+    stage: Stage,
     /// Not kept alive. `None` for a symbol, because symbols are never collected.
     target: Option<GcRef>,
     held: JsValue,
     /// An object is not kept alive
     token: JsValue,
+    /// The one before with the same token
+    next: u32,
 }
 
 /// The state of a `FinalizationRegistry`, an object that programs never see
 pub struct Registry {
     pub callback: JsValue,
-    watched: Vec<Watched>,
-    /// Those whose target is gone, and whose callback did not run yet
-    gone: VecDeque<Watched>,
+    /// In the order in which they were added
+    list: Vec<Registration>,
+    /// How many of `list` are done
+    done: usize,
+    /// The last registration with each token
+    by_token: HashMap<u64, u32>,
+    /// Those that are gone, in the order of the calls. Some may be done since.
+    gone: VecDeque<u32>,
 }
 
 impl Registry {
     pub fn new(callback: JsValue) -> Self {
-        Registry { callback, watched: Vec::new(), gone: VecDeque::new() }
+        Registry { callback, list: Vec::new(), done: 0, by_token: HashMap::new(), gone: VecDeque::new() }
     }
 
     pub fn register(&mut self, target: JsValue, held: JsValue, token: JsValue) {
-        self.watched.push(Watched { target: target.as_obj(), held, token });
+        self.list.push(Registration { stage: Stage::Watched, target: target.as_obj(), held, token, next: NONE });
+        self.link(self.list.len() - 1);
+    }
+
+    /// Make a registration known under its token.
+    fn link(&mut self, at: usize) {
+        let token = self.list[at].token;
+        if !token.is_undefined() {
+            self.list[at].next = self.by_token.insert(token.0, at as u32).unwrap_or(NONE);
+        }
     }
 
     pub fn unregister(&mut self, token: JsValue) -> bool {
-        let before = self.watched.len() + self.gone.len();
-        crate::limits::scan(before);
-        self.watched.retain(|w| w.token.0 != token.0);
-        self.gone.retain(|w| w.token.0 != token.0);
-        self.watched.len() + self.gone.len() != before
+        let Some(mut at) = self.by_token.remove(&token.0) else { return false };
+        let (mut steps, done) = (0, self.done);
+        while at != NONE {
+            let next = self.list[at as usize].next;
+            self.finish(at as usize);
+            at = next;
+            steps += 1;
+        }
+        crate::limits::scan(steps);
+        let found = self.done != done;
+        self.tidy();
+        found
+    }
+
+    fn finish(&mut self, at: usize) {
+        let r = &mut self.list[at];
+        if r.stage != Stage::Done {
+            r.stage = Stage::Done;
+            r.held = JsValue::UNDEFINED;
+            self.done += 1;
+        }
+    }
+
+    /// Drop those that are done once they are more than half, so that each one costs the same on average.
+    fn tidy(&mut self) {
+        if self.done * 2 <= self.list.len() {
+            return;
+        }
+        let mut places = Vec::with_capacity(self.list.len());
+        let mut kept = 0;
+        for r in &self.list {
+            places.push(if r.stage == Stage::Done { NONE } else { kept });
+            kept += u32::from(r.stage != Stage::Done);
+        }
+        self.gone = self.gone.iter().map(|&at| places[at as usize]).filter(|&at| at != NONE).collect();
+        self.list.retain(|r| r.stage != Stage::Done);
+        self.list.shrink_to(self.list.len() * 2);
+        self.done = 0;
+        self.by_token = HashMap::new();
+        for at in 0..self.list.len() {
+            self.list[at].next = NONE;
+            self.link(at);
+        }
     }
 
     pub fn held(&self) -> impl Iterator<Item = JsValue> + '_ {
-        self.watched.iter().chain(&self.gone).map(|w| w.held)
+        self.list.iter().map(|r| r.held)
     }
 
     /// Forget the objects that the collector is about to free. Returns whether the callback has to run.
     pub fn sweep(&mut self, is_live: impl Fn(GcRef) -> bool) -> bool {
-        for w in self.watched.iter_mut().chain(&mut self.gone) {
-            if w.token.as_obj().is_some_and(|r| !is_live(r)) {
-                w.token = JsValue::UNDEFINED;
+        for (at, r) in self.list.iter_mut().enumerate() {
+            if r.token.as_obj().is_some_and(|token| !is_live(token)) {
+                // Another object can get the same number
+                self.by_token.remove(&r.token.0);
+                r.token = JsValue::UNDEFINED;
             }
-        }
-        if self.watched.iter().any(|w| w.target.is_some_and(|r| !is_live(r))) {
-            let (keep, gone): (Vec<_>, Vec<_>) = self.watched.drain(..).partition(|w| w.target.is_none_or(&is_live));
-            self.watched = keep;
-            self.gone.extend(gone);
+            if r.stage == Stage::Watched && r.target.is_some_and(|target| !is_live(target)) {
+                r.stage = Stage::Gone;
+                self.gone.push_back(at as u32);
+            }
         }
         !self.gone.is_empty()
     }
 
     pub fn next_gone(&mut self) -> Option<JsValue> {
-        self.gone.pop_front().map(|w| w.held)
+        while let Some(at) = self.gone.pop_front() {
+            let r = &self.list[at as usize];
+            if r.stage == Stage::Gone {
+                let held = r.held;
+                self.finish(at as usize);
+                self.tidy();
+                return Some(held);
+            }
+        }
+        None
     }
 }
 
@@ -192,6 +269,46 @@ mod tests {
             let probe = (x >> 12) % 700;
             assert_eq!(table.get(probe).map(|v| v.0), map.get(&probe).map(|&v| JsValue::from_i32(v).0));
             assert_eq!(table.entries().len(), map.len());
+        }
+    }
+
+    #[test]
+    fn a_registry_agrees_with_a_plain_list() {
+        let object = |id: u32| JsValue::from_obj(GcRef(id));
+        let mut registry = Registry::new(JsValue::UNDEFINED);
+        // Target, held value and token of those that are watched, and of those that are gone
+        let (mut watched, mut gone): (Vec<(u32, i32, Option<u32>)>, Vec<(u32, i32, Option<u32>)>) = Default::default();
+        let mut x = 1u32;
+        for step in 0..60_000 {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let (target, token) = ((x >> 8) % 300, (x >> 17) % 200);
+            match (x >> 28) + if step / 5000 % 2 == 0 { 0 } else { 4 } {
+                0..=7 => {
+                    let token = (token % 7 != 0).then_some(1000 + token);
+                    registry.register(object(target), JsValue::from_i32(step), token.map_or(JsValue::UNDEFINED, object));
+                    watched.push((target, step, token));
+                }
+                8..=15 => {
+                    let before = watched.len() + gone.len();
+                    watched.retain(|w| w.2 != Some(1000 + token));
+                    gone.retain(|w| w.2 != Some(1000 + token));
+                    assert_eq!(registry.unregister(object(1000 + token)), watched.len() + gone.len() != before);
+                }
+                _ => {
+                    let next = (!gone.is_empty()).then(|| JsValue::from_i32(gone.remove(0).1).0);
+                    assert_eq!(registry.next_gone().map(|v| v.0), next);
+                }
+            }
+            if step % 97 == 0 {
+                let is_live = |id: u32| id % 23 != x % 23;
+                for w in watched.iter_mut().chain(&mut gone) {
+                    w.2 = w.2.filter(|&token| is_live(token));
+                }
+                gone.extend(watched.iter().filter(|w| !is_live(w.0)));
+                watched.retain(|w| is_live(w.0));
+                registry.sweep(|r| is_live(r.0));
+            }
+            assert_eq!(registry.list.len() - registry.done, watched.len() + gone.len());
         }
     }
 }
