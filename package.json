@@ -30,6 +30,7 @@
     "lib/runtime/**/*.js",
     "lib/runtime/**/*.d.ts",
     "lib/wasm-lab/core-rust-linear.wasm",
+    "docs",
     "crates/regress/LICENSE-*"
   ],
   "scripts": {

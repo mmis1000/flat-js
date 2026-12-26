@@ -1,6 +1,6 @@
 # DOM bridge
 
-A prototype that gives scripts in the [Rust VM](../../README.md#embedding-and-sandboxing) the real objects of a page, so that this runs in a session as it does on the page:
+A prototype that gives scripts in the [Rust VM](../../docs/embed.md) the real objects of a page, so that this runs in a session as it does on the page:
 
 ```js
 const button = document.createElement('button')
