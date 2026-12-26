@@ -15,6 +15,9 @@ pub const LONG: usize = 1000;
 const DEFAULT_OPERATION_LIMIT: u64 = 400_000_000;
 /// The heap may grow this far before its size alone triggers a collection
 const MIN_COLLECT_BYTES: usize = 48 << 20;
+const MAX_BUFFER_BYTES: usize = 1 << 30;
+/// What `has_room` makes sure of: one character as `%F0%9F%98%80`
+const TEXT_ROOM: usize = 12;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Exceeded {
@@ -29,6 +32,7 @@ thread_local! {
     static EXCEEDED: Cell<Option<Exceeded>> = const { Cell::new(None) };
     static MEMORY_LIMIT: Cell<usize> = const { Cell::new(usize::MAX) };
     static COLLECT_AT: Cell<usize> = const { Cell::new(MIN_COLLECT_BYTES) };
+    static IS_SHORT: Cell<bool> = const { Cell::new(false) };
 }
 
 pub fn set_operation_limit(units: u64) {
@@ -150,6 +154,44 @@ pub fn collection_done() {
         exceed(Exceeded::Memory);
     }
     COLLECT_AT.set((live * 2).max(MIN_COLLECT_BYTES).min(collect_limit()));
+}
+
+/// The size of a buffer for `length` elements, or nothing if it is too large to have
+pub fn buffer_size(length: usize, element_size: usize) -> Option<usize> {
+    length.checked_mul(element_size).filter(|&bytes| bytes <= MAX_BUFFER_BYTES && has_memory(bytes))
+}
+
+/// Make room for a few more bytes in a text that may get much longer than what it is made of. False if there is none.
+#[inline]
+pub fn has_room(text: &mut String) -> bool {
+    text.capacity() - text.len() >= TEXT_ROOM || grow(text)
+}
+
+#[cold]
+fn grow(text: &mut String) -> bool {
+    let more = text.len().max(64);
+    // The text is copied when it is done, to two bytes per character at most
+    if text.len() + more > crate::heap::MAX_STRING_LEN || !has_memory(more.saturating_mul(4)) {
+        return false;
+    }
+    text.reserve_exact(more);
+    true
+}
+
+/// Like `fits`, for a built-in that throws an error if not, before it changed anything. The call runs once more
+/// after a collection, because garbage may be all that is in the way.
+pub fn has_memory(bytes: usize) -> bool {
+    let has = fits(bytes);
+    if !has {
+        IS_SHORT.set(true);
+    }
+    has
+}
+
+/// Whether a built-in asked `has_memory` in vain since the last call of this
+#[inline(always)]
+pub fn take_shortage() -> bool {
+    IS_SHORT.replace(false)
 }
 
 /// Whether a buffer of this size fits

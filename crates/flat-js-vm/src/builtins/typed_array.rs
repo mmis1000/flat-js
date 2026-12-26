@@ -323,8 +323,12 @@ pub(super) fn call_typed_array_constructor(
                         }))));
                     }
                     HeapObj::Array(a) => {
+                        let length = a.len();
+                        // The elements are copied too
+                        if crate::limits::buffer_size(length, esize + size_of::<JsValue>()).is_none() {
+                            return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Array buffer allocation failed"));
+                        }
                         let elems = a.to_vec();
-                        let length = elems.len();
                         let mut data = vec![0u8; length * esize];
                         for (i, v) in elems.into_iter().enumerate() {
                             let off = i * esize;
@@ -371,8 +375,12 @@ pub(super) fn call_typed_array_constructor(
                         let (sbuf, skind, sbo) = (src.buffer, src.kind, src.byte_offset);
                         let slen = src.effective_length(heap).unwrap_or(0);
                         let sesize = skind.elem_size();
+                        // The source is copied too
+                        if crate::limits::buffer_size(sbo + slen * sesize + slen.saturating_mul(esize), 1).is_none() {
+                            return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Array buffer allocation failed"));
+                        }
                         let sdata = match heap.get(sbuf) {
-                            HeapObj::ArrayBuffer(ab) if !ab.detached => ab.data.clone(),
+                            HeapObj::ArrayBuffer(ab) if !ab.detached => ab.data[..ab.data.len().min(sbo + slen * sesize)].to_vec(),
                             _ => Vec::new(),
                         };
                         let mut data = vec![0u8; slen * esize];
@@ -435,12 +443,13 @@ pub(super) fn call_typed_array_constructor(
                 }
             }
             let length = value_to_f64(arg(0), strings).max(0.0);
-            let mut data: Vec<u8> = Vec::new();
-            if length > (1u32 << 30) as f64 || data.try_reserve_exact(length as usize * esize).is_err() {
-                return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Array buffer allocation failed"));
-            }
+            // Too large a number becomes the largest `usize`
             let length = length as usize;
-            data.resize(length * esize, 0);
+            let mut data: Vec<u8> = Vec::new();
+            let Some(size) = crate::limits::buffer_size(length, esize).filter(|&size| data.try_reserve_exact(size).is_ok()) else {
+                return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Array buffer allocation failed"));
+            };
+            data.resize(size, 0);
             let buf = heap.alloc(HeapObj::ArrayBuffer(JsArrayBuffer {
                 data: Bytes::Own(data),
                 max_byte_length: None,

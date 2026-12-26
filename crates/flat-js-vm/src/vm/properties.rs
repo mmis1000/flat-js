@@ -241,8 +241,8 @@ impl Vm {
     pub(super) fn get_proxy_prop_with_receiver(&mut self, proxy_ref: GcRef, key: JsValue, receiver: JsValue) -> Result<PropGet, JsValue> {
         let k_get = PropKey::Str(self.strings.intern_str("get"));
         let mut proxy_ref = proxy_ref;
-        for _ in 0..10_000 {
-            let HeapObj::Proxy(px) = self.heap.get(proxy_ref) else { break };
+        for _ in 0..MAX_PROXY_CHAIN {
+            let HeapObj::Proxy(px) = self.heap.get(proxy_ref) else { return Ok(PropGet::Value(JsValue::UNDEFINED)) };
             let (p_target, unchecked) = (px.target, px.unchecked);
             let Some(handler) = px.handler else {
                 return Err(make_error_obj(
@@ -262,7 +262,14 @@ impl Vm {
                     proxy_ref = p_target;
                     continue;
                 }
-                return Ok(match self.get_property_or_env(JsValue::from_obj(p_target), key)? {
+                // The target may inherit from another proxy, even from one that leads back to it
+                let mut next_proxy = None;
+                let found = self.get_property_in(JsValue::from_obj(p_target), key, Some(&mut next_proxy))?;
+                if let Some(next) = next_proxy {
+                    proxy_ref = next;
+                    continue;
+                }
+                return Ok(match found {
                     PropGet::Getter(g, _) => PropGet::Getter(g, receiver),
                     PropGet::ProxyTrap { trap, handler, target, key, direct, .. } => {
                         PropGet::ProxyTrap { trap, handler, target, key, receiver, direct }
@@ -280,9 +287,9 @@ impl Vm {
                 let direct = direct.map(|t| (t, p_target));
                 return Ok(PropGet::ProxyTrap { trap: hook, handler, target: proxy_ref, key, receiver, direct });
             }
-            break;
+            return Ok(PropGet::Value(JsValue::UNDEFINED));
         }
-        Ok(PropGet::Value(JsValue::UNDEFINED))
+        Err(self.call_depth_error())
     }
 
     /// Whether a call of this function pushes a frame that stays until its result is there
@@ -502,7 +509,30 @@ impl Vm {
 
     /// Read property or binding. Returns `Ok(GetPropOutcome)` where an accessor getter
     /// may need to be invoked by the dispatch loop.
+    #[inline(always)]
     pub(super) fn get_property_or_env(&mut self, target: JsValue, key: JsValue) -> Result<PropGet, JsValue> {
+        self.get_property_in(target, key, None)
+    }
+
+    /// Go on at a proxy, or leave it to the caller that asked for the next one
+    fn get_through_proxy(
+        &mut self,
+        proxy: GcRef,
+        key: JsValue,
+        receiver: JsValue,
+        next_proxy: Option<&mut Option<GcRef>>,
+    ) -> Result<PropGet, JsValue> {
+        match next_proxy {
+            Some(next) => {
+                *next = Some(proxy);
+                Ok(PropGet::Value(JsValue::UNDEFINED))
+            }
+            None => self.get_proxy_prop_with_receiver(proxy, key, receiver),
+        }
+    }
+
+    /// If the lookup reaches a proxy, a caller that gives `next_proxy` gets the proxy there instead of the value of the property.
+    fn get_property_in(&mut self, target: JsValue, key: JsValue, next_proxy: Option<&mut Option<GcRef>>) -> Result<PropGet, JsValue> {
         if target.is_nullish() {
             let tname = if target.is_null() { "null" } else { "undefined" };
             let kname = if let Some(sr) = key.as_str() {
@@ -799,7 +829,7 @@ impl Vm {
                     return Ok(self.desc_to_prop_get(d, target));
                 }
                 if let Some(pr) = self.find_proto_proxy(r, k) {
-                    return self.get_proxy_prop_with_receiver(pr, key, target);
+                    return self.get_through_proxy(pr, key, target, next_proxy);
                 }
                 Ok(PropGet::Value(JsValue::UNDEFINED))
             }
@@ -823,7 +853,7 @@ impl Vm {
                     return Ok(self.desc_to_prop_get(d, target));
                 }
                 if let Some(pr) = self.find_proto_proxy(r, k) {
-                    return self.get_proxy_prop_with_receiver(pr, key, target);
+                    return self.get_through_proxy(pr, key, target, next_proxy);
                 }
                 Ok(PropGet::Value(JsValue::UNDEFINED))
             }
@@ -836,7 +866,7 @@ impl Vm {
                     return Ok(self.desc_to_prop_get(d, target));
                 }
                 if let Some(pr) = self.find_proto_proxy(r, k) {
-                    return self.get_proxy_prop_with_receiver(pr, key, target);
+                    return self.get_through_proxy(pr, key, target, next_proxy);
                 }
                 Ok(PropGet::Value(JsValue::UNDEFINED))
             }
@@ -850,7 +880,7 @@ impl Vm {
                     return Ok(self.desc_to_prop_get(d, target));
                 }
                 if let Some(pr) = self.find_proto_proxy(r, k) {
-                    return self.get_proxy_prop_with_receiver(pr, key, target);
+                    return self.get_through_proxy(pr, key, target, next_proxy);
                 }
                 Ok(PropGet::Value(JsValue::UNDEFINED))
             }
@@ -864,7 +894,7 @@ impl Vm {
                     return Ok(self.desc_to_prop_get(d, target));
                 }
                 if let Some(pr) = self.find_proto_proxy(r, k) {
-                    return self.get_proxy_prop_with_receiver(pr, key, target);
+                    return self.get_through_proxy(pr, key, target, next_proxy);
                 }
                 Ok(PropGet::Value(JsValue::UNDEFINED))
             }
@@ -874,7 +904,7 @@ impl Vm {
                     return Ok(self.desc_to_prop_get(d, target));
                 }
                 if let Some(pr) = self.find_proto_proxy(r, k) {
-                    return self.get_proxy_prop_with_receiver(pr, key, target);
+                    return self.get_through_proxy(pr, key, target, next_proxy);
                 }
                 Ok(PropGet::Value(JsValue::UNDEFINED))
             }
@@ -884,7 +914,7 @@ impl Vm {
                     return Ok(self.desc_to_prop_get(d, target));
                 }
                 if let Some(pr) = self.find_proto_proxy(r, k) {
-                    return self.get_proxy_prop_with_receiver(pr, key, target);
+                    return self.get_through_proxy(pr, key, target, next_proxy);
                 }
                 Ok(PropGet::Value(JsValue::UNDEFINED))
             }
@@ -906,14 +936,14 @@ impl Vm {
                     return Ok(self.desc_to_prop_get(d, receiver));
                 }
                 if matches!(self.heap.get(proto_ref), HeapObj::Proxy(_)) {
-                    return self.get_proxy_prop_with_receiver(proto_ref, key, receiver);
+                    return self.get_through_proxy(proto_ref, key, receiver, next_proxy);
                 }
                 if let Some(pr) = self.find_proto_proxy(proto_ref, k) {
-                    return self.get_proxy_prop_with_receiver(pr, key, receiver);
+                    return self.get_through_proxy(pr, key, receiver, next_proxy);
                 }
                 Ok(PropGet::Value(JsValue::UNDEFINED))
             }
-            HeapObj::Proxy(_) => self.get_proxy_prop_with_receiver(r, key, target),
+            HeapObj::Proxy(_) => self.get_through_proxy(r, key, target, next_proxy),
             _ => {
                 let k = self.to_property_key(key);
                 if let Some(idx) = self.typed_array_key(key) {
@@ -925,7 +955,7 @@ impl Vm {
                     return Ok(self.desc_to_prop_get(d, target));
                 }
                 if let Some(pr) = self.find_proto_proxy(r, k) {
-                    return self.get_proxy_prop_with_receiver(pr, key, target);
+                    return self.get_through_proxy(pr, key, target, next_proxy);
                 }
                 Ok(PropGet::Value(JsValue::UNDEFINED))
             }

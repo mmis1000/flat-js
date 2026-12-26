@@ -17,11 +17,17 @@ pub(super) fn call_uri(
     match id {
         B_ENCODE_URI | B_ENCODE_URI_COMP => {
             let sr = value_to_string(arg(0), heap, strings, wk);
+            if !crate::limits::has_memory(strings.len_of(sr).saturating_mul(6)) {
+                return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Invalid string length"));
+            }
             let units = strings.get(sr).to_utf16();
             let comp = id == B_ENCODE_URI_COMP;
             let mut out = String::with_capacity(units.len());
             let mut i = 0;
             while i < units.len() {
+                if !crate::limits::has_room(&mut out) {
+                    return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Invalid string length"));
+                }
                 let u = units[i];
                 if (0xDC00..=0xDFFF).contains(&u) {
                     return Err(make_error_obj(heap, strings, wk, realm.uri_error_proto, "URIError", "URI malformed"));
@@ -62,6 +68,9 @@ pub(super) fn call_uri(
         }
         B_DECODE_URI | B_DECODE_URI_COMP => {
             let sr = value_to_string(arg(0), heap, strings, wk);
+            if !crate::limits::has_memory(strings.len_of(sr).saturating_mul(6)) {
+                return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Invalid string length"));
+            }
             let units = strings.get(sr).to_utf16();
             let comp = id == B_DECODE_URI_COMP;
             let mut out: Vec<u16> = Vec::with_capacity(units.len());

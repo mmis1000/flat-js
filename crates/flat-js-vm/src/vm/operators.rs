@@ -350,7 +350,7 @@ impl Vm {
                 if is_right {
                     ab.shr_arith(shift)
                 } else {
-                    if !ab.is_zero() && shift > 1_000_000 {
+                    if !ab.is_zero() && shift > crate::bigint::MAX_SHIFT {
                         return Err(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.range_error_proto, "RangeError", "Maximum BigInt size exceeded"));
                     }
                     ab.shl_bits(shift)

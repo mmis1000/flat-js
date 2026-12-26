@@ -3,6 +3,14 @@
 use super::*;
 
 impl Vm {
+    /// Whether the built-in that just failed was called with the arguments that are still on the stack.
+    /// `call`, `apply` and the like move them.
+    fn can_call_again(&self, callee: JsValue, count: usize) -> bool {
+        !self.heap.gc_suspended
+            && self.arg_scratch.len() == count
+            && callee.as_obj().is_some_and(|r| matches!(self.heap.get(r), HeapObj::NativeFn(_)))
+    }
+
     /// Functions and calls
     pub(super) fn op_call(&mut self, op: i32) -> StepResult {
         let op_pc = self.pc;
@@ -12,6 +20,30 @@ impl Vm {
         instruction_macros!($ self, pc, sp, scope);
 
         let mut done = false;
+        // A built-in that lacked memory gets a second chance after a collection, with the same operands
+        let start_sp = sp;
+        let mut has_collected = false;
+        macro_rules! retry_or_throw {
+            ($err:expr, $callee:expr, $count:expr) => {{
+                let err = $err;
+                if crate::limits::take_shortage() && !has_collected && self.can_call_again($callee, $count) {
+                    has_collected = true;
+                    pc = op_pc;
+                    sp = start_sp;
+                    sync_to_self!();
+                    self.collect_garbage();
+                    if crate::limits::exceeded() {
+                        return self.end_slice();
+                    }
+                    pc = op_pc + 1;
+                    done = false;
+                    continue;
+                }
+                handle_throw!(err)
+            }};
+        }
+
+        crate::limits::take_shortage();
         loop {
             // `continue` in an opcode arm means "this instruction is finished".
             if done {
@@ -168,7 +200,7 @@ impl Vm {
                         CallOutcome::EnteredFrame | CallOutcome::Returned => sync_from_self!(),
                         CallOutcome::HostCall(id) => return StepResult::HostCall(id),
                         CallOutcome::CompileRequest => return StepResult::CompileRequest,
-                        CallOutcome::Throw(err) => handle_throw!(err),
+                        CallOutcome::Throw(err) => retry_or_throw!(err, callee, count),
                     }
                 }
                 op::CALL_RESOLVED | op::CALL_AS_EVAL_RESOLVED => {
@@ -205,7 +237,7 @@ impl Vm {
                         CallOutcome::EnteredFrame | CallOutcome::Returned => sync_from_self!(),
                         CallOutcome::HostCall(id) => return StepResult::HostCall(id),
                         CallOutcome::CompileRequest => return StepResult::CompileRequest,
-                        CallOutcome::Throw(err) => handle_throw!(err),
+                        CallOutcome::Throw(err) => retry_or_throw!(err, callee, count),
                     }
                 }
                 op::NEW => {
@@ -240,7 +272,7 @@ impl Vm {
                         CallOutcome::EnteredFrame | CallOutcome::Returned => sync_from_self!(),
                         CallOutcome::HostCall(id) => return StepResult::HostCall(id),
                         CallOutcome::CompileRequest => return StepResult::CompileRequest,
-                        CallOutcome::Throw(err) => handle_throw!(err),
+                        CallOutcome::Throw(err) => retry_or_throw!(err, callee, count),
                     }
                 }
                 op::CALL_VALUE => {
@@ -275,7 +307,7 @@ impl Vm {
                         CallOutcome::EnteredFrame | CallOutcome::Returned => sync_from_self!(),
                         CallOutcome::HostCall(id) => return StepResult::HostCall(id),
                         CallOutcome::CompileRequest => return StepResult::CompileRequest,
-                        CallOutcome::Throw(err) => handle_throw!(err),
+                        CallOutcome::Throw(err) => retry_or_throw!(err, callee, count),
                     }
                 }
                 op::EXPAND_ARGUMENT_ARRAY => {

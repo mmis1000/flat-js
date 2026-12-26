@@ -145,6 +145,9 @@ fn number_at(data: &[u8], at: usize, kind: TypedArrayKind) -> f64 {
     }
 }
 
+/// How many elements are copied at once from one buffer to another
+const COPY_PIECE: usize = 4096;
+
 /// Copies `count` elements. With `forward`, elements that were written may be read again, and that is not done here:
 /// false means that the caller has to copy them one by one.
 fn copy(to: GcRef, to_index: usize, from: GcRef, from_index: usize, count: usize, forward: bool, heap: &mut Heap) -> bool {
@@ -163,18 +166,26 @@ fn copy(to: GcRef, to_index: usize, from: GcRef, from_index: usize, count: usize
     if !limits::spend(if raw { count as u64 * to_size as u64 / 16 } else { count as u64 / 2 }) {
         return true;
     }
-    if !limits::fits(count * from_size) {
+    // What was written must not be read again, so only another buffer can be copied in pieces
+    let piece = if target.buffer == source.buffer { count } else { count.min(COPY_PIECE) };
+    if !limits::fits(piece * from_size) {
         limits::exceed(Exceeded::Memory);
         return true;
     }
-    let HeapObj::ArrayBuffer(b) = heap.get(source.buffer) else { return true };
-    let items = b.data[from_start..from_start + count * from_size].to_vec();
-    let HeapObj::ArrayBuffer(b) = heap.get_mut(target.buffer) else { return true };
-    if raw {
-        b.data[to_start..to_start + items.len()].copy_from_slice(&items);
-    } else {
-        for i in 0..count {
-            write_ta_elem_f64(&mut b.data, to_start + i * to_size, target.kind, number_at(&items, i * from_size, source.kind));
+    let mut items = Vec::with_capacity(piece * from_size);
+    for first in (0..count).step_by(piece) {
+        let count = piece.min(count - first);
+        let (to_start, from_start) = (to_start + first * to_size, from_start + first * from_size);
+        let HeapObj::ArrayBuffer(b) = heap.get(source.buffer) else { return true };
+        items.clear();
+        items.extend_from_slice(&b.data[from_start..from_start + count * from_size]);
+        let HeapObj::ArrayBuffer(b) = heap.get_mut(target.buffer) else { return true };
+        if raw {
+            b.data[to_start..to_start + items.len()].copy_from_slice(&items);
+        } else {
+            for i in 0..count {
+                write_ta_elem_f64(&mut b.data, to_start + i * to_size, target.kind, number_at(&items, i * from_size, source.kind));
+            }
         }
     }
     true

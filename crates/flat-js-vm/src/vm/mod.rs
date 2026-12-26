@@ -788,6 +788,8 @@ pub struct PendingHostCall {
 
 const DEFAULT_MAX_DEPTH: usize = 200_000;
 const MAX_NATIVE_DEPTH: u32 = 200;
+/// How many proxies a lookup goes through, which may lead back to where it started
+const MAX_PROXY_CHAIN: u32 = 10_000;
 
 /// Entries in `Vm::global_cache`.
 const GLOBAL_CACHE_LEN: usize = 64;

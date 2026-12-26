@@ -43,7 +43,7 @@ pub(super) fn call_array_buffer(
                     }
                 }
             }
-            if !crate::limits::fits(len) {
+            if !crate::limits::has_memory(len) {
                 return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Array buffer allocation failed"));
             }
             let shared = id == B_SAB_CTOR;
@@ -93,7 +93,7 @@ pub(super) fn call_array_buffer(
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot resize a detached ArrayBuffer"));
             }
             let new_len = n as usize;
-            if !crate::limits::fits(new_len * 2) {
+            if !crate::limits::has_memory(new_len * 2) {
                 return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Array buffer allocation failed"));
             }
             if let HeapObj::ArrayBuffer(ab) = heap.get_mut(r) {
@@ -138,9 +138,13 @@ pub(super) fn call_array_buffer(
             if max_byte_length.map_or(false, |m| new_len > m) {
                 return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Invalid array buffer length"));
             }
+            if new_len > ab.data.len() && !crate::limits::has_memory(new_len) {
+                return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Array buffer allocation failed"));
+            }
             let HeapObj::ArrayBuffer(ab) = heap.get_mut(r) else { unreachable!() };
             ab.detached = true;
             let mut data = ab.data.take();
+            data.reserve_exact(new_len.saturating_sub(data.len()));
             data.resize(new_len, 0);
             Ok(JsValue::from_obj(heap.alloc(HeapObj::ArrayBuffer(JsArrayBuffer {
                 data: Bytes::Own(data),
@@ -184,6 +188,10 @@ pub(super) fn call_array_buffer(
             let start = (if s_raw < 0 { (len + s_raw).max(0) } else { s_raw.min(len) }) as usize;
             let e_raw = if args.len() < 2 || arg(1).is_undefined() { len } else { value_to_f64(arg(1), strings).trunc() as i64 };
             let end = (if e_raw < 0 { (len + e_raw).max(0) } else { e_raw.min(len) }) as usize;
+            if !crate::limits::has_memory(end.saturating_sub(start)) {
+                return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Array buffer allocation failed"));
+            }
+            let HeapObj::ArrayBuffer(ab) = heap.get(r) else { unreachable!() };
             let data = if end > start { ab.data[start..end].to_vec() } else { Vec::new() };
             let default_proto = if is_sab { realm.sab_proto } else { realm.array_buffer_proto };
             let out_proto = lookup_data_prop_chain(heap, r, PropKey::Str(wk.constructor))

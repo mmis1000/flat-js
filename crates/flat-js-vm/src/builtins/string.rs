@@ -1,6 +1,7 @@
 //! `String`
 
 use super::*;
+use crate::heap::MAX_STRING_LEN;
 
 /// `String`
 pub(super) fn call_string(
@@ -199,7 +200,7 @@ pub(super) fn call_string(
                 return Ok(JsValue::from_str(wk.empty));
             }
             let size = count * base.len() as f64;
-            if size > 32.0 * 1024.0 * 1024.0 || !crate::limits::fits(size as usize * 2) {
+            if size > 32.0 * 1024.0 * 1024.0 || !crate::limits::has_memory(size as usize * 2) {
                 return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Invalid string length"));
             }
             let s = base.repeat(count as usize);
@@ -256,11 +257,20 @@ pub(super) fn call_string(
             Ok(JsValue::from_i32(first as i32))
         }
         B_STRING_CONCAT => {
-            let sr = value_to_string(this_val, heap, strings, wk);
-            let mut out = strings.get(sr).to_utf16();
-            for &a in args {
-                let asr = value_to_string(a, heap, strings, wk);
-                out.extend(strings.get(asr).to_utf16());
+            let first = value_to_string(this_val, heap, strings, wk);
+            let mut parts = vec![first];
+            parts.extend(args.iter().map(|&a| value_to_string(a, heap, strings, wk)));
+            let len: usize = parts.iter().map(|&part| strings.len_of(part)).sum();
+            if len > MAX_STRING_LEN {
+                return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Invalid string length"));
+            }
+            if len >= crate::limits::LONG {
+                // Shares the text of its parts
+                return Ok(JsValue::from_str(parts[1..].iter().fold(first, |out, &part| strings.concat(out, part))));
+            }
+            let mut out = Vec::with_capacity(len);
+            for part in parts {
+                out.extend(strings.get(part).to_utf16());
             }
             Ok(JsValue::from_str(strings.intern_utf16(&out)))
         }
@@ -294,13 +304,29 @@ pub(super) fn call_string(
                 let fsr = value_to_string(arg(0), heap, strings, wk);
                 strings.get(fsr).to_rust_string()
             };
+            if !crate::limits::has_memory(strings.len_of(sr).saturating_mul(4)) {
+                return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Invalid string length"));
+            }
             let s = strings.get(sr).to_rust_string();
-            let norm: String = match form_str.as_str() {
-                "NFC" => s.nfc().collect(),
-                "NFD" => s.nfd().collect(),
-                "NFKC" => s.nfkc().collect(),
-                "NFKD" => s.nfkd().collect(),
+            let collect = |chars: &mut dyn Iterator<Item = char>| {
+                let mut out = String::with_capacity(s.len() + 16);
+                for c in chars {
+                    if !crate::limits::has_room(&mut out) {
+                        return None;
+                    }
+                    out.push(c);
+                }
+                Some(out)
+            };
+            let norm = match form_str.as_str() {
+                "NFC" => collect(&mut s.nfc()),
+                "NFD" => collect(&mut s.nfd()),
+                "NFKC" => collect(&mut s.nfkc()),
+                "NFKD" => collect(&mut s.nfkd()),
                 _ => return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "The normalization form should be one of NFC, NFD, NFKC, NFKD.")),
+            };
+            let Some(norm) = norm else {
+                return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Invalid string length"));
             };
             Ok(JsValue::from_str(strings.intern_str(&norm)))
         }

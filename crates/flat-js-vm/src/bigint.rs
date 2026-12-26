@@ -7,6 +7,9 @@ fn spend(steps: u64) -> bool {
     steps < crate::limits::LONG as u64 || crate::limits::spend(steps)
 }
 
+/// How many zeros `<<` and the like may add
+pub const MAX_SHIFT: usize = 1_000_000;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JsBigInt {
     /// `true` if strictly negative (0 always has `neg == false` and `limbs.is_empty()`).
@@ -218,7 +221,8 @@ impl JsBigInt {
         if !self.neg && !signed && self.fits_bits(bits) {
             return Some(self.clone());
         }
-        if bits > 1 << 30 {
+        // The result can only be longer than the number if that is negative
+        if bits > (self.limbs.len() as u64 * 32).max(MAX_SHIFT as u64) {
             return None;
         }
         let one = Self::from_u64(1);
