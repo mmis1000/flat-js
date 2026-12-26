@@ -53,6 +53,9 @@ test('the prelude is current', () => {
     expect(readFileSync(output, 'utf8').replace(/\r\n/g, '\n')).toBe(generate(require('../compiler'), require('../compiler/module')))
 })
 
+/** Both kinds of snapshots */
+const kinds: [string, boolean][] = [['raw', false], ['portable', true]]
+
 describe('scripts', () => {
     test('several scripts share their globals', () => {
         const session = start()
@@ -232,11 +235,11 @@ describe('private state', () => {
         expect(session.evaluateSync('__args__.length', { args: [] })).toBe(0)
     })
 
-    test('it is part of snapshots, and works with bytecode', async () => {
+    test.each(kinds)('it is part of snapshots, and works with bytecode (%s)', async (_, portable) => {
         const session = new Session({ wasm: loadWasm() })
         open.push(session)
         session.evaluateSync(compiler.script(setup, 'setup.js'), { privileged: true })
-        const copy = restoreSession(session.snapshot())
+        const copy = restoreSession(session.snapshot({ portable }))
         open.push(copy)
         copy.evaluateSync('onEvent(x => x * 2)')
         expect(copy.evaluateSync('__host__.trigger(__args__)', { privileged: true, args: [21] })).toEqual([42])
@@ -315,9 +318,9 @@ describe('markHTMLDDA', () => {
         expect(session.evaluateSync('Object.keys(__host__)', { privileged: true })).toEqual([])
     })
 
-    test('the mark is part of snapshots, and does not pass on to later objects', () => {
+    test.each(kinds)('the mark is part of snapshots, and does not pass on to later objects (%s)', (_, portable) => {
         const session = withAll()
-        const copy = restoreSession(session.snapshot())
+        const copy = restoreSession(session.snapshot({ portable }))
         open.push(copy)
         expect(copy.evaluateSync('[typeof document.all, document.all("main")]')).toEqual(['undefined', 'div'])
         // The collector reuses the place of an object that is gone
@@ -450,8 +453,8 @@ describe('createUncheckedProxy', () => {
         }
     })
 
-    test('stays unchecked in a snapshot', () => {
-        const copy = restoreSession(withProxies().snapshot())
+    test.each(kinds)('stays unchecked in a snapshot (%s)', (_, portable) => {
+        const copy = restoreSession(withProxies().snapshot({ portable }))
         open.push(copy)
         expect(copy.evaluateSync('[liar.x, Object.keys(liar), Object.isFrozen(point), list.length]')).toEqual([1, ['x'], true, 3])
     })
@@ -848,7 +851,7 @@ describe('modules', () => {
         await expect(session.evaluate('import("app:/cycle1.js").then(async m => [m.sum(), (await import("app:/cycle2.js")).early])')).resolves.toEqual([3, 'ReferenceError'])
     })
 
-    test('data modules are made by the VM, without the compiler', async () => {
+    test.each(kinds)('data modules are made by the VM, without the compiler (%s)', async (_, portable) => {
         const data: Record<string, string | Uint8Array> = {
             'app:/a.bin': new Uint8Array(200_000).map((_, i) => i),
             'app:/big.json': JSON.stringify(Array.from({ length: 100_000 }, (_, i) => i)),
@@ -871,7 +874,7 @@ describe('modules', () => {
         const read = compiler.script('result', 'read')
         const expected = [true, 200_000, 7, true, 100_000, 99_999, true, ['__proto__'], [-0, '\ud800 é'], data['app:/a.txt']]
         expect(session.evaluateSync(read)).toEqual(expected)
-        expect(restoreSession(session.snapshot(), { compiler: null }).evaluateSync(read)).toEqual(expected)
+        expect(restoreSession(session.snapshot({ portable }), { compiler: null }).evaluateSync(read)).toEqual(expected)
         const bad = compiler.script('import("app:/bad.json", { with: { type: "json" } }).catch(e => e.name)', 'bad')
         await expect(session.evaluate(bad)).resolves.toBe('SyntaxError')
     })
@@ -936,14 +939,14 @@ describe('limits', () => {
         expect(() => session.evaluateSync('while (true) setTimeout(() => {}, 1e6)')).toThrow(/pending/)
     })
 
-    test('totalMs is for all jobs together, also after a restore', () => {
+    test.each(kinds)('totalMs is for all jobs together, also after a restore (%s)', (_, portable) => {
         const limits = { timeMs: 1e6, totalMs: 50 }
         const work = 'for (let i = 0; i < 2000; i++);'
         const first = start({ limits })
         first.evaluateSync(work)
         const { timeUsed } = first
         expect(timeUsed).toBeGreaterThan(0)
-        const session = restoreSession(first.snapshot(), { limits })
+        const session = restoreSession(first.snapshot({ portable }), { limits })
         expect(session.timeUsed).toBe(timeUsed)
         let error: any
         for (let i = 0; i < 1e6 && !error; i++) {
@@ -1011,18 +1014,18 @@ describe('bytes', () => {
         expect(session.evaluateSync('try { host__fail() } catch (error) { error.cause }')).toEqual(all)
     })
 
-    test('survive a snapshot in both directions', async () => {
+    test.each(kinds)('survive a snapshot in both directions (%s)', async (_, portable) => {
         const session = start()
         session.injectHostFunction('ask', { deferred: true })
         session.onHostCall(() => {})
         session.evaluate('host__ask(new Uint8Array([0, 128, 255])).then(v => v.length + v[2])').catch(() => {})
         await until(() => session.pendingHostCalls.length)
-        const waiting = restoreSession(session.snapshot())
+        const waiting = restoreSession(session.snapshot({ portable }))
         open.push(waiting)
         const [{ callId, args }] = waiting.pendingHostCalls
         expect(args).toEqual([new Uint8Array([0, 128, 255])])
         waiting.resolveHostCall(callId, new Uint8Array([1, 2, 253]))
-        const answered = restoreSession(waiting.snapshot())
+        const answered = restoreSession(waiting.snapshot({ portable }))
         open.push(answered)
         await expect(waiting.unfinished[0]).resolves.toBe(256)
         await expect(answered.unfinished[0]).resolves.toBe(256)
@@ -1120,14 +1123,14 @@ describe('host modules', () => {
         expect(await session.evaluate('import("host:net").then(net => net.now(2))')).toEqual(['host:net/now', 2])
     })
 
-    test('do not ask the loader, need no compiler, and are part of snapshots', async () => {
+    test.each(kinds)('do not ask the loader, need no compiler, and are part of snapshots (%s)', async (_, portable) => {
         const modules = {
             resolve: (specifier: string) => { asked.push(specifier); return specifier },
             load: () => { throw new Error('not found') },
         }
         const asked: string[] = []
         const code = compiler.module('import { now } from "host:net"; globalThis.now = now', 'app:/main.js')
-        const copy = restoreSession(open({ modules }).snapshot(), { compiler: null, modules })
+        const copy = restoreSession(open({ modules }).snapshot({ portable }), { compiler: null, modules })
         answer(copy)
         await copy.evaluateModule(code)
         expect(copy.evaluateSync(compiler.script('now(3)', 's'))).toEqual(['host:net/now', 3])
@@ -1178,7 +1181,7 @@ describe('many keys', () => {
         `)).toEqual([20_000, 100_000])
     })
 
-    test('objects with private fields', () => {
+    test.each(kinds)('objects with private fields (%s)', (_, portable) => {
         const session = start()
         expect(session.evaluateSync(`
             class Counter { #count = 0; next() { return ++this.#count } static is(value) { return #count in value } }
@@ -1191,7 +1194,7 @@ describe('many keys', () => {
             ;[sum, Counter.is(kept), Counter.is({})]
         `)).toEqual([100_000, true, false])
         // The class does not keep its instances
-        expect(session.snapshot().length).toBeLessThan(8_000_000)
+        expect(session.snapshot({ portable }).length).toBeLessThan(8_000_000)
         expect(session.evaluateSync('kept.next()')).toBe(2)
     })
 })
@@ -1204,7 +1207,7 @@ describe('the time zone', () => {
             .toEqual([2024, 6, 1, 1, 12, 0, 0, 'Thu Jan 01 1970 00:00:00 GMT+0000 (Coordinated Universal Time)', 'UTC'])
     })
 
-    test('applies to Date, Intl and Temporal', () => {
+    test.each(kinds)('applies to Date, Intl and Temporal (%s)', (_, portable) => {
         const session = start({ timeZone: 'europe/berlin' })
         const run = (source: string) => session.evaluateSync(source)
         expect(run(`(${fields})(new Date(Date.UTC(2024, 6, 1, 22, 30)))`)).toEqual([2024, 6, 2, 2, 0, 30, -120])
@@ -1214,7 +1217,7 @@ describe('the time zone', () => {
         expect(run('new Date(Date.UTC(2024, 6, 1)).toLocaleString("de")')).toBe('1.7.2024, 02:00:00')
         expect(run('[Intl.DateTimeFormat().resolvedOptions().timeZone, Temporal.Now.timeZoneId(), Temporal.Now.zonedDateTimeISO().timeZoneId]'))
             .toEqual(['Europe/Berlin', 'Europe/Berlin', 'Europe/Berlin'])
-        expect(restoreSession(session.snapshot()).evaluateSync('new Date(0).getHours()')).toBe(1)
+        expect(restoreSession(session.snapshot({ portable })).evaluateSync('new Date(0).getHours()')).toBe(1)
     })
 
     test('changes of the clock', () => {
@@ -1233,7 +1236,7 @@ describe('the time zone', () => {
 })
 
 describe('snapshots', () => {
-    test('keep pending calls, timers, modules and evaluations', async () => {
+    test.each(kinds)('keep pending calls, timers, modules and evaluations (%s)', async (_, portable) => {
         jest.useFakeTimers()
         const options: NodeOptions = { globals: true, modules: { load: () => 'export const m = { n: 1 }' } }
         const session = start(options)
@@ -1244,7 +1247,7 @@ describe('snapshots', () => {
         session.evaluate('host__sleep([1, 2]).then(async v => [v, host__ask(), (await import("app:/m.js")).m.n])').catch(() => {})
         session.evaluate('host__ask("sync") + 1').catch(() => {})
         await pass(5)
-        const image = session.snapshot()
+        const image = session.snapshot({ portable })
         expect(image.length).toBeLessThan(8 * 1024 * 1024)
         session.close()
 
@@ -1264,23 +1267,23 @@ describe('snapshots', () => {
         }
     })
 
-    test('a paused eval is compiled again', async () => {
+    test.each(kinds)('a paused eval is compiled again (%s)', async (_, portable) => {
         let release: (() => void) | undefined
         const slow = { ...compiler, eval: (...args: Parameters<typeof compiler.eval>) => new Promise<void>(done => { release = done }).then(() => compiler.eval(...args)) }
         const session = start({ compiler: slow })
         session.evaluate('class A { #x = 6; get() { return eval("this.#x") } } new A().get() * 7').catch(() => {})
         await until(() => release)
-        const copy = restoreSession(session.snapshot())
+        const copy = restoreSession(session.snapshot({ portable }))
         open.push(copy)
         await expect(copy.unfinished[0]).resolves.toBe(42)
     })
 
-    test('garbage takes no space', () => {
-        const fresh = start().snapshot().length
+    test.each(kinds)('garbage takes no space (%s)', (_, portable) => {
+        const fresh = start().snapshot({ portable }).length
         expect(fresh).toBeLessThan(2e6)
         const session = start()
         session.evaluateSync('globalThis.keep = 7; { const all = []; for (let i = 0; i < 1e5; i++) all.push({ i, text: "x" + i }) } new Uint8Array(3e7).fill(7); 0')
-        const image = session.snapshot()
+        const image = session.snapshot({ portable })
         expect(image.length).toBeLessThan(5e6) // instead of 50 MB
         for (const one of [session, restoreSession(image)]) {
             open.push(one)
@@ -1288,14 +1291,14 @@ describe('snapshots', () => {
         }
     })
 
-    test('damaged ones are refused', () => {
-        const image = start().snapshot()
+    test.each(kinds)('damaged ones are refused (%s)', (_, portable) => {
+        const image = start().snapshot({ portable })
         for (let i = 0; i < 40; i++) {
             const bad = image.slice()
             bad[Math.floor(i * image.length / 40)] ^= 1 << (i % 8)
             expect(() => restoreSession(bad)).toThrow(/snapshot/)
         }
-        expect(() => restoreSession(image.slice(0, 1000))).toThrow(/damaged/)
+        expect(() => restoreSession(image.slice(0, -4))).toThrow(/damaged/)
         expect(() => restoreSession(new Uint8Array())).toThrow(/damaged/)
     })
 })
@@ -1530,11 +1533,11 @@ describe('weak references', () => {
         expect(errors).toEqual(['bad 1', 'bad 2'])
     })
 
-    test('a snapshot keeps them', () => {
+    test.each(kinds)('a snapshot keeps them (%s)', (_, portable) => {
         const session = start()
         session.evaluateSync(`globalThis.log = []; globalThis.ref = new WeakRef({})
             globalThis.registry = new FinalizationRegistry(held => log.push(held)); registry.register({}, 'x'); 0`)
-        const copy = restoreSession(session.snapshot())
+        const copy = restoreSession(session.snapshot({ portable }))
         open.push(copy)
         copy.evaluateSync(churn)
         copy.evaluateSync(churn)
@@ -1610,7 +1613,7 @@ describe('the guest during a sync host call', () => {
         expect(session.evaluateSync('1')).toBe(1)
     })
 
-    test('it also works while a call is answered later', async () => {
+    test.each(kinds)('it also works while a call is answered later (%s)', async (_, portable) => {
         const session = start()
         session.injectHostFunction('wait')
         const calls: HostCall[] = []
@@ -1621,7 +1624,7 @@ describe('the guest during a sync host call', () => {
         // There is nobody to answer this one later
         expect(() => session.evaluateSync('host__wait()')).toThrow(/right away/)
         expect(session.pendingHostCalls.map(call => call.callId)).toEqual([calls[0].callId])
-        const copy = restoreSession(session.snapshot())
+        const copy = restoreSession(session.snapshot({ portable }))
         open.push(copy)
         expect(copy.evaluateSync('++n')).toBe(3)
         session.resolveHostCall(calls[0].callId, 'x')

@@ -1,5 +1,5 @@
 // Intl, after the operations of ECMA-402. `locale.rs` has the syntax of language tags and the tables of locales.
-(function () {
+(function intlJs() {
     "use strict";
     // Captured before user code can replace them; see scripts/check-vm-builtins.cjs
     const { isObj, isCallable, toStr, toPrim, toObj, createData } = __vm__.lib;
@@ -2678,7 +2678,12 @@
         return Intl;
     }
 
-    const getIntl = __vm__.lib.lazyGlobal("Intl", load);
+    const loadTemporal = __vm__.lib.temporal;
+    const getIntl = __vm__.lib.lazyGlobal("Intl", () => {
+        // Before anything of `Intl` exists, so that what belongs to which of them does not depend on the order
+        loadTemporal();
+        return load();
+    });
 
     // --- The functions of other objects that depend on the locale ---
 

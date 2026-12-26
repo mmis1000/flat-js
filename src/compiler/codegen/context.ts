@@ -1,8 +1,9 @@
 import { hasResources, resourceScope } from './resources'
 import * as ts from 'typescript'
 
-import { extractVariable, getFunctionBodyScopeNode, hasParameterExpressions, type Functions, type ParentMap, type Scopes, type VariableRoot } from '../analysis'
+import { extractVariable, type Functions, type ParentMap, type Scopes, type VariableRoot } from '../analysis'
 import { OpCode, SpecialVariable, STATIC_SLOT_NAMELESS, VariableType } from '../shared'
+import { findRuntimeScopes, slotNames } from '../runtime-scopes'
 import { getNameOfKind, markInternals, op } from './helpers'
 import { dispatchGenerate } from './dispatch'
 import type { Op, Segment, SegmentOptions, StaticAccess } from './types'
@@ -52,6 +53,7 @@ export function createCodegenContext(
     const continueOps = new Map<ts.Node, Op>()
     let nextInternalNameId = 0
     const staticScopeSlotIndices = new Map<ts.Node, Map<string, number>>()
+    const runtimeScopes = findRuntimeScopes(scopes, parentMap, functions)
     const staticResolutionEnabled = !withEval && !evalTaintedFunctions.has(root)
     const preserveAllRuntimeBindingNames = preserveRuntimeBindingNames
         || withEval
@@ -96,35 +98,6 @@ export function createCodegenContext(
             node = node.expression
         }
         return node
-    }
-
-    function isFunctionBodyRuntimeScopeNode(node: ts.Node) {
-        if (!ts.isBlock(node)) {
-            return false
-        }
-
-        const pair = parentMap.get(node)
-        if (pair == null || pair.key !== 'body' || !ts.isFunctionLike(pair.node) || !('body' in pair.node)) {
-            return false
-        }
-
-        return getFunctionBodyScopeNode(pair.node as ts.FunctionLikeDeclarationBase) === node
-    }
-
-    function isRuntimeScopeNode(node: ts.Node) {
-        return functions.has(node as VariableRoot)
-            || isFunctionBodyRuntimeScopeNode(node)
-            || (scopes.get(node)?.size ?? 0) > 0
-    }
-
-    function getHiddenRuntimeScopeDepth(node: ts.Node) {
-        if (ts.isSwitchStatement(node)) {
-            return 1
-        }
-        if (ts.isCatchClause(node) && node.variableDeclaration != null) {
-            return 1
-        }
-        return 0
     }
 
     function containsWithStatement(node: ts.Node) {
@@ -299,10 +272,7 @@ export function createCodegenContext(
         let indexMap = staticScopeSlotIndices.get(scopeNode)
         if (!indexMap) {
             indexMap = new Map<string, number>()
-            const names = [...(scopes.get(scopeNode)?.keys() ?? [])].reverse()
-            for (let i = 0; i < names.length; i++) {
-                indexMap.set(names[i], i)
-            }
+            for (const [i, item] of slotNames(scopes, scopeNode).entries()) indexMap.set(item, i)
             staticScopeSlotIndices.set(scopeNode, indexMap)
         }
         return indexMap.get(name) ?? null
@@ -336,11 +306,12 @@ export function createCodegenContext(
                 return { depth, index: 0, type: VariableType.Var }
             }
 
-            if ((ts.isComputedPropertyName(current) || ts.isDecorator(current)) && parent && (ts.isPropertyDeclaration(parent) || ts.isFunctionLike(parent))) {
-                current = parentMap.get(parent)?.node
+            const evaluatedIn = runtimeScopes.evaluatedIn(current)
+            if (evaluatedIn) {
+                current = evaluatedIn
                 continue
             }
-            if (isRuntimeScopeNode(current)) {
+            if (runtimeScopes.isScope(current)) {
                 const scope = scopes.get(current)
                 if (scope?.has(name)) {
                     if (!canStaticResolveScope(current)) {
@@ -360,15 +331,8 @@ export function createCodegenContext(
                     return null
                 }
                 depth++
-                if (!ts.isSourceFile(current) && functions.has(current as VariableRoot) && hasParameterExpressions(current as VariableRoot)) {
-                    depth++
-                }
             }
-            depth += getHiddenRuntimeScopeDepth(current)
-            // The body of such an arrow function runs in a scope of its own
-            if (parent != null && ts.isArrowFunction(parent) && parent.body === current && !ts.isBlock(current) && hasParameterExpressions(parent)) {
-                depth++
-            }
+            depth += runtimeScopes.countHidden(current)
             current = parent
         }
 

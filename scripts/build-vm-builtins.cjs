@@ -32,16 +32,18 @@ const sources = scopes.map(({ files, shared }) => {
         console.error(`${file.path}:${line - start + 1}: user code can change this ${kind}: ${code}`)
         problemCount++
     }
-    return shared ? `(function () {\n"use strict";\n${text}})();\n` : text
+    return shared ? `(function stdlib() {\n"use strict";\n${text}})();\n` : text
 })
 if (problemCount > 0) process.exit(1)
 
 const outPath = path.resolve(__dirname, '../crates/flat-js-vm/src/precompiled_builtins.bin')
 
-const [words] = compile(sources.join('\n'))
+// Snapshots refer to variables by name
+const [words, { functions }] = compile(sources.join('\n'), { preserveRuntimeBindingNames: true })
 
 // Read by `Vm::boot_precompiled_builtins`: one little-endian i32 per word
 const bytes = Buffer.alloc(words.length * 4)
 words.forEach((word, i) => bytes.writeInt32LE(word, i * 4))
 fs.writeFileSync(outPath, bytes)
+fs.writeFileSync(path.join(path.dirname(outPath), 'builtin_functions.txt'), functions)
 console.log(`Generated ${path.relative(process.cwd(), outPath)}: ${words.length} words (${(bytes.length / 1024).toFixed(1)} KB)`)

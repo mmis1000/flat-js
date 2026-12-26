@@ -16,6 +16,11 @@ impl Bytes {
         if is_shared { Bytes::Shared(Rc::new(UnsafeCell::new(data))) } else { Bytes::Own(data) }
     }
 
+    /// Whether another VM has it as well, or something waits for a change
+    pub fn is_used_elsewhere(&self) -> bool {
+        matches!(self, Bytes::Shared(data) if Rc::strong_count(data) > 1)
+    }
+
     pub fn take(&mut self) -> Vec<u8> {
         core::mem::take(&mut **self)
     }

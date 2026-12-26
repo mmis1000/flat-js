@@ -104,6 +104,8 @@ impl WellKnownStrings {
 
 #[derive(Copy, Clone, Debug)]
 pub struct Realm {
+    /// The `__vm__` object of its built-ins
+    pub internals: GcRef,
     pub global_obj: GcRef,
     pub root_env: GcRef,
     pub object_proto: GcRef,
@@ -157,6 +159,7 @@ pub struct Realm {
 impl Realm {
     pub fn push_roots(&self, out: &mut Vec<GcRef>) {
         out.extend_from_slice(&[
+            self.internals,
             self.global_obj,
             self.object_proto,
             self.function_proto,
@@ -1180,6 +1183,8 @@ pub fn init_realm(
         heap.define_own_str_prop(global_obj, k, PropDesc::method(val, false));
     }
     Realm {
+        // Set once it is made
+        internals: root_env,
         global_obj,
         root_env,
         object_proto,

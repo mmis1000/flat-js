@@ -363,6 +363,7 @@ pub const B_VM_PARSE_DATE: u16 = 399;
 pub const B_VM_PARSE_DURATION: u16 = 400;
 pub const B_VM_PARSE_OFFSET: u16 = 401;
 pub const B_VM_MARK_LAZY: u16 = 402;
+pub const B_VM_ADD_BOOT_GROUP: u16 = 501;
 pub const B_THROW_TYPE_ERROR: u16 = 411;
 // Internal stdlib-only VM bridge builtins (never exposed to user land / globalThis)
 pub const B_VM_SET_BUILTIN_META: u16 = 412;

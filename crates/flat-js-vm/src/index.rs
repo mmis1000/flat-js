@@ -2,6 +2,7 @@
 
 use crate::bigint::JsBigInt;
 use crate::heap::{PropDesc, PropKey};
+use crate::portable::codec::{Portable, Reader, Res, Writer};
 use crate::value::{JsValue, StrRef};
 
 /// Shorter lists are searched one by one.
@@ -171,7 +172,26 @@ pub struct Entries<E> {
     pub iters: usize,
 }
 
+/// Deleted entries are kept, because iterators remember positions. `rebuild` has to follow once all objects are there.
+impl<E: Entry + Portable> Portable for Entries<E> {
+    fn save(&self, w: &mut Writer) {
+        self.list.save(w);
+        self.iters.save(w);
+    }
+    fn load(r: &mut Reader) -> Res<Self> {
+        Ok(Entries { list: Portable::load(r)?, iters: Portable::load(r)?, ..Entries::new() })
+    }
+}
+
 impl<E: Entry> Entries<E> {
+    /// Build everything that follows from the list.
+    pub fn rebuild(&mut self, hash: impl Fn(JsValue) -> u32) {
+        self.index.clear();
+        self.list.iter().for_each(|e| self.index.push(hash(e.key())));
+        self.deleted = self.list.iter().filter(|e| e.key().is_empty()).count();
+        self.first = self.list.iter().take_while(|e| e.key().is_empty()).count();
+    }
+
     pub fn new() -> Self {
         Self { list: Vec::new(), index: Index::default(), deleted: 0, first: 0, iters: 0 }
     }

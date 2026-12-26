@@ -291,6 +291,18 @@ copy.pendingHostCalls // answer these; the evaluations that waited for them are 
 
 A snapshot holds everything, including paused scripts, promises, timers and modules. Pass the same options again. Damaged snapshots are refused, but the check is not a signature: only restore snapshots from a source you trust. They work only with the same build of the VM.
 
+```js
+const image = session.snapshot({ portable: true })
+```
+
+A *portable* snapshot also works with other builds, for example after an update that fixes or adds built-ins. It names the built-ins instead of containing them, so the one of a new session takes less than 1 KB. `restoreSession` accepts both kinds, and in the restored session the built-ins are those of the new version. Restoring throws an error that says why, before any code runs, if
+
+- the new version lacks a built-in, or an internal function or variable of one, that the snapshot refers to;
+- the script was paused inside of a built-in that is written in JavaScript, such as `sort` with a callback, or in a call of a host function that is not `deferred`, and these built-ins changed. At an `await`, or while it waits for a timer or a `deferred` host function, a session is not inside of one;
+- the format or the bytecode changed in a way that does not fit. There are no conversions for old snapshots.
+
+A session with a pending `Atomics.waitAsync` has no portable snapshot; `snapshot` throws an error then.
+
 A new session takes about 0.6 MB. Garbage is collected first and takes little space. Snapshots are not compressed, so that you can choose how: gzip makes them about four times smaller.
 
 ### Browsers and bytecode
@@ -435,7 +447,7 @@ To reproduce the language scan, run `npm run build` followed by `node --js-immut
 
 ### Rust VM
 
-It runs the same bytecode. Calls of script functions, also from getters, proxy traps and iterators, do not nest on the native stack, so a script can be paused inside of them for a host call, a time slice or a snapshot. Built-ins that call back into scripts are written in JavaScript, and embedded in the `.wasm` file as bytecode. After changes to them, run `node scripts/build-vm-builtins.cjs` and then `npm run build:rust-vm`.
+It runs the same bytecode. Calls of script functions, also from getters, proxy traps and iterators, do not nest on the native stack, so a script can be paused inside of them for a host call, a time slice or a snapshot. Built-ins that call back into scripts are written in JavaScript, and embedded in the `.wasm` file as bytecode. After changes to them, run `node scripts/build-vm-builtins.cjs` and then `npm run build:rust-vm`. What portable snapshots contain of each struct is described in `heap/schema.rs` and `vm/schema.rs`. `node scripts/check-other-build.cjs` builds a slightly different VM and moves sessions between both.
 
 ### TypeScript runtime
 

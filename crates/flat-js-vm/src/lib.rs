@@ -14,6 +14,7 @@ pub mod intl_data;
 pub mod locale;
 pub mod locale_data;
 mod nested;
+mod portable;
 pub mod regexp;
 mod sort;
 pub mod temporal;
@@ -45,6 +46,8 @@ pub const STATUS_ERROR: i32 = -1;
 struct VmSlot {
     vm: Vm,
     io_buf: Vec<u8>,
+    /// See `vm_portable`
+    inputs: Vec<Vec<u8>>,
 }
 
 struct VmTable(UnsafeCell<Vec<Option<VmSlot>>>);
@@ -66,6 +69,7 @@ pub extern "C" fn vm_new() -> u32 {
         let entry = VmSlot {
             vm: Vm::new(),
             io_buf: Vec::new(),
+            inputs: Vec::new(),
         };
         let id = table.iter().position(Option::is_none).unwrap_or(table.len());
         if id == table.len() {
@@ -687,6 +691,80 @@ pub extern "C" fn vm_set_program_lines(handle: u32, prog_id: u32, name_len: u32,
 #[no_mangle]
 pub extern "C" fn vm_install_bridge(handle: u32) -> i32 {
     unsafe { get_slot_mut(handle).map_or(-1, |slot| if slot.vm.install_bridge() { 0 } else { -1 }) }
+}
+
+// --- Snapshots that do not depend on the build ---
+
+/// Remember which objects exist now. Call this once, after booting.
+#[no_mangle]
+pub extern "C" fn vm_mark_boot(handle: u32) {
+    unsafe {
+        if let Some(slot) = get_slot_mut(handle) {
+            slot.vm.mark_boot();
+        }
+    }
+}
+
+/// Put a text about the boot objects into `io_buf` and return its length. `what` is 0 for a hash of each object, 1 for the
+/// paths, 2 for the fields of the one whose name is in `io_buf[..len]`, or 3 for the name of the one at that path.
+#[no_mangle]
+pub extern "C" fn vm_boot_info(handle: u32, what: u32, len: u32) -> u32 {
+    unsafe {
+        let Some(slot) = get_slot_mut(handle) else { return 0 };
+        let input = String::from_utf8_lossy(&slot.io_buf[..(len as usize).min(slot.io_buf.len())]).into_owned();
+        let text = match what {
+            0 => slot.vm.boot_table(),
+            1 => slot.vm.path_table(),
+            2 => slot.vm.field_table(&input),
+            _ => slot.vm.boot_name_at(&input),
+        };
+        slot.io_buf = text.into_bytes();
+        slot.io_buf.len() as u32
+    }
+}
+
+/// Keep `io_buf[..len]` as the next input of `vm_portable`.
+#[no_mangle]
+pub extern "C" fn vm_portable_input(handle: u32, len: u32) {
+    unsafe {
+        if let Some(slot) = get_slot_mut(handle) {
+            let mut input = core::mem::take(&mut slot.io_buf);
+            input.truncate(len as usize);
+            slot.inputs.push(input);
+        }
+    }
+}
+
+/// Snapshots that do not depend on the build. `what` and its inputs:
+///
+/// - 0: make the groups of boot objects whose names are in the input, one in each line, and describe the VM, which must be new
+/// - 1 or 2: save the session, while code is paused or while nothing runs: that description, the functions of the kernel, and
+///   a text of the host
+/// - 3: restore in a new VM: the snapshot, and the functions of the kernel. Gives the text of the host.
+/// - 4: the names of the groups, one in each line
+/// - 5: for tests, the functions that the functions of the kernel, which are the input, or our own describe in a wrong way
+///
+/// The result is in `io_buf`. Returns its length, or if the result is a reason why this is impossible, minus one minus that.
+#[no_mangle]
+pub extern "C" fn vm_portable(handle: u32, what: u32) -> i32 {
+    unsafe {
+        let Some(slot) = get_slot_mut(handle) else { return -1 };
+        let inputs = core::mem::take(&mut slot.inputs);
+        let input = |i: usize| inputs.get(i).map_or(&[][..], |input| &input[..]);
+        let text = |i: usize| core::str::from_utf8(input(i)).unwrap_or_default();
+        let host = |i| portable::Host { kernel_functions: text(i) };
+        let result = match what {
+            0 => slot.vm.describe_new(text(0)),
+            1 | 2 => slot.vm.save_portable(input(0), host(1), what == 2, text(2)),
+            4 => Ok(slot.vm.boot_group_names().join("\n").into_bytes()),
+            5 => Ok(slot.vm.check_function_tables(host(0)).into_bytes()),
+            _ => slot.vm.load_portable(input(0), host(1)).map(String::into_bytes),
+        };
+        let is_done = result.is_ok();
+        slot.io_buf = result.unwrap_or_else(String::into_bytes);
+        let length = slot.io_buf.len() as i32;
+        if is_done { length } else { -1 - length }
+    }
 }
 
 /// Prepare a call of the dispatcher with the string in `io_buf[..len]`, the last result and the last error.

@@ -1,5 +1,5 @@
 // ES262 Annex B: features kept for old web pages. (`__proto__`, `__defineGetter__` and `trimLeft` are in stdlib.)
-(function () {
+(function annexbJs() {
     "use strict";
     // Captured before user code can replace them; see scripts/check-vm-builtins.cjs
     const vmCall = __vm__.call;

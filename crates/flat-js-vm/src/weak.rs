@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, VecDeque};
 
+use crate::portable::codec::{load_field, portable_enum, portable_struct, save_field, Portable, Reader, Res, Writer};
 use crate::value::{GcRef, JsValue};
 
 /// Tables that are smaller are searched one by one.
@@ -144,6 +145,35 @@ pub struct Registry {
     by_token: HashMap<u64, u32>,
     /// Those that are gone, in the order of the calls. Some may be done since.
     gone: VecDeque<u32>,
+}
+
+portable_enum! {
+    Stage { 0 Watched, 1 Gone, 2 Done }
+}
+portable_struct! {
+    Registration { stage, target, held, token, next }
+}
+
+impl Portable for Registry {
+    fn save(&self, w: &mut Writer) {
+        let Registry { callback, list, done, by_token: _, gone } = self;
+        callback.save(w);
+        list.len().save(w);
+        for r in list {
+            // The number of an object that is gone can belong to another one now
+            Registration { target: r.target.filter(|_| r.stage == Stage::Watched), next: NONE, ..*r }.save(w);
+        }
+        done.save(w);
+        gone.save(w);
+    }
+    fn load(r: &mut Reader) -> Res<Self> {
+        let callback = Portable::load(r)?;
+        let count = usize::load(r)?;
+        let list = (0..count).map(|_| Registration::load(r)).collect::<Res<_>>()?;
+        let mut registry = Registry { callback, list, done: Portable::load(r)?, by_token: HashMap::new(), gone: Portable::load(r)? };
+        (0..count).for_each(|at| registry.link(at));
+        if registry.gone.iter().any(|&at| at as usize >= count) { crate::portable::codec::damaged() } else { Ok(registry) }
+    }
 }
 
 impl Registry {

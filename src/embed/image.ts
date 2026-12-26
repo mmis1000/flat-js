@@ -50,6 +50,10 @@ export interface VmExports {
     vm_track_errors(vm: number, enabled: number): void
     vm_take_rejection(vm: number): number
     vm_install_bridge(vm: number): number
+    vm_mark_boot(vm: number): void
+    vm_boot_info(vm: number, what: number, length: number): number
+    vm_portable_input(vm: number, length: number): void
+    vm_portable(vm: number, what: number): number
     vm_call_dispatcher(vm: number, length: number): number
     vm_module_alloc(vm: number, urlLength: number): number
     vm_module_load_bytecode(vm: number, module: number, bodyOffset: number, length: number): number
@@ -177,14 +181,17 @@ function pristineMemory(module: WebAssembly.Module) {
     if (!known) {
         const vm = instantiate(module)
         const memory = new Uint32Array(vm.memory.buffer.slice(0))
-        known = { memory, prepared: prepare(module, vm), hash: checksum(memory) }
+        // Other code can have the same memory at the start, so the build counts as well
+        const build = WebAssembly.Module.customSections(module, 'flat-js-build')[0]
+        const id = build ? new Uint32Array(build) : []
+        known = { memory, prepared: prepare(module, vm), hash: checksum(Uint32Array.of(...checksum(memory), ...id)) }
         pristine.set(module, known)
     }
     return known
 }
 
 /** Every step is a bijection of the state, so any single changed word changes the result. */
-function checksum(words: Uint32Array): [number, number] {
+export function checksum(words: Uint32Array): [number, number] {
     let a = 0x9e3779b9
     let b = 0x85ebca6b
     for (let i = 0; i < words.length; i++) {
@@ -258,9 +265,9 @@ function unpackPage(words: Uint32Array, at: number, memory: Uint32Array, start: 
 
 /**
  * Save an instance that is not running. The image has everything: heap, stack, promises, pending calls.
- * `extra` is stored along with it.
+ * `extra` is stored along with it. `host` stands for the version of the code that reads it.
  */
-export function saveImage(module: WebAssembly.Module, vm: VmExports, extra: string): Uint8Array {
+export function saveImage(module: WebAssembly.Module, vm: VmExports, extra: string, host = 0): Uint8Array {
     vm.vm_compact(VM)
     const base = pristineMemory(module)
     const memory = new Uint32Array(vm.memory.buffer)
@@ -273,7 +280,7 @@ export function saveImage(module: WebAssembly.Module, vm: VmExports, extra: stri
     const words = packPages(memory, pages)
     const pagesAt = HEADER_WORDS + textWords
     const out = new Uint32Array(pagesAt + pages.length + words.length)
-    out.set([MAGIC, VERSION, ...base.hash, memory.length / WORDS, pages.length, text.length, 0])
+    out.set([MAGIC, VERSION, ...base.hash, memory.length / WORDS, pages.length, text.length, host])
     new Uint8Array(out.buffer, HEADER_WORDS * 4).set(text)
     out.set(pages, pagesAt)
     out.set(words, pagesAt + pages.length)
@@ -284,9 +291,10 @@ export function saveImage(module: WebAssembly.Module, vm: VmExports, extra: stri
     return image
 }
 
+export const damaged = () => new Error('The snapshot is damaged')
+
 /** Rebuild an instance from `saveImage`. Images that are damaged or come from another build are refused. */
-export function loadImage(module: WebAssembly.Module, image: Uint8Array): { vm: VmExports; extra: string } {
-    const damaged = () => new Error('The snapshot is damaged')
+export function loadImage(module: WebAssembly.Module, image: Uint8Array, host = 0): { vm: VmExports; extra: string } {
     if (image.byteLength < HEADER_WORDS * 4 + 8 || image.byteLength % 4 !== 0) throw damaged()
     // A copy, because the words must be aligned
     const all = new Uint32Array(image.slice().buffer)
@@ -294,7 +302,7 @@ export function loadImage(module: WebAssembly.Module, image: Uint8Array): { vm: 
     const sum = checksum(words)
     if (words[0] !== MAGIC || sum[0] !== all[all.length - 2] || sum[1] !== all[all.length - 1]) throw damaged()
     const base = pristineMemory(module)
-    if (words[1] !== VERSION || words[2] !== base.hash[0] || words[3] !== base.hash[1]) {
+    if (words[1] !== VERSION || words[2] !== base.hash[0] || words[3] !== base.hash[1] || words[7] !== host) {
         throw new Error('The snapshot was made by another version of the VM')
     }
     const [memoryPages, pageCount, textLength] = words.subarray(4, 7)

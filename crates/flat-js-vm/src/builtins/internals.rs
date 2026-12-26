@@ -218,6 +218,12 @@ pub(super) fn call_internal(
             Some(HeapObj::Object(o)) if o.cls == CLS_RECORD => o.primitive.unwrap_or(JsValue::UNDEFINED),
             _ => JsValue::UNDEFINED,
         }),
+        B_VM_ADD_BOOT_GROUP => {
+            // __vm__.addBootGroup(name, load, value): see portable.rs
+            let name = arg(0).as_str().map_or(String::new(), |s| strings.get(s).to_rust_string());
+            heap.add_boot_group(&name, &args[1..]);
+            Ok(JsValue::UNDEFINED)
+        }
         B_VM_MARK_LAZY => {
             // __vm__.markLazy(native, on): see FB_LAZY_GLOBALS
             if let Some(HeapObj::NativeFn(nf)) = arg(0).as_obj().map(|r| heap.get_mut(r)) {
@@ -394,6 +400,7 @@ pub fn make_stdlib_internals(
     def_method(heap, strings, function_proto, obj, "realmHook", B_VM_REALM_HOOK, 2);
     def_method(heap, strings, function_proto, obj, "compileInfo", B_VM_COMPILE_INFO, 1);
     def_method(heap, strings, function_proto, obj, "markLazy", B_VM_MARK_LAZY, 2);
+    def_method(heap, strings, function_proto, obj, "addBootGroup", B_VM_ADD_BOOT_GROUP, 3);
     def_method(heap, strings, function_proto, obj, "makeRecord", B_VM_MAKE_RECORD, 2);
     def_method(heap, strings, function_proto, obj, "recordOf", B_VM_RECORD_OF, 2);
     def_method(heap, strings, function_proto, obj, "findZone", B_VM_FIND_ZONE, 2);

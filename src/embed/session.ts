@@ -2,10 +2,11 @@ import { describeProgram, type Bytecode } from './bytecode'
 import { bytesToText, decode, decodeThrown, encode, GuestError, textToBytes, type Encoded, type Parcel } from './codec'
 import type { Compiler } from './compiler'
 import {
-    instantiate, instantiateFrom, loadImage, prepare, Program, readIo, readSource, readText, saveImage, VM, VmStatus, writeMessage, writeText, writeWords,
+    checksum, damaged, instantiate, instantiateFrom, loadImage, prepare, Program, readIo, readSource, readText, saveImage, VM, VmStatus, writeMessage, writeText, writeWords,
     type Prepared, type VmExports,
 } from './image'
 import { facade, ModuleRegistry, type Graph, type ModuleHooks, type ModuleRecord, type ValueModule } from './modules'
+import { isPortable, loadPortable, savePortable } from './portable'
 import { prelude } from './prelude'
 
 export type GlobalName =
@@ -142,7 +143,11 @@ type Stage = 'bindings' | 'main' | 'result' | 'error' | 'drain' | 'rejection'
 type Message = { text: string; bytes: Uint8Array[] }
 type PendingCall = { name: string; args: Parcel; deferred: boolean }
 
+/** Increase this after a change of `SavedState` or of the compiled modules in it. */
+const STATE_VERSION = 1
+
 type SavedState = {
+    version: number
     calls: [number, { name: string; args: Encoded; bytes: string[]; deferred: boolean }][]
     timers: [number, { left: number; every?: number }][]
     imports: [number, [string, string, string, number]][]
@@ -221,8 +226,8 @@ export class Session {
             ...options.limits,
         }
         if (image) {
-            const { vm, extra } = loadImage(options.wasm, image)
-            const state = JSON.parse(extra) as SavedState
+            const { vm, state } = load(options.wasm, image)
+            if (state.version !== STATE_VERSION) throw new Error('The snapshot was made by another version of the embedding API')
             this.#vm = vm
             for (const [url, members] of state.hostModules) this.#hostModules.set(url, new Map(members))
             state.records.forEach((records, realm) => { if (records) this.#modules[realm] = new ModuleRegistry(this.#hooksOf(realm), records) })
@@ -1069,9 +1074,13 @@ export class Session {
 
     /**
      * Save the whole session, also while it waits for the host. It cannot be saved from inside a handler, or while
-     * scripts that did not start yet are queued. A snapshot only works with the same build of the VM.
+     * scripts that did not start yet are queued.
+     *
+     * A snapshot normally only works with the same build of the VM. A `portable` one also works with others that still have
+     * everything that it uses, and is smaller, but takes longer to make and to restore. If it does not fit, restoring throws an
+     * error that says why, before any code runs.
      */
-    snapshot(): Uint8Array {
+    snapshot({ portable = false }: { portable?: boolean } = {}): Uint8Array {
         const vm = this.#assertAlive()
         if (this.#running) throw new Error('The session is running')
         if (this.#stage === 'bindings' && this.#current) throw new Error('The session still has scripts to run')
@@ -1082,6 +1091,7 @@ export class Session {
             return { id: job.id, text: job.text, bytes: job.bytes.map(bytesToText) }
         })
         const state: SavedState = {
+            version: STATE_VERSION,
             calls: [...this.#calls].map(([id, { args, ...call }]) => [id, { ...call, args: args.node, bytes: args.bytes.map(bytesToText) }]),
             timers: [...this.#timers].map(([id, { due, every }]) => [id, { left: Math.max(0, due - Date.now()), every }]),
             imports: [...this.#imports],
@@ -1095,14 +1105,40 @@ export class Session {
             stage: this.#stage,
             waiting: this.#status === VmStatus.CompileRequest ? { kind: 'compile' } : this.#waiting,
         }
-        return saveImage(this.#options.wasm, vm, JSON.stringify(state))
+        const { wasm } = this.#options
+        const extra = JSON.stringify(state)
+        if (!portable) return saveImage(wasm, vm, extra, kernelId())
+        return savePortable(wasm, vm, !this.#current && this.#nesting === 0, extra, () => boot(wasm))
     }
+}
+
+function load(module: WebAssembly.Module, image: Uint8Array): { vm: VmExports; state: SavedState } {
+    if (isPortable(image)) {
+        const vm = boot(module)
+        return { vm, state: readState(loadPortable(vm, image)) }
+    }
+    const { vm, extra } = loadImage(module, image, kernelId())
+    return { vm, state: readState(extra) }
+}
+
+function readState(text: string): SavedState {
+    try {
+        return JSON.parse(text)
+    } catch {
+        throw damaged()
+    }
+}
+
+let kernelHash: number | undefined
+/** The kernel is in the image, and the host has to speak its language. */
+export function kernelId(): number {
+    return kernelHash ??= checksum(Uint32Array.from(prelude.words))[0]
 }
 
 /** The memory of a session that ran nothing yet. All sessions of a module start from a copy. */
 const booted = new WeakMap<WebAssembly.Module, Prepared>()
 
-function boot(module: WebAssembly.Module): VmExports {
+export function boot(module: WebAssembly.Module): VmExports {
     const known = booted.get(module)
     if (known) return instantiateFrom(module, known)
     const vm = instantiate(module)
@@ -1124,6 +1160,7 @@ function boot(module: WebAssembly.Module): VmExports {
     }
     vm.vm_track_errors(VM, 1)
     vm.vm_compact(VM)
+    vm.vm_mark_boot(VM)
     booted.set(module, prepare(module, vm))
     return vm
 }

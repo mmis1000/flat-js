@@ -3,6 +3,7 @@
 // Builds crates/flat-js-vm and places the module where src/rust-vm.ts and the web pages load it.
 // Requires cargo with the wasm32-unknown-unknown target installed.
 const { execFileSync } = require('node:child_process')
+const { createHash } = require('node:crypto')
 const fs = require('node:fs')
 const path = require('node:path')
 
@@ -18,5 +19,11 @@ execFileSync('cargo', [
 ], { stdio: 'inherit' })
 
 fs.mkdirSync(path.dirname(output), { recursive: true })
-fs.copyFileSync(path.join(targetDir, 'wasm32-unknown-unknown/release/flat_js_vm.wasm'), output)
+// Images of a VM's memory only fit the same build. A module cannot see its own bytes, so it gets a custom section with
+// their hash, which `src/embed/image.ts` compares.
+const wasm = fs.readFileSync(path.join(targetDir, 'wasm32-unknown-unknown/release/flat_js_vm.wasm'))
+const name = Buffer.from('flat-js-build')
+const section = Buffer.concat([Buffer.from([name.length]), name, createHash('sha256').update(wasm).digest()])
+if (section.length > 127) throw new Error('The length of the section would need more than one byte')
+fs.writeFileSync(output, Buffer.concat([wasm, Buffer.from([0, section.length]), section]))
 console.log(`${path.relative(process.cwd(), output)}: ${fs.statSync(output).size} bytes`)

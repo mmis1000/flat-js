@@ -1,6 +1,6 @@
 // RegExp (ES262 22.2) and the String.prototype methods that dispatch to it.
 // `rxMatch` and `rxScan` are the native matcher; everything observable (exec, flags, lastIndex, species) is here.
-(function () {
+(function regexpJs() {
     "use strict";
     // Captured before user code can replace them; see scripts/check-vm-builtins.cjs
     const mathMax = Math.max;

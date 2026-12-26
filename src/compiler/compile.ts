@@ -3,6 +3,7 @@ import * as ts from 'typescript'
 
 import { collectEvalTaintedFunctions, extractVariable, isNonAnnexBFunctionDeclaration, linkScopes, markParent, resolveScopes, searchFunctionAndScope, wrapIfFunctions, type Functions, type ParentMap, type ScopeChild, type Scopes } from './analysis'
 import { generateSegment, type Op, type Segment } from './codegen'
+import { describeFunctions } from './function-table'
 import { finalizeLiteralPool, genOffset, generateData } from './encoding'
 import { getNodeSourceSpan } from './codegen/helpers'
 import { OpCode, setProgramFunctionSpans, setProgramSource, type ProgramScopeDebugMap } from './shared'
@@ -18,6 +19,8 @@ export type CompileOptions = {
     groupRanges?: [number, number][]
     /** generate sourcemap */
     range?: boolean
+    /** Keep the names of variables that are found by position, for snapshots that refer to them */
+    preserveRuntimeBindingNames?: boolean
     /** generate with eval result op inserted */
     evalMode?: boolean
     /** use EvalDeclarationInstantiation source-file entry semantics; internal runtime eval only */
@@ -40,6 +43,8 @@ export type DebugInfo = {
     /** Byte length of executable code (words before literal pool tail). */
     codeLength: number
     moduleBodyOffset?: number
+    /** See `describeFunctions`. Only with `preserveRuntimeBindingNames` */
+    functions?: string
 }
 
 function createLocationMap(src: string) {
@@ -1947,6 +1952,7 @@ function parseWithGroups(src: string, ranges: [number, number][], language: ts.C
 
 export function compile(src: string, {
     moduleBody = false,
+    preserveRuntimeBindingNames = false,
     anonymousDefault,
     skipRanges,
     groupRanges,
@@ -2036,7 +2042,7 @@ export function compile(src: string, {
             withEval: (item.kind === ts.SyntaxKind.SourceFile) && evalMode,
             withRuntimeEval: (item.kind === ts.SyntaxKind.SourceFile) && runtimeEval,
             withStrict,
-            preserveRuntimeBindingNames: moduleBody || debug || range,
+            preserveRuntimeBindingNames: preserveRuntimeBindingNames || moduleBody || debug || range,
             hoistedBlockFunctions
         })
         program.push(generated)
@@ -2132,6 +2138,10 @@ export function compile(src: string, {
     }
 
     const info: DebugInfo = { sourceMap, internals, scopeDebugMap, codeLength }
+    if (preserveRuntimeBindingNames) {
+        const places = [...functionToSegment].map(([node, segment]) => ({ node, entry: segment[0]!.offset, body: functionToBodyStart.get(node)!.offset }))
+        info.functions = describeFunctions(places, scopes, parentMap, functions)
+    }
     if (moduleBody) info.moduleBodyOffset = functionToBodyStart.get(sourceNode)!.offset
     return [programData, info]
 }

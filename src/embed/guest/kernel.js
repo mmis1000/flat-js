@@ -3,7 +3,7 @@
 //
 // User code may replace every built-in, so this file keeps the ones it uses. It avoids spread, destructuring
 // and `for-of`, which would call replaceable iterators.
-(function () {
+(function kernel() {
     'use strict'
 
     const host = globalThis.__flatjs_host

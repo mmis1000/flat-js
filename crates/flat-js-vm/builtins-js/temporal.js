@@ -3,7 +3,7 @@
 //
 // Values inside: a date is `{ y, m, d }` in the ISO calendar, a time is `{ h, mi, s, ms, us, ns }`, a date and time is
 // `{ date, time }`, and a span of time is a BigInt of nanoseconds.
-(function () {
+(function temporalJs() {
     "use strict";
     // Captured before user code can replace them; see scripts/check-vm-builtins.cjs
     const { isObj, toStr, toPrim, createData } = __vm__.lib;

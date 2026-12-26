@@ -9,6 +9,7 @@ use crate::heap::{
     StringPool, MAX_STRING_LEN,
 };
 use crate::limits;
+use crate::portable::codec::{load_field, portable_struct, save_field, Portable, Reader, Res, Writer};
 use crate::value::{GcRef, JsValue, StrRef};
 
 use core::ops::Range;
@@ -372,6 +373,33 @@ impl LastSpans {
             *to = from.as_ref().map(span);
         }
         Self { whole: span(whole), groups, last_paren: captures.last().and_then(|c| c.as_ref()).map(span) }
+    }
+}
+
+portable_struct! {
+    LastMatch { home, input, subject, spans }
+    LastSpans { whole, groups, last_paren }
+}
+
+/// The compiled form differs between versions, and follows from the text.
+impl Portable for JsRegExp {
+    fn save(&self, w: &mut Writer) {
+        let JsRegExp {
+            source, flags, proto, legacy_home, props, regex: _, names: _, has_indices: _, global: _, ignore_case: _, multiline: _, dot_all: _,
+            unicode: _, unicode_sets: _, sticky: _,
+        } = self;
+        source.save(w);
+        flags.save(w);
+        proto.save(w);
+        legacy_home.save(w);
+        props.save(w);
+    }
+    fn load(r: &mut Reader) -> Res<Self> {
+        let source = r.string()?;
+        let flags = r.string()?;
+        let (units, flags) = (r.pool.get(source).to_utf16(), r.pool.get(flags).to_rust_string());
+        let re = JsRegExp::compile(&units, &flags, r.pool, None)?;
+        Ok(JsRegExp { source, proto: Portable::load(r)?, legacy_home: Portable::load(r)?, props: Portable::load(r)?, ..re })
     }
 }
 

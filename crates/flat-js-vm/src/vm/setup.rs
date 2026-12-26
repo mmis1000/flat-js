@@ -119,6 +119,8 @@ impl Vm {
             self.realm.object_proto,
         );
         self.internals = internals;
+        self.realm.internals = internals;
+        self.realms[0].internals = internals;
         let vm_key = self.strings.intern_str("__vm__");
         let mut boot_env_obj = JsEnv::new(Some(self.root_env), &[vm_key]);
         boot_env_obj.set_slot(0, JsValue::from_obj(internals));
@@ -225,6 +227,7 @@ impl Vm {
                     self.heap.define_own_str_prop(internals, key, d);
                 }
             }
+            self.realm.internals = internals;
             let realm_id = self.strings.intern_str("realmId");
             self.heap.define_own_str_prop(internals, realm_id, PropDesc::data(JsValue::from_i32(new_realm_id as i32)));
             let vm_key = self.strings.intern_str("__vm__");
@@ -278,6 +281,7 @@ impl Vm {
         self.microtasks = saved_microtasks;
         self.pending_host_call = saved_pending_host;
         self.heap.gc_suspended = saved_gc_suspended;
+        self.add_realm_group(new_realm_id as usize);
 
         new_global
     }

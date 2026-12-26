@@ -21,6 +21,7 @@ mod program;
 mod promises;
 mod properties;
 mod scopes;
+mod schema;
 mod setup;
 mod step;
 mod unwind;
@@ -874,7 +875,7 @@ pub struct Vm {
     pub(crate) global_lex_names: Vec<StrRef>,
     pub(crate) global_var_names: Vec<StrRef>,
     /// `global_lex_names` and `global_var_names` of the realms that are not current
-    other_global_names: Vec<[Vec<StrRef>; 2]>,
+    pub(crate) other_global_names: Vec<[Vec<StrRef>; 2]>,
     pub(crate) pending_compile: Option<PendingCompile>,
     pub(crate) last_vm_error: Option<VmError>,
     pub(crate) pending_new_target: Option<JsValue>,

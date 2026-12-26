@@ -9,6 +9,9 @@ use crate::builtins::same_value_zero_heap;
 use crate::index::{hash_value, Entries, Entry};
 use crate::weak::{IdTable, Registry};
 
+pub(crate) mod fields;
+mod schema;
+
 pub use crate::index::PropList;
 
 use crate::bigint::JsBigInt;
@@ -39,6 +42,7 @@ pub const SYM_DISPOSE: u32 = 12;
 pub const SYM_ASYNC_DISPOSE: u32 = 13;
 pub const SYM_METADATA: u32 = 14;
 pub const SYM_MATCH_ALL: u32 = 15;
+pub const LAST_WELL_KNOWN_SYMBOL: u32 = SYM_MATCH_ALL;
 
 pub struct SymbolTable {
     pub(crate) descriptions: Vec<Option<StrRef>>,
@@ -617,6 +621,16 @@ impl StringPool {
     }
 
     #[inline(always)]
+    /// Equal strings have the same hash in every VM.
+    pub fn hash_of(&self, r: StrRef) -> u64 {
+        self.entry(r).hash
+    }
+
+    /// The two strings of which this one consists, if nobody has read it yet
+    pub fn unread_halves(&self, r: StrRef) -> Option<(StrRef, StrRef)> {
+        self.entry(r).unread_halves()
+    }
+
     pub fn is_empty(&self, r: StrRef) -> bool {
         self.len_of(r) == 0
     }
@@ -2076,8 +2090,10 @@ impl Tracer<'_> {
 }
 
 pub(crate) struct HeapSlot {
-    obj: Option<HeapObj>,
+    pub(crate) obj: Option<HeapObj>,
     marked: bool,
+    /// See `portable.rs`
+    pub(crate) boot: bool,
     /// See `Heap::mark_htmldda`
     htmldda: bool,
     /// For kinds without fields of their own for this
@@ -2149,6 +2165,7 @@ pub struct Heap {
     has_htmldda: bool,
     /// The functions that settle the promises of `Atomics.waitAsync`, by the number of the call
     pub wait_resolvers: Vec<(u32, JsValue)>,
+    pub boot_groups: Vec<crate::portable::boot::BootGroup>,
     pub last_wait: u32,
 }
 
@@ -2171,6 +2188,7 @@ impl Heap {
             alloc_realm_id: 0,
             gc_suspended: false,
             zones: Default::default(),
+            boot_groups: Vec::new(),
             random_state: 0,
             resolver_props: PropList::new(),
             last_matches: Vec::new(),
@@ -2253,6 +2271,7 @@ impl Heap {
             let slot = &mut self.slots[idx as usize];
             slot.obj = Some(obj);
             slot.marked = false;
+            slot.boot = false;
             slot.htmldda = false;
             slot.ext = None;
             GcRef(idx)
@@ -2261,6 +2280,7 @@ impl Heap {
             self.slots.push(HeapSlot {
                 obj: Some(obj),
                 marked: false,
+                boot: false,
                 htmldda: false,
                 ext: None,
             });
@@ -2799,6 +2819,7 @@ impl Heap {
                         dead_iters.extend(it.collection());
                     }
                     slot.obj = None;
+                    slot.boot = false;
                     slot.ext = None;
                     self.free_list.push(i as u32);
                 }

@@ -19,7 +19,7 @@ function generate({ compile }, { compileModule }) {
         throw new Error(problems.map(({ line, kind, text }) => `${source}:${line}: user code can change this ${kind}: ${text}`).join('\n'))
     }
     const value = compileModule(VALUE_MODULE, {})
-    const [words] = compile(kernel, { evalMode: true })
+    const [words, { functions }] = compile(kernel, { evalMode: true, preserveRuntimeBindingNames: true })
     const rows = []
     for (let i = 0; i < words.length; i += 24) rows.push('        ' + words.slice(i, i + 24).join() + ',')
     const negativeZeros = words.flatMap((word, i) => (Object.is(word, -0) ? [i] : []))
@@ -35,7 +35,8 @@ export const valueModule: Bytecode = {
     },
 }
 
-export const prelude: { words: number[]; negativeZeros: number[] } = {
+export const prelude: { words: number[]; negativeZeros: number[]; functions: string } = {
+    functions: ${JSON.stringify(functions)},
     negativeZeros: [${negativeZeros}],
     words: [
 ${rows.join('\n')}

@@ -1,7 +1,7 @@
 // Conversions that need user code. The native built-ins only take primitives; `setFallback` makes the VM
 // call one of these functions instead when an argument or `this` needs JS semantics (see FB_* in heap.rs).
 // A fallback converts its inputs and calls the native function with primitives, so it is not entered again.
-(function () {
+(function fallbacksJs() {
     "use strict";
     const rApply = Reflect.apply;
     const rConstruct = Reflect.construct;
@@ -566,10 +566,13 @@
     // --- Globals that are made on first use, because their many objects make every start and collection slower ---
     // Until then the global is an accessor. The functions that would show this load all of them first.
     const markLazy = __vm__.markLazy;
+    const addBootGroup = __vm__.addBootGroup;
     const defineAccessor = __vm__.defineAccessor;
     const getOwnDescriptor = Object.getOwnPropertyDescriptor;
     const globalObject = globalThis;
     const { revealing } = __vm__;
+    // For `Vm::load_boot_group`
+    const loaders = __vm__.lib.loaders = { __proto__: null };
     const pending = [];
     let pendingCount = 0;
     function markAll(on) {
@@ -583,6 +586,7 @@
             if (!loaded) {
                 value = load();
                 loaded = true;
+                addBootGroup(name, load, value);
             }
             return value;
         };
@@ -602,6 +606,7 @@
             this[name] = v; // observable
         });
         pendingCount++;
+        createData(loaders, name, get);
         createData(pending, pending.length, () => {
             const d = getOwnDescriptor(globalObject, name);
             if (d !== undefined && setProto(d, null).get === getter) settle(get());
