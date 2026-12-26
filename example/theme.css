@@ -1,0 +1,322 @@
+/*
+ * The look of all demo pages: the only place for colours, sizes, radii and fonts.
+ * It is in example/ because that folder is published as it is. `demo-style.test.ts` keeps raw values out of the pages.
+ */
+:root {
+    color-scheme: dark;
+
+    --bg: #14181f;
+    --bg-sunken: #10141b;
+    --bg-raised: #1c222d;
+    --control: #2b3547;
+    --control-hover: #334056;
+    --line: #2b3240;
+    --line-strong: #3f4b61;
+
+    --text: #e6edf3;
+    --text-muted: #a3aebd;
+    --accent: #7cc4fa;
+    --on-accent: #10141b;
+    --ok: #5dd39e;
+    --warn: #f0b72f;
+    --error: #ff8f87;
+    /* The code that runs next, in the editor and in the stack */
+    --current: color-mix(in srgb, var(--warn) 24%, transparent);
+
+    /* Values in the debugger, as the editor colours them */
+    --code-name: #9cdcfe;
+    --code-number: #b5cea8;
+    --code-string: #ce9178;
+    --code-keyword: #6cb0e6;
+    --code-function: #dcdcaa;
+
+    --space-1: 4px;
+    --space-2: 8px;
+    --space-3: 12px;
+    --space-4: 16px;
+    --radius: 4px;
+    --radius-round: 999px;
+    --control-height: 28px;
+    --title-height: 36px;
+
+    --font: "Aptos", "Segoe UI Variable", "Segoe UI", "SF Pro Text", "Helvetica Neue", "Noto Sans", sans-serif;
+    --mono: ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace;
+    --size: 13px;
+    --size-small: 12px;
+}
+
+@media (pointer: coarse) {
+    :root {
+        --control-height: 44px;
+        --title-height: 44px;
+    }
+}
+
+body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--font);
+}
+
+pre {
+    margin: 0;
+}
+
+:where(a) {
+    color: var(--accent);
+}
+
+/* Apps. `:where` adds no weight, so that every rule of a component wins. Nothing here may reach into the editor. */
+.page {
+    display: flex;
+    flex-direction: column;
+    width: 100%;
+    height: 100dvh;
+    overflow: hidden;
+    font-size: var(--size);
+}
+
+:where(.page :is(button, select, input, textarea):not(.monaco-editor *)) {
+    box-sizing: border-box;
+    min-width: 0;
+    border: 1px solid var(--line-strong);
+    border-radius: var(--radius);
+    background: var(--control);
+    color: var(--text);
+    font: inherit;
+}
+
+:where(.page :is(button, select, input:not([type="checkbox"])):not(.monaco-editor *)) {
+    height: var(--control-height);
+    padding: 0 10px;
+}
+
+:where(.page :is(input, textarea):not(.monaco-editor *)) {
+    background: var(--bg-sunken);
+}
+
+:where(.page button:not(.monaco-editor *)) {
+    font-weight: 500;
+    white-space: nowrap;
+    cursor: pointer;
+}
+
+:where(.page button:not(.monaco-editor *):hover:enabled) {
+    background: var(--control-hover);
+}
+
+:where(.page button.primary:not(:disabled)),
+:where(.page button.primary:hover:enabled) {
+    border-color: var(--accent);
+    background: var(--accent);
+    color: var(--on-accent);
+}
+
+:where(.page button.primary:hover:enabled) {
+    filter: brightness(1.1);
+}
+
+:where(.page button.danger) {
+    color: var(--error);
+}
+
+:where(.page :is(button, select, input, textarea):not(.monaco-editor *):disabled) {
+    opacity: 0.45;
+    cursor: default;
+}
+
+:where(a, button, select, input, textarea):not(.monaco-editor *):focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -1px;
+}
+
+:where(.pane) {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+    overflow: hidden;
+    background: var(--bg);
+}
+
+:where(.pane-title) {
+    display: flex;
+    flex: none;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-1) var(--space-2);
+    box-sizing: border-box;
+    min-height: var(--title-height);
+    padding: 3px var(--space-3);
+    border-bottom: 1px solid var(--line);
+    background: var(--bg-raised);
+    font-size: var(--size-small);
+    font-weight: 600;
+}
+
+:where(.pane-content) {
+    flex: 1 1 auto;
+    min-width: 0;
+    min-height: 0;
+    overflow: hidden;
+}
+
+/* A label and its control */
+:where(.field) {
+    display: flex;
+    align-items: center;
+    gap: var(--space-1);
+    color: var(--text-muted);
+    font-size: var(--size-small);
+    font-weight: 500;
+}
+
+:where(.controls) {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-1) var(--space-2);
+}
+
+:where(.badge) {
+    padding: 1px var(--space-2);
+    border: 1px solid var(--line-strong);
+    border-radius: var(--radius-round);
+    color: var(--text-muted);
+    font-size: var(--size-small);
+    font-weight: 600;
+    white-space: nowrap;
+}
+
+/* Switches between panes where there is no room for all */
+:where(.tab-bar) {
+    display: none;
+    border-bottom: 1px solid var(--line);
+    background: var(--bg-raised);
+}
+
+:where(.page .tab-bar button) {
+    flex: 1 1 0;
+    height: var(--title-height);
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    color: var(--text-muted);
+}
+
+:where(.page .tab-bar button.active) {
+    box-shadow: inset 0 -2px var(--accent);
+    color: var(--text);
+}
+
+@media (max-width: 1120px) {
+    .tab-bar {
+        display: flex;
+    }
+
+    /* The tabs say the same */
+    .pane-name {
+        display: none;
+    }
+}
+
+@media (max-width: 640px) {
+    .code-toolbar,
+    .code-toolbar .field,
+    .snippet-select {
+        flex: 1 1 auto;
+    }
+
+    .execution-controls {
+        flex: 1 1 100%;
+    }
+
+    .execution-controls button {
+        flex: 1 1 0;
+        padding: 0 var(--space-1);
+    }
+}
+
+/* Pages with text */
+.article {
+    max-width: 760px;
+    margin: 32px auto;
+    padding: 0 var(--space-4);
+    font-size: 15px;
+    line-height: 1.55;
+}
+
+.article section {
+    margin-top: 24px;
+    border-top: 1px solid var(--line);
+}
+
+.article :is(code, pre) {
+    border-radius: var(--radius);
+    background: var(--bg-raised);
+    font-family: var(--mono);
+    font-size: 0.9em;
+}
+
+.article code {
+    padding: 2px 5px;
+}
+
+.article pre {
+    padding: var(--space-3);
+    overflow-x: auto;
+}
+
+/* The bar at the top of all pages */
+.site-header {
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: var(--space-3);
+    box-sizing: border-box;
+    min-height: var(--title-height);
+    padding: 0 var(--space-3);
+    border-bottom: 1px solid var(--line);
+    background: var(--bg-raised);
+    font-size: var(--size);
+}
+
+.site-header h1 {
+    margin: 0;
+    font-size: inherit;
+    font-weight: 650;
+    white-space: nowrap;
+}
+
+.site-header nav {
+    display: flex;
+    gap: var(--space-4);
+    min-width: 0;
+    margin-left: auto;
+    overflow-x: auto;
+    font-size: var(--size-small);
+    scrollbar-width: none;
+}
+
+@media (max-width: 640px) {
+    .site-header .badge {
+        display: none;
+    }
+}
+
+.site-header a {
+    line-height: var(--title-height);
+    text-decoration: none;
+    white-space: nowrap;
+}
+
+.site-header a:hover {
+    text-decoration: underline;
+}
+
+.site-header a[aria-current] {
+    box-shadow: inset 0 -2px var(--accent);
+    color: var(--text);
+}

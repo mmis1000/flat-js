@@ -1,6 +1,10 @@
 # One style for the demo pages
 
-Written on 2026-12-26 from the pages as they are now. Nothing of it is implemented yet.
+Written on 2026-12-26 and implemented on the same day. "Where we are" describes the pages before. What came out differently:
+
+- The check of step 8 is a Jest test, `demo-style.test.ts`. It also measures the contrast and compares the links of the pages.
+- Pane titles that repeat what the tabs say are hidden on narrow pages.
+- The loader demo still turns its page black, as its bytecode does that.
 
 ## Where we are
 

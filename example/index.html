@@ -6,54 +6,31 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <link rel="icon" href="data:,">
     <title>Flat JS examples</title>
-    <style>
-        body {
-            margin: 0;
-            font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-            background: #f7f9fb;
-            color: #17212b;
-        }
-        main {
-            max-width: 760px;
-            margin: 48px auto;
-            padding: 0 24px;
-        }
-        nav {
-            display: flex;
-            gap: 16px;
-            flex-wrap: wrap;
-            margin: 0 0 24px;
-        }
-        a {
-            color: #075e9f;
-        }
-        .demo {
-            margin-top: 24px;
-            padding-top: 20px;
-            border-top: 1px solid #d8e1ea;
-        }
-        code {
-            background: #e8eef5;
-            border-radius: 4px;
-            padding: 2px 5px;
-        }
-    </style>
+    <link rel="stylesheet" href="./theme.css">
 </head>
 <body>
-    <main>
-        <nav aria-label="Project links">
-            <a href="../">Web debugger</a>
-            <a href="https://github.com/mmis1000/flat-js" rel="noopener noreferrer">GitHub repository</a>
-            <a href="./loader-demo.html">Generated loader demo</a>
-            <a href="./self-contained-vm-demo.html">VM-in-VM demo</a>
-            <a href="./serialization-playground.html">Serialization playground</a>
+    <header class="site-header">
+        <h1>Flat JS</h1>
+        <nav aria-label="Flat JS pages">
+            <a href="../">JS arena</a>
+            <a href="../rust.html">Rust arena</a>
+            <a href="../rust-repl.html">Rust REPL</a>
+            <a href="./serialization-playground.html">Serialization</a>
+            <a href="./" aria-current="page">Examples</a>
+            <a href="https://github.com/mmis1000/flat-js">GitHub</a>
         </nav>
+    </header>
+    <main class="article">
         <h1>Flat JS examples</h1>
-        <p>Choose an example from the links above.</p>
-        <section class="demo">
+        <ul>
+            <li><a href="./loader-demo.html">Generated loader</a>: a page that runs bytecode made by the command line tool</li>
+            <li><a href="./self-contained-vm-demo.html">VM in VM</a>: the VM runs the VM</li>
+            <li><a href="./serialization-playground.html">Serialization playground</a>: save a running program and go on later</li>
+        </ul>
+        <section>
             <h2>Multi-file module demos</h2>
             <p>
-                In the <a href="../">web debugger</a>, choose <code>Run and pause</code> and use
+                In the <a href="../">JS arena</a>, choose <code>Run and pause</code> and use
                 <code>Step in</code> to follow the robot pilot from <code>main.js</code> into its imported modules.
             </p>
             <p>

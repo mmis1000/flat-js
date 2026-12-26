@@ -1,40 +1,31 @@
 <template>
+    <site-header title="Serialization" badge="JS VM" root="../" />
     <main class="serialization-app" :class="{ paused: state === 'paused' }">
-        <header class="topbar">
-            <div class="title-group">
-                <h1>Serialization Playground</h1>
-                <nav aria-label="Project links">
-                    <a href="./">Examples</a>
-                    <a href="../">Web debugger</a>
-                </nav>
-            </div>
-            <div class="toolbar">
-                <button type="button" :disabled="state === 'running'" @click="start">Start</button>
-                <button type="button" :disabled="state !== 'paused'" @click="continueExecution">Continue</button>
-                <button type="button" :disabled="state !== 'paused'" @click="stepExecution(false)">Step</button>
-                <button type="button" :disabled="state !== 'paused'" @click="stepExecution(true)">Step In</button>
-                <button type="button" :disabled="state !== 'paused'" @click="save">Save</button>
-                <button type="button" :disabled="state === 'running' || (state !== 'paused' && !snapshotText.trim())" @click="saveUrl">Save URL</button>
-                <button type="button" :disabled="state === 'running' || (state !== 'paused' && !snapshotText.trim())" @click="exportJson">Export JSON</button>
-                <button type="button" :disabled="state === 'running'" @click="openJsonImport">Import JSON</button>
-                <button type="button" :disabled="state === 'running' || !snapshotText.trim()" @click="load">Load</button>
-                <button type="button" :disabled="state === 'running' || !snapshotUrl" @click="loadUrl">Load URL</button>
-                <button type="button" :disabled="state === 'running'" @click="reset">Reset</button>
-                <input
-                    ref="jsonImport"
-                    class="hidden-file-input"
-                    type="file"
-                    accept="application/json,.json"
-                    @change="importJson"
-                >
-            </div>
-        </header>
-
-        <p class="status">{{ statusText }}</p>
+        <div class="toolbar controls">
+            <button type="button" :class="{ primary: state !== 'paused' }" :disabled="state === 'running'" @click="start">Start</button>
+            <button type="button" :class="{ primary: state === 'paused' }" :disabled="state !== 'paused'" @click="continueExecution">Continue</button>
+            <button type="button" :disabled="state !== 'paused'" @click="stepExecution(false)">Step</button>
+            <button type="button" :disabled="state !== 'paused'" @click="stepExecution(true)">Step in</button>
+            <button type="button" :disabled="state !== 'paused'" @click="save">Save</button>
+            <button type="button" :disabled="state === 'running' || (state !== 'paused' && !snapshotText.trim())" @click="saveUrl">Save URL</button>
+            <button type="button" :disabled="state === 'running' || (state !== 'paused' && !snapshotText.trim())" @click="exportJson">Export JSON</button>
+            <button type="button" :disabled="state === 'running'" @click="openJsonImport">Import JSON</button>
+            <button type="button" :disabled="state === 'running' || !snapshotText.trim()" @click="load">Load</button>
+            <button type="button" :disabled="state === 'running' || !snapshotUrl" @click="loadUrl">Load URL</button>
+            <button type="button" class="danger" :disabled="state === 'running'" @click="reset">Reset</button>
+            <input
+                ref="jsonImport"
+                class="hidden-file-input"
+                type="file"
+                accept="application/json,.json"
+                @change="importJson"
+            >
+            <p class="status" role="status">{{ statusText }}</p>
+        </div>
 
         <section class="workspace">
             <section class="pane code-pane">
-                <div class="pane-title source-heading">
+                <div class="pane-title">
                     <span>Source</span>
                     <select v-model="exampleId" aria-label="Example" :disabled="state === 'running'" @change="changeExample">
                         <option value="modules">Modules · Live counter</option>
@@ -49,7 +40,7 @@
                     :files="files"
                     ref="editor"
                     v-model="currentFile.code"
-                    class="pane-body"
+                    class="pane-content"
                     :readonly="state === 'running' || state === 'paused'"
                     :highlights="highlighted === active ? highlights : []"
                 />
@@ -58,7 +49,7 @@
             <section class="pane debug-pane">
                 <div class="pane-title">Debug</div>
                 <debugger
-                    class="pane-body debug-body"
+                    class="pane-content debug-body"
                     :refreshKey="refreshKey"
                     :stack-container="stackContainer"
                     :debug-info="debugInfo"
@@ -70,7 +61,7 @@
 
             <section class="pane io-pane">
                 <div class="pane-title">Log</div>
-                <pre class="log-output pane-body-small">{{ logs.join('\n') }}</pre>
+                <pre class="text">{{ logs.join('\n') }}</pre>
 
                 <form class="repl-form" @submit.prevent="runRepl">
                     <input
@@ -85,13 +76,13 @@
                 </form>
 
                 <div class="pane-title">REPL</div>
-                <pre class="repl-output pane-body-small">{{ replOutput }}</pre>
+                <pre class="text">{{ replOutput }}</pre>
 
                 <div class="pane-title">Snapshot</div>
                 <textarea v-model="snapshotText" class="snapshot" spellcheck="false"></textarea>
 
-                <div class="pane-title history-pane-title">History</div>
-                <div class="history-controls">
+                <div class="pane-title">History</div>
+                <div class="history-controls controls">
                     <input
                         v-model="checkpointLabel"
                         type="text"
@@ -125,6 +116,7 @@
 <script lang="ts">
 import { createSnapshotProject, packProject, unpackProject, type SnapshotProject } from '../web/snapshot-project'
 import FileTabs from '../web/components/file-tabs.vue'
+import SiteHeader from '../web/components/site-header.vue'
 import { useWorkspace } from '../web/workspace'
 import { entryName, sourceFile, snapshotExample, timerExample } from '../web/module-project'
 import { ComponentPublicInstance, defineComponent, markRaw, type Raw } from 'vue'
@@ -389,6 +381,7 @@ export default defineComponent({
     components: {
         Monaco,
         FileTabs,
+        SiteHeader,
         Debugger,
     },
     setup() {
@@ -1226,112 +1219,33 @@ export default defineComponent({
 
 <style scoped>
 .serialization-app {
-    --border: #cbd6e2;
-    --ink: #152333;
-    --muted: #637386;
-    --panel: #ffffff;
     display: grid;
-    grid-template-rows: auto auto minmax(0, 1fr);
-    gap: 12px;
-    width: 100%;
-    height: 100dvh;
-    padding: 18px;
-    box-sizing: border-box;
-    color: var(--ink);
-    background: #f6f8fb;
-    font-family: "Aptos", "Segoe UI Variable", "Segoe UI", sans-serif;
-}
-.topbar {
-    display: flex;
-    align-items: flex-start;
-    justify-content: space-between;
-    gap: 16px;
-    min-width: 0;
-}
-.title-group {
-    display: flex;
-    align-items: baseline;
-    gap: 14px;
-    min-width: 0;
-}
-h1 {
-    margin: 0;
-    font-size: 1.35rem;
-    line-height: 1.2;
-}
-nav {
-    display: flex;
-    gap: 12px;
-    white-space: nowrap;
-}
-a {
-    color: #075e9f;
+    flex: 1 1 0;
+    grid-template-rows: auto minmax(0, 1fr);
+    min-height: 0;
 }
 .toolbar {
-    display: flex;
-    flex-wrap: wrap;
-    justify-content: flex-end;
-    gap: 8px;
-}
-button {
-    border: 1px solid #9db1c7;
-    background: #fff;
-    color: var(--ink);
-    border-radius: 6px;
-    padding: 7px 11px;
-    font: inherit;
-    cursor: pointer;
-}
-button:disabled {
-    color: #7b8796;
-    background: #eef3f8;
-    cursor: default;
+    padding: var(--space-1) var(--space-3);
+    border-bottom: 1px solid var(--line);
+    background: var(--bg-raised);
 }
 .hidden-file-input {
     display: none;
 }
 .status {
-    min-height: 34px;
+    flex: 1 1 180px;
     margin: 0;
-    padding: 8px 10px;
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    background: var(--panel);
-    color: #334155;
-    box-sizing: border-box;
+    color: var(--text-muted);
+    text-align: right;
 }
 .workspace {
     display: grid;
     grid-template-columns: minmax(360px, 1fr) minmax(280px, 0.54fr) minmax(320px, 0.62fr);
-    gap: 12px;
     min-width: 0;
     min-height: 0;
 }
-.pane {
-    display: flex;
-    flex-direction: column;
-    min-width: 0;
-    min-height: 0;
-    overflow: hidden;
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    background: var(--panel);
-}
-.source-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px }
-.source-heading select { color: #234966; border: 1px solid var(--border); background: white; padding: 4px 7px; border-radius: 5px }
-.pane-title {
-    flex: 0 0 auto;
-    padding: 8px 10px;
-    border-bottom: 1px solid #dbe4ee;
-    color: var(--muted);
-    font-size: 0.8rem;
-    font-weight: 650;
-    text-transform: uppercase;
-}
-.pane-body {
-    flex: 1 1 auto;
-    min-width: 0;
-    min-height: 0;
+.pane + .pane {
+    border-left: 1px solid var(--line);
 }
 .debug-body {
     overflow: auto;
@@ -1339,180 +1253,98 @@ button:disabled {
 .io-pane {
     overflow-y: auto;
 }
-.pane-body-small {
-    flex: 1 0 3lh;
+.text,
+.snapshot,
+.snapshot-url,
+.history-list {
+    box-sizing: border-box;
     min-width: 0;
+    padding: var(--space-2) var(--space-3);
+    border: 0;
+    border-radius: 0;
+    background: var(--bg-sunken);
+    font-family: var(--mono);
+    font-size: var(--size-small);
+    line-height: 1.45;
+    resize: none;
+}
+.text {
+    flex: 1 0 3lh;
     max-height: 24vh;
-    margin: 0;
-    padding: 10px;
     overflow: auto;
     white-space: pre-wrap;
-    font: 13px/1.45 ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace;
-}
-.repl-form {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) auto;
-    gap: 8px;
-    padding: 10px;
-    border-top: 1px solid #dbe4ee;
-}
-.repl-form input {
-    min-width: 0;
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    padding: 7px 9px;
-    color: var(--ink);
-    font: 13px/1.45 ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace;
-}
-.repl-form input:disabled {
-    background: #eef3f8;
-    color: #7b8796;
 }
 .snapshot {
-    flex: 2 0 3lh;
-    min-width: 0;
-    min-height: 0;
-    border: 0;
-    padding: 10px;
-    resize: none;
-    outline: 0;
-    color: var(--ink);
-    font: 12px/1.42 ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace;
-}
-.history-pane-title {
-    border-top: 1px solid #dbe4ee;
-}
-.history-controls {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 8px;
-    padding: 10px;
-    border-bottom: 1px solid #dbe4ee;
-}
-.history-controls input {
-    flex: 1 1 180px;
-    min-width: 0;
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    padding: 7px 9px;
-    color: var(--ink);
-    font: 13px/1.45 ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace;
-}
-.history-list {
-    flex: 1 0 3lh;
-    min-width: 0;
-    min-height: 0;
-    max-height: 220px;
-    border: 0;
-    padding: 8px 10px;
-    color: var(--ink);
-    background: #fff;
-    font: 12px/1.42 ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace;
+    flex: 2 0 4lh;
 }
 .snapshot-url {
-    flex: 0 0 2lh;
-    min-width: 0;
-    border: 0;
-    border-top: 1px solid #dbe4ee;
-    padding: 10px;
-    resize: none;
-    outline: 0;
-    color: var(--ink);
-    background: #f8fafc;
-    font: 12px/1.42 ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace;
+    flex: 0 0 4lh;
 }
-@media (width > 1120px) and (max-height: 900px) {
-    .serialization-app {
-        gap: 8px;
-        padding-block: 10px;
-    }
-    .io-pane .pane-title {
-        padding-block: 4px;
-    }
-    .io-pane :is(pre, textarea, select, form, .history-controls) {
-        padding-block: 5px;
-    }
-    .history-controls {
-        gap: 4px;
-    }
-    .history-controls button {
-        padding: 4px 6px;
-        font-size: 0.875rem;
-    }
+.history-list {
+    flex: 1 0 5lh;
+    height: auto;
+    max-height: 220px;
 }
-@media (width > 1120px) and (max-height: 730px) {
-    .pane-body-small,
-    .history-list {
-        flex-basis: 2lh;
-    }
+.repl-form,
+.history-controls {
+    display: flex;
+    flex: none;
+    gap: var(--space-1);
+    padding: var(--space-1);
+    border-block: 1px solid var(--line);
+    background: var(--bg-raised);
+}
+.history-controls {
+    border-top: 0;
+}
+.repl-form input,
+.history-controls input {
+    flex: 1 1 180px;
+    font-family: var(--mono);
+    font-size: var(--size-small);
 }
 @media (max-width: 1120px) {
     .serialization-app {
-        height: auto;
-        min-height: 100dvh;
-        padding-bottom: calc(18px + env(safe-area-inset-bottom, 0px));
-    }
-    .topbar {
-        flex-direction: column;
-    }
-    .toolbar {
-        justify-content: flex-start;
+        display: block;
+        overflow-y: auto;
+        padding-bottom: env(safe-area-inset-bottom, 0px);
     }
     .workspace {
         grid-template-columns: minmax(0, 1fr);
-        grid-auto-rows: auto;
     }
-    .code-pane,
+    .pane + .pane {
+        border-top: 1px solid var(--line);
+        border-left: 0;
+    }
+    .code-pane {
+        height: min(420px, 58dvh);
+    }
     .debug-pane {
-        min-height: min(420px, 58dvh);
+        height: min(320px, 44dvh);
     }
-    .pane-body-small {
-        flex: 0 0 auto;
-        min-height: 108px;
+    .io-pane {
+        overflow: visible;
     }
-    .history-list {
-        min-height: 132px;
-    }
-    .snapshot-url {
-        min-height: 86px;
+    .text {
+        min-height: 5lh;
     }
     .snapshot {
-        min-height: 220px;
+        min-height: 12lh;
     }
 }
 @media (max-width: 640px) {
-    .serialization-app {
-        padding: 12px;
-        padding-bottom: calc(12px + env(safe-area-inset-bottom, 0px));
-    }
-    .title-group {
-        flex-direction: column;
-        gap: 6px;
-    }
-    nav {
-        flex-wrap: wrap;
-        white-space: normal;
-    }
     .toolbar {
         display: grid;
-        grid-template-columns: repeat(2, minmax(0, 1fr));
-        width: 100%;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: var(--space-1);
+        padding: var(--space-2);
     }
-    button {
-        min-height: 48px;
+    .toolbar button {
+        padding: 0 var(--space-1);
     }
-    .pane-body-small {
-        max-height: none;
-        min-height: 120px;
-    }
-    .repl-form {
-        grid-template-columns: minmax(0, 1fr);
-    }
-    .snapshot {
-        min-height: 260px;
-    }
-    .snapshot-url {
-        min-height: 96px;
+    .status {
+        grid-column: 1 / -1;
+        text-align: left;
     }
 }
 </style>

@@ -178,121 +178,66 @@ export default defineComponent({
 })
 </script>
 
+<style scoped src="./debugger.css"></style>
 <style scoped>
-.rust-debugger {
-    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-    font-size: 12px;
-    color: #d8edf8;
-}
-.header {
-    padding: 0.5em 1em;
-    font-family: var(--ui-font-family);
-    font-weight: 600;
-    border-bottom: 1px solid rgba(127, 127, 127, 0.5);
-}
-.stack-area {
-    display: flex;
-    flex-direction: column;
-    gap: 0.35em;
-    padding: 0.5em 1em;
-    border-bottom: 1px solid rgba(127, 127, 127, 0.5);
-}
-.stack-frame {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    width: 100%;
-    min-height: 2em;
-    padding: 0.25em 0.6em;
-    border: 1px solid rgba(120, 180, 205, 0.28);
-    background: rgba(12, 22, 30, 0.82);
-    color: #d8edf8;
-    border-radius: 6px;
-    font: inherit;
-    text-align: left;
-    cursor: pointer;
-}
-.stack-frame.active {
-    border-color: rgba(255, 235, 120, 0.68);
-    background: rgba(74, 66, 22, 0.55);
-    color: #fff8d2;
-}
-.frame-pc {
-    opacity: 0.65;
-    font-size: 11px;
-}
-.area {
-    padding: 0.5em 0.75em;
-    border-bottom: 1px solid rgba(127, 127, 127, 0.5);
+.frame-pc,
+.scope-count,
+.binding-sep,
+.caret,
+.empty-note {
+    color: var(--text-muted);
 }
 .scope-block {
-    margin-bottom: 0.35em;
+    margin-bottom: var(--space-1);
 }
 .scope-toggle,
-.binding-toggle {
-    display: flex;
-    align-items: center;
-    gap: 0.35em;
-    width: 100%;
-    background: transparent;
-    border: 0;
-    color: inherit;
-    font: inherit;
-    padding: 0.15em 0.2em;
-    text-align: left;
-    cursor: pointer;
-}
-.scope-toggle {
-    font-weight: 600;
-    color: #9ed2ee;
-}
-.scope-count {
-    opacity: 0.6;
-    font-size: 11px;
-}
-.bindings {
-    padding-left: 0.9em;
-}
+.binding-toggle,
 .binding-leaf {
     display: flex;
     align-items: center;
-    gap: 0.35em;
-    padding: 0.15em 0.2em;
+    gap: var(--space-1);
+    width: 100%;
+    padding: 2px 0;
 }
-.caret {
-    display: inline-block;
-    width: 0.9em;
-    text-align: center;
-    opacity: 0.8;
+.scope-toggle,
+.binding-toggle {
+    height: auto;
+    border: 0;
+    background: transparent;
+    font-weight: inherit;
+    text-align: left;
 }
+.scope-toggle {
+    font-weight: 600;
+}
+.bindings,
+.nested-props {
+    padding-left: var(--space-3);
+}
+.nested-props {
+    border-left: 1px solid var(--line);
+}
+.caret,
 .caret-spacer {
     display: inline-block;
-    width: 0.9em;
+    flex: none;
+    width: 1em;
+    text-align: center;
 }
 .binding-name {
-    color: #9cdcfe;
-}
-.binding-sep {
-    opacity: 0.6;
+    color: var(--code-name);
 }
 .binding-val {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
 }
-.val-num { color: #b5cea8; }
-.val-str { color: #ce9178; }
-.val-bool { color: #569cd6; }
-.val-muted { color: #8b949e; font-style: italic; }
-.val-fn { color: #dcdcaa; }
-.val-obj { color: #d8edf8; }
-.nested-props {
-    padding-left: 1.1em;
-    border-left: 1px solid rgba(120, 180, 205, 0.2);
-}
+.val-num { color: var(--code-number); }
+.val-str { color: var(--code-string); }
+.val-bool { color: var(--code-keyword); }
+.val-muted { color: var(--text-muted); }
+.val-fn { color: var(--code-function); }
 .empty-note {
-    opacity: 0.55;
-    padding: 0.25em 0.4em;
-    font-style: italic;
+    padding: 2px 0;
 }
 </style>

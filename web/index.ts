@@ -1,5 +1,6 @@
 import App from './index.vue'
 import { createApp } from 'vue'
+import '../example/theme.css'
 
 try {
     eval('console.log("CSP does not work")')

@@ -1,0 +1,167 @@
+/* Both arena pages. The basic look is in example/theme.css. */
+.app {
+    --debug-width: 0px;
+    display: grid;
+    flex: 1 1 0;
+    grid-template-areas:
+        "code game"
+        "code output";
+    grid-template-columns: minmax(0, 1fr) clamp(420px, 32vw, 620px);
+    grid-template-rows: minmax(300px, 1.45fr) minmax(160px, 0.72fr);
+    min-width: 0;
+    min-height: 0;
+}
+.app.running {
+    --debug-width: 320px;
+    grid-template-areas:
+        "debug code game"
+        "debug code output";
+    grid-template-columns: var(--debug-width) minmax(0, 1fr) clamp(420px, 32vw, 620px);
+}
+.app.running.debug-collapsed {
+    --debug-width: 84px;
+}
+.area-debug {
+    grid-area: debug;
+    border-right: 1px solid var(--line);
+}
+.area-debug .pane-content {
+    overflow-y: auto;
+}
+.area-code {
+    grid-area: code;
+    border-right: 1px solid var(--line);
+}
+.area-game {
+    grid-area: game;
+    border-bottom: 1px solid var(--line);
+}
+.area-output {
+    grid-area: output;
+    background: var(--bg-sunken);
+}
+.app.running.debug-collapsed .debug-pane-title {
+    flex-direction: column;
+    justify-content: flex-start;
+    height: 100%;
+    padding: var(--space-1);
+}
+.app.running.debug-collapsed .debug-pane-heading {
+    order: 1;
+    writing-mode: vertical-rl;
+}
+.game-view-toggle {
+    display: inline-flex;
+}
+.game-view-toggle button + button {
+    margin-left: -1px;
+    border-radius: 0 var(--radius) var(--radius) 0;
+}
+.game-view-toggle button:first-child {
+    border-radius: var(--radius) 0 0 var(--radius);
+}
+.game-view-toggle button.active {
+    border-color: var(--accent);
+    background: var(--accent);
+    color: var(--on-accent);
+}
+.game-avg-ticks {
+    color: var(--text-muted);
+    font-size: var(--size-small);
+    font-weight: 500;
+}
+.game-options-toggle {
+    display: none;
+}
+.game-pane {
+    display: flex;
+    flex: 1 1 0;
+    align-items: center;
+    justify-content: center;
+    box-sizing: border-box;
+    min-width: 0;
+    min-height: 0;
+    padding: var(--space-2);
+    background: var(--bg-sunken);
+    overflow: hidden;
+}
+.result {
+    flex: 1 1 0;
+    min-width: 0;
+    min-height: 0;
+    padding: var(--space-2) var(--space-3);
+    font-family: var(--mono);
+    font-size: var(--size-small);
+    line-height: 1.5;
+    overflow: auto;
+}
+.repl {
+    flex: none;
+    height: var(--title-height);
+    border-width: 1px 0 0;
+    border-radius: 0;
+    font-family: var(--mono);
+    font-size: var(--size-small);
+}
+
+@media (max-width: 1120px) {
+    .app,
+    .app.running {
+        grid-template-areas:
+            "tabtop"
+            "top"
+            "tabbot"
+            "bottom";
+        grid-template-columns: minmax(0, 1fr);
+        grid-template-rows: auto minmax(0, 1fr) auto minmax(0, 1fr);
+    }
+    .tab-bar-top {
+        grid-area: tabtop;
+    }
+    .tab-bar-bottom {
+        grid-area: tabbot;
+        border-top: 1px solid var(--line);
+    }
+    .area-debug,
+    .area-code {
+        grid-area: top;
+        border-right: 0;
+    }
+    .area-game,
+    .area-output {
+        grid-area: bottom;
+        border-bottom: 0;
+    }
+    .app[data-mobile-top="code"] .area-debug,
+    .app[data-mobile-top="debug"] .area-code,
+    .app[data-mobile-bottom="game"] .area-output,
+    .app[data-mobile-bottom="output"] .area-game,
+    .debug-rail-toggle {
+        display: none;
+    }
+    .app.running.debug-collapsed .debug-pane-title {
+        flex-direction: row;
+        height: auto;
+        padding: 3px var(--space-3);
+    }
+    .app.running.debug-collapsed .debug-pane-heading {
+        writing-mode: initial;
+    }
+}
+
+@media (max-width: 640px) {
+    .app,
+    .app.running {
+        grid-template-rows: auto minmax(0, 1fr) auto minmax(0, 1.05fr);
+    }
+    .game-pane-controls {
+        flex: 1 1 auto;
+    }
+    .game-options-toggle {
+        display: block;
+        margin-left: auto;
+    }
+    .game-pane-controls:not(.mobile-options-open) .game-advanced-control {
+        display: none;
+    }
+}

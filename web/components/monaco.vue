@@ -5,6 +5,33 @@
 <script lang="ts">
 import * as monaco from 'monaco-editor';
 import { defineComponent } from 'vue'
+
+const THEME = 'flat-js'
+
+/** Gives the editor the colours of the page. */
+function defineTheme() {
+    const style = getComputedStyle(document.documentElement)
+    const color = (name: string) => style.getPropertyValue(name).trim()
+    monaco.editor.defineTheme(THEME, {
+        base: 'vs-dark',
+        inherit: true,
+        rules: [],
+        colors: {
+            'editor.background': color('--bg-sunken'),
+            'minimap.background': color('--bg-sunken'),
+            'editorOverviewRuler.background': color('--bg-sunken'),
+            'editorGutter.background': color('--bg-sunken'),
+            'editor.foreground': color('--text'),
+            'editorLineNumber.foreground': color('--text-muted'),
+            'editorLineNumber.activeForeground': color('--text'),
+            'editor.lineHighlightBorder': color('--line'),
+            'editorWidget.background': color('--bg-raised'),
+            'editorWidget.border': color('--line-strong'),
+            'focusBorder': color('--accent'),
+        },
+    })
+}
+
 function withNonReactive<TData>(data: TData) {
     return <TNonReactive>() => data as TData & TNonReactive;
 }
@@ -138,12 +165,14 @@ export default defineComponent({
         this.models.forEach(model => model.dispose())
     },
     mounted () {
+        defineTheme()
         this.models = new Map()
         this.views = new Map()
         this.syncModels()
         this.currentDecorations = []
         const editor = this.editor = monaco.editor.create(this.$refs.editor as any, {
             model: this.fileModel(this.fileName, this.modelValue),
+            theme: THEME,
             padding: { top: 10 },
             scrollBeyondLastLine: false,
             automaticLayout: true,
@@ -188,29 +217,15 @@ export default defineComponent({
     min-height: 0;
 }
 :deep(.inline-highlight) {
-    position: relative;
-    background: rgb(251, 255, 0);
-    outline: 1px solid rgba(255, 0, 0, 0.3);
+    background: var(--current);
+    box-shadow: inset 0 -2px var(--warn);
 }
-
-:deep(.inline-highlight ~ .inline-highlight::before) {
-    position: absolute;
-    display: block;
-    content: "";
-    left: -1px;
-    top: 0.5px;
-    bottom: 0.5px;
-    width: 2px;
-    background: rgb(251, 255, 0);
-}
-
 :deep(.breakpoint-glyph) {
     width: 12px !important;
     height: 12px !important;
-    margin-left: 4px;
-    margin-top: 4px;
-    border-radius: 999px;
-    background: #ff6868;
-    box-shadow: 0 0 0 1px rgba(33, 10, 10, 0.45), 0 0 10px rgba(255, 104, 104, 0.4);
+    margin-top: var(--space-1);
+    margin-left: var(--space-1);
+    border-radius: var(--radius-round);
+    background: var(--error);
 }
 </style>

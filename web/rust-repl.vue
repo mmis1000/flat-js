@@ -1,10 +1,11 @@
 <template>
+    <site-header title="Rust REPL" badge="Rust WASM" />
     <div
         class="app"
         :class="{ running: state !== 'idle', 'debug-collapsed': debugPaneCollapsed }"
         :data-mobile-tab="mobileTab"
     >
-        <div class="mobile-tab-bar">
+        <div class="tab-bar">
             <button
                 type="button"
                 :class="{ active: mobileTab === 'code' }"
@@ -25,7 +26,7 @@
 
         <div v-show="state !== 'idle'" class="area-debug pane">
             <div class="pane-title debug-pane-title">
-                <span class="debug-pane-heading">Debug · Rust WASM</span>
+                <span class="debug-pane-heading">Debug</span>
                 <button
                     type="button"
                     class="debug-rail-button"
@@ -48,14 +49,8 @@
 
         <div class="area-code pane">
             <div class="pane-title code-pane-title">
-                <div class="code-title-group">
-                    <span>Code</span>
-                    <span class="wasm-badge">Rust WASM REPL</span>
-                    <nav class="app-links" aria-label="Project links">
-                        <a href="./rust.html">Arena</a>
-                        <a href="./">JS VM</a>
-                        <a href="https://github.com/mmis1000/flat-js" target="_blank" rel="noopener noreferrer">GitHub</a>
-                    </nav>
+                <div class="controls">
+                    <span class="pane-name">Code</span>
                     <button
                         v-if="state !== 'idle'"
                         type="button"
@@ -66,8 +61,8 @@
                         {{ debugPaneCollapsed ? 'Show scopes' : 'Hide scopes' }}
                     </button>
                 </div>
-                <div class="code-toolbar">
-                    <label class="snippet-label">
+                <div class="code-toolbar controls">
+                    <label class="field">
                         Snippet
                         <select
                             v-model="selectedSnippetId"
@@ -85,19 +80,19 @@
                             </option>
                         </select>
                     </label>
-                    <div class="execution-controls">
-                        <button v-if="state === 'idle'" class="run-button" :disabled="loading" @click="run">Run</button>
-                        <button v-if="state === 'idle'" class="run-button" :disabled="loading" @click="runAndPause">Run and pause</button>
-                        <button v-if="state === 'paused'" class="run-button" @click="resume">Resume</button>
-                        <button v-if="state === 'paused'" class="run-button" @click="stepExecution(false)">Step</button>
-                        <button v-if="state === 'paused'" class="run-button" @click="stepExecution(true)">Step in</button>
-                        <button v-if="state === 'paused'" class="run-button" @click="stop">Kill</button>
-                        <button v-if="state === 'play' && canPause" class="run-button" @click="pause()">Pause</button>
-                        <button v-if="state === 'play'" class="run-button" @click="stop">Kill</button>
+                    <div class="execution-controls controls">
+                        <button v-if="state === 'idle'" class="primary" :disabled="loading" @click="run">Run</button>
+                        <button v-if="state === 'idle'" :disabled="loading" @click="runAndPause">Run and pause</button>
+                        <button v-if="state === 'paused'" class="primary" @click="resume">Resume</button>
+                        <button v-if="state === 'paused'" @click="stepExecution(false)">Step</button>
+                        <button v-if="state === 'paused'" @click="stepExecution(true)">Step in</button>
+                        <button v-if="state === 'paused'" class="danger" @click="stop">Kill</button>
+                        <button v-if="state === 'play' && canPause" @click="pause()">Pause</button>
+                        <button v-if="state === 'play'" class="danger" @click="stop">Kill</button>
                     </div>
                 </div>
             </div>
-            <file-tabs v-model:files="files" v-model:active="active" :locked="locked" dark />
+            <file-tabs v-model:files="files" v-model:active="active" :locked="locked" />
             <monaco
                 :key="revision"
                 :file-name="currentFile.name"
@@ -114,13 +109,13 @@
 
         <div class="area-output pane">
             <div class="pane-title output-pane-title">
-                <span>Output · REPL</span>
+                <span class="pane-name">Output · REPL</span>
                 <span v-if="saveProblem" class="save-problem" :title="saveProblem">Not saved</span>
-                <div class="output-controls">
-                    <button type="button" class="small-button" @click="clearOutput">Clear</button>
+                <div class="output-controls controls">
+                    <button type="button" @click="clearOutput">Clear</button>
                     <button
                         type="button"
-                        class="small-button"
+                        class="danger"
                         :disabled="state === 'play' || loading"
                         title="Start over with a new VM. Nothing else does that."
                         @click="resetVm"
@@ -152,6 +147,7 @@
 <script lang="ts">
 import { ComponentPublicInstance, defineComponent, markRaw, toRaw } from 'vue'
 import FileTabs from './components/file-tabs.vue'
+import SiteHeader from './components/site-header.vue'
 import Monaco from './components/monaco.vue'
 import RustDebugger from './components/rust-debugger.vue'
 import { useWorkspace } from './workspace'
@@ -311,6 +307,7 @@ export default defineComponent({
     name: 'RustReplApp',
     components: {
         FileTabs,
+        SiteHeader,
         Monaco,
         RustDebugger,
     },
@@ -1054,37 +1051,17 @@ export default defineComponent({
 })
 </script>
 
-<style>
-html, body {
-    margin: 0;
-    padding: 0;
-    width: 100%;
-    height: 100%;
-    overflow: hidden;
-    background: #14181f;
-    color: #e6edf3;
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-}
-
-#main {
-    width: 100%;
-    height: 100%;
-}
-</style>
-
 <style scoped>
 .app {
     display: grid;
-    width: 100%;
-    height: 100%;
+    flex: 1 1 0;
     grid-template-columns: 3fr 2fr;
     grid-template-areas: 'code output';
-    background: #14181f;
-    color: #e6edf3;
+    min-height: 0;
 }
 
 .app.running {
-    grid-template-columns: minmax(220px, 280px) 3fr 2fr;
+    grid-template-columns: 320px 3fr 2fr;
     grid-template-areas: 'debug code output';
 }
 
@@ -1097,243 +1074,110 @@ html, body {
     display: none;
 }
 
-.mobile-tab-bar {
-    display: none;
-}
-
-.pane {
-    display: flex;
-    flex-direction: column;
-    min-width: 0;
-    min-height: 0;
-    border-right: 1px solid #2b3240;
-}
-
-.pane-title {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    padding: 6px 10px;
-    background: #1c222d;
-    border-bottom: 1px solid #2b3240;
-    font-size: 12px;
-    font-weight: 600;
-    flex-shrink: 0;
-    flex-wrap: wrap;
-}
-
-.pane-content {
-    flex: 1 1 auto;
-    min-height: 0;
-    min-width: 0;
-}
-
 .area-debug {
     grid-area: debug;
-    background: #181d26;
+    border-right: 1px solid var(--line);
+}
+
+.area-debug .pane-content {
+    overflow-y: auto;
 }
 
 .area-code {
     grid-area: code;
+    border-right: 1px solid var(--line);
 }
 
 .area-output {
     grid-area: output;
-    background: #10141b;
-    border-right: none;
-}
-
-.code-title-group {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    flex-wrap: wrap;
-}
-
-.wasm-badge {
-    font-size: 11px;
-    font-weight: 600;
-    padding: 1px 6px;
-    border-radius: 3px;
-    background: #7c3aed;
-    color: #fff;
-}
-
-.app-links {
-    display: inline-flex;
-    gap: 8px;
-    font-size: 11px;
-    font-weight: 500;
-}
-
-.app-links a {
-    color: #7cc4fa;
-    text-decoration: none;
-}
-
-.app-links a:hover {
-    text-decoration: underline;
-}
-
-.code-toolbar {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    flex-wrap: wrap;
-}
-
-.snippet-label {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    font-size: 11px;
-    font-weight: 500;
-    color: #c5cedb;
-}
-
-.snippet-select {
-    background: #232a36;
-    color: #e6edf3;
-    border: 1px solid #394254;
-    border-radius: 3px;
-    padding: 2px 6px;
-    font-size: 11px;
+    background: var(--bg-sunken);
 }
 
 .save-problem {
-    color: #f0b72f;
+    color: var(--warn);
 }
 
-.execution-controls,
 .output-controls {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-}
-
-.run-button,
-.small-button,
-.debug-rail-button,
-.debug-rail-toggle {
-    background: #2b3547;
-    color: #e6edf3;
-    border: 1px solid #3f4b61;
-    border-radius: 3px;
-    padding: 3px 8px;
-    font-size: 11px;
-    font-weight: 500;
-    cursor: pointer;
-}
-
-.run-button:hover,
-.small-button:hover,
-.debug-rail-button:hover,
-.debug-rail-toggle:hover {
-    background: #37435a;
-}
-
-.run-button:disabled,
-.small-button:disabled {
-    opacity: 0.45;
-    cursor: not-allowed;
+    margin-left: auto;
 }
 
 .result-pane {
     flex: 1 1 auto;
-    overflow: auto;
-    padding: 8px 10px;
     min-height: 0;
+    padding: var(--space-2) var(--space-3);
+    overflow: auto;
 }
 
 .result {
-    margin: 0;
-    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    font-size: 12px;
+    font-family: var(--mono);
+    font-size: var(--size-small);
     line-height: 1.5;
     white-space: pre-wrap;
     word-break: break-word;
-    color: #d8dee9;
 }
 
 .repl-bar {
     display: flex;
+    flex: none;
     align-items: center;
-    gap: 6px;
-    padding: 6px 10px;
-    background: #171c25;
-    border-top: 1px solid #2b3240;
-    flex-shrink: 0;
+    gap: var(--space-2);
+    height: var(--title-height);
+    padding: 0 var(--space-3);
+    border-top: 1px solid var(--line);
+    background: var(--bg-raised);
+    font-family: var(--mono);
+    font-size: var(--size-small);
+}
+
+.repl-bar:focus-within {
+    box-shadow: inset 0 0 0 2px var(--accent);
 }
 
 .repl-prompt {
-    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    font-size: 12px;
+    color: var(--accent);
     font-weight: 600;
-    color: #7cc4fa;
     user-select: none;
 }
 
 .repl {
     flex: 1 1 auto;
-    min-width: 0;
+    height: 100%;
+    padding: 0;
+    border: 0;
     background: transparent;
-    color: #e6edf3;
-    border: none;
     outline: none;
-    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    font-size: 12px;
 }
 
-.repl:disabled {
-    opacity: 0.5;
-}
-
-@media (max-width: 900px) {
+@media (max-width: 1120px) {
     .app,
     .app.running,
     .app.running.debug-collapsed {
-        grid-template-columns: 1fr;
-        grid-template-rows: auto 1fr;
+        grid-template-columns: minmax(0, 1fr);
+        grid-template-rows: auto minmax(0, 1fr);
         grid-template-areas:
             'tabs'
             'main';
     }
 
-    .mobile-tab-bar {
-        display: flex;
+    .tab-bar {
         grid-area: tabs;
-        gap: 4px;
-        padding: 6px 8px;
-        background: #1c222d;
-        border-bottom: 1px solid #2b3240;
-    }
-
-    .mobile-tab-bar button {
-        flex: 1;
-        background: #232a36;
-        color: #c5cedb;
-        border: 1px solid #394254;
-        border-radius: 3px;
-        padding: 4px 8px;
-        font-size: 12px;
-    }
-
-    .mobile-tab-bar button.active {
-        background: #37435a;
-        color: #fff;
     }
 
     .area-code,
     .area-output,
     .area-debug {
         grid-area: main;
+        border-right: 0;
+    }
+
+    .app[data-mobile-tab] .pane,
+    .debug-rail-toggle {
         display: none;
     }
 
     .app[data-mobile-tab='code'] .area-code,
     .app[data-mobile-tab='output'] .area-output,
-    .app[data-mobile-tab='debug'] .area-debug {
+    .app.running[data-mobile-tab='debug'] .area-debug {
         display: flex;
     }
 }

@@ -6,49 +6,24 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <link rel="icon" href="data:,">
     <title>Flat JS generated loader demo</title>
-    <style>
-        body {
-            margin: 0;
-            font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-            background: #f7f9fb;
-            color: #17212b;
-        }
-        main {
-            max-width: 760px;
-            margin: 48px auto;
-            padding: 0 24px;
-        }
-        nav {
-            display: flex;
-            gap: 16px;
-            flex-wrap: wrap;
-            margin: 0 0 24px;
-        }
-        a {
-            color: #075e9f;
-        }
-        .demo {
-            margin-top: 24px;
-            padding-top: 20px;
-            border-top: 1px solid #d8e1ea;
-        }
-        code {
-            background: #e8eef5;
-            border-radius: 4px;
-            padding: 2px 5px;
-        }
-    </style>
+    <link rel="stylesheet" href="./theme.css">
 </head>
 <body>
-    <main>
-        <nav aria-label="Project links">
-            <a href="./index.html">Examples home</a>
-            <a href="../">Web debugger</a>
-            <a href="https://github.com/mmis1000/flat-js" rel="noopener noreferrer">GitHub repository</a>
+    <header class="site-header">
+        <h1>Flat JS</h1>
+        <nav aria-label="Flat JS pages">
+            <a href="../">JS arena</a>
+            <a href="../rust.html">Rust arena</a>
+            <a href="../rust-repl.html">Rust REPL</a>
+            <a href="./serialization-playground.html">Serialization</a>
+            <a href="./">Examples</a>
+            <a href="https://github.com/mmis1000/flat-js">GitHub</a>
         </nav>
+    </header>
+    <main class="article">
         <h1>Generated loader demo</h1>
         <p>This page loads generated Flat JS browser output from <code>loader.js</code>, then runs the bundled bytecode examples.</p>
-        <section class="demo">
+        <section>
             <h2>Generated loader</h2>
             <p>Open the browser console to inspect the loader run.</p>
         </section>

@@ -141,42 +141,4 @@ export default defineComponent({
 })
 </script>
 
-<style scoped>
-.header {
-    padding: 0.5em 1em;
-}
-.area {
-    padding: 0 1em;
-}
-.stack-area {
-    display: flex;
-    flex-direction: column;
-    gap: 0.35em;
-    padding: 0.5em 1em;
-}
-.stack-frame {
-    display: flex;
-    align-items: center;
-    width: 100%;
-    min-height: 2em;
-    border: 1px solid rgba(120, 180, 205, 0.28);
-    background: rgba(12, 22, 30, 0.82);
-    color: #d8edf8;
-    border-radius: 6px;
-    font: inherit;
-    text-align: left;
-    cursor: pointer;
-}
-.stack-frame.active {
-    border-color: rgba(255, 235, 120, 0.68);
-    background: rgba(74, 66, 22, 0.55);
-    color: #fff8d2;
-}
-.stack-frame.disabled {
-    cursor: default;
-    opacity: 0.55;
-}
-.header, .area, .stack-area {
-    border-bottom: 1px solid rgba(127, 127, 127, 0.5);
-}
-</style>
+<style scoped src="./debugger.css"></style>

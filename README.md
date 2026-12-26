@@ -362,7 +362,7 @@ npm run serve-web    # static server for dist-web/
 
 ### Multi-file playgrounds
 
-The web debugger and the serialization playground, which `npm run build-example:serialization-playground` builds, both open a module project. Use **＋ File** to add a JavaScript file such as `lib/math.js`, then import it from `main.js` with `import { sum } from './lib/math.js'`. The entry file stays fixed. Update import paths when renaming a file. Each tab keeps its own editing history and cursor.
+The web debugger (the JS arena) and the serialization playground, which `npm run build-example:serialization-playground` builds, both open a module project. Use **＋ File** to add a JavaScript file such as `lib/math.js`, then import it from `main.js` with `import { sum } from './lib/math.js'`. The entry file stays fixed. Update import paths when renaming a file. Each tab keeps its own editing history and cursor.
 
 - **Robot pilot** opens in the web debugger. Choose **Run and pause** and use **Step in** to follow the calls from `main.js` into `pilot.js` and `radar.js`. Breakpoints belong to individual files. The snippet menu also includes the single-file programs.
 - **Live counter** opens in the [serialization playground](./example/serialization-playground.html). Choose **Start**, **Save**, **Load**, then **Continue**. The live binding in `counter.js` resumes at 2 and reaches 5. Snapshots, saved URLs and checkpoints include the project files.

@@ -1,0 +1,31 @@
+/* The stack and the scopes of both debuggers */
+.header {
+    padding: var(--space-2) var(--space-3);
+    font-size: var(--size-small);
+    font-weight: 600;
+}
+.stack-area,
+.area {
+    padding: 0 var(--space-3) var(--space-2);
+    font-family: var(--mono);
+    font-size: var(--size-small);
+}
+.stack-area {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-1);
+    border-bottom: 1px solid var(--line);
+}
+.stack-frame {
+    display: flex;
+    flex: none;
+    align-items: center;
+    justify-content: space-between;
+    width: 100%;
+    background: var(--bg-sunken);
+    text-align: left;
+}
+.stack-frame.active {
+    border-color: var(--warn);
+    background: var(--current);
+}

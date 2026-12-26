@@ -1,18 +1,18 @@
 <template>
     <div class="debugger-value">
-        <span v-if="displayKey !== null">{{ displayKey }}:</span>
+        <span v-if="displayKey !== null" class="key">{{ displayKey }}:</span>
         <span v-if="type === 'error'" class="error">{{serialized}}</span>
         <span v-if="type === 'number'" class="number">{{serialized}}</span>
         <span v-if="type === 'string'" class="string">{{serialized}}</span>
         <span v-if="type === 'boolean'" class="boolean">{{serialized}}</span>
         <span v-if="type === 'null'" class="null">{{serialized}}</span>
         <span v-if="type === 'undefined'" class="undefined">{{serialized}}</span>
-        <span v-if="type === 'object'" class="object" @click="expand = !expand">
+        <button v-if="type === 'object'" type="button" class="object" :aria-expanded="expand" @click="expand = !expand">
             {{serialized}} {{ expand ? '[-] Collapse' : '[+] Expand' }}
-        </span>
-        <span v-if="type === 'function'" class="function" @click="expand = !expand">
+        </button>
+        <button v-if="type === 'function'" type="button" class="function" :aria-expanded="expand" @click="expand = !expand">
             {{serialized}} {{ expand ? '[-] Collapse' : '[+] Expand' }}
-        </span>
+        </button>
         <div v-if="expand" class="properties">
             <div v-for="entry of childEntries" :key="JSON.stringify([entry[0], entry[1]])" :key1="JSON.stringify([entry[0], entry[1]])">
                 <debugger-value :isError="entry[0] === EntryType.stringKeyError || entry[0] === EntryType.symbolKeyError" :refreshKey="refreshKey" :displayKey="String(entry[1])" :value="entry[2]" />
@@ -162,37 +162,28 @@ export default defineComponent({
 
 <style scoped>
 .debugger-value {
-    font-family: monospace;
+    font-family: var(--mono);
 }
 .properties {
-    margin-left: 1em;
+    margin-left: var(--space-1);
+    padding-left: var(--space-3);
+    border-left: 1px solid var(--line);
 }
-
-.error {
-    color: #ff0000;
+button {
+    height: auto;
+    padding: 1px var(--space-1);
+    border: 0;
+    background: transparent;
+    font-weight: inherit;
+    text-align: left;
+    white-space: normal;
 }
-
-.number {
-    color: #ff4800;
-}
-
-.boolean {
-    color: #64a100;
-}
-
-.null {
-    color: #76a100;
-}
-.undefined {
-    color: #a1001b;
-}
-.string {
-    color: #d400ff;
-}
-.object {
-    color: #36c000;
-}
-.function {
-    color: #4e5cd6;
-}
+.key { color: var(--code-name); }
+.error { color: var(--error); }
+.number { color: var(--code-number); }
+.string { color: var(--code-string); }
+.boolean { color: var(--code-keyword); }
+.null,
+.undefined { color: var(--text-muted); }
+.function { color: var(--code-function); }
 </style>
