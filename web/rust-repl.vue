@@ -2,7 +2,7 @@
     <site-header title="Rust REPL" badge="Rust WASM" />
     <div
         class="app"
-        :class="{ running: state !== 'idle', 'debug-collapsed': debugPaneCollapsed }"
+        :class="{ 'debug-collapsed': debugPaneCollapsed }"
         :data-mobile-tab="mobileTab"
     >
         <div class="tab-bar">
@@ -19,12 +19,11 @@
             <button
                 type="button"
                 :class="{ active: mobileTab === 'debug' }"
-                :disabled="state === 'idle'"
                 @click="mobileTab = 'debug'"
             >Debug</button>
         </div>
 
-        <div v-show="state !== 'idle'" class="area-debug pane">
+        <div class="area-debug pane">
             <div class="pane-title debug-pane-title">
                 <span class="debug-pane-heading">Debug</span>
                 <button
@@ -37,7 +36,9 @@
             </div>
             <div v-show="!debugPaneCollapsed" class="pane-content">
                 <rust-debugger
+                    :idle="state === 'idle'"
                     :frames="debugFrames"
+                    v-model:expansion="debugExpansion"
                     :scopes="debugScopes"
                     :active-frame-index="selectedFrameIndex"
                     :load-object-props="loadObjectProps"
@@ -52,7 +53,6 @@
                 <div class="controls">
                     <span class="pane-name">Code</span>
                     <button
-                        v-if="state !== 'idle'"
                         type="button"
                         class="debug-rail-toggle"
                         :aria-pressed="!debugPaneCollapsed"
@@ -166,7 +166,7 @@ import {
     VM_STATUS,
 } from './rust-vm-adapter'
 import { createRustSession, restoreRustSession, type RustHostApi } from './rust-host'
-import { loadRepl, saveRepl, type SavedRepl } from './rust-repl-storage'
+import { loadPane, loadRepl, savePane, saveRepl, type SavedRepl } from './rust-repl-storage'
 import wasmUrl from '../lib/wasm-lab/core-rust-linear.wasm'
 
 type State = 'play' | 'paused' | 'idle'
@@ -316,10 +316,11 @@ export default defineComponent({
         return useWorkspace(REPL_SNIPPETS[0].files())
     },
     data() {
+        const pane = loadPane()
         return {
             state: 'idle' as State,
             mobileTab: 'code' as 'code' | 'output' | 'debug',
-            debugPaneCollapsed: false,
+            debugPaneCollapsed: pane.collapsed,
             result: '',
             replText: '',
             replHistory: [] as string[],
@@ -349,6 +350,7 @@ export default defineComponent({
             saving: Promise.resolve(),
             debugFrames: [] as RustDebugFrame[],
             debugScopes: [] as RustDebugScope[],
+            debugExpansion: pane.expansion,
             selectedFrameIndex: 0,
             refreshKey: 0,
             highlightRafId: 0,
@@ -363,6 +365,8 @@ export default defineComponent({
         },
     },
     watch: {
+        debugPaneCollapsed: 'savePane',
+        debugExpansion: 'savePane',
         result() {
             this.$nextTick(() => {
                 const el = this.$refs.result as HTMLElement | undefined
@@ -370,16 +374,11 @@ export default defineComponent({
             })
             this.saveSoon()
         },
-        state(next: State) {
-            if (next === 'idle' && this.mobileTab === 'debug') {
-                this.mobileTab = 'code'
-            }
-        },
     },
     async mounted() {
         await this.restoreSaved()
         this.loading = false
-        for (const text of ['files', 'active', 'selectedSnippetId'] as const) this.$watch(text, this.saveSoon, { deep: true })
+        for (const part of ['files', 'active', 'selectedSnippetId'] as const) this.$watch(part, this.saveSoon, { deep: true })
         addEventListener('pagehide', this.flushSave)
     },
     beforeUnmount() {
@@ -485,6 +484,11 @@ export default defineComponent({
                 this.highlights = []
                 return
             }
+            if (this.state === 'idle') {
+                this.debugScopes = this.crashed ? [] : session.getGlobalScopes()
+                this.refreshKey = Math.random()
+                return
+            }
             const allFrames = session.getFrames()
             const userFrames = allFrames.filter(f => this.progMap.has(f.progId))
             this.debugFrames = userFrames
@@ -547,6 +551,9 @@ export default defineComponent({
             this.state = 'idle'
             this.saveVm()
         },
+        savePane() {
+            savePane({ collapsed: this.debugPaneCollapsed, expansion: this.debugExpansion })
+        },
         /** Save the texts, with the last snapshot of the VM. While something runs, the state before it stays saved. */
         saveSoon() {
             if (this.loading || this.state === 'play') return
@@ -559,6 +566,7 @@ export default defineComponent({
         /** Save the VM and the texts. Called whenever the VM comes to rest. */
         saveVm() {
             const { session, wasmModule } = this
+            if (this.state === 'idle') this.syncDebuggerPanels()
             this.saveProblem = this.crashed ? 'The VM crashed' : ''
             if (this.crashed) return
             try {
@@ -612,7 +620,10 @@ export default defineComponent({
                 const session = markRaw(restoreRustSession(await this.loadWasm(), this.hostApi(), saved.vm))
                 this.session = session
                 this.image = markRaw(saved.vm)
-                if (!saved.debug) return
+                if (!saved.debug) {
+                    this.syncDebuggerPanels()
+                    return
+                }
                 const { modules, moduleIndex, sections, selectedFrameIndex } = saved.debug
                 this.moduleOrder = modules
                 this.moduleIndex = moduleIndex
@@ -1015,22 +1026,17 @@ export default defineComponent({
 .app {
     display: grid;
     flex: 1 1 0;
-    grid-template-columns: 3fr 2fr;
-    grid-template-areas: 'code output';
+    grid-template-columns: 320px 3fr 2fr;
+    grid-template-areas: 'debug code output';
     min-height: 0;
 }
 
-.app.running {
-    grid-template-columns: 320px 3fr 2fr;
-    grid-template-areas: 'debug code output';
-}
-
-.app.running.debug-collapsed {
+.app.debug-collapsed {
     grid-template-columns: 3fr 2fr;
     grid-template-areas: 'code output';
 }
 
-.app.running.debug-collapsed .area-debug {
+.app.debug-collapsed .area-debug {
     display: none;
 }
 
@@ -1110,8 +1116,7 @@ export default defineComponent({
 
 @media (max-width: 1120px) {
     .app,
-    .app.running,
-    .app.running.debug-collapsed {
+    .app.debug-collapsed {
         grid-template-columns: minmax(0, 1fr);
         grid-template-rows: auto minmax(0, 1fr);
         grid-template-areas:
@@ -1137,7 +1142,7 @@ export default defineComponent({
 
     .app[data-mobile-tab='code'] .area-code,
     .app[data-mobile-tab='output'] .area-output,
-    .app.running[data-mobile-tab='debug'] .area-debug {
+    .app[data-mobile-tab='debug'] .area-debug {
         display: flex;
     }
 }

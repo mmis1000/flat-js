@@ -22,6 +22,9 @@ export const VM_STATUS = {
     ERROR: -1,
 } as const
 
+/** `GLOBAL_SCOPE_FRAME` in `debug.rs` */
+const GLOBAL_SCOPE_FRAME = 0xffffffff
+
 export type VmStepStatus = typeof VM_STATUS[keyof typeof VM_STATUS]
 
 export interface RustDebugValueDesc {
@@ -390,6 +393,11 @@ export class RustVmSession {
         } catch {
             return []
         }
+    }
+
+    /** The global scope, also while nothing runs */
+    getGlobalScopes(): RustDebugScope[] {
+        return this.getScopes(GLOBAL_SCOPE_FRAME)
     }
 
     getObjectProps(refId: number): RustDebugBinding[] {

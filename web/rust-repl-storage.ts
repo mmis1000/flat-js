@@ -1,4 +1,5 @@
 /** What the Rust REPL page keeps, so that refreshing it continues where it was. Each tab has its own record. */
+import type { Expansion } from './components/rust-debugger-expansion'
 import type { SourceFile } from './module-project'
 
 export interface SavedDebugger {
@@ -22,6 +23,13 @@ export interface SavedRepl {
     debug?: SavedDebugger
 }
 
+/** How the debugger pane looks */
+export interface SavedPane {
+    collapsed: boolean
+    expansion: Expansion
+}
+
+const PANE_KEY = 'flat-js-rust-repl-pane'
 const DATABASE = 'flat-js-rust-repl'
 const STORE = 'tabs'
 const TAB_KEY = 'flat-js-rust-repl-tab'
@@ -49,6 +57,15 @@ function tabId(): string {
     let id = sessionStorage.getItem(TAB_KEY)
     if (!id) sessionStorage.setItem(TAB_KEY, id = crypto.randomUUID())
     return id
+}
+
+export function loadPane(): SavedPane {
+    return JSON.parse(sessionStorage.getItem(PANE_KEY) ?? 'null') ?? { collapsed: false, expansion: {} }
+}
+
+/** This is done at once, while a record with a VM can be too large to write when the page closes. */
+export function savePane(pane: SavedPane): void {
+    sessionStorage.setItem(PANE_KEY, JSON.stringify(pane))
 }
 
 export async function loadRepl(): Promise<SavedRepl | undefined> {

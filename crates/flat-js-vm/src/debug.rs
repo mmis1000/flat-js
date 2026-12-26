@@ -8,12 +8,18 @@
 use std::collections::VecDeque;
 use std::fmt::Write as _;
 
-use crate::heap::{HeapObj, PropKey, PropKind, Tracer, ENV_GLOBAL};
+use crate::heap::{prop_list_get, HeapObj, PropDesc, PropKey, PropKind, Tracer, ENV_GLOBAL};
 use crate::value::{GcRef, JsValue, StrRef};
 use crate::vm::{
     trace_suspended_state, CallFrame, FrameType, GenCallerFrame, Microtask, NativeContinuation, PendingHostCall,
     TryFrame, Vm, VmError,
 };
+
+/// In place of the index of a frame, for the global scope alone. It is there while nothing runs too.
+pub const GLOBAL_SCOPE_FRAME: usize = u32::MAX as usize;
+
+/// How many properties of an object the debugger lists
+const MAX_LISTED_PROPS: usize = 1000;
 
 /// Saved live execution state while a debugger REPL expression executes.
 pub(crate) struct DebugSavedState {
@@ -262,7 +268,7 @@ impl Vm {
                 HeapObj::NativeFn(nf) => {
                     let n = self.str_utf8(nf.name);
                     let label = if n.is_empty() { "ƒ [native]()".to_string() } else { format!("ƒ {n}()") };
-                    ("function", label, false)
+                    ("function", label, nf.props.as_deref().is_some_and(|props| props.into_iter().next().is_some()))
                 }
                 HeapObj::BoundFn(_) => ("function", "ƒ bound()".to_string(), false),
                 HeapObj::Array(a) => ("object", format!("Array({})", a.len()), true),
@@ -323,13 +329,47 @@ impl Vm {
         out
     }
 
+    /// The global object of the realm that has this scope as its global one
+    fn global_object_of(&self, env: GcRef) -> Option<GcRef> {
+        if env == self.root_env {
+            return Some(self.realm.global_obj);
+        }
+        self.realms.iter().find(|realm| realm.root_env == env).map(|realm| realm.global_obj)
+    }
+
+    fn write_props_json<'a>(&self, out: &mut String, first: &mut bool, props: impl Iterator<Item = &'a (PropKey, PropDesc)>) {
+        for (key, desc) in props {
+            let key_name = match *key {
+                PropKey::Str(sr) => self.str_utf8(sr),
+                PropKey::Sym(sid) => {
+                    let d = self.symbols.description(sid).map(|sr| self.str_utf8(sr)).unwrap_or_default();
+                    format!("[Symbol({d})]")
+                }
+            };
+            if !*first {
+                out.push(',');
+            }
+            *first = false;
+            out.push_str("{\"name\":");
+            push_json_escaped(out, &key_name);
+            out.push(',');
+            match desc.kind {
+                PropKind::Data { value, .. } => self.write_value_descriptor_json(out, value),
+                PropKind::Accessor { .. } => out.push_str(
+                    "\"type\":\"accessor\",\"preview\":\"[Getter/Setter]\",\"uninitialized\":false,\"expandable\":false,\"refId\":null",
+                ),
+            }
+            out.push('}');
+        }
+    }
+
     pub fn debug_scopes_json(&self, frame_index: usize) -> String {
-        let frames = self.collect_logical_frames();
-        let Some(frame) = frames.get(frame_index) else {
-            return "[]".to_string();
+        let mut cur = if frame_index == GLOBAL_SCOPE_FRAME {
+            Some(self.root_env)
+        } else {
+            self.collect_logical_frames().get(frame_index).map(|frame| frame.scope)
         };
         let mut out = String::from("[");
-        let mut cur = Some(frame.scope);
         let mut first_scope = true;
         let mut guard = 0usize;
         while let Some(env_ref) = cur {
@@ -340,6 +380,7 @@ impl Vm {
             let HeapObj::Env(env) = self.heap.get(env_ref) else {
                 break;
             };
+            let global_props = self.global_object_of(env_ref).and_then(|global| self.heap.own_props(global));
             let is_global = env.env_kind == ENV_GLOBAL || env_ref == self.root_env;
             let mut bindings_json = String::new();
             let mut first_b = true;
@@ -348,6 +389,10 @@ impl Vm {
             for i in 0..env.len() {
                 let sr = names[i];
                 if sr == StrRef(u32::MAX) {
+                    continue;
+                }
+                // A `var` of a script is on the global object too
+                if global_props.is_some_and(|props| prop_list_get(props, PropKey::Str(sr)).is_some()) {
                     continue;
                 }
                 let name = self.str_utf8(sr);
@@ -388,6 +433,13 @@ impl Vm {
                     bindings_json.push('}');
                 }
             }
+            // Global variables are properties of the global object. The ones of the program come before the built-in ones.
+            if let Some(props) = global_props {
+                for enumerable in [true, false] {
+                    let part = props.into_iter().filter(|(_, desc)| desc.enumerable == enumerable);
+                    self.write_props_json(&mut bindings_json, &mut first_b, part.take(MAX_LISTED_PROPS));
+                }
+            }
             if !first_b {
                 if !first_scope {
                     out.push(',');
@@ -417,7 +469,7 @@ impl Vm {
         }
         let mut out = String::from("[");
         let mut first = true;
-        let max_items = 64usize;
+        let max_items = MAX_LISTED_PROPS;
         let mut count = 0usize;
         match self.heap.get(r) {
             HeapObj::Array(a) => {
@@ -482,36 +534,7 @@ impl Vm {
             _ => {}
         }
         if let Some(props) = self.heap.own_props(r) {
-            for (k, desc) in props {
-                if count >= max_items { break; }
-                let key_name = match *k {
-                    PropKey::Str(sr) => self.str_utf8(sr),
-                    PropKey::Sym(sid) => {
-                        let d = self.symbols.description(sid).map(|sr| self.str_utf8(sr)).unwrap_or_default();
-                        format!("[Symbol({d})]")
-                    }
-                };
-                let val = match desc.kind {
-                    PropKind::Data { value, .. } => value,
-                    PropKind::Accessor { .. } => {
-                        if !first { out.push(','); }
-                        first = false;
-                        out.push_str("{\"name\":");
-                        push_json_escaped(&mut out, &key_name);
-                        out.push_str(",\"type\":\"accessor\",\"preview\":\"[Getter/Setter]\",\"uninitialized\":false,\"expandable\":false,\"refId\":null}");
-                        count += 1;
-                        continue;
-                    }
-                };
-                if !first { out.push(','); }
-                first = false;
-                out.push_str("{\"name\":");
-                push_json_escaped(&mut out, &key_name);
-                out.push(',');
-                self.write_value_descriptor_json(&mut out, val);
-                out.push('}');
-                count += 1;
-            }
+            self.write_props_json(&mut out, &mut first, props.into_iter().take(max_items - count));
         }
         out.push(']');
         out

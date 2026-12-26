@@ -33,6 +33,7 @@
             <div v-show="!debugPaneCollapsed" class="pane-content">
                 <rust-debugger
                     :frames="debugFrames"
+                    v-model:expansion="debugExpansion"
                     :scopes="debugScopes"
                     :active-frame-index="selectedFrameIndex"
                     :load-object-props="loadObjectProps"
@@ -227,6 +228,7 @@ import { Breakpoints } from './breakpoints'
 import SiteHeader from './components/site-header.vue'
 import Monaco from './components/monaco.vue'
 import RustDebugger from './components/rust-debugger.vue'
+import type { Expansion } from './components/rust-debugger-expansion'
 import GameCanvas from './components/game-canvas.vue'
 import { useWorkspace } from './workspace'
 import { arenaExample, entryName, sourceFile } from './module-project'
@@ -306,6 +308,7 @@ export default defineComponent({
             highlights: [] as [number, number, number, number][],
             debugFrames: [] as RustDebugFrame[],
             debugScopes: [] as RustDebugScope[],
+            debugExpansion: {} as Expansion,
             selectedFrameIndex: 0,
             debugPaneCollapsed: false,
             sim: null as Sim | null,
