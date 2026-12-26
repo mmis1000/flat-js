@@ -837,7 +837,7 @@ export default defineComponent({
                             break
                         }
                         if (st === VM_STATUS.DEBUGGER_PAUSE && !leaving) {
-                            await this.pause()
+                            await this.pause(true)
                             return
                         }
                     }
@@ -862,11 +862,13 @@ export default defineComponent({
             if (this.locked) return
             if (await this.setupExecution()) await this.pause()
         },
-        async pause() {
+        /** After a `debugger` statement it stops right there. What follows can be the end of the function or the program. */
+        async pause(atDebugger = false) {
             this.runId++
             this.state = 'paused'
             try {
-                if (!this.advanceToNextVisibleUserCode()) {
+                const isInUserCode = this.session !== null && this.progMap.has(this.session.getCurrentProgId())
+                if (!(atDebugger && isInUserCode) && !this.advanceToNextVisibleUserCode()) {
                     await this.finishRun()
                     return
                 }

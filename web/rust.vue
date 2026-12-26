@@ -836,7 +836,7 @@ export default defineComponent({
                             }
                             if (st === VM_STATUS.DEBUGGER_PAUSE && !leaving) {
                                 highlightChanged = true
-                                this.pause()
+                                this.pause(true)
                                 break
                             }
                             const progId = session.getCurrentProgId()
@@ -896,10 +896,12 @@ export default defineComponent({
             this.advanceToNextVisibleUserCode()
             this.pause()
         },
-        pause() {
+        /** After a `debugger` statement it stops right there. What follows can be the end of the function or the program. */
+        pause(atDebugger = false) {
             this.state = 'paused'
             if (this.session && !this.sim?.vmBarrierBlocksExecution()) {
-                if (!this.advanceToNextVisibleUserCode()) {
+                const isInUserCode = this.progMap.has(this.session.getCurrentProgId())
+                if (!(atDebugger && isInUserCode) && !this.advanceToNextVisibleUserCode()) {
                     this.state = 'idle'
                     if (this.sim) this.scoreHistory.push(this.sim.view.tick)
                     this.releaseVmExecution()
