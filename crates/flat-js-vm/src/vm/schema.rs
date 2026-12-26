@@ -15,7 +15,7 @@ portable_enum! {
     SpreadStage { 0 Iterator, 1 Next, 2 Done, 3 Value, 4 IteratorMethod, 5 NextMethod }
     DisposableStage { 0 Async, 1 Sync }
     WithStage { 0 Unscopables, 1 UnscopablesValue, 2 HasBinding, 3 HasBeforeGet, 4 HasBeforeSet }
-    WithUse { 0 Get, 1 ResolveScope, 2 ResolveScopeGetValue, 3 Set }
+    WithUse { 0 Get, 1 ResolveScope, 2 ResolveScopeGetValue, 3 Set, 4 Typeof }
     ReflectSetStage { 0 GetOwnProperty, 1 DefineOwnProperty }
     IterCloseStage { 0 GetReturn, 1 CallReturn }
     Hint { 0 Default, 1 Number, 2 String }

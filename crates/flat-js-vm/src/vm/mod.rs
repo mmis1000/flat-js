@@ -541,6 +541,8 @@ pub(crate) enum WithUse {
     ResolveScope,
     ResolveScopeGetValue,
     Set,
+    /// Like `Get`, but the result is the type, also of a name that does not exist
+    Typeof,
 }
 
 #[derive(Clone, Debug)]

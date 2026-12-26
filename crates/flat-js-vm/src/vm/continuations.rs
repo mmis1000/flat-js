@@ -291,10 +291,7 @@ impl Vm {
                         _ => {}
                     }
                 } else {
-                    self.sp = wu.ret_dst;
-                    self.ensure_stack(self.sp + 1);
-                    self.stack[self.sp] = JsValue::UNDEFINED;
-                    self.sp += 1;
+                    self.push_with_value(&wu, wu.ret_dst, JsValue::UNDEFINED);
                 }
                 return;
             }
@@ -537,10 +534,7 @@ impl Vm {
                     return;
                 }
                 if wu.update_op.is_none() {
-                    self.sp = wu.ret_dst;
-                    self.ensure_stack(self.sp + 1);
-                    self.stack[self.sp] = JsValue::UNDEFINED;
-                    self.sp += 1;
+                    self.push_with_value(&wu, wu.ret_dst, JsValue::UNDEFINED);
                     return;
                 }
             }
@@ -549,6 +543,10 @@ impl Vm {
         let target = if is_unscopable {
             match wu.env_parent {
                 Some(ep) => JsValue::from_obj(ep),
+                None if wu.lookup_for == WithUse::Typeof => {
+                    self.push_with_value(&wu, wu.ret_dst, JsValue::UNDEFINED);
+                    return;
+                }
                 None => {
                     let nstr = self.strings.get(wu.name).to_rust_string();
                     let err = make_error_obj(
@@ -590,37 +588,54 @@ impl Vm {
         self.finish_with_get_value(target, wu.name, wu.ret_dst, &wu);
     }
 
-    pub(super) fn finish_with_get_value(&mut self, target: JsValue, name: StrRef, ret_dst: usize, template_wu: &WithUnscopablesCont) {
-        match self.get_property_or_env(target, JsValue::from_str(name)) {
-            Ok(PropGet::Value(val)) => {
-                self.sp = ret_dst;
-                self.ensure_stack(self.sp + 1);
-                self.stack[self.sp] = val;
-                self.sp += 1;
-            }
-            Ok(PropGet::Getter(getter, recv)) => {
-                let slot = ret_dst;
-                self.sp = slot;
-                match self.invoke_callable(JsValue::from_obj(getter), recv, slot, 0, slot, INVOKE_APPLY, false) {
-                    CallOutcome::Throw(err) => {
-                        if !self.throw_value(err) { self.last_error = err; }
-                    }
-                    _ => {}
+    /// The value of a name, or its type if that is what the code asked for
+    fn push_with_value(&mut self, wu: &WithUnscopablesCont, slot: usize, val: JsValue) {
+        let val = if wu.lookup_for == WithUse::Typeof { JsValue::from_str(self.typeof_val(val)) } else { val };
+        self.ensure_stack(slot + 1);
+        self.stack[slot] = val;
+        self.sp = slot + 1;
+    }
+
+    /// Call the getter or the trap that has the value of a name
+    fn call_for_with_value(&mut self, wu: &WithUnscopablesCont, function: GcRef, this_val: JsValue, slot: usize, argc: usize) {
+        self.sp = slot + argc;
+        let saved_flen = self.frames.len();
+        match self.invoke_callable(JsValue::from_obj(function), this_val, slot, argc, slot, INVOKE_APPLY, false) {
+            CallOutcome::EnteredFrame => {
+                if let (WithUse::Typeof, Some(frame)) = (wu.lookup_for, self.frames.get_mut(saved_flen)) {
+                    frame.kind = FrameType::TypeofResult;
                 }
             }
+            CallOutcome::Returned => {
+                let val = self.stack[slot];
+                self.push_with_value(wu, slot, val);
+            }
+            CallOutcome::Throw(err) => {
+                if !self.throw_value(err) { self.last_error = err; }
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether `typeof name` is "undefined" and not this error, which the lookup of the name gave
+    pub(super) fn is_unknown_name(&self, env: JsValue, name: StrRef, err: JsValue) -> bool {
+        let Some(env) = env.as_obj().filter(|&r| matches!(self.heap.get(r), HeapObj::Env(_))) else { return false };
+        let is_uninitialized =
+            self.heap.env_resolve_opt(env, name).is_some_and(|(env, slot)| self.heap.get_env(env).get_flag(slot) & SLOT_TDZ != 0);
+        !is_uninitialized && err.as_obj().is_some_and(|err| self.heap.proto_of(err) == Some(self.realm.reference_error_proto))
+    }
+
+    pub(super) fn finish_with_get_value(&mut self, target: JsValue, name: StrRef, ret_dst: usize, template_wu: &WithUnscopablesCont) {
+        match self.get_property_or_env(target, JsValue::from_str(name)) {
+            Ok(PropGet::Value(val)) => self.push_with_value(template_wu, ret_dst, val),
+            Ok(PropGet::Getter(getter, recv)) => self.call_for_with_value(template_wu, getter, recv, ret_dst, 0),
             Ok(PropGet::ProxyTrap { trap, handler, target: pt, key: pk, receiver, .. }) => {
                 let slot = ret_dst;
                 self.ensure_stack(slot + 4);
                 self.stack[slot] = JsValue::from_obj(pt);
                 self.stack[slot + 1] = pk;
                 self.stack[slot + 2] = receiver;
-                self.sp = slot + 3;
-                match self.invoke_callable(JsValue::from_obj(trap), JsValue::from_obj(handler), slot, 3, slot, INVOKE_APPLY, false) {
-                    CallOutcome::Throw(err) => {
-                        if !self.throw_value(err) { self.last_error = err; }
-                    }
-                    _ => {}
-                }
+                self.call_for_with_value(template_wu, trap, JsValue::from_obj(handler), slot, 3);
             }
             Ok(PropGet::WithUnscopables { wo, name, env_parent, getter, recv, stage }) => {
                 let next_wu = WithUnscopablesCont { wo, name, env_parent, stage, ret_dst, ..template_wu.clone() };
@@ -655,7 +670,11 @@ impl Vm {
                 }
             }
             Err(err) => {
-                if !self.throw_value(err) { self.last_error = err; }
+                if template_wu.lookup_for == WithUse::Typeof && self.is_unknown_name(target, name, err) {
+                    self.push_with_value(template_wu, ret_dst, JsValue::UNDEFINED);
+                } else if !self.throw_value(err) {
+                    self.last_error = err;
+                }
             }
         }
     }

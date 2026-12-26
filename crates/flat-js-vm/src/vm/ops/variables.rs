@@ -348,26 +348,6 @@ impl Vm {
                     sp -= 2;
                     let target = self.stack[sp];
                     let key = self.stack[sp + 1];
-                    if let Some(tr) = target.as_obj() {
-                        if matches!(self.heap.get(tr), HeapObj::Env(_)) {
-                            let k = self.to_str_key(key);
-                            let is_tdz = self
-                                .heap
-                                .env_resolve_opt(tr, k)
-                                .map_or(false, |(er, slot)| (self.heap.get_env(er).get_flag(slot) & SLOT_TDZ) != 0);
-                            if is_tdz {
-                                let err = make_error_obj(
-                                    &mut self.heap,
-                                    &mut self.strings,
-                                    &self.wk,
-                                    self.realm.reference_error_proto,
-                                    "ReferenceError",
-                                    "Cannot access variable before initialization",
-                                );
-                                handle_throw!(err);
-                            }
-                        }
-                    }
                     match self.get_property_or_env(target, key) {
                         Ok(PropGet::Value(val)) => {
                             self.stack[sp] = JsValue::from_str(self.typeof_val(val));
@@ -420,12 +400,27 @@ impl Vm {
                                 CallOutcome::Throw(err) => handle_throw!(err),
                             }
                         }
-                        Ok(PropGet::WithUnscopables { .. }) => {
-                            self.stack[sp] = JsValue::from_str(self.wk.typeof_undefined);
-                            sp += 1;
+                        Ok(PropGet::WithUnscopables { wo, name, env_parent, stage, .. }) => {
+                            let wu = WithUnscopablesCont {
+                                wo,
+                                name,
+                                env_parent,
+                                stage,
+                                lookup_for: WithUse::Typeof,
+                                update_op: None,
+                                set_val: JsValue::UNDEFINED,
+                                set_result_val: JsValue::UNDEFINED,
+                                ret_dst: sp,
+                                next_pc: pc,
+                                caller: Caller { scope, ..self.save_caller() },
+                            };
+                            sync_to_self!();
+                            self.finish_with_get_value(target, name, sp, &wu);
+                            sync_from_self!();
                         }
                         Err(err) => {
-                            if is_env {
+                            let name = self.to_str_key(key);
+                            if self.is_unknown_name(target, name, err) {
                                 self.stack[sp] = JsValue::from_str(self.wk.typeof_undefined);
                                 sp += 1;
                             } else {
