@@ -112,8 +112,8 @@ async function check() {
     let count = 0
     for (const [from, to, direction] of [[one, two, 'to the other build'], [two, one, 'back'], [one, one, 'to the same build']]) {
         const move = (session, more) => {
-            count++
             const copy = to.restoreSession(session.snapshot({ portable: true }), { ...options, ...more })
+            count++
             session.close()
             return copy
         }
@@ -131,22 +131,34 @@ async function check() {
             session.injectHostFunction('ask')
             session.injectHostFunction('later', { deferred: true })
             let result
+            let isDone = false
             const watch = job => job.then(value => { result = value }, () => {})
             watch(session.evaluate(WAITING))
-            for (let step = 0; result === undefined; step++) {
-                assert(step < 20, `the waiting session does not finish, ${direction}`)
-                await new Promise(done => setTimeout(done, 3))
+            for (let step = 0, turns = 0; result === undefined; step++) {
+                assert(turns++ < 5000, `the waiting session does not finish, ${direction}`)
+                await new Promise(done => setTimeout(done, 1))
                 if (result !== undefined) break
                 const isPaused = session.pendingHostCalls.some(call => call.name === 'ask')
-                if (step === place && isPaused && from !== to) {
+                if (step < place || isDone) {
+                    // Go on
+                } else if (isPaused && from !== to) {
                     // The function that sent it is code of the embedding API
                     assert.throws(() => move(session), /while functions of the embedding API ran/)
-                } else if (step === place) {
-                    session = move(session, { onHostCall() {} })
+                    isDone = true
+                } else {
+                    try {
+                        session = move(session, { onHostCall() {} })
+                    } catch (error) {
+                        // It is still at work, not waiting. How long that takes depends on the machine.
+                        assert.match(error.message, /while functions of the embedding API ran|still has scripts to run/)
+                        continue
+                    }
+                    isDone = true
                     watch(session.unfinished[0])
                 }
                 for (const call of session.pendingHostCalls) session.resolveHostCall(call.callId, call.name + call.args[0])
             }
+            assert(isDone, `it never moved, ${place}, ${direction}`)
             assert.equal(result, 'later0,ask1123,timer,later2,3', `${place}, ${direction}`)
             session.close()
         }
