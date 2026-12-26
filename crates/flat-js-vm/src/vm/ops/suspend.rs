@@ -235,7 +235,7 @@ impl Vm {
                                         CallOutcome::Throw(err) => handle_throw!(err),
                                     }
                                 }
-                                Ok(PropGet::ProxyTrap { trap, handler, target, key, receiver }) => {
+                                Ok(PropGet::ProxyTrap { trap, handler, target, key, receiver, .. }) => {
                                     let prc = PromiseResolveCtorCont {
                                         awaited,
                                         saved_sp: sp,

@@ -10,7 +10,7 @@ portable_enum! {
     FrameType {
         0 Normal, 1 TopLevel, 2 NativeContinuation(index), 3 CompileSetProto(proto), 4 DerivedClassInit { proto, ctor, bind_this },
         5 ModuleEval(module), 6 ProxyConstructCheck, 7 OverrideReturn(value), 8 TypeofResult, 9 WrapCustomIter,
-        10 PromiseExecutor(promise, reject),
+        10 PromiseExecutor(promise, reject), 11 ProxyGet(target, key),
     }
     SpreadStage { 0 Iterator, 1 Next, 2 Done, 3 Value, 4 IteratorMethod, 5 NextMethod }
     DisposableStage { 0 Async, 1 Sync }

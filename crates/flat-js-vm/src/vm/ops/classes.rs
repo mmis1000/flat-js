@@ -72,7 +72,7 @@ impl Vm {
                                         CallOutcome::Throw(err) => handle_throw!(err),
                                     }
                                 }
-                                Ok(PropGet::ProxyTrap { trap, handler, target, key, receiver }) => {
+                                Ok(PropGet::ProxyTrap { trap, handler, target, key, receiver, .. }) => {
                                     let cc = make_cc(self, scope, pc, sp);
                                     let arg_start = sp;
                                     self.ensure_stack(arg_start + 4);

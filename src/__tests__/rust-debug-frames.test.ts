@@ -43,6 +43,10 @@ test.each([
     ['const o = { get x() { debugger; return 1 } }; o.x++', 'get x [++] f entry'],
     ['using x = { [Symbol.dispose]() { debugger } }', '[Symbol.dispose] [using] f entry'],
     ['new Promise(function run() { debugger })', 'run [Promise] f entry'],
+    ['new Proxy({}, { get() { debugger; return 0 } }).a', 'get [proxy get] f entry'],
+    ['new Proxy(Object.freeze({ a: 1 }), { get() { debugger; return 1 } }).a', 'get [proxy get] f entry'],
+    ['new Proxy({}, { set() { debugger; return true } }).a = 1', 'set [proxy set] f entry'],
+    ['delete new Proxy({}, { deleteProperty() { debugger; return true } }).a', 'deleteProperty [proxy delete] f entry'],
     // Generators keep who called them in another place
     ['function* g() { debugger } g().next()', 'g f entry'],
     ['function* a() { debugger } function* b() { yield* a() } for (const x of b());', 'a [yield*] b f entry'],

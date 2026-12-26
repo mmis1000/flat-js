@@ -214,7 +214,7 @@ impl Vm {
                                     CallOutcome::Throw(err) => handle_throw!(err),
                                 }
                             }
-                            Ok(PropGet::ProxyTrap { trap, handler, target: pt, key: pk, receiver }) => {
+                            Ok(PropGet::ProxyTrap { trap, handler, target: pt, key: pk, receiver, .. }) => {
                                 let ret_dst = sp;
                                 self.ensure_stack(ret_dst + 4);
                                 self.stack[ret_dst] = JsValue::from_obj(pt);
@@ -394,7 +394,7 @@ impl Vm {
                                 CallOutcome::Throw(err) => handle_throw!(err),
                             }
                         }
-                        Ok(PropGet::ProxyTrap { trap, handler, target: pt, key: pk, receiver }) => {
+                        Ok(PropGet::ProxyTrap { trap, handler, target: pt, key: pk, receiver, .. }) => {
                             let ret_dst = sp;
                             self.ensure_stack(ret_dst + 4);
                             self.stack[ret_dst] = JsValue::from_obj(pt);

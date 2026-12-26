@@ -79,7 +79,7 @@ impl Vm {
                                     Err(o) => return o,
                                 }
                             }
-                            Ok(PropGet::ProxyTrap { trap, target, handler, key, receiver }) => {
+                            Ok(PropGet::ProxyTrap { trap, target, handler, key, receiver, .. }) => {
                                 tp.stage = TP_STAGE_GET_EXOTIC;
                                 match self.call_to_primitive_helper(
                                     tp.clone(),
@@ -144,7 +144,7 @@ impl Vm {
                                     Err(o) => return o,
                                 }
                             }
-                            Ok(PropGet::ProxyTrap { trap, target, handler, key, receiver }) => {
+                            Ok(PropGet::ProxyTrap { trap, target, handler, key, receiver, .. }) => {
                                 tp.stage = stage;
                                 match self.call_to_primitive_helper(
                                     tp.clone(),

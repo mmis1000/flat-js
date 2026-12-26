@@ -176,7 +176,7 @@ impl Vm {
                     _ => {}
                 }
             }
-            Ok(PropGet::ProxyTrap { handler, trap, target: pt, key, receiver }) => {
+            Ok(PropGet::ProxyTrap { handler, trap, target: pt, key, receiver, .. }) => {
                 let slot = dm.slot;
                 self.ensure_stack(slot + 5);
                 self.stack[slot] = JsValue::from_obj(pt);

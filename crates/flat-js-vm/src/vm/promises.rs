@@ -112,7 +112,7 @@ impl Vm {
                             _ => {}
                         }
                     }
-                    Ok(PropGet::ProxyTrap { trap, handler, target, key, receiver }) => {
+                    Ok(PropGet::ProxyTrap { trap, handler, target, key, receiver, .. }) => {
                         let saved_sp = self.sp;
                         let stg = SettleThenGetterCont {
                             promise_ref,

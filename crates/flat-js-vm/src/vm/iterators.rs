@@ -731,7 +731,7 @@ impl Vm {
             Ok(PropGet::Value(v)) => return Some((sc, v)),
             Ok(PropGet::WithUnscopables { .. }) => return Some((sc, JsValue::UNDEFINED)),
             Ok(PropGet::Getter(getter, recv)) => (getter, recv, 0),
-            Ok(PropGet::ProxyTrap { trap, handler, target, key, receiver }) => {
+            Ok(PropGet::ProxyTrap { trap, handler, target, key, receiver, .. }) => {
                 self.stack[slot] = JsValue::from_obj(target);
                 self.stack[slot + 1] = key;
                 self.stack[slot + 2] = receiver;

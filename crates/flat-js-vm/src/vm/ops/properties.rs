@@ -365,7 +365,9 @@ impl Vm {
                                 CallOutcome::Throw(err) => handle_throw!(err),
                             }
                         }
-                        Ok(PropGet::ProxyTrap { trap, handler, target: pt, key: pk, receiver }) => {
+                        Ok(PropGet::ProxyTrap { trap, handler, target, key: pk, receiver, direct }) => {
+                            let (trap, pt) = direct.unwrap_or((trap, target));
+                            let saved_flen = self.frames.len();
                             let ret_dst = sp;
                             self.ensure_stack(ret_dst + 4);
                             self.stack[ret_dst] = JsValue::from_obj(pt);
@@ -383,6 +385,9 @@ impl Vm {
                                 false,
                             ) {
                                 CallOutcome::EnteredFrame | CallOutcome::Returned => {
+                                    if direct.is_some() {
+                                        self.frames[saved_flen].kind = FrameType::ProxyGet(pt, pk);
+                                    }
                                     sync_from_self!();
                                 }
                                 CallOutcome::HostCall(id) => return StepResult::HostCall(id),

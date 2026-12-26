@@ -48,7 +48,7 @@ impl Vm {
                     let (getter, recv, argc) = match self.get_property_or_env(right, JsValue::from_sym(SYM_HAS_INSTANCE)) {
                         Err(err) => handle_throw!(err),
                         Ok(PropGet::Getter(getter, recv)) => (getter, recv, 0),
-                        Ok(PropGet::ProxyTrap { trap, handler, target, key, receiver }) => {
+                        Ok(PropGet::ProxyTrap { trap, handler, target, key, receiver, .. }) => {
                             self.ensure_stack(slot + 4);
                             self.stack[slot] = JsValue::from_obj(target);
                             self.stack[slot + 1] = key;

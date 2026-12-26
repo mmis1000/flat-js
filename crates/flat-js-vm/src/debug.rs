@@ -123,6 +123,22 @@ fn call_pc(return_pc: usize) -> usize {
     if return_pc == NOTHING_LEFT { NOTHING_LEFT } else { return_pc.saturating_sub(1) }
 }
 
+/// `[proxySetStrict]`, a function that the VM calls for its own work, is "proxy set" in the debugger.
+fn builtin_label(name: String) -> String {
+    let Some(hook) = name.strip_prefix('[').and_then(|name| name.strip_suffix(']')).filter(|name| !name.starts_with("Symbol.")) else {
+        return name;
+    };
+    let hook = hook.trim_end_matches("Strict").trim_end_matches("Sloppy");
+    let mut label = String::new();
+    for ch in hook.chars() {
+        if ch.is_ascii_uppercase() {
+            label.push(' ');
+        }
+        label.push(ch.to_ascii_lowercase());
+    }
+    label
+}
+
 fn push_frames(out: &mut Vec<LogicalFrameInfo>, native: Option<&'static str>, mut frame: LogicalFrameInfo) {
     // Native code counts as a part of the function under it
     frame.stack_index = out.last().map_or(0, |above| above.stack_index.saturating_sub(1));
@@ -185,6 +201,7 @@ impl Vm {
                     None => None,
                 },
                 FrameType::PromiseExecutor(..) => Some("Promise"),
+                FrameType::ProxyGet(..) => Some("proxy get"),
                 _ => None,
             };
             push_frames(&mut out, native, LogicalFrameInfo {
@@ -227,7 +244,7 @@ impl Vm {
                 HeapObj::Fn(f) => {
                     let s = self.str_utf8(f.name);
                     if !s.is_empty() {
-                        return s;
+                        return if f.is_builtin { builtin_label(s) } else { s };
                     }
                 }
                 HeapObj::NativeFn(nf) => {

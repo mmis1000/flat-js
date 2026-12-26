@@ -171,7 +171,7 @@ pub(super) fn to_number_checked(
     Ok(value_to_f64(v, strings))
 }
 
-pub(super) fn same_value_heap(a: JsValue, b: JsValue, heap: &Heap) -> bool {
+pub(crate) fn same_value_heap(a: JsValue, b: JsValue, heap: &Heap) -> bool {
     if a.is_number() && b.is_number() {
         let fa = a.to_f64();
         let fb = b.to_f64();

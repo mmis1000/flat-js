@@ -38,7 +38,7 @@ impl Vm {
                     }
                 }
             }
-            Ok(PropGet::ProxyTrap { trap, handler, target, key, receiver }) => {
+            Ok(PropGet::ProxyTrap { trap, handler, target, key, receiver, .. }) => {
                 uc.stage = UpdateStage::Get;
                 let slot = uc.ret_dst;
                 self.ensure_stack(slot + 4);

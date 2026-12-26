@@ -381,6 +381,8 @@ pub(crate) enum FrameType {
     WrapCustomIter,
     /// The promise and its reject function
     PromiseExecutor(GcRef, GcRef),
+    /// The `get` trap of a proxy: the target and the key, which the result is compared with
+    ProxyGet(GcRef, JsValue),
 }
 
 /// `JsGenerator::awaiting`: what an async generator that is suspended waits for, if that isn't a plain `await`.
@@ -976,6 +978,9 @@ pub(crate) fn trace_suspended_state(
             t.obj(reject);
         } else if let FrameType::OverrideReturn(v) = f.kind {
             t.val(v);
+        } else if let FrameType::ProxyGet(target, key) = f.kind {
+            t.obj(target);
+            t.val(key);
         } else if let FrameType::DerivedClassInit { proto, ctor, .. } = f.kind {
             t.opt(proto);
             t.opt(ctor);
@@ -1139,6 +1144,9 @@ enum PropGet {
         target: GcRef,
         key: JsValue,
         receiver: JsValue,
+        /// The function of the user and the target of the proxy, if `trap` is the built-in that compares the result with the target.
+        /// Code that enters the function with `FrameType::ProxyGet` can do without that built-in.
+        direct: Option<(GcRef, GcRef)>,
     },
     WithUnscopables {
         wo: GcRef,

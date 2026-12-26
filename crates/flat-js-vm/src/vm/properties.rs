@@ -264,29 +264,52 @@ impl Vm {
                 }
                 return Ok(match self.get_property_or_env(JsValue::from_obj(p_target), key)? {
                     PropGet::Getter(g, _) => PropGet::Getter(g, receiver),
-                    PropGet::ProxyTrap { trap, handler, target, key, .. } => {
-                        PropGet::ProxyTrap { trap, handler, target, key, receiver }
+                    PropGet::ProxyTrap { trap, handler, target, key, direct, .. } => {
+                        PropGet::ProxyTrap { trap, handler, target, key, receiver, direct }
                     }
                     other => other,
                 });
             }
             let simple_trap = trap.and_then(|t| t.as_obj()).filter(|&t| self.is_callable_ref(t));
-            // The result has to be checked against a property of the target that cannot change
-            let any_result = unchecked || !matches!(self.heap.get(p_target), HeapObj::Proxy(_)) && {
-                let k = self.to_property_key(key);
-                let own = self.heap.own_props(p_target).and_then(|p| prop_list_get(p, k));
-                own.map_or(true, |d| d.configurable)
-            };
             let key = if key.is_sym() { key } else { JsValue::from_str(self.to_str_key(key)) };
-            if let (Some(trap), true) = (simple_trap, any_result) {
-                return Ok(PropGet::ProxyTrap { trap, handler, target: p_target, key, receiver });
+            if let (Some(trap), true) = (simple_trap, unchecked) {
+                return Ok(PropGet::ProxyTrap { trap, handler, target: p_target, key, receiver, direct: None });
             }
             if let Some(hook) = self.root_hook("[proxyGet]") {
-                return Ok(PropGet::ProxyTrap { trap: hook, handler, target: proxy_ref, key, receiver });
+                let direct = simple_trap.filter(|&t| self.enters_one_frame(t) && !matches!(self.heap.get(p_target), HeapObj::Proxy(_)));
+                let direct = direct.map(|t| (t, p_target));
+                return Ok(PropGet::ProxyTrap { trap: hook, handler, target: proxy_ref, key, receiver, direct });
             }
             break;
         }
         Ok(PropGet::Value(JsValue::UNDEFINED))
+    }
+
+    /// Whether a call of this function pushes a frame that stays until its result is there
+    fn enters_one_frame(&self, function: GcRef) -> bool {
+        let HeapObj::Fn(f) = self.heap.get(function) else { return false };
+        matches!(
+            f.fn_type,
+            fn_type::FUNCTION_DECLARATION | fn_type::FUNCTION_EXPRESSION | fn_type::ARROW_FUNCTION | fn_type::METHOD_DECLARATION
+        )
+    }
+
+    /// Why the `get` trap of a proxy may not return this for a property of the target. The target is not a proxy.
+    pub(super) fn proxy_get_mismatch(&mut self, target: GcRef, key: JsValue, result: JsValue) -> Option<&'static str> {
+        let key = self.to_property_key(key);
+        let own = self.heap.own_props(target).and_then(|props| prop_list_get(props, key))?;
+        if own.configurable {
+            return None;
+        }
+        match own.kind {
+            PropKind::Data { value, writable: false } if !crate::builtins::same_value_heap(result, value, &self.heap) => {
+                Some("'get' on proxy: property is read-only and non-configurable but trap did not return its actual value")
+            }
+            PropKind::Accessor { get: None, .. } if !result.is_undefined() => {
+                Some("'get' on proxy: property is non-configurable getter-less accessor but trap did not return undefined")
+            }
+            _ => None,
+        }
     }
 
     /// `receiver.[[Set]](key, val)` through a proxy

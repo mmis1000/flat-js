@@ -258,7 +258,7 @@ impl Vm {
                             other => other,
                         }
                     }
-                    Ok(PropGet::ProxyTrap { trap, target, handler: h2, key, receiver }) => {
+                    Ok(PropGet::ProxyTrap { trap, target, handler: h2, key, receiver, .. }) => {
                         let pc_cont = ProxyCallTrapCont {
                             p_target,
                             handler: h,

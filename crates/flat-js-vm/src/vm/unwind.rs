@@ -407,11 +407,16 @@ impl Vm {
                 }
             }
         }
-        if matches!(caller.kind, FrameType::ProxyConstructCheck) && !effective.is_obj() {
+        let mismatch = match caller.kind {
+            FrameType::ProxyConstructCheck if !effective.is_obj() => Some("'construct' on proxy: trap returned non-object"),
+            FrameType::ProxyGet(target, key) => self.proxy_get_mismatch(target, key, effective),
+            _ => None,
+        };
+        if let Some(message) = mismatch {
             let err = make_error_obj(
                 &mut self.heap, &mut self.strings, &self.wk,
                 self.realm.type_error_proto, "TypeError",
-                "'construct' on proxy: trap returned non-object",
+                message,
             );
             // Restore caller state first so throw_value unwinds from caller
             self.prog_id = caller.prog_id;

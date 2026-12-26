@@ -392,7 +392,7 @@ impl Vm {
                         }
                         return;
                     }
-                    Ok(PropGet::ProxyTrap { trap, handler, target: pt, key: pk, receiver }) => {
+                    Ok(PropGet::ProxyTrap { trap, handler, target: pt, key: pk, receiver, .. }) => {
                         wu.stage = WithStage::Unscopables;
                         let slot = scratch_slot;
                         self.ensure_stack(slot + 4);
@@ -608,7 +608,7 @@ impl Vm {
                     _ => {}
                 }
             }
-            Ok(PropGet::ProxyTrap { trap, handler, target: pt, key: pk, receiver }) => {
+            Ok(PropGet::ProxyTrap { trap, handler, target: pt, key: pk, receiver, .. }) => {
                 let slot = ret_dst;
                 self.ensure_stack(slot + 4);
                 self.stack[slot] = JsValue::from_obj(pt);
