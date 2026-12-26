@@ -35,47 +35,6 @@ jobs:
           ${{ runner.os }}-build-${{ env.cache-name }}-
           ${{ runner.os }}-build-
           ${{ runner.os }}-
-    - run: npm ci
-    - run: npm run build --if-present
-    - run: rustup target add wasm32-unknown-unknown
-    - run: npm run build:rust-vm
-    - run: cargo test --release --locked
-      working-directory: crates/flat-js-vm
-    - run: npm run typecheck:web
-    - run: npm test
-    # The module fixtures use Promise.withResolvers, disposal symbols and immutable buffers.
-    - name: Use Node.js 26 for Test262 modules
-      uses: actions/setup-node@v7
-      with:
-        node-version: 26.x
-    - run: node --js-immutable-arraybuffer scripts/test262-modules.js
-  publish:
-    needs: build
-    runs-on: ubuntu-latest
-
-    strategy:
-      matrix:
-        node-version: [24.x]
-        # See supported Node.js release schedule at https://nodejs.org/en/about/releases/
-
-    steps:
-    - uses: actions/checkout@v7
-    - name: Use Node.js ${{ matrix.node-version }}
-      uses: actions/setup-node@v7
-      with:
-        node-version: ${{ matrix.node-version }}
-    - name: Cache node modules
-      uses: actions/cache@v6
-      env:
-        cache-name: cache-node-modules
-      with:
-        # npm cache files are stored in `~/.npm` on Linux/macOS
-        path: ~/.npm
-        key: ${{ runner.os }}-build-${{ env.cache-name }}-${{ hashFiles('**/package-lock.json') }}
-        restore-keys: |
-          ${{ runner.os }}-build-${{ env.cache-name }}-
-          ${{ runner.os }}-build-
-          ${{ runner.os }}-
     - name: Cache Build
       id: cache-build
       uses: actions/cache@v6
@@ -90,16 +49,35 @@ jobs:
           ${{ runner.os }}-build-
           ${{ runner.os }}-
     - run: npm ci
-    - run: npm run build
+    - run: npm run build --if-present
     - run: rustup target add wasm32-unknown-unknown
     - run: npm run build:rust-vm
-    - run: npm run build-web
+    - run: cargo test --release --locked
+      working-directory: crates/flat-js-vm
+    - run: npm run typecheck:web
+    - run: npm test
+    # The module fixtures use Promise.withResolvers, disposal symbols and immutable buffers.
+    - name: Use Node.js 26 for Test262 modules
+      uses: actions/setup-node@v7
+      with:
+        node-version: 26.x
+    - run: node --js-immutable-arraybuffer scripts/test262-modules.js
+    # Pull requests build the pages too, but only master is published.
+    - name: Use Node.js ${{ matrix.node-version }} for the pages
+      uses: actions/setup-node@v7
+      with:
+        node-version: ${{ matrix.node-version }}
+    # `npm run build-web` without the type check, which ran above
+    - run: npx webpack --config webpack.config.js
     - run: npm run build-example
     - run: npm run build-example:self-contained-vm
     - run: npm run build-example:serialization-playground
     - run: cp -R example dist-web/example
-    - run: git config user.email "${GITHUB_ACTOR}@ci"
-    - run: git config user.name "${GITHUB_ACTOR}"
-    - run: git remote remove origin
-    - run: git remote add origin "https://${GITHUB_ACTOR}:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
-    - run: npx gh-pages --no-history --dist dist-web --message "[skip ci] Updates"
+    - name: Publish the pages
+      if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+      run: |
+        git config user.email "${GITHUB_ACTOR}@ci"
+        git config user.name "${GITHUB_ACTOR}"
+        git remote remove origin
+        git remote add origin "https://${GITHUB_ACTOR}:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
+        npx gh-pages --no-history --dist dist-web --message "[skip ci] Updates"
