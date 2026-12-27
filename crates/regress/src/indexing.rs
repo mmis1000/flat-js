@@ -1102,7 +1102,15 @@ impl<'a> InputIndexer for Utf16Input<'a> {
         let new_range = &self.input[self.pos_to_offset(start)..self.pos_to_offset(end)];
         let old_range = &self.input[self.pos_to_offset(range.start)..self.pos_to_offset(range.end)];
 
-        new_range == old_range
+        if new_range != old_range {
+            return false;
+        }
+        // The end must not be in the middle of a character
+        let edge = self.pos_to_offset(if Dir::FORWARD { end } else { start });
+        !(edge > 0
+            && edge < self.input.len()
+            && (0xD800..0xDC00).contains(&self.input[edge - 1])
+            && (0xDC00..0xE000).contains(&self.input[edge]))
     }
 
     fn match_bytes<const N: usize, Dir: Direction>(

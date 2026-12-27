@@ -2,7 +2,7 @@
 
 // --- DisposableStack (ES2025 Explicit Resource Management, private WeakMap state) ---
 if (typeof DisposableStack === "function") {
-    const dsState = new WeakMap();
+    const dsState = __vm__.states.disposableStack || (__vm__.states.disposableStack = new WeakMap());
     const dsProto = DisposableStack.prototype;
     const DisposableStackCtor = function DisposableStack() {
         if (new.target === undefined) throw new TypeErrorCtor("Constructor DisposableStack requires 'new'");
@@ -103,7 +103,7 @@ if (typeof DisposableStack === "function") {
 
 // --- AsyncDisposableStack (ES2025 Explicit Resource Management, private WeakMap state) ---
 if (typeof AsyncDisposableStack === "function") {
-    const adsState = new WeakMap();
+    const adsState = __vm__.states.asyncDisposableStack || (__vm__.states.asyncDisposableStack = new WeakMap());
     const adsProto = AsyncDisposableStack.prototype;
     const AsyncDisposableStackCtor = function AsyncDisposableStack() {
         if (new.target === undefined) throw new TypeErrorCtor("Constructor AsyncDisposableStack requires 'new'");

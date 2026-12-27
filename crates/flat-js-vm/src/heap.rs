@@ -1973,6 +1973,7 @@ impl Tracer<'_> {
             }
             HeapObj::RegExp(re) => {
                 self.str(re.source);
+                self.str(re.pattern);
                 self.str(re.flags);
                 self.opt(re.proto);
                 self.opt_props(&re.props);

@@ -591,7 +591,7 @@ impl Vm {
                 CallOutcome::EnteredFrame
             }
             Dispatch::Native { id, realm_id, fb_mode } => {
-                if fb_mode != 0 && (invoke_type != INVOKE_CONSTRUCT || is_native_constructor(id)) {
+                if fb_mode != 0 && (invoke_type != INVOKE_CONSTRUCT || is_native_constructor(id) && !matches!(id, B_SYMBOL_CTOR | B_BIGINT_CTOR)) {
                     if fb_mode & crate::heap::FB_LAZY_GLOBALS != 0 && arg_count > 0 && self.stack[arg_start] == JsValue::from_obj(self.realm.global_obj) {
                         if let Some(hook) = self.root_hook("[loadGlobals]") {
                             let native = JsValue::from_obj(cr);
@@ -896,13 +896,20 @@ impl Vm {
             && self.has_builtin_array_iteration()
     }
 
+    /// A function whose name and length are still the ones it was made with
     pub(super) fn is_plain_bind_target(&self, v: JsValue) -> bool {
         let Some(r) = v.as_obj() else { return false };
-        if !matches!(self.heap.get(r), HeapObj::Fn(_) | HeapObj::NativeFn(_)) {
-            return false;
-        }
-        let shadowed = |key| self.heap.own_props(r).map_or(false, |p| prop_list_get(p, PropKey::Str(key)).is_some());
-        !shadowed(self.wk.name) && !shadowed(self.wk.length)
+        let (name, length) = match self.heap.get(r) {
+            HeapObj::Fn(f) => (f.name, f.length),
+            HeapObj::NativeFn(f) => (f.name, f.length),
+            _ => return false,
+        };
+        let has = |key, expected: JsValue| {
+            self.heap.own_props(r).and_then(|p| prop_list_get(p, PropKey::Str(key))).is_some_and(
+                |d| matches!(d.kind, PropKind::Data { value, .. } if value == expected),
+            )
+        };
+        has(self.wk.name, JsValue::from_str(name)) && has(self.wk.length, JsValue::from_i32(length as i32))
     }
 
     /// Whether `promise.constructor[Symbol.species]` is certainly the intrinsic Promise.

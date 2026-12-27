@@ -769,7 +769,8 @@
         if (Ctor === PromiseCtor && (args.length === 0 || !isCallable(args[0]))) throw new TypeErrorCtor("Promise resolver is not a function");
         const defaultProto = Ctor.prototype;
         const proto = protoFor(newTarget, defaultProto);
-        const obj = Reflect_construct(Ctor, args);
+        // As a superclass, Object ignores its argument
+        const obj = Reflect_construct(Ctor, Ctor === ObjectCtor ? [] : args);
         origSetProto(obj, proto);
         return obj;
     });

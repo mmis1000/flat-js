@@ -34,6 +34,8 @@
     const rxScan = __vm__.regexpScan;
     // The flags R was compiled with, or undefined when R is not a RegExp
     const rxFlags = __vm__.regexpFlags;
+    // The pattern as it was given, not as `source` shows it
+    const rxPattern = __vm__.regexpPattern;
     // (string, search, replacement, all) => string, or undefined if the result is too large
     const replaceText = __vm__.replaceText;
     // Reads a property without running getters
@@ -138,7 +140,7 @@
         let F = flags;
         const ownFlags = rxFlags(pattern);
         if (ownFlags !== undefined) {
-            P = ownSource(pattern);
+            P = rxPattern(pattern);
             if (F === undefined) F = ownFlags;
         } else if (patternIsRegExp) {
             P = pattern.source;
@@ -153,10 +155,6 @@
     // RegExpCreate: also turns a RegExp into a pattern string
     function regExpCreate(P, F) {
         return new NativeRegExp(P === undefined ? "" : toStr(P), F, false);
-    }
-    const sourceGetter = Object.getOwnPropertyDescriptor(reProto, "source").get;
-    function ownSource(R) {
-        return rApply(sourceGetter, R, []);
     }
     __vm__.setMeta(RegExpCtor, "RegExp", 2, true);
     defineProperty(RegExpCtor, "prototype", { value: reProto, writable: false, enumerable: false, configurable: false });
@@ -331,12 +329,18 @@
         const S = toStr(string);
         const C = speciesConstructor(this, RegExpCtor);
         const flags = toStr(this.flags);
-        if (C === RegExpCtor && (limit === undefined || typeof limit === "number") && rxFlags(this) === flags && peek(reProto, "exec") === defaultExec) {
-            this[symMatch]; // observable: creating the splitter reads it
-            return rxScan(this, S, SCAN_SPLIT, limit === undefined ? 4294967295 : limit >>> 0);
-        }
         const unicode = has(flags, "u") || has(flags, "v");
-        const splitter = new C(this, has(flags, "y") ? flags : flags + "y");
+        const splitterFlags = has(flags, "y") ? flags : flags + "y";
+        let splitter;
+        if (C === RegExpCtor && rxFlags(this) !== undefined) {
+            this[symMatch]; // observable: creating the splitter reads it
+            if ((limit === undefined || typeof limit === "number") && rxFlags(this) === flags && peek(reProto, "exec") === defaultExec) {
+                return rxScan(this, S, SCAN_SPLIT, limit === undefined ? 4294967295 : limit >>> 0);
+            }
+            splitter = new NativeRegExp(rxPattern(this), splitterFlags, false);
+        } else {
+            splitter = new C(this, splitterFlags);
+        }
         const out = [];
         let n = 0;
         const lim = limit === undefined ? 4294967295 : limit >>> 0;
@@ -370,7 +374,7 @@
         return out;
     }, 2);
 
-    const iterState = new WeakMap();
+    const iterState = __vm__.states.regexpStringIterator || (__vm__.states.regexpStringIterator = new WeakMap());
     const getState = WeakMap.prototype.get;
     const setState = WeakMap.prototype.set;
     const RegExpStringIteratorPrototype = objectCreate(Iterator.prototype);

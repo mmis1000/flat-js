@@ -46,6 +46,10 @@ pub(super) fn call_regexp(
             Some(HeapObj::RegExp(re)) => JsValue::from_str(re.flags),
             _ => JsValue::UNDEFINED,
         }),
+        B_VM_REGEXP_PATTERN => Ok(match arg(0).as_obj().map(|r| heap.get(r)) {
+            Some(HeapObj::RegExp(re)) => JsValue::from_str(re.pattern),
+            _ => JsValue::UNDEFINED,
+        }),
         B_VM_REGEXP_TEST => Ok(JsValue::from_bool(match (arg(0).as_obj().map(|r| heap.get(r)), arg(1).as_str()) {
             (Some(HeapObj::RegExp(re)), Some(s)) => re.is_match(strings.get(s)),
             _ => false,

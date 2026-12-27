@@ -209,7 +209,6 @@ impl Vm {
                             if let HeapObj::NativeFn(nf) = self.heap.get(cr) {
                                 let hint = match nf.id {
                                     B_NUMBER_CTOR | B_BIGINT_CTOR => Some("number"),
-                                    B_STRING_CTOR | B_SYMBOL_CTOR | B_SYMBOL_FOR => Some("string"),
                                     _ => None,
                                 };
                                 if let Some(h) = hint {
@@ -246,7 +245,6 @@ impl Vm {
                             if let HeapObj::NativeFn(nf) = self.heap.get(cr) {
                                 let hint = match nf.id {
                                     B_NUMBER_CTOR => Some("number"),
-                                    B_STRING_CTOR => Some("string"),
                                     _ => None,
                                 };
                                 if let Some(h) = hint {
@@ -281,7 +279,6 @@ impl Vm {
                             if let HeapObj::NativeFn(nf) = self.heap.get(cr) {
                                 let hint = match nf.id {
                                     B_NUMBER_CTOR | B_BIGINT_CTOR => Some("number"),
-                                    B_STRING_CTOR | B_SYMBOL_CTOR | B_SYMBOL_FOR => Some("string"),
                                     _ => None,
                                 };
                                 if let Some(h) = hint {

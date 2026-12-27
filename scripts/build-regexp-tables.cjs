@@ -20,7 +20,7 @@ function names(fn) {
 
 const binary = names('unicode_property_binary_from_str')
 const categories = names('unicode_property_value_general_category_from_str')
-const scripts = names('unicode_property_value_script_from_str')
+const scripts = names('unicode_property_value_script_from_str').filter(s => !s.aliases.includes('Hrkt'))
 const strings = names('unicode_string_property_from_str')
 
 // Scripts since Unicode 15.1, and the value for characters without a script
@@ -32,6 +32,8 @@ for (const aliases of [
     if (!scripts.some(s => s.aliases.includes(aliases[0]))) scripts.push({ aliases, variant: aliases[0].replace(/_/g, '') })
 }
 for (const { aliases } of scripts) new RegExp(`\\p{sc=${aliases[0]}}`, 'u')
+// Unicode lists this one, but no character has it and ICU refuses it.
+const NO_SCRIPT = { aliases: ['Katakana_Or_Hiragana', 'Hrkt'], variant: 'KatakanaOrHiragana' }
 
 function ranges(property) {
     const regexp = new RegExp(`\\p{${property}}`, 'u')
@@ -152,6 +154,8 @@ const binaryArms = binary.map(p => [p.variant, table(constant(p.variant), ranges
 const categoryArms = categories.map(p => [p.variant, table(constant(p.variant), ranges(`gc=${p.aliases.at(-1)}`))])
 const scriptArms = scripts.map(p => [p.variant, table(`SCRIPT_${constant(p.variant)}`, ranges(`sc=${p.aliases[0]}`))])
 const extensionArms = scripts.map(p => [p.variant, table(`SCX_${constant(p.variant)}`, ranges(`scx=${p.aliases[0]}`))])
+for (const arms of [scriptArms, extensionArms]) arms.push([NO_SCRIPT.variant, table('SCRIPT_KATAKANA_OR_HIRAGANA', [])])
+scripts.push(NO_SCRIPT)
 const intervals = "&'static [Interval]"
 
 fs.writeFileSync(file, [

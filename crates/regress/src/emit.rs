@@ -49,6 +49,8 @@ struct Emitter {
 
     // List of group names, in order, with empties for unnamed groups.
     group_names: Vec<Box<str>>,
+    /// The groups of the backreferences so far
+    referenced: Vec<CaptureGroupID>,
 }
 
 impl Emitter {
@@ -169,7 +171,10 @@ impl Emitter {
                         _ => panic!("Should be a Jump instruction"),
                     }
                 }
-                Emitter::EndCaptureGroup { group } => self.emit_insn(Insn::EndCaptureGroup(group)),
+                Emitter::EndCaptureGroup { group } => {
+                    let self_reference = self.referenced.contains(&group);
+                    self.emit_insn(Insn::EndCaptureGroup(group, self_reference))
+                }
                 Emitter::Node(node) => match node {
                     Node::Empty => {}
                     Node::Goal => self.emit_insn(Insn::Goal),
@@ -301,6 +306,7 @@ impl Emitter {
                     &Node::BackRef(group, icase) => {
                         debug_assert!(group >= 1, "Group should not be zero");
                         // -1 because \1 matches the first capture group, which has index 0.
+                        self.referenced.push(group as CaptureGroupID - 1);
                         self.emit_insn(Insn::BackRef(group - 1, icase))
                     }
 
@@ -357,6 +363,7 @@ pub fn emit(n: &ir::Regex) -> CompiledRegex {
     let mut emitter = Emitter {
         next_loop_id: 0,
         group_names: Vec::new(),
+        referenced: Vec::new(),
         result: CompiledRegex {
             insns: Vec::new(),
             brackets: Vec::new(),

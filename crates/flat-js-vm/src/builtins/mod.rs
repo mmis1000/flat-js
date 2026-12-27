@@ -165,7 +165,7 @@ pub fn call_leaf_builtin(
             call_number(id, this_val, args, heap, strings, symbols, wk, realm)
         }
         B_REGEXP_CTOR | B_VM_REGEXP_INIT | B_VM_REGEXP_IS_LEGACY | B_VM_REGEXP_LAST | B_VM_REGEXP_SET_INPUT
-        | B_VM_REGEXP_FLAGS | B_VM_REGEXP_TEST | B_VM_REGEXP_MATCH | B_VM_REGEXP_SCAN | B_RE_SOURCE_GET
+        | B_VM_REGEXP_FLAGS | B_VM_REGEXP_PATTERN | B_VM_REGEXP_TEST | B_VM_REGEXP_MATCH | B_VM_REGEXP_SCAN | B_RE_SOURCE_GET
         | B_RE_FLAGS_GET | B_RE_HAS_INDICES_GET | B_RE_GLOBAL_GET | B_RE_ICASE_GET | B_RE_MULTILINE_GET
         | B_RE_DOTALL_GET | B_RE_UNICODE_GET | B_RE_UNICODE_SETS_GET | B_RE_STICKY_GET => {
             call_regexp(id, this_val, args, heap, strings, symbols, wk, realm)

@@ -149,10 +149,10 @@
 
     // --- RegExp.prototype.compile ---
     const rxFlags = __vm__.regexpFlags;
+    const rxPattern = __vm__.regexpPattern;
     const rxInit = __vm__.regexpInit;
     // Whether the RegExp was made by this realm's RegExp itself, not by a subclass
     const rxIsLegacy = __vm__.regexpIsLegacy;
-    const sourceGetter = objectGetOwnPropertyDescriptor(reProto, "source").get;
     def(reProto, "compile", function compile(pattern, flags) {
         if (!isObj(this) || rxFlags(this) === undefined) throw new TypeErrorCtor("RegExp.prototype.compile requires a RegExp");
         if (!rxIsLegacy(this)) throw new TypeErrorCtor("RegExp.prototype.compile does not work on subclass instances or in another realm");
@@ -161,7 +161,7 @@
         const ownFlags = rxFlags(pattern);
         if (ownFlags !== undefined) {
             if (flags !== undefined) throw new TypeErrorCtor("RegExp.prototype.compile: flags given together with a RegExp");
-            P = rApply(sourceGetter, pattern, []);
+            P = rxPattern(pattern);
             F = ownFlags;
         }
         P = P === undefined ? "" : toStr(P);

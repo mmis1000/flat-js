@@ -59,7 +59,7 @@ pub(super) fn call_function(
             };
             let bound_this = arg(0);
             let bound_args = if args.len() > 1 { args[1..].to_vec() } else { Vec::new() };
-            let target_proto = heap.proto_of(tr).or(Some(realm.function_proto));
+            let target_proto = heap.proto_of(tr);
             let target_len = match heap.get(tr) {
                 HeapObj::Fn(f) => f.length as i64,
                 HeapObj::NativeFn(nf) => nf.length as i64,

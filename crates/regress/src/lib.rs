@@ -158,6 +158,7 @@ The major interpreter is the "classical backtracking" which uses an explicit bac
 extern crate alloc;
 
 pub use crate::api::*;
+pub use crate::parse::is_identifier_char;
 
 #[macro_use]
 mod util;

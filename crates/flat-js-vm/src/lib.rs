@@ -404,6 +404,16 @@ pub extern "C" fn vm_compile_flags(handle: u32) -> u32 {
     }
 }
 
+/// Where the body starts in the source, in UTF-16 code units, if it is for `Function` and its relatives; else 0.
+/// Such a function needs parameters and a body that are each valid alone, and does not bind its own name.
+#[no_mangle]
+pub extern "C" fn vm_compile_body_start(handle: u32) -> u32 {
+    unsafe {
+        let Some(slot) = get_slot_mut(handle) else { return 0; };
+        slot.vm.pending_body_start()
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn vm_has_private_name(handle: u32, len: u32) -> i32 {
     unsafe {

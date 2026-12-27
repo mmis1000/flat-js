@@ -49,17 +49,17 @@
         return n >= 9007199254740991 ? 9007199254740991 : n - (n % 1);
     }
     // --- The constructors of primitives as callbacks, as in `array.map(String)`. Plain calls convert before the call. ---
-    function convertFirst(native, hint) {
+    function convertFirst(native, convert) {
         setFallback(native, function (value) {
-            value = toPrim(value, hint);
+            value = convert(value, "number");
             return new.target === undefined ? native(value) : rConstruct(native, [value], new.target);
         }, ARG0_OBJ);
     }
-    convertFirst(String, "string");
-    convertFirst(Symbol, "string");
-    convertFirst(Symbol.for, "string");
-    convertFirst(Number, "number");
-    convertFirst(BigInt, "number");
+    convertFirst(String, toStr);
+    convertFirst(Symbol, toStr);
+    convertFirst(Symbol.for, toStr);
+    convertFirst(Number, toPrim);
+    convertFirst(BigInt, toPrim);
 
     // --- String.prototype: ToString(this), then each argument in order ---
     // s: string, r: string but not a RegExp, n: number, N: number unless undefined, S: string unless undefined
@@ -195,10 +195,9 @@
     };
     const utcGetters = gettersOf("getUTC");
     const localGetters = gettersOf("get");
-    const MS_400_YEARS = 12622780800000;
     // setX takes up to `count` fields, starting with field number `start`
     function dateSetter(name, start, count) {
-        const make = (getters, toTime) => function () {
+        const make = (getters, isUTC) => function () {
             const t = rApply(timeOf, this, []);
             const given = numbers(arguments, count);
             if (given.length === 0) createData(given, 0, NaN);
@@ -211,15 +210,12 @@
                 const j = i - start;
                 createData(f, i, j >= 0 && j < given.length ? given[j] : invalid ? (i === 2 ? 1 : 0) : rApply(getters[i], old, []));
             }
-            // Date.UTC reads the years 0 to 99 as 1900 to 1999
-            const y = f[0] - (f[0] % 1);
-            const shift = y > -1 && y < 100;
-            if (shift) createData(f, 0, y + 400);
-            const res = rApply(toTime, undefined, f);
-            return rApply(nativeSetTime, this, [shift ? res - MS_400_YEARS : res]);
+            createData(f, 7, true); // 0 to 99 are those years
+            createData(f, 8, isUTC);
+            return rApply(nativeSetTime, this, [rApply(nativeLocalTime, undefined, f)]);
         };
-        def(dateProto, "set" + name, make(localGetters, nativeLocalTime), count);
-        def(dateProto, "setUTC" + name, make(utcGetters, nativeUTC), count);
+        def(dateProto, "set" + name, make(localGetters, false), count);
+        def(dateProto, "setUTC" + name, make(utcGetters, true), count);
     }
     dateSetter("FullYear", 0, 3);
     dateSetter("Month", 1, 2);

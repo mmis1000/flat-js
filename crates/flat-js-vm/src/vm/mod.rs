@@ -42,7 +42,7 @@ use crate::builtins::{
     B_ASYNC_FUNCTION_CTOR, B_ASYNC_GENERATOR_FUNCTION_CTOR, B_GENERATOR_FUNCTION_CTOR,
     B_ASYNC_GEN_NEXT, B_ASYNC_GEN_RETURN, B_ASYNC_GEN_THROW, B_GEN_NEXT, B_GEN_RETURN, B_GEN_THROW, B_GLOBAL_EVAL, B_ITER_NEXT, B_NUMBER_CTOR, B_OBJECT_PROTO_VALUE_OF,
     B_PROMISE_CTOR, B_PROMISE_THEN, B_PROXY_CTOR, B_PROXY_REVOCABLE, B_REFLECT_APPLY,
-    B_REFLECT_CONSTRUCT, B_REFLECT_GET, B_REFLECT_SET, B_REGEXP_CTOR, B_STRING_CTOR, B_SYMBOL_CTOR, B_SYMBOL_FOR,
+    B_REFLECT_CONSTRUCT, B_REFLECT_GET, B_REFLECT_SET, B_REGEXP_CTOR, B_STRING_CTOR, B_SYMBOL_CTOR,
     B_AGGREGATE_ERROR_CTOR, B_ERROR_CTOR, B_VM_CALL, B_VM_MOD_SET_DEFERRED_NS, B_VM_EXEC_MOD_BODY, B_VM_CALLER_NAME, B_VM_MOD_INFO, B_VM_MOD_SET_STATUS,
 };
 use crate::heap::{
@@ -353,6 +353,8 @@ pub struct PendingCompile {
     pub direct: bool,
     /// `eval_flag`
     pub compile_flags: u32,
+    /// Where the body of a function made by `Function` starts in the source, in code units; 0 for `eval`
+    pub body_start: u32,
     pub ret_dst: usize,
     pub override_proto: Option<GcRef>,
     pub caller_realm_id: u16,

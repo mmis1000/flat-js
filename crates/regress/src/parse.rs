@@ -303,6 +303,20 @@ enum ClassSetOperand {
     Class(ClassSet),
 }
 
+/// Hex digits only: Rust also takes a sign
+fn parse_hex(digits: &str) -> Option<u32> {
+    if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u32::from_str_radix(digits, 16).ok()
+}
+
+/// Whether a character may be in an identifier, or start one
+pub fn is_identifier_char(c: char, starts: bool) -> bool {
+    let ranges = if starts { id_start_ranges() } else { id_continue_ranges() };
+    interval_contains(ranges, c.into()) || c == '$' || c == '_' || (!starts && matches!(c, '\u{200C}' | '\u{200D}'))
+}
+
 struct LookaroundParams {
     negate: bool,
     backwards: bool,
@@ -462,11 +476,13 @@ where
                         'b' => {
                             self.consume('b');
                             result.push(ir::Node::WordBoundary { invert: false, folded: self.flags.icase && self.flags.unicode });
+                            quantifier_allowed = false;
                         }
                         // Term :: Assertion :: \B
                         'B' => {
                             self.consume('B');
                             result.push(ir::Node::WordBoundary { invert: true, folded: self.flags.icase && self.flags.unicode });
+                            quantifier_allowed = false;
                         }
                         // Term :: Atom :: \ AtomEscape :: CharacterEscape :: c AsciiLetter
                         // Term :: ExtendedAtom :: \ [lookahead = c]
@@ -489,7 +505,7 @@ where
                                     icase: self.flags.icase,
                                 });
                                 result.push(ir::Node::Char {
-                                    c: u32::from('c'),
+                                    c: self.fold_if_icase(u32::from('c')),
                                     icase: self.flags.icase,
                                 });
                             }
@@ -1201,6 +1217,7 @@ where
         // if parsed input is actually invalid, keep the previous one for rollback
         let pre_input = self.input.clone();
         self.consume('{');
+        let min_input = self.input.clone();
         let optmin = self.try_consume_decimal_integer_literal();
         let Some(optmin) = optmin else {
             // not a valid quantifier, rollback consumption
@@ -1213,10 +1230,21 @@ where
             greedy: true,
         };
         if self.try_consume(',') {
+            let max_input = self.input.clone();
             let max = self.try_consume_decimal_integer_literal();
             // Either like {3,4} in which case we want to set the max;
             // or like {3,} in which case the max should be None to indicate unbounded.
             quant.max = max;
+            if max == Some(usize::MAX) && optmin == usize::MAX {
+                // Both are too large to compare as they are
+                let digits = |input: Peekable<I>| -> Vec<u32> {
+                    input.skip_while(|&c| c == '0' as u32).take_while(|c| ('0' as u32..='9' as u32).contains(c)).collect()
+                };
+                let (min, max) = (digits(min_input), digits(max_input));
+                if (min.len(), min) > (max.len(), max) {
+                    quant.max = Some(usize::MAX - 1);
+                }
+            }
         } else {
             // Like {3}.
         }
@@ -1299,19 +1327,25 @@ where
             }
             // CharacterEscape :: HexEscapeSequence :: x HexDigit HexDigit
             'x' => {
+                let input = self.input.clone();
                 let hex_to_digit = |c: char| c.to_digit(16);
                 let x1 = self.next().and_then(char::from_u32).and_then(hex_to_digit);
                 let x2 = self.next().and_then(char::from_u32).and_then(hex_to_digit);
                 match (x1, x2) {
                     (Some(x1), Some(x2)) => Ok(x1 * 16 + x2),
                     // CharacterEscape :: IdentityEscape :: SourceCharacterIdentityEscape
-                    _ if !self.flags.unicode => Ok(c),
+                    _ if !self.flags.unicode => {
+                        self.input = input;
+                        Ok(c)
+                    }
                     _ => error("Invalid character escape"),
                 }
             }
+            // [+NamedCaptureGroups] `k` only starts a reference
+            'k' if !self.named_group_indices.is_empty() => error("Invalid named reference"),
             // CharacterEscape :: RegExpUnicodeEscapeSequence
             'u' => {
-                if let Some(c) = self.try_escape_unicode_sequence() {
+                if let Some(c) = self.try_escape_unicode_sequence(self.flags.unicode) {
                     Ok(c)
                 } else if !self.flags.unicode {
                     // CharacterEscape :: IdentityEscape :: SourceCharacterIdentityEscape
@@ -1485,12 +1519,13 @@ where
         }
     }
 
+    /// After `\u`. Without `unicode` there is only the form with four digits, for one code unit.
     #[allow(clippy::branches_sharing_code)]
-    fn try_escape_unicode_sequence(&mut self) -> Option<u32> {
+    fn try_escape_unicode_sequence(&mut self, unicode: bool) -> Option<u32> {
         let mut orig_input = self.input.clone();
 
         // Support \u{X..X} (Unicode CodePoint)
-        if self.try_consume('{') {
+        if unicode && self.try_consume('{') {
             let mut s = String::new();
             loop {
                 match self.next().and_then(char::from_u32) {
@@ -1504,8 +1539,8 @@ where
                 }
             }
 
-            match u32::from_str_radix(&s, 16) {
-                Ok(u) => {
+            match parse_hex(&s) {
+                Some(u) => {
                     if u > 0x10_FFFF {
                         self.input = orig_input;
                         None
@@ -1530,16 +1565,16 @@ where
                     return None;
                 }
             }
-            match u16::from_str_radix(&s, 16) {
-                Ok(u) => {
-                    if (0xD800..=0xDBFF).contains(&u) {
+            match parse_hex(&s).map(|u| u as u16) {
+                Some(u) => {
+                    if unicode && (0xD800..=0xDBFF).contains(&u) {
                         // Found a high surrogate. Try to parse a low surrogate next
                         // to see if we can rebuild the original `char`
 
+                        orig_input = self.input.clone();
                         if !self.try_consume_str("\\u") {
                             return Some(u as u32);
                         }
-                        orig_input = self.input.clone();
 
                         // A poor man's try block to handle the backtracking
                         // in a single place instead of every time we want to return.
@@ -1552,7 +1587,7 @@ where
                                 s.push(c);
                             }
 
-                            let uu = u16::from_str_radix(&s, 16).ok()?;
+                            let uu = parse_hex(&s)? as u16;
                             let ch = char::decode_utf16([u, uu]).next()?.ok()?;
                             Some(u32::from(ch))
                         })();
@@ -1585,7 +1620,7 @@ where
 
         if let Some(mut c) = self.next().and_then(char::from_u32) {
             if c == '\\' && self.try_consume('u') {
-                if let Some(escaped) = self.try_escape_unicode_sequence().and_then(char::from_u32) {
+                if let Some(escaped) = self.try_escape_unicode_sequence(true).and_then(char::from_u32) {
                     c = escaped;
                 } else {
                     self.input = orig_input;
@@ -1608,7 +1643,7 @@ where
             if let Some(mut c) = self.next().and_then(char::from_u32) {
                 if c == '\\' && self.try_consume('u') {
                     if let Some(escaped) =
-                        self.try_escape_unicode_sequence().and_then(char::from_u32)
+                        self.try_escape_unicode_sequence(true).and_then(char::from_u32)
                     {
                         c = escaped;
                     } else {

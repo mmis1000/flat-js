@@ -7,7 +7,7 @@ import { resolve } from 'node:path'
 import { describeProgram, type Bytecode } from './embed/bytecode'
 import { compiler } from './embed/compiler'
 import {
-    instantiate, loadImage, Program, readSource, readText, saveImage, VM, VmStatus, writeIo, writeText, writeWords, type VmExports,
+    instantiate, loadImage, Program, findPrivateNames, readSource, readText, saveImage, VM, VmStatus, writeIo, writeText, writeWords, type VmExports,
 } from './embed/image'
 
 export const RUST_VM_STATUS_DONE = VmStatus.Done
@@ -211,10 +211,10 @@ export class RustVmSession {
         const vm = this.exp
         const source = readSource(vm, vm.vm_compile_source(VM))
         const flags = vm.vm_compile_flags(VM)
-        const privateNames = (source.match(/#[\p{ID_Continue}$]+/gu) ?? [])
+        const privateNames = findPrivateNames(source)
             .filter(name => vm.vm_has_private_name(VM, writeText(vm, name)) !== 0)
         try {
-            const code = compiler.eval(source, { flags, privateNames })
+            const code = compiler.eval(source, { flags, privateNames, bodyStart: vm.vm_compile_body_start(VM) })
             writeWords(vm, Program.Eval, code.words)
             if (vm.vm_compile_finish(VM, code.words.length) !== 0) throw new Error('vm_compile_finish failed')
             this.describe(code)

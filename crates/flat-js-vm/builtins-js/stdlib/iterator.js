@@ -28,7 +28,7 @@ if (iterProto) {
     }, 2 | 256);
 
     const wrapProto = Object.create(iterProto);
-    const wrapState = new WeakMap();
+    const wrapState = __vm__.states.iteratorWrapper || (__vm__.states.iteratorWrapper = new WeakMap());
     const wmGet = WeakMap.prototype.get;
     const wmSet = WeakMap.prototype.set;
     const wrapped = (v) => {
@@ -267,7 +267,7 @@ if (iterProto) {
         enumerable: false,
         configurable: true,
     });
-    const helperState = new WeakMap();
+    const helperState = __vm__.states.iteratorHelper || (__vm__.states.iteratorHelper = new WeakMap());
     def(iterHelperProto, "next", function next() {
         const st = isObj(this) ? vmCall(weakGet, helperState, this) : undefined;
         if (!st) throw new TypeErrorCtor("Iterator Helper.prototype.next called on incompatible receiver");

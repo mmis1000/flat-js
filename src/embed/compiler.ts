@@ -10,6 +10,8 @@ export interface EvalContext {
     flags: number
     /** The private names in the source that the surrounding classes declare, with their `#` */
     privateNames: string[]
+    /** As given by `vm_compile_body_start` */
+    bodyStart?: number
 }
 
 export interface Compiler {
@@ -49,13 +51,14 @@ function compileWith(name: string, source: string, options: CompileOptions): Byt
 
 export const compiler = {
     script: (source, name) => compileWith(name, source, {}),
-    eval: (source, { flags, privateNames }) => compileWith('eval', source, {
+    eval: (source, { flags, privateNames, bodyStart }) => compileWith('eval', source, {
         runtimeEval: (flags & EvalFlag.RuntimeEval) !== 0,
         withStrict: (flags & EvalFlag.Strict) !== 0,
         allowDirectEvalNewTarget: (flags & EvalFlag.NewTarget) !== 0,
         allowDirectEvalSuperProperty: (flags & EvalFlag.SuperProperty) !== 0,
         allowDirectEvalSuperCall: (flags & EvalFlag.SuperCall) !== 0,
         inClassInitializer: (flags & EvalFlag.InClassInitializer) !== 0,
+        dynamicBodyStart: bodyStart,
         hasPrivateName: name => privateNames.includes(name),
     }),
     module(source, url) {

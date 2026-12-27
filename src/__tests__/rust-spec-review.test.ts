@@ -147,7 +147,7 @@ const CASES: Record<string, [string, unknown][]> = {
     ],
     'small numbers in another radix': [
         ['return (2**-21).toString(2)', '0.000000000000000000001'],
-        ['return [(0.1).toString(2), (1 / 3).toString(3), (-255.5).toString(36), (2 ** 70).toString(3)]', ['0.0001100110011001100110011001100110011001100110011001101', '0.1', '-73.i', '101210022122111122111122201121110200210100021']],
+        ['return [(0.1).toString(2), (1 / 3).toString(3), (-255.5).toString(36), (2 ** 70).toString(3)]', ['0.0001100110011001100110011001100110011001100110011001101', '0.1', '-73.i', '101210022122111122111122201121110200000000000']],
     ],
     'surrogates without their other half': [
         ['return "\\ud800".repeat(2).charCodeAt(0)', 55296],

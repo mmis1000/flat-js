@@ -226,6 +226,10 @@ impl Vm {
         self.pending_compile.as_ref().map_or(0, |p| p.compile_flags)
     }
 
+    pub fn pending_body_start(&self) -> u32 {
+        self.pending_compile.as_ref().map_or(0, |p| p.body_start)
+    }
+
     /// What code that is evaluated in `scope` may use besides ordinary syntax, as `eval_flag`
     pub(crate) fn eval_syntax_flags(&self, scope: GcRef) -> u32 {
         let resolve = |name| self.heap.env_resolve_opt(scope, name);

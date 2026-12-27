@@ -1,7 +1,7 @@
 // `JSON`
 
 // --- JSON.rawJSON / JSON.isRawJSON / JSON.parse(reviver) / JSON.stringify(replacer, space) ---
-const rawJsonSet = new WeakMap();
+const rawJsonSet = __vm__.states.rawJson || (__vm__.states.rawJson = new WeakMap());
 const nativeJsonParse = JSON.parse;
 const nativeJsonStringify = JSON.stringify;
 const vmJsonText = __vm__.jsonText;

@@ -17,6 +17,8 @@ use core::ops::Range;
 /// Freed automatically when the GC sweep drops the object.
 pub struct JsRegExp {
     regex: regress::Regex,
+    /// As it was given
+    pub pattern: StrRef,
     /// Escaped so that `/source/` is a valid literal
     pub source: StrRef,
     pub flags: StrRef,
@@ -72,6 +74,7 @@ impl JsRegExp {
         });
         Ok(Self {
             regex,
+            pattern: strings.intern_utf16(source),
             source: strings.intern_utf16(&escape_source(source)),
             flags: strings.intern_str(&canon_flags),
             names,
@@ -210,57 +213,56 @@ fn escape_source(units: &[u16]) -> Vec<u16> {
     out
 }
 
-/// The text of a group name, with `\u` escapes decoded, and the position after its `>`.
+/// The text of a group name, with `\u` escapes decoded, and the position after its `>`. None if it is not valid.
 fn group_name(units: &[u16], start: usize) -> Option<(String, usize)> {
-    let end = start + units[start..].iter().position(|&u| u == b'>' as u16)?;
-    let mut decoded: Vec<u16> = Vec::new();
+    let hex = |range: Range<usize>| {
+        units.get(range).filter(|digits| !digits.is_empty())?.iter().try_fold(0u32, |value, &unit| {
+            let digit = char::from_u32(unit as u32)?.to_digit(16)?;
+            Some(value * 16 + digit).filter(|&v| v <= 0x10FFFF)
+        })
+    };
+    let pair = |lead: u32, trail: u32| 0x10000 + ((lead - 0xD800) << 10) + (trail - 0xDC00);
+    let is_pair = |a: u32, b: u32| (0xD800..0xDC00).contains(&a) && (0xDC00..0xE000).contains(&b);
+    let at = |i: usize| units.get(i).map_or(0, |&u| u as u32);
+    let escape = |i: usize| at(i) == b'\\' as u32 && at(i + 1) == b'u' as u32;
+    let mut name = String::new();
     let mut i = start;
-    while i < end {
-        if units[i] != b'\\' as u16 {
-            decoded.push(units[i]);
-            i += 1;
-            continue;
-        }
-        if units.get(i + 1) != Some(&(b'u' as u16)) {
-            return None;
-        }
-        let braced = units.get(i + 2) == Some(&(b'{' as u16));
-        let from = if braced { i + 3 } else { i + 2 };
-        let to = if braced { from + units[from..end].iter().position(|&u| u == b'}' as u16)? } else { from + 4 };
-        if to > end {
-            return None;
-        }
-        let digits = String::from_utf16(&units[from..to]).ok()?;
-        let cp = u32::from_str_radix(&digits, 16).ok()?;
-        if cp > 0xFFFF {
-            decoded.extend(char::from_u32(cp)?.encode_utf16(&mut [0; 2]).iter());
+    while at(i) != b'>' as u32 {
+        let code;
+        if !escape(i) {
+            (code, i) = if is_pair(at(i), at(i + 1)) { (pair(at(i), at(i + 1)), i + 2) } else { (at(i), i + 1) };
+        } else if at(i + 2) == b'{' as u32 {
+            let end = i + 3 + units[i + 3..].iter().position(|&u| u == b'}' as u16)?;
+            (code, i) = (hex(i + 3..end)?, end + 1);
         } else {
-            decoded.push(cp as u16);
+            let unit = hex(i + 2..i + 6)?;
+            let next = if escape(i + 6) { hex(i + 8..i + 12).unwrap_or(0) } else { 0 };
+            (code, i) = if is_pair(unit, next) { (pair(unit, next), i + 12) } else { (unit, i + 6) };
         }
-        i = if braced { to + 1 } else { to };
+        name.push(char::from_u32(code).filter(|&c| regress::is_identifier_char(c, name.is_empty()))?);
     }
-    Some((String::from_utf16(&decoded).ok()?, end + 1))
+    if name.is_empty() { None } else { Some((name, i + 1)) }
 }
 
 /// Find the named groups and return the pattern for `regress`, which takes code points in Unicode mode and
-/// code units otherwise. It does not know names shared by several alternatives, so those get unique names,
-/// and `\k<name>` becomes a reference to all of them: at most one took part, the others match nothing.
+/// code units otherwise. It does not know names shared by several alternatives, so all get names of their own,
+/// and `\k<name>` becomes a reference to all groups with it: at most one took part, the others match nothing.
 fn scan_groups(units: &[u16], unicode: bool, nested_classes: bool) -> Result<(Vec<(String, Vec<usize>)>, Vec<u32>), String> {
     let at = |i: usize| units.get(i).map_or(0, |&u| if u < 0x80 { u as u8 } else { 0 });
     // Name, its position in the pattern, capture index, and the enclosing (disjunction, alternative) pairs
     let mut groups: Vec<(String, Range<usize>, usize, Vec<(usize, usize)>)> = Vec::new();
-    let mut references: Vec<(String, Range<usize>)> = Vec::new();
+    let mut references: Vec<(Option<String>, Range<usize>)> = Vec::new();
     let mut path = vec![(0usize, 0usize)];
     let (mut captures, mut disjunctions, mut class_depth, mut i) = (0, 0, 0usize, 0);
     while i < units.len() {
         match at(i) {
             b'\\' => {
-                if class_depth == 0 && at(i + 1) == b'k' && at(i + 2) == b'<' {
-                    if let Some((name, end)) = group_name(units, i + 3) {
-                        references.push((name, i..end));
-                        i = end;
-                        continue;
-                    }
+                if class_depth == 0 && at(i + 1) == b'k' {
+                    let name = if at(i + 2) == b'<' { group_name(units, i + 3) } else { None };
+                    let end = name.as_ref().map_or(i + 2, |n| n.1);
+                    references.push((name.map(|n| n.0), i..end));
+                    i = end;
+                    continue;
                 }
                 i += 2;
                 continue;
@@ -285,10 +287,11 @@ fn scan_groups(units: &[u16], unicode: bool, nested_classes: bool) -> Result<(Ve
                     captures += 1;
                 }
                 if named {
-                    if let Some((name, end)) = group_name(units, i + 3) {
-                        groups.push((name, i + 3..end - 1, captures, path.clone()));
-                        i = end - 1;
-                    }
+                    let Some((name, end)) = group_name(units, i + 3) else {
+                        return Err("Invalid regular expression: Invalid capture group name".to_string());
+                    };
+                    groups.push((name, i + 3..end - 1, captures, path.clone()));
+                    i = end - 1;
                 }
                 disjunctions += 1;
                 path.push((disjunctions, 0));
@@ -310,24 +313,20 @@ fn scan_groups(units: &[u16], unicode: bool, nested_classes: bool) -> Result<(Ve
         if clash {
             return Err("Invalid regular expression: Duplicate capture group name".to_string());
         }
+        edits.push((range.clone(), format!("g{index}")));
         match names.iter_mut().find(|n| n.0 == *name) {
-            Some(n) => {
-                edits.push((range.clone(), format!("{name}$${}", n.1.len())));
-                n.1.push(*index);
-            }
-            None => {
-                if !name.is_ascii() { edits.push((range.clone(), name.clone())); }
-                names.push((name.clone(), vec![*index]));
-            }
+            Some(n) => n.1.push(*index),
+            None => names.push((name.clone(), vec![*index])),
         }
     }
-    for (name, range) in references {
-        let count = names.iter().find(|n| n.0 == name).map_or(0, |n| n.1.len());
-        if count > 1 {
-            let all: String = (1..count).map(|k| format!("\\k<{name}$${k}>")).collect();
-            edits.push((range, format!("(?:\\k<{name}>{all})")));
-        } else if count == 1 && !name.is_ascii() {
-            edits.push((range, format!("\\k<{name}>")));
+    // Without named groups, `\k` is just a letter in old patterns
+    if unicode || !names.is_empty() {
+        for (name, range) in references {
+            let Some((_, indexes)) = names.iter().find(|n| Some(&n.0) == name.as_ref()) else {
+                return Err("Invalid regular expression: Invalid named reference".to_string());
+            };
+            let all: String = indexes.iter().map(|k| format!("\\k<g{k}>")).collect();
+            edits.push((range, format!("(?:{all})")));
         }
     }
     edits.sort_by_key(|e| e.0.start);
@@ -385,21 +384,21 @@ portable_struct! {
 impl Portable for JsRegExp {
     fn save(&self, w: &mut Writer) {
         let JsRegExp {
-            source, flags, proto, legacy_home, props, regex: _, names: _, has_indices: _, global: _, ignore_case: _, multiline: _, dot_all: _,
+            pattern, flags, proto, legacy_home, props, source: _, regex: _, names: _, has_indices: _, global: _, ignore_case: _, multiline: _, dot_all: _,
             unicode: _, unicode_sets: _, sticky: _,
         } = self;
-        source.save(w);
+        pattern.save(w);
         flags.save(w);
         proto.save(w);
         legacy_home.save(w);
         props.save(w);
     }
     fn load(r: &mut Reader) -> Res<Self> {
-        let source = r.string()?;
+        let pattern = r.string()?;
         let flags = r.string()?;
-        let (units, flags) = (r.pool.get(source).to_utf16(), r.pool.get(flags).to_rust_string());
+        let (units, flags) = (r.pool.get(pattern).to_utf16(), r.pool.get(flags).to_rust_string());
         let re = JsRegExp::compile(&units, &flags, r.pool, None)?;
-        Ok(JsRegExp { source, proto: Portable::load(r)?, legacy_home: Portable::load(r)?, props: Portable::load(r)?, ..re })
+        Ok(JsRegExp { pattern, proto: Portable::load(r)?, legacy_home: Portable::load(r)?, props: Portable::load(r)?, ..re })
     }
 }
 

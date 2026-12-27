@@ -513,7 +513,7 @@ $262.agent = {
                                 allowDirectEvalNewTarget: (cflags & 4) !== 0,
                                 allowDirectEvalSuperProperty: (cflags & 8) !== 0,
                                 allowDirectEvalSuperCall: (cflags & 32) !== 0,
-                                inClassInitializer: (cflags & 16) !== 0,
+                                inClassInitializer: (cflags & 16) !== 0, dynamicBodyStart: exp.vm_compile_body_start(h),
                                 hasPrivateName: (name) => {
                                     if (typeof exp.vm_has_private_name !== 'function') return false
                                     const b = enc.encode(name)
@@ -683,7 +683,7 @@ $262.agent = {
                             allowDirectEvalNewTarget: (cflags & 4) !== 0,
                             allowDirectEvalSuperProperty: (cflags & 8) !== 0,
                             allowDirectEvalSuperCall: (cflags & 32) !== 0,
-                            inClassInitializer: (cflags & 16) !== 0,
+                            inClassInitializer: (cflags & 16) !== 0, dynamicBodyStart: exp.vm_compile_body_start(h),
                             hasPrivateName: (name) => {
                                 if (typeof exp.vm_has_private_name !== 'function') return false
                                 const b = enc.encode(name)

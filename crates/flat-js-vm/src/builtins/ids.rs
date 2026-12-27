@@ -494,6 +494,8 @@ pub const B_VM_TYPED_ARRAY_JOIN: u16 = 409;
 /// `replaceText(string, search, replacement, all)`: undefined if the result is too large
 pub const B_VM_REPLACE_TEXT: u16 = 410;
 pub const B_VM_SLOT_OF: u16 = 467;
+/// `regexpPattern(R)`: the pattern as it was given, or undefined
+pub const B_VM_REGEXP_PATTERN: u16 = 503;
 pub const B_SAB_GROWABLE_GET: u16 = 468;
 pub const B_SAB_MAX_BYTE_LENGTH_GET: u16 = 469;
 pub const B_AB_TRANSFER_FIXED: u16 = 470;

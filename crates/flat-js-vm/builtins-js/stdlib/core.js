@@ -226,6 +226,8 @@ function iterate(iterable, fn) {
         }
     }
 }
+// Internal slots by object, for all realms: a method also works on objects from another one
+if (!__vm__.states) __vm__.states = { __proto__: null };
 __vm__.lib = { __proto__: null, isObj, isCallable, toPrim, toStr, toObj, createData, protoFor, iterate, speciesConstructor };
 
 // Lists without a prototype, so that holes and accessors on Array.prototype can't interfere

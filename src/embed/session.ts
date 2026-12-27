@@ -2,7 +2,7 @@ import { describeProgram, type Bytecode } from './bytecode'
 import { bytesToText, decode, decodeThrown, encode, GuestError, textToBytes, type Encoded, type Parcel } from './codec'
 import type { Compiler } from './compiler'
 import {
-    checksum, damaged, encodeSource, instantiate, instantiateFrom, loadImage, prepare, Program, readIo, readSource, readText, saveImage, VM, VmStatus, writeMessage, writeText, writeWords,
+    checksum, damaged, encodeSource, instantiate, instantiateFrom, loadImage, prepare, Program, readIo, findPrivateNames, readSource, readText, saveImage, VM, VmStatus, writeMessage, writeText, writeWords,
     type Prepared, type VmExports,
 } from './image'
 import { facade, ModuleRegistry, type Graph, type ModuleHooks, type ModuleRecord, type ValueModule } from './modules'
@@ -1050,9 +1050,8 @@ export class Session {
         try {
             if (this.#options.allowEval === false) throw new Error('The host does not allow code generation from strings')
             const compiler = this.#compilerFor(source)
-            const names = new Set(Array.from(source.match(/#[\p{ID_Continue}$\u200c\u200d]+/gu) ?? []))
-            const privateNames = [...names].filter(name => vm.vm_has_private_name(VM, writeText(vm, name)) !== 0)
-            const code = compiler.eval(source, { flags, privateNames })
+            const privateNames = findPrivateNames(source).filter(name => vm.vm_has_private_name(VM, writeText(vm, name)) !== 0)
+            const code = compiler.eval(source, { flags, privateNames, bodyStart: vm.vm_compile_body_start(VM) })
             if (!isPromise(code)) return finish(vm, code)
             if (this.#nesting > 0) {
                 code.catch(() => {})

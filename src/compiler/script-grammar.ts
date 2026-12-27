@@ -31,6 +31,24 @@ export function parseScript(source: string, goal: GrammarOptions): { source: str
 }
 
 /**
+ * CreateDynamicFunction: the parameters and the body of `(function anonymous(…\n) {\n…\n})` both have to be valid
+ * without the other.
+ */
+export function checkDynamicFunction(source: string, bodyStart: number) {
+    const [middle, end] = ['\n) {\n', '\n})']
+    const start = source.slice(0, source.indexOf('(', 1) + 1)
+    const parameters = source.slice(start.length, bodyStart - middle.length)
+    const body = source.slice(bodyStart, -end.length)
+    for (const text of [start + parameters + middle + end, start + middle + body + end]) {
+        const [statement, ...rest] = parseGoal(text).body
+        const value = statement?.type === 'ExpressionStatement' ? statement.expression : undefined
+        if (rest.length || value?.type !== 'FunctionExpression' || value.start !== 1 || value.end !== text.length - 1) {
+            throw new SyntaxError('Unexpected end of the parameters or body of a function')
+        }
+    }
+}
+
+/**
  * Creates the TypeScript tree of a valid script. TypeScript misreads some names in sloppy code, such as `let` at the
  * end of a line, and an `in` in the head of a loop. It gets other names and parentheses there, which this then undoes.
  */

@@ -200,7 +200,7 @@ fn try_match_state<Input: InputIndexer, Dir: Direction>(
             nextinsn_or_fail!(true)
         }
 
-        &Insn::EndCaptureGroup(group_idx) => {
+        &Insn::EndCaptureGroup(group_idx, _) => {
             let group = &mut s.groups[group_idx as usize];
             if Dir::FORWARD {
                 core::debug_assert!(group.start_matched(), "Group should have been entered");

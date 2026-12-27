@@ -40,7 +40,7 @@ portable_struct! {
         module_env, module_scope, namespace, deferred_namespace, meta, prog_id: Running, body_offset, status, eval_error, has_tla, eager_deps,
         async_deps,
     }
-    PendingCompile { source, direct, compile_flags, ret_dst, override_proto, caller_realm_id, target_realm_id, staging_code, staging_neg_zero }
+    PendingCompile { source, direct, compile_flags, body_start, ret_dst, override_proto, caller_realm_id, target_realm_id, staging_code, staging_neg_zero }
     YieldStarCont { gen_ref, stage, target, resume_kind, resume_val, has_arg, done_flag, op_pc, next_pc, slot, caller }
     ArraySpreadCont { dst_arr, iterable, iter_obj, next_fn, step_res, stage, slot, next_pc, saved_sp, caller }
     DisposableMethodCont { val, is_async, stage, disposables_id, slot, next_pc, saved_sp, caller }

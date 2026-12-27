@@ -94,7 +94,8 @@ pub enum Insn {
     BeginCaptureGroup(CaptureGroupID),
 
     /// Exit a capture group.
-    EndCaptureGroup(CaptureGroupID),
+    /// Whether something before the end of the group refers to it
+    EndCaptureGroup(CaptureGroupID, bool),
 
     /// Clear a capture group.
     ResetCaptureGroup(CaptureGroupID),

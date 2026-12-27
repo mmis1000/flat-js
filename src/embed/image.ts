@@ -20,6 +20,7 @@ export interface VmExports {
     vm_format_vm_error(vm: number): number
     vm_compile_source(vm: number): number
     vm_compile_flags(vm: number): number
+    vm_compile_body_start(vm: number): number
     vm_has_private_name(vm: number, length: number): number
     vm_compile_finish(vm: number, length: number): number
     vm_compile_fail(vm: number, messageLength: number): number
@@ -137,6 +138,15 @@ export function writeMessage(vm: VmExports, text: string, bytes: Uint8Array[]): 
         vm.vm_attach_bytes(VM, i)
     })
     return writeText(vm, text)
+}
+
+/** Everything in a program that looks like a private name, with its `#` and without escapes */
+export function findPrivateNames(source: string): string[] {
+    const names = source.match(/#(?:[\p{ID_Continue}$\u200c\u200d]|\\u[\da-f]{4}|\\u\{[\da-f]+\})+/giu) ?? []
+    return [...new Set(names.map(name => name.replace(/\\u(?:\{([\da-f]+)\}|([\da-f]{4}))/gi, (escape, long, short) => {
+        const code = parseInt(long ?? short, 16)
+        return code <= 0x10ffff ? String.fromCodePoint(code) : escape
+    })))]
 }
 
 /** Like `readText`, for the result of `vm_compile_source` */

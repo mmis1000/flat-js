@@ -251,11 +251,17 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
     ) -> Option<(Input::Position, Input::Position)> {
         match re.insns.iat(ip + 1) {
             &Insn::Char(c) => {
-                let c = <<Input as InputIndexer>::Element as ElementType>::try_from(c)?;
+                let Some(c) = <<Input as InputIndexer>::Element as ElementType>::try_from(c) else {
+                    // The input cannot contain it, but it may be optional
+                    return (min == 0).then_some((pos, pos));
+                };
                 Self::run_scm_loop_impl(input, pos, min, max, dir, scm::Char { c })
             }
             &Insn::CharICase(c) => {
-                let c = <<Input as InputIndexer>::Element as ElementType>::try_from(c)?;
+                let Some(c) = <<Input as InputIndexer>::Element as ElementType>::try_from(c) else {
+                    // The input cannot contain it, but it may be optional
+                    return (min == 0).then_some((pos, pos));
+                };
                 Self::run_scm_loop_impl(input, pos, min, max, dir, scm::CharICase { c })
             }
             &Insn::Bracket(idx) => {
@@ -328,11 +334,15 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
     ) -> Option<Input::Position> {
         let result = match re.insns.iat(ip + 1) {
             &Insn::Char(c) => {
-                let c = <<Input as InputIndexer>::Element as ElementType>::try_from(c)?;
+                let Some(c) = <<Input as InputIndexer>::Element as ElementType>::try_from(c) else {
+                    return Some(pos);
+                };
                 Self::compute_max_pos(input, pos, limit, dir, scm::Char { c })
             }
             &Insn::CharICase(c) => {
-                let c = <<Input as InputIndexer>::Element as ElementType>::try_from(c)?;
+                let Some(c) = <<Input as InputIndexer>::Element as ElementType>::try_from(c) else {
+                    return Some(pos);
+                };
                 Self::compute_max_pos(input, pos, limit, dir, scm::CharICase { c })
             }
             &Insn::Bracket(idx) => {
@@ -843,8 +853,15 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
                         next_or_bt!(true)
                     }
 
-                    &Insn::EndCaptureGroup(cg_idx) => {
+                    &Insn::EndCaptureGroup(cg_idx, self_reference) => {
                         let cg = self.s.groups.mat(cg_idx as usize);
+                        if self_reference {
+                            // While the group runs again, a reference in it must not see this end
+                            self.bts.push(BacktrackInsn::SetCaptureGroup {
+                                id: cg_idx,
+                                data: *cg,
+                            });
+                        }
                         if Dir::FORWARD {
                             debug_assert!(
                                 cg.start_matched(),

@@ -1,4 +1,4 @@
-import { createScriptTree, parseScript } from './script-grammar'
+import { checkDynamicFunction, createScriptTree, parseScript } from './script-grammar'
 import * as ts from 'typescript'
 
 import { collectEvalTaintedFunctions, linkScopes, markParent, resolveScopes, searchFunctionAndScope, wrapIfFunctions, type Functions, type ParentMap, type ScopeChild, type Scopes } from './analysis'
@@ -36,6 +36,8 @@ export type CompileOptions = {
     /** Direct eval inherits the private environment and class initialization context. */
     hasPrivateName?: (name: string) => boolean
     inClassInitializer?: boolean
+    /** The source is a function made by `Function` or a relative, with its body from here on */
+    dynamicBodyStart?: number
 }
 
 export type DebugInfo = {
@@ -130,12 +132,14 @@ export function compile(src: string, {
     allowDirectEvalSuperCall = false,
     hasPrivateName,
     inClassInitializer = false,
+    dynamicBodyStart,
 }: CompileOptions = {}): [number[], DebugInfo] {
     const parentMap: ParentMap = new Map()
     const scopes: Scopes = new Map()
     const functions: Functions = new Set()
     const scopeChild: ScopeChild = new Map()
 
+    if (dynamicBodyStart) checkDynamicFunction(src, dynamicBodyStart)
     const script = moduleBody ? undefined : parseScript(src, {
         strict: withStrict,
         newTarget: allowDirectEvalNewTarget,
@@ -170,7 +174,7 @@ export function compile(src: string, {
     wrapIfFunctions(sourceNode)
     markParent(sourceNode, parentMap)
     searchFunctionAndScope(sourceNode, parentMap, functions, scopes)
-    const hoistedBlockFunctions = resolveScopes(sourceNode, parentMap, functions, scopes, withStrict, anonymousDefault)
+    const hoistedBlockFunctions = resolveScopes(sourceNode, parentMap, functions, scopes, withStrict, anonymousDefault, !dynamicBodyStart)
     linkScopes(sourceNode, parentMap, scopes, scopeChild)
     const evalTaintedFunctions = collectEvalTaintedFunctions(sourceNode, parentMap, functions)
 

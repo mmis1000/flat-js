@@ -535,36 +535,82 @@ fn digits_to_f64(digits: &str, radix: u32) -> f64 {
     value as f64 * (radix as f64).powi(dropped)
 }
 
-/// A positive finite number in another radix, with as many fraction digits as it takes to tell it from the next number
+/// A positive finite number in another radix, with as few digits as it takes to tell it from all other numbers
 fn to_radix_string(n: f64, radix: u32) -> String {
-    let base = radix as f64;
-    let mut whole = n.trunc();
-    let mut fraction = n - whole;
-    // Half the distance to the next number
-    let mut delta = (0.5 * (f64::from_bits(n.to_bits() + 1) - n)).max(f64::from_bits(1));
-    let mut decimals = Vec::new();
-    while fraction >= delta {
-        fraction *= base;
-        delta *= base;
-        let d = fraction.trunc();
-        fraction -= d;
-        decimals.push(d);
-        if (fraction > 0.5 || fraction == 0.5 && d % 2.0 == 1.0) && fraction + delta > 1.0 {
-            // Round up, which may carry into the whole part
-            while decimals.pop_if(|last| *last + 1.0 == base).is_some() {}
-            match decimals.last_mut() {
-                Some(last) => *last += 1.0,
-                None => whole += 1.0,
-            }
-            break;
+    if n <= MAX_SAFE && n.trunc() == n {
+        return JsBigInt::from_u64(n as u64).to_radix_string(radix);
+    }
+    let digit = |d: u32| char::from_digit(d, radix).unwrap_or('0');
+    let (digits, point) = shortest_digits(n, radix);
+    let text: String = digits.iter().map(|&d| digit(d)).collect();
+    if point <= 0 {
+        format!("0.{}{text}", "0".repeat(-point as usize))
+    } else if point as usize >= text.len() {
+        format!("{text}{}", "0".repeat(point as usize - text.len()))
+    } else {
+        format!("{}.{}", &text[..point as usize], &text[point as usize..])
+    }
+}
+
+const MAX_SAFE: f64 = 9007199254740992.0;
+
+/// The digits of a positive number after `0.`, and the power of the radix to multiply that by. This is the exact
+/// algorithm of Steele and White: `r / s` is what is left, and `low / s` and `high / s` are how far away from it another
+/// number still rounds to `n`.
+fn shortest_digits(n: f64, radix: u32) -> (Vec<u32>, i32) {
+    let bits = n.to_bits();
+    let (biased, fraction) = ((bits >> 52) as i32, bits & ((1 << 52) - 1));
+    let mantissa = if biased == 0 { fraction } else { fraction | 1 << 52 };
+    let exponent = biased.max(1) - 1075;
+    // The numbers below a power of two are only half as far apart
+    let uneven = fraction == 0 && biased > 1;
+    let scale = 1 + uneven as usize;
+    let power = |bits: usize| JsBigInt::from_u64(1).shl_bits(bits);
+    let mut r = JsBigInt::from_u64(mantissa).shl_bits(exponent.max(0) as usize + scale);
+    let mut s = power((-exponent).max(0) as usize + scale);
+    let mut low = power(exponent.max(0) as usize);
+    let mut high = low.shl_bits(uneven as usize);
+    // Halfway to another number rounds to the even mantissa
+    let even = mantissa % 2 == 0;
+    let above = |r: &JsBigInt, high: &JsBigInt, s: &JsBigInt| match r.add(high).sub(s) {
+        rest if rest.is_zero() => even,
+        rest => !rest.neg,
+    };
+    let mut point = 0;
+    while above(&r, &high, &s) {
+        s.mul_u32_add(radix, 0);
+        point += 1;
+    }
+    let mut digits = Vec::new();
+    loop {
+        for value in [&mut r, &mut low, &mut high] {
+            value.mul_u32_add(radix, 0);
         }
+        if digits.is_empty() && !above(&r, &high, &s) {
+            point -= 1;
+            continue;
+        }
+        let mut digit = 0;
+        loop {
+            let rest = r.sub(&s);
+            if rest.neg {
+                break;
+            }
+            r = rest;
+            digit += 1;
+        }
+        let gap = low.sub(&r);
+        let down = if gap.is_zero() { even } else { !gap.neg };
+        let up = above(&r, &high, &s);
+        if !down && !up {
+            digits.push(digit);
+            continue;
+        }
+        let half = r.add(&r).sub(&s);
+        let nearer_up = if half.is_zero() { digit % 2 == 1 } else { !half.neg };
+        digits.push(digit + (up && (!down || nearer_up)) as u32);
+        return (digits, point);
     }
-    let mut out = JsBigInt::from_finite_integer_f64(whole).to_radix_string(radix);
-    if !decimals.is_empty() {
-        out.push('.');
-        out.extend(decimals.into_iter().map(|d| char::from_digit(d as u32, radix).unwrap_or('0')));
-    }
-    out
 }
 
 pub(super) fn this_number_value(

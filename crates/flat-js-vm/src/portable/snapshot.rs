@@ -12,7 +12,7 @@ use crate::value::{GcRef, JsValue, StrRef};
 use crate::vm::{CompiledProgram, Vm};
 
 /// Increase this after changing what the snapshot means in a way that `list_layouts` does not see.
-const FORMAT: u64 = 1;
+const FORMAT: u64 = 2;
 
 const DESCRIPTIONS: [&str; 5] =
     [include_str!("codec.rs"), include_str!("../heap/schema.rs"), include_str!("../vm/schema.rs"), include_str!("../weak.rs"), include_str!("../regexp.rs")];
@@ -584,6 +584,6 @@ mod tests {
         let parts = texts.flat_map(|text| ["impl Portable for", "impl Adapter<", "impl<", "impl Vm {"].into_iter().flat_map(move |start| blocks(text, start)));
         let relevant = parts.filter(|part| part.contains("Portable for") || part.contains("Adapter<") || part.contains("save_portable"));
         let hash = relevant.flat_map(str::split_whitespace).fold(0, |hash, word| mix(hash, hash_text(word)));
-        assert_eq!(hash, 4465645825744050997);
+        assert_eq!(hash, 227014512453809447);
     }
 }

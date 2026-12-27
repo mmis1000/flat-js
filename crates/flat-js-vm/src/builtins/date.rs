@@ -25,14 +25,18 @@ pub(super) fn call_date(
                     time_clip(value_to_f64(arg(0), strings))
                 }
             } else {
-                local_to_utc(make_date_from_args(args, strings), heap)
+                local_to_utc(make_date_from_args(args, false, strings), heap)
             };
             let mut obj = JsObject::new_boxed(Some(realm.date_proto), JsValue::from_number(ms));
             obj.cls = CLS_DATE;
             Ok(JsValue::from_obj(heap.alloc(HeapObj::Object(obj))))
         }
-        B_DATE_UTC => Ok(JsValue::from_number(time_clip(make_date_from_args(args, strings)))),
-        B_VM_LOCAL_TIME => Ok(JsValue::from_number(local_to_utc(make_date_from_args(args, strings), heap))),
+        B_DATE_UTC => Ok(JsValue::from_number(time_clip(make_date_from_args(args, false, strings)))),
+        // (seven fields, whether 0 to 99 are those years, whether the time is in UTC)
+        B_VM_LOCAL_TIME => {
+            let ms = make_date_from_args(&args[..args.len().min(7)], arg(7) == JsValue::TRUE, strings);
+            Ok(JsValue::from_number(if arg(8) == JsValue::TRUE { time_clip(ms) } else { local_to_utc(ms, heap) }))
+        }
         B_DATE_PARSE => {
             let sr = value_to_string(arg(0), heap, strings, wk);
             let s = strings.get(sr).to_rust_string();
@@ -203,8 +207,8 @@ pub(super) fn split_utc_ms(ms: f64) -> (i64, i64, i64, i64, i64, i64, i64, i64) 
     (y, m - 1, d, dow, h, min, sec, milli)
 }
 
-/// The result may be out of range.
-pub(super) fn make_date_from_args(args: &[JsValue], strings: &StringPool) -> f64 {
+/// The result may be out of range. Unless `exact_year`, the years 0 to 99 are in the 20th century.
+pub(super) fn make_date_from_args(args: &[JsValue], exact_year: bool, strings: &StringPool) -> f64 {
     if args.is_empty() {
         return f64::NAN;
     }
@@ -219,14 +223,22 @@ pub(super) fn make_date_from_args(args: &[JsValue], strings: &StringPool) -> f64
         return f64::NAN;
     }
     let yi = y_raw.trunc();
-    let yr = if (0.0..=99.0).contains(&yi) { 1900.0 + yi } else { yi };
+    let yr = if !exact_year && (0.0..=99.0).contains(&yi) { 1900.0 + yi } else { yi };
     let mn = m_raw.trunc();
-    let ym = yr + (mn / 12.0).floor();
+    // Rounded only after the division, unless the number is astronomical
+    let years = if mn.abs() < 1e38 { (mn as i128).div_euclid(12) as f64 } else { (mn / 12.0).floor() };
+    let ym = yr + years;
+    if ym.abs() > MAX_YEAR {
+        return f64::NAN;
+    }
     let m0 = mn.rem_euclid(12.0) as i64;
-    let day = days_from_civil(ym as i64, m0 + 1, 1) as f64 + (d_raw.trunc() - 1.0);
+    let day = days_from_civil(ym as i64, m0 + 1, 1) as f64 + d_raw.trunc() - 1.0;
     let time = h_raw.trunc() * 3_600_000.0 + min_raw.trunc() * 60_000.0 + s_raw.trunc() * 1_000.0 + ms_raw.trunc();
     day * 86_400_000.0 + time
 }
+
+/// Far beyond any valid date, but its days are still exact numbers
+const MAX_YEAR: f64 = 1e12;
 
 pub(super) const DATE_DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 

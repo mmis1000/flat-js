@@ -338,7 +338,7 @@ export function searchFunctionAndScope(node: ts.Node, parentMap: ParentMap, func
     visit(node)
 }
 
-export function resolveScopes(node: ts.Node, parentMap: ParentMap, functions: Functions, scopes: Scopes, withStrict = false, anonymousDefault?: string) {
+export function resolveScopes(node: ts.Node, parentMap: ParentMap, functions: Functions, scopes: Scopes, withStrict = false, anonymousDefault?: string, bindsOuterName = true) {
     const getOwningFunctionBodyScope = (current: ts.Node) => {
         const fn = findAncient(current, parentMap, (ancestor): ancestor is VariableRoot => functions.has(ancestor as VariableRoot)) as VariableRoot | undefined
         if (fn == null) {
@@ -466,7 +466,9 @@ export function resolveScopes(node: ts.Node, parentMap: ParentMap, functions: Fu
             }
         }
 
-        if (ts.isFunctionExpression(current) && current.name) {
+        // The name of the outermost function of `new Function` is not visible in it
+        const isOuter = !bindsOuterName && parentMap.get(parentMap.get(current)?.node!)?.node.parent === node
+        if (ts.isFunctionExpression(current) && current.name && !isOuter) {
             const scope = scopes.get(current)
             if (scope === undefined) {
                 throw new Error('unresolvable variable')

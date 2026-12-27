@@ -59,6 +59,7 @@ impl Vm {
                         source: src,
                         direct: direct_eval,
                         compile_flags,
+                        body_start: 0,
                         ret_dst,
                         override_proto: None,
                         caller_realm_id: prev_realm,
@@ -76,11 +77,13 @@ impl Vm {
                         | B_ASYNC_GENERATOR_FUNCTION_CTOR
                 ) {
                     let mut params = Vec::new();
+                    let mut params_len = 0;
                     let mut body = Vec::new();
                     if arg_count > 0 {
                         for i in 0..arg_count - 1 {
                             let sr = value_to_string(self.stack[arg_start + i], &self.heap, &mut self.strings, &self.wk);
                             params.push(self.strings.get(sr).to_wtf8());
+                            params_len += self.strings.len_of(sr) + (i > 0) as usize;
                         }
                         let bsr = value_to_string(self.stack[arg_start + arg_count - 1], &self.heap, &mut self.strings, &self.wk);
                         body = self.strings.get(bsr).to_wtf8();
@@ -92,7 +95,9 @@ impl Vm {
                         _ => "function",
                     };
                     let start = format!("({prefix} anonymous(");
-                    let src = [start.as_bytes(), &params.join(&b','), b"\n) {\n", &body, b"\n})"].concat();
+                    let middle = "\n) {\n";
+                    let body_start = start.len() + params_len + middle.len();
+                    let src = [start.as_bytes(), &params.join(&b','), middle.as_bytes(), &body, b"\n})"].concat();
                     // Support subclassing via super(): set [[Prototype]] to newTarget.prototype
                     let default_proto = match id {
                         B_GENERATOR_FUNCTION_CTOR => self.realm.generator_function_proto,
@@ -113,6 +118,7 @@ impl Vm {
                         source: src,
                         direct: false,
                         compile_flags: 0,
+                        body_start: body_start as u32,
                         ret_dst,
                         override_proto,
                         caller_realm_id: prev_realm,

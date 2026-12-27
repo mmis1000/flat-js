@@ -221,7 +221,7 @@ impl Vm {
                 self.realm.object_proto,
             );
             // Modules of this realm are loaded by the same host, which keeps them apart by the realm
-            for shared in ["hostImport", "shadowRealms"] {
+            for shared in ["hostImport", "shadowRealms", "states"] {
                 let key = self.strings.intern_str(shared);
                 if let Some(d) = self.heap.own_props(self.internals).and_then(|p| prop_list_get(p, PropKey::Str(key)).copied()) {
                     self.heap.define_own_str_prop(internals, key, d);

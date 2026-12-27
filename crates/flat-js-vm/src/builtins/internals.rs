@@ -456,6 +456,7 @@ pub fn make_stdlib_internals(
     def_method(heap, strings, function_proto, obj, "bind", B_VM_BIND, 2);
     def_method(heap, strings, function_proto, obj, "promiseThen", B_VM_PROMISE_THEN, 3);
     def_method(heap, strings, function_proto, obj, "regexpFlags", B_VM_REGEXP_FLAGS, 1);
+    def_method(heap, strings, function_proto, obj, "regexpPattern", B_VM_REGEXP_PATTERN, 1);
     def_method(heap, strings, function_proto, obj, "regexpMatch", B_VM_REGEXP_MATCH, 3);
     def_method(heap, strings, function_proto, obj, "regexpTest", B_VM_REGEXP_TEST, 2);
     def_method(heap, strings, function_proto, obj, "collate", B_VM_COLLATE, 4);

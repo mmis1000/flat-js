@@ -4806,6 +4806,10 @@ static SCX_TULU_TIGALARI: [Interval; 16] = [
     r(70599, 70602), r(70604, 70613), r(70615, 70616), r(70625, 70626),
 ];
 
+static SCRIPT_KATAKANA_OR_HIRAGANA: [Interval; 0] = [
+    
+];
+
 #[derive(Debug, Clone, Copy)]
 pub enum UnicodePropertyBinary {
     Alphabetic,
@@ -5290,6 +5294,7 @@ pub enum UnicodePropertyValueScript {
     TaiYo,
     TolongSiki,
     Unknown,
+    KatakanaOrHiragana,
 }
 
 pub(crate) fn unicode_property_value_script_from_str(s: &str) -> Option<UnicodePropertyValueScript> {
@@ -5470,6 +5475,7 @@ pub(crate) fn unicode_property_value_script_from_str(s: &str) -> Option<UnicodeP
         "Tai_Yo" | "Tayo" => Some(TaiYo),
         "Tolong_Siki" | "Tols" => Some(TolongSiki),
         "Unknown" | "Zzzz" => Some(Unknown),
+        "Katakana_Or_Hiragana" | "Hrkt" => Some(KatakanaOrHiragana),
         _ => None,
     }
 }
@@ -5652,6 +5658,7 @@ pub(crate) fn script_value_ranges(value: &UnicodePropertyValueScript) -> &'stati
         TaiYo => &SCRIPT_TAI_YO,
         TolongSiki => &SCRIPT_TOLONG_SIKI,
         Unknown => &SCRIPT_UNKNOWN,
+        KatakanaOrHiragana => &SCRIPT_KATAKANA_OR_HIRAGANA,
     }
 }
 
@@ -5833,6 +5840,7 @@ pub(crate) fn script_extensions_value_ranges(value: &UnicodePropertyValueScript)
         TaiYo => &SCRIPT_TAI_YO,
         TolongSiki => &SCRIPT_TOLONG_SIKI,
         Unknown => &SCRIPT_UNKNOWN,
+        KatakanaOrHiragana => &SCRIPT_KATAKANA_OR_HIRAGANA,
     }
 }
 
