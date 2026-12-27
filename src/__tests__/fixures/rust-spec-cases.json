@@ -1,0 +1,1227 @@
+{
+    "Typed binding accepted in a script": [
+        {"kind": "body", "code": "return eval(\"let x: number = 42; x\")", "expected": "throws SyntaxError"}
+    ],
+    "SameValue mistakes BigInt handles for integer values": [
+        {"kind": "body", "code": "return Object.is(3n,1n+2n)", "expected": "true"},
+        {"kind": "body", "code": "let x=10000000000n,y=9999999999n+1n;return [x===y,x==y,Object.is(x,y),[x].includes(y),[x].indexOf(y),new Set([x,y]).size]", "expected": "[true,true,true,true,0,1]"}
+    ],
+    "Reflect operations coerce an ordinary length property": [
+        {"kind": "body", "code": "return Reflect.defineProperty({},\"length\",{value:Symbol()})", "expected": "true"},
+        {"kind": "body", "code": "let a={};let v={valueOf(){throw new URIError}};return [Reflect.set(a,\"length\",v),v===a.length]", "expected": "[true,true]"},
+        {"kind": "body", "code": "const a=Object.create({});let n=0, val={valueOf(){n++;return 1}};Reflect.set(a,\"length\",val);return [a.length===val,n]", "expected": "[true,0]"}
+    ],
+    "An invalid array length becomes a false result": [
+        {"kind": "body", "code": "return Reflect.defineProperty([],\"length\",{value:undefined})", "expected": "throws RangeError"},
+        {"kind": "body", "code": "return Reflect.set([], \"length\",undefined)", "expected": "throws RangeError"},
+        {"kind": "body", "code": "let p=new Proxy([],{});return Reflect.set(p, \"length\",undefined)", "expected": "throws RangeError"},
+        {"kind": "body", "code": "return Reflect.set({length:1}, \"length\",undefined,[])", "expected": "throws RangeError"}
+    ],
+    "Large positive exponents reject constant-size BigInt results": [
+        {"kind": "body", "code": "return String(1n ** 4294967296n)", "expected": "\"1\""},
+        {"kind": "body", "code": "return String((-1n) ** 4294967297n)", "expected": "\"-1\""},
+        {"kind": "body", "code": "return String(0n ** 4294967296n)", "expected": "\"0\""}
+    ],
+    "Shifts of zero fail for a multiword count": [
+        {"kind": "body", "code": "return String(0n << 4294967296n)", "expected": "\"0\""},
+        {"kind": "body", "code": "return String(0n >> -4294967296n)", "expected": "\"0\""}
+    ],
+    "Out-of-range primitive string index skips a prototype property": [
+        {"kind": "body", "code": "String.prototype[3]=23;return \"abc\"[3]", "expected": "23"}
+    ],
+    "Symbol description cannot be deleted observably": [
+        {"kind": "body", "code": "delete Symbol.prototype.description;return typeof Symbol(\"x\").description", "expected": "\"undefined\""}
+    ],
+    "Map and Set size override own data properties": [
+        {"kind": "body", "code": "let m=new Map();Object.defineProperty(m,\"size\",{value:42});return [m.size,Reflect.get(m,\"size\")]", "expected": "[42,42]"},
+        {"kind": "body", "code": "let m=new Set();Object.defineProperty(m,\"size\",{value:42});return [m.size,Reflect.get(m,\"size\")]", "expected": "[42,42]"}
+    ],
+    "Prototype exotic methods skipped on array holes and primitives": [
+        {"kind": "body", "code": "Object.setPrototypeOf(Number.prototype,new Proxy({},{get(){return 10}}));return (1).x", "expected": "10"}
+    ],
+    "An inherited proxy is invisible to with resolution": [
+        {"kind": "body", "code": "let obj={x:3};with(Object.create(new Proxy(obj,{}))){return x}", "expected": "3"}
+    ],
+    "Super misses indexed exotic own properties": [
+        {"kind": "body", "code": "let p=Object.assign([3],{q:1});let o={__proto__:p,m(){return [super[0],super.length]}};return o.m()", "expected": "[3,1]"},
+        {"kind": "body", "code": "let p=new Uint8Array([4]);let o={__proto__:p,m(){return super[0]}};return o.m()", "expected": "4"}
+    ],
+    "Primitive string assignment invokes an inherited setter for a character": [
+        {"kind": "body", "code": "let a=0;Object.defineProperty(String.prototype,\"0\",{set(v){a=v}});\"a\"[0]=2;return a", "expected": "0"}
+    ],
+    "An unresolved sloppy assignment extends a non-extensible global": [
+        {"kind": "body", "code": "Object.preventExtensions(globalThis);missing_905=4;return Object.hasOwn(globalThis,\"missing_905\")", "expected": "false"}
+    ],
+    "BigInt keys address a second property instead of an element": [
+        {"kind": "body", "code": "let a=[1];return [a[0n],0n in Object(a),Reflect.has(Object(a),0n)]", "expected": "[1,true,true]"},
+        {"kind": "body", "code": "let a=new Uint8Array([1]);return [a[0n],0n in Object(a),Reflect.has(Object(a),0n)]", "expected": "[1,true,true]"},
+        {"kind": "body", "code": "let a=\"a\";return [a[0n],0n in Object(a),Reflect.has(Object(a),0n)]", "expected": "[\"a\",true,true]"},
+        {"kind": "body", "code": "let a=[1];a[0n]=3;return [a[0],a[0n],Object.keys(a)]", "expected": "[3,3,[\"0\"]]"},
+        {"kind": "body", "code": "let a=new Uint8Array([1]);a[0n]=3;return [a[0],a[0n],Object.keys(a)]", "expected": "[3,3,[\"0\"]]"},
+        {"kind": "body", "code": "let a=[1];delete a[0n];return 0 in a", "expected": "false"},
+        {"kind": "body", "code": "let a=new Uint8Array([5]);return [delete a[0],delete a[0n],delete a[-0],delete a['-0'],Reflect.deleteProperty(a,0n)]", "expected": "[false,false,false,true,false]"},
+        {"kind": "body", "code": "let a=new Uint8Array([5]);let q=Object.getOwnPropertyDescriptor(a,0n);return [a[0n],0n in a,q.value]", "expected": "[5,true,5]"}
+    ],
+    "Leading plus treated as part of an index": [
+        {"kind": "body", "code": "let a=[1];Object.defineProperty(a,\"+0\",{value:4});return [a[0],a[\"+0\"],a.length]", "expected": "[1,4,1]"},
+        {"kind": "body", "code": "let a={z:1,\"+1\":2};return Object.keys(a)", "expected": "[\"z\",\"+1\"]"},
+        {"kind": "body", "code": "let a=[];Object.defineProperty(a,'+1',{value:3,enumerable:true,configurable:true,writable:true});return [a.length,Object.keys(a),a['+1'],a[1]]", "expected": "[0,[\"+1\"],3,\"<undefined>\"]"},
+        {"kind": "body", "code": "let a=[];Object.defineProperty(a,'+1',{value:3,enumerable:true});return [a.length,Object.keys(a),a['+1'],a[1]]", "expected": "[0,[\"+1\"],3,\"<undefined>\"]"},
+        {"kind": "body", "code": "let a=new Uint8Array([5]);a.z=1;a['+1']=2;a['+0']=3;return Reflect.ownKeys(a)", "expected": "[\"0\",\"z\",\"+1\",\"+0\"]"}
+    ],
+    "Array length assignment throws RangeError for BigInt and Symbol": [
+        {"kind": "body", "code": "let a=[];a.length=1n;return a.length", "expected": "throws TypeError"},
+        {"kind": "body", "code": "let a=[];a.length=Symbol();return a.length", "expected": "throws TypeError"}
+    ],
+    "Reflect.apply and construct skip argument list coercion and inherited getters": [
+        {"kind": "body", "code": "function f(){arguments.length=1n;return Reflect.apply((a)=>a,null,arguments)}return f(2)", "expected": "throws TypeError"},
+        {"kind": "body", "code": "function f(){delete arguments[0];Object.setPrototypeOf(arguments,{get 0(){return 42}});return Reflect.apply((a)=>a,null,arguments)}return f(2)", "expected": "42"},
+        {"kind": "body", "code": "function f(){arguments.length={valueOf(){throw new RangeError()}};return Reflect.apply((a)=>a,null,arguments)}return f(2)", "expected": "throws RangeError"},
+        {"kind": "body", "code": "function f(){arguments.length=1n;return Reflect.construct(function F(a){this.x=a},arguments).x}return f(2)", "expected": "throws TypeError"},
+        {"kind": "body", "code": "function f(){delete arguments[0];Object.setPrototypeOf(arguments,{get 0(){return 42}});return Reflect.construct(function F(a){this.x=a},arguments).x}return f(2)", "expected": "42"},
+        {"kind": "body", "code": "function f(){arguments.length={valueOf(){throw new RangeError()}};return Reflect.construct(function F(a){this.x=a},arguments).x}return f(2)", "expected": "throws RangeError"}
+    ],
+    "Frozen arguments still follow a parameter binding": [
+        {"kind": "body", "code": "return (function(a){Object.freeze(arguments);a=4;return arguments[0]})(2)", "expected": "2"}
+    ],
+    "A non-extensible dense array is called sealed": [
+        {"kind": "body", "code": "let a=Object.preventExtensions([2]);return [Object.isFrozen(a),Object.isSealed(a)]", "expected": "[false,false]"}
+    ],
+    "Proxy validation rejects numerically equal BigInts": [
+        {"kind": "body", "code": "let t=Object.freeze({a:1n}),p=new Proxy(t,{get(){return 1n+0n}});return Reflect.get(p,\"a\")===1n", "expected": "true"},
+        {"kind": "body", "code": "let t=Object.freeze({a:1n}),p=new Proxy(t,{set(){return true}});return Reflect.set(p,\"a\",1n+0n)", "expected": "true"},
+        {"kind": "body", "code": "let t=Object.freeze({a:1n}),p=new Proxy(t,{defineProperty(){return true}});return Reflect.defineProperty(p,\"a\",{value:1n+0n})", "expected": "true"}
+    ],
+    "Enumerable getters can reveal a later key that values skips": [
+        {"kind": "body", "code": "let o={get a(){Object.defineProperty(this,\"b\",{enumerable:true});return 1}};Object.defineProperty(o,\"b\",{configurable:true,value:2});return Object.values(o)", "expected": "[1,2]"}
+    ],
+    "A String wrapper claims a plus-prefixed own index": [
+        {"kind": "body", "code": "return Object.hasOwn(new String(\"ab\"),\"+1\")", "expected": "false"}
+    ],
+    "Iterator.from wraps a primitive after its method is removed": [
+        {"kind": "body", "code": "delete String.prototype[Symbol.iterator];Iterator.from(\"hi\");return 1", "expected": "throws TypeError"}
+    ],
+    "Iterator opening admits a primitive result": [
+        {"kind": "body", "code": "Number.prototype.next=()=>({done:true});let it={[Symbol.iterator](){return 1}};return [...it]", "expected": "throws TypeError"},
+        {"kind": "body", "code": "Number.prototype.next=()=>({done:true});let it={[Symbol.iterator](){return 1}};return (()=>{for(let x of it){}return 1})()", "expected": "throws TypeError"},
+        {"kind": "body", "code": "let n=0;try{let []={[Symbol.iterator](){return 1}}}catch(e){return e.name}return n", "expected": "\"TypeError\""}
+    ],
+    "Iterator acquisition defers or repeats the next lookup": [
+        {"kind": "body", "code": "return (async()=>{let n=0;let it={[Symbol.asyncIterator](){return this},get next(){n++;return ()=>({done:n>1,value:n})}};let i=0;for await(let x of it){if(++i===2)break}return n})()", "expected": "1"},
+        {"kind": "body", "code": "let n=0;let it={[Symbol.iterator](){return this},get next(){n++;return ()=>({done:true})}};let []=it;return n", "expected": "1"}
+    ],
+    "Closing an iterator backed by a proxy can fail before calling return": [
+        {"kind": "body", "code": "let a=[];let it=new Proxy({[Symbol.iterator](){return this},next(){return {done:false}},return(){a.push(1);return {}}},{get:Reflect.get});for(let i of it)break;return a", "expected": "[1]"},
+        {"kind": "body", "code": "let a=[];let it=new Proxy({[Symbol.iterator](){return this},next(){return {done:false}},return(){a.push(1);return {}}},{get(t,k,r){a.push(String(k));return Reflect.get(t,k,r)}});try{for(let i of it)break}catch(e){a.push(e.message)}return a", "expected": "[\"Symbol(Symbol.iterator)\",\"next\",\"return\",1]"},
+        {"kind": "body", "code": "let a=[];let it=new Proxy({[Symbol.iterator](){return this},next(){return {done:false}},return(){a.push(1);return {}}},{get:Reflect.get});try{for(let i of it)break}catch(e){a.push(e.message)}return a", "expected": "[1]"},
+        {"kind": "body", "code": "let a=[];let it=new Proxy({[Symbol.iterator](){return this},next(){return {done:false}},return(){a.push(1);return {}}},{get(t,k,r){if(k==='return')a.push([typeof t,typeof r,arguments.length]);return Reflect.get(t,k,r)}});try{for(let i of it)break}catch(e){a.push(e.name)}return a", "expected": "[[\"object\",\"object\",3],1]"}
+    ],
+    "Delegation ignores proxy lookups on the iterable and iterator": [
+        {"kind": "body", "code": "let a=[];let it=new Proxy({[Symbol.iterator](){return this},next(){return {done:false}},return(){a.push(1);return {}}},{get:Reflect.get});let i=(function*(){yield*it})();try{i.next();i.throw(1)}catch(e){a.push(e.name)}return a", "expected": "[1,\"TypeError\"]"},
+        {"kind": "body", "code": "let it={ [Symbol.iterator](){return new Proxy({next(){return {done:false,value:4}}},{get:Reflect.get})}};return(function*(){yield*it})().next().value", "expected": "4"},
+        {"kind": "body", "code": "let i=(function*(){yield*new Proxy([1],{get:Reflect.get})})();return i.next().value", "expected": "1"},
+        {"kind": "body", "code": "let a=[];let it={[Symbol.iterator](){return new Proxy({next(){return {done:false}},return(){a.push(1);return {}}},{get(t,k,r){a.push(k);return Reflect.get(t,k,r)}})}};let i=(function*(){yield* it})();try{i.next();i.throw(1)}catch(e){a.push(e.name)}return a", "expected": "[\"next\",\"throw\",\"return\",1,\"TypeError\"]"}
+    ],
+    "Delegation substitutes defaults for proxy result properties": [
+        {"kind": "body", "code": "let i=(function*(){yield* {[Symbol.iterator](){return this},next(){return new Proxy({done:false,value:4},{get:Reflect.get})}}})();return [i.next().value,i.next().done]", "expected": "[4,false]"},
+        {"kind": "body", "code": "let i=(function*(){return yield* {[Symbol.iterator](){return this},next(){return new Proxy({done:true,value:4},{get:Reflect.get})}}})();return i.next().value", "expected": "4"}
+    ],
+    "Async yield* does not await close after a missing throw": [
+        {"kind": "body", "code": "return (async()=>{let a=[];let it={[Symbol.asyncIterator](){return this},next(){return {done:false}},return(){let p=Promise.resolve().then(()=>{a.push(1);throw 9});p.catch(()=>{});return p}};let i=(async function*(){yield* it})();await i.next();try{await i.throw(2)}catch(e){a.push(e.name||e)}return a})()", "expected": "[1,9]"}
+    ],
+    "Delegated async steps skip the promise constructor check": [
+        {"kind": "body", "code": "return (async()=>{let p=Promise.resolve({done:true,value:1});Object.defineProperty(p,\"constructor\",{get(){throw 2}});let i=(async function*(){return yield* {[Symbol.asyncIterator](){return this},next(){return p}}})();try{return (await i.next()).value}catch(e){return e}})()", "expected": "2"}
+    ],
+    "Disposal checks the heap variant instead of callability": [
+        {"kind": "body", "code": "let n=0;try{using x={[Symbol.dispose]:new Proxy({},{})};n=1}catch(e){return [n,e.name]}", "expected": "[0,\"TypeError\"]"},
+        {"kind": "body", "code": "let {resolve}=Promise.withResolvers();{using x={[Symbol.dispose]:resolve}}return true", "expected": "true"}
+    ],
+    "Suppressed errors from using lack their brand and hide nothing": [
+        {"kind": "body", "code": "try{using x={[Symbol.dispose](){throw 1}};throw 2}catch(e){return [e instanceof SuppressedError,Error.isError(e),Object.keys(e),e.error,e.suppressed]}", "expected": "[true,true,[],1,2]"}
+    ],
+    "Async disposal skips the promise constructor check": [
+        {"kind": "body", "code": "return (async()=>{let p=Promise.resolve(1);Object.defineProperty(p,\"constructor\",{get(){throw 2}});try{await using x={[Symbol.asyncDispose](){return p}}}catch(e){return e}return 0})()", "expected": "2"}
+    ],
+    "Null await using declarations suspend too often and too early": [
+        {"kind": "body", "code": "return (async()=>{let a=[];let p=(async()=>{await using x=null;await using y=null;})().then(()=>a.push(\"done\"));Promise.resolve().then(()=>a.push(1)).then(()=>a.push(2));await p;await 0;return a})()", "expected": "[1,\"done\",2]"},
+        {"kind": "body", "code": "return (async()=>{let a=[];let p=(async()=>{await using x={[Symbol.asyncDispose](){a.push(1)}};await using y=null})();a.push(2);await p;return a})()", "expected": "[1,2]"}
+    ],
+    "AsyncDisposableStack resumes too early after a synchronous throw": [
+        {"kind": "body", "code": "return (async()=>{let a=[],d=new AsyncDisposableStack();d.defer(()=>{a.push(\"next\")});d.use({[Symbol.dispose](){throw 1}});let p=d.disposeAsync().catch(()=>{});a.push(\"caller\");await p;return a})()", "expected": "[\"caller\",\"next\"]"}
+    ],
+    "Reflect.deleteProperty claims a sealed or frozen element was deleted": [
+        {"kind": "body", "code": "let a=Object.seal([9]);return [Reflect.deleteProperty(a,0),0 in a,a[0]]", "expected": "[false,true,9]"},
+        {"kind": "body", "code": "let a=Object.freeze([9]);return [Reflect.deleteProperty(a,0),a[0],Object.keys(a)]", "expected": "[false,9,[\"0\"]]"}
+    ],
+    "Deleting a string index or length incorrectly succeeds": [
+        {"kind": "body", "code": "return [delete 'ab'[0],delete 'ab'.length,delete 'ab'.nothing]", "expected": "[false,false,true]"},
+        {"kind": "body", "code": "return (function(){'use strict';return delete 'x'[0]})()", "expected": "throws TypeError"}
+    ],
+    "Object spread copies a stale mapped argument": [
+        {"kind": "body", "code": "return (function(v){v=8;return [{...arguments}[0],arguments[0]]})(1)", "expected": "[8,8]"}
+    ],
+    "Array spread preserves holes instead of creating properties": [
+        {"kind": "body", "code": "let a=[...Array(2)];return [a.length,0 in a,Object.keys(a)]", "expected": "[2,true,[\"0\",\"1\"]]"},
+        {"kind": "body", "code": "let b=[0,,2];let a=[1,...b];return [a.length,2 in a,Object.keys(a)]", "expected": "[4,true,[\"0\",\"1\",\"2\",\"3\"]]"}
+    ],
+    "Arguments objects take their iterator from a mutable prototype": [
+        {"kind": "body", "code": "let v=Array.prototype.values;delete Array.prototype[Symbol.iterator];return (function(){'use strict';return arguments[Symbol.iterator]===v})()", "expected": "true"},
+        {"kind": "body", "code": "let v=Array.prototype.values;Array.prototype[Symbol.iterator]=null;return (function(){return arguments[Symbol.iterator]===v})()", "expected": "true"}
+    ],
+    "An omitted duplicate parameter incorrectly aliases the first argument": [
+        {"kind": "body", "code": "return (function(a,a){let x=[typeof a,arguments[0]];a=7;return [...x,arguments[0]]})(1)", "expected": "[\"undefined\",1,1]"}
+    ],
+    "A string boxed for sloppy this lacks its own length and characters": [
+        {"kind": "body", "code": "return (function(){return [Reflect.ownKeys(this),Object.keys(this),this.length,delete this[0],this[0]]}).call('x')", "expected": "[[\"0\",\"length\"],[\"0\"],1,false,\"x\"]"},
+        {"kind": "body", "code": "return (function(){return [Reflect.defineProperty(this,\"0\",{value:\"X\"}),Reflect.defineProperty(this,\"length\",{value:7}),this[0],this.length]}).call(\"a\")", "expected": "[false,false,\"a\",1]"}
+    ],
+    "A bound newTarget loses its realm after 16 wrappers": [
+        {"kind": "realm", "code": "let r=otherGlobal(),f=r.Object;for(let i=0;i<16;i++)f=f.bind(null);return Object.getPrototypeOf(Reflect.construct(function(){},[],f))===r.Object.prototype", "expected": "true"}
+    ],
+    "Foreign Object.prototype can acquire a new parent": [
+        {"kind": "realm", "code": "let r=otherGlobal();return Reflect.setPrototypeOf(r.Object.prototype,{})", "expected": "false"}
+    ],
+    "A foreign %ThrowTypeError% appears extensible": [
+        {"kind": "realm", "code": "let r=otherGlobal(),t=Object.getOwnPropertyDescriptor(r.Function.prototype,'caller').get;return [Object.isExtensible(t),Reflect.defineProperty(t,'extra',{value:1})]", "expected": "[false,false]"},
+        {"kind": "realm", "code": "let r=otherGlobal(),t=Object.getOwnPropertyDescriptor(r.Function.prototype,\"caller\").get;return [r.Object.isExtensible(t),Object.isExtensible(t),Object.isFrozen(t)]", "expected": "[false,false,true]"}
+    ],
+    "Prototype lookup for newTarget skips a proxy in the chain": [
+        {"kind": "body", "code": "let p={},seen=[];let f=function(){}.bind(null);Object.setPrototypeOf(f,new Proxy({prototype:p},{get(t,k,r){seen.push(k);return t[k]}}));let x=Reflect.construct(function(){},[],f);return [Object.getPrototypeOf(x)===p,seen]", "expected": "[true,[\"prototype\"]]"},
+        {"kind": "body", "code": "let p={},seen=[];let f=function(){}.bind(null);Object.setPrototypeOf(f,new Proxy({prototype:p},{get(t,k,r){seen.push(k);return t[k]}}));let x=Reflect.construct(Array,[],f);return [Object.getPrototypeOf(x)===p,seen]", "expected": "[true,[\"prototype\"]]"}
+    ],
+    "A revoked proxy hidden by bind is accepted as newTarget": [
+        {"kind": "body", "code": "let r=Proxy.revocable(function(){},{}),nt=r.proxy.bind(null);r.revoke();Reflect.construct(function(){},[()=>{}],nt);return 1", "expected": "throws TypeError"},
+        {"kind": "body", "code": "let r=Proxy.revocable(function(){},{}),nt=r.proxy.bind(null);r.revoke();Reflect.construct(Array,[()=>{}],nt);return 1", "expected": "throws TypeError"},
+        {"kind": "body", "code": "let r=Proxy.revocable(function(){},{}),nt=r.proxy.bind(null);r.revoke();Reflect.construct(Object,[()=>{}],nt);return 1", "expected": "throws TypeError"},
+        {"kind": "body", "code": "let r=Proxy.revocable(function(){},{}),nt=r.proxy.bind(null);r.revoke();Reflect.construct(Promise,[()=>{}],nt);return 1", "expected": "throws TypeError"}
+    ],
+    "Namespace spread copies the placeholder for an export": [
+        {"kind": "module", "code": "import * as ns from \"a\";ns.g();globalThis.result=[ns.x,{...ns}.x]", "files": {"a": "export let x=2; export function g(){x++}"}, "expected": "[3,3]"}
+    ],
+    "String descriptor lookup can contradict the own data value": [
+        {"kind": "body", "code": "let o=Object(\"XY\");o.z=5;o[7]=7;o[\"+1\"]=8;return Reflect.ownKeys(o)", "expected": "[\"0\",\"1\",\"7\",\"length\",\"z\",\"+1\"]"},
+        {"kind": "body", "code": "let o=Object(\"XY\");o[\"+1\"]=8;return [o[\"+1\"],Object.getOwnPropertyDescriptor(o,\"+1\").value]", "expected": "[8,8]"}
+    ],
+    "Explicit class constructors create the call error in the caller\u2019s realm": [
+        {"kind": "realm", "code": "let T=TypeError,g=otherGlobal(),U=g.TypeError,F=g.eval('(class C{constructor(){}})');try{F()}catch(e){return [Object.getPrototypeOf(e)===U.prototype,Object.getPrototypeOf(e)===T.prototype,e.name]}", "expected": "[true,false,\"TypeError\"]"}
+    ],
+    "Cross-realm generator entry binds sloppy this to the caller\u2019s global": [
+        {"kind": "realm", "code": "let g=otherGlobal(),f=g.eval('(function*(){yield [this===globalThis,[] instanceof Array]})'),v=f().next().value;return [v[0],v[1],v instanceof g.Array]", "expected": "[true,true,true]"},
+        {"kind": "realm", "code": "let T=Array,g=otherGlobal(),U=g.Array,f=g.eval('(function*(){yield [this===globalThis,[] instanceof Array]})'),v=f().next().value;return [v[0],v[1],Object.getPrototypeOf(v)===U.prototype,Object.getPrototypeOf(v)===T.prototype]", "expected": "[true,true,true,false]"}
+    ],
+    "Async function calls create a promise in the wrong realm": [
+        {"kind": "realm", "code": "let T=Promise,g=otherGlobal(),U=g.Promise,F=g.eval('(async function(){return 1})'),v=F();return [Object.getPrototypeOf(v)===U.prototype,Object.getPrototypeOf(v)===T.prototype]", "expected": "[true,false]"}
+    ],
+    "Returning from foreign instanceof or coercion code changes the active realm": [
+        {"kind": "realm", "code": "let g=otherGlobal(),F=g.eval('(class C{constructor(){}})');try{F()}catch(e){return [e instanceof g.TypeError,e instanceof TypeError]}", "expected": "[true,false]"},
+        {"kind": "realm", "code": "let g=otherGlobal(),F=g.eval('(class C{})');try{F()}catch(e){return [e instanceof g.TypeError,e instanceof TypeError]}", "expected": "[true,false]"},
+        {"kind": "realm", "code": "let g=otherGlobal(),f=g.eval('(async function(){return 2})'),v=f();return [v instanceof g.Promise,v instanceof Promise]", "expected": "[true,false]"},
+        {"kind": "realm", "code": "let g=otherGlobal(),f=g.eval('(async function*(){yield 2})'),v=f().next();return [v instanceof g.Promise,v instanceof Promise]", "expected": "[true,false]"},
+        {"kind": "realm", "code": "let A=Array,T=TypeError,O=Object,g=otherGlobal(),t=new T();let flag=t instanceof g.TypeError;return [flag,T===TypeError,Array===A,O===Object,Object.getPrototypeOf([])===A.prototype]", "expected": "[false,true,true,true,true]"},
+        {"kind": "realm", "code": "let A=Array,g=otherGlobal(),v=new A();let f=v instanceof g.Array;return [f,v instanceof A,v instanceof g.Array,A===Array,g.Array===Array]", "expected": "[false,true,false,true,false]"},
+        {"kind": "realm", "code": "let A=Array,g=otherGlobal(),v=new A();let f=g.Array.isArray(v);return [f,v instanceof A,v instanceof g.Array,A===Array,g.Array===Array]", "expected": "[true,true,false,true,false]"},
+        {"kind": "realm", "code": "let A=Array,g=otherGlobal(),T=g.Array;let f=g.eval('(function(v){return 1})');Number({valueOf:f});return Array===A", "expected": "true"}
+    ],
+    "A changed class parent is ignored by super()": [
+        {"kind": "body", "code": "class A{constructor(){this.a=1}}class B{constructor(){this.a=2}}class C extends A{constructor(){Object.setPrototypeOf(C,B);super()}}return new C().a", "expected": "2"}
+    ],
+    "The body var environment loses parameter values": [
+        {"kind": "body", "code": "return (function(x=5,f=()=>x){var x;let a=x;x=7;return [a,f(),x]})()", "expected": "[5,5,7]"},
+        {"kind": "body", "code": "return (function(a=5){var a;return a})()", "expected": "5"},
+        {"kind": "body", "code": "return (function(a=1){var arguments;return arguments.length})(1,2)", "expected": "2"},
+        {"kind": "body", "code": "return (function({x}={x:2}){var x;return x})()", "expected": "2"}
+    ],
+    "Binding a proxy skips its getPrototypeOf trap": [
+        {"kind": "body", "code": "let o={},a=[],p=new Proxy(function(){},{getPrototypeOf(){a.push('proto');return o},getOwnPropertyDescriptor(t,k){a.push('has '+k);return Reflect.getOwnPropertyDescriptor(t,k)},get(t,k,r){a.push('get '+k);return Reflect.get(t,k,r)}});let b=Function.prototype.bind.call(p,{});return [Object.getPrototypeOf(b)===o,a]", "expected": "[true,[\"proto\",\"has length\",\"get length\",\"get name\"]]"}
+    ],
+    "A different constructor can be mistaken for the foreign Array intrinsic": [
+        {"kind": "realm", "code": "let g=otherGlobal(),F=g.eval('(function F(){})');F.prototype=g.Array.prototype;let hits=0;Object.defineProperty(F,Symbol.species,{get(){hits++;return Array}});let a=[1];a.constructor=F;let x=a.map(v=>v);return hits", "expected": "1"}
+    ],
+    "Array species lookup runs before checking a revoked constructor target": [
+        {"kind": "body", "code": "let b=[];let r=Proxy.revocable(function(){},{});let p=new Proxy(r.proxy,{get(){b.push(1);return Array}});r.revoke();let a=[1];a.constructor=p;try{a.map(x=>x)}catch(e){b.push(e.name)}return b", "expected": "[\"TypeError\"]"}
+    ],
+    "Writes to a sealed array can leave reads and descriptors inconsistent": [
+        {"kind": "body", "code": "let a=Object.seal([1]);a[0]=3;return [a[0],Object.getOwnPropertyDescriptor(a,'0').value,[...a][0],a.map(x=>x)[0]]", "expected": "[3,3,3,3]"}
+    ],
+    "A namespace re-export can be reported deleted": [
+        {"kind": "module", "code": "import * as ns from \"b\";globalThis.result=[Reflect.deleteProperty(ns,\"ns\"),Reflect.deleteProperty(ns,\"no\"),\"ns\" in ns]", "files": {"a": "export let x=1;export function f(){x++}export {x as '2',x as '10'}", "b": "export * as ns from \"a\""}, "expected": "[false,true,true]"},
+        {"kind": "module", "code": "import * as ns from \"b\";try{globalThis.result=delete ns.ns}catch(e){globalThis.result=e.name}", "files": {"a": "export let x=1;export function f(){x++}export {x as '2',x as '10'}", "b": "export * as ns from \"a\""}, "expected": "\"TypeError\""}
+    ],
+    "A namespace containing only namespace re-exports appears frozen": [
+        {"kind": "module", "code": "import * as ns from \"b\";let a=[Object.isSealed(ns),Object.isFrozen(ns)];try{Object.freeze(ns)}catch(e){a.push(e.name)}globalThis.result=a", "files": {"a": "export let x=1;export function f(){x++}export {x as '2',x as '10'}", "b": "export * as ns from \"a\""}, "expected": "[true,false,\"TypeError\"]"}
+    ],
+    "Reflect.defineProperty suppresses a namespace initialization error": [
+        {"kind": "module", "code": "import \"a\";", "files": {"a": "import \"b\";export let x=1;", "b": "import * as ns from \"a\";try{globalThis.result=Reflect.defineProperty(ns,\"x\",{})}catch(e){globalThis.result=e.name}"}, "expected": "\"ReferenceError\""}
+    ],
+    "Namespace spread suppresses an uninitialized binding error": [
+        {"kind": "module", "code": "import \"a\";", "files": {"a": "import \"b\";export let x=1;", "b": "import * as ns from \"a\";try{globalThis.result=({...ns}).x}catch(e){globalThis.result=e.name}"}, "expected": "\"ReferenceError\""}
+    ],
+    "Proxy descriptor validation rejects an equal BigInt": [
+        {"kind": "body", "code": "let o=Object.freeze({x:2n});let p=new Proxy(o,{getOwnPropertyDescriptor(){return {value:1n+1n,enumerable:true}}});return Object.getOwnPropertyDescriptor(p,'x').value===2n", "expected": "true"}
+    ],
+    "Proxy ownKeys drops a key when its target descriptor disappears": [
+        {"kind": "body", "code": "let t=Object.preventExtensions({x:1});let inner=new Proxy(t,{getOwnPropertyDescriptor(t,k){delete t[k]}});return Reflect.ownKeys(new Proxy(inner,{ownKeys(){return ['x']}}))", "expected": "[\"x\"]"},
+        {"kind": "body", "code": "let t=Object.preventExtensions({x:1});let inner=new Proxy(t,{getOwnPropertyDescriptor(t,k){delete t[k]}});return Reflect.ownKeys(new Proxy(inner,{ownKeys(){return []}}))", "expected": "throws TypeError"}
+    ],
+    "Reflect.construct reads newTarget.prototype for Proxy": [
+        {"kind": "body", "code": "let a=[];let nt=new Proxy(function(){},{get(t,k){a.push(k);return t[k]}});let p=Reflect.construct(Proxy,[{x:5},{}],nt);return [p.x,a]", "expected": "[5,[]]"}
+    ],
+    "A generic constructor hook moves prototype lookup before validation": [
+        {"kind": "body", "code": "let a=[];let nt=new Proxy(function(){},{get(t,k){a.push(k);return t[k]}});try{Reflect.construct(Symbol,[2],nt)}catch(e){a.push(e.name)}return a", "expected": "[\"TypeError\"]"},
+        {"kind": "body", "code": "let a=[];let nt=new Proxy(function(){},{get(t,k){a.push(k);return t[k]}});try{Reflect.construct(BigInt,[2],nt)}catch(e){a.push(e.name)}return a", "expected": "[\"TypeError\"]"},
+        {"kind": "body", "code": "let a=[];let nt=new Proxy(function(){},{get(t,k){a.push(k);return t[k]}});try{Reflect.construct(WeakRef,[2],nt)}catch(e){a.push(e.name)}return a", "expected": "[\"TypeError\"]"},
+        {"kind": "body", "code": "let a=[];let nt=new Proxy(function(){},{get(t,k){a.push(k);return t[k]}});try{Reflect.construct(FinalizationRegistry,[2],nt)}catch(e){a.push(e.name)}return a", "expected": "[\"TypeError\"]"},
+        {"kind": "body", "code": "let a=[];let nt=new Proxy(function(){},{get(t,k){a.push(k);return t[k]}});try{Reflect.construct(Function,['!('],nt)}catch(e){a.push(e.name)}return a", "expected": "[\"SyntaxError\"]"}
+    ],
+    "A failing proxy get invariant uses the foreign trap\u2019s realm": [
+        {"kind": "realm", "code": "let g=otherGlobal(),t=Object.freeze({x:1}),p=new Proxy(t,{get:g.eval('(function(){return 3})')}),T=TypeError;try{p.x}catch(e){return [Object.getPrototypeOf(e)===T.prototype,T===TypeError]}", "expected": "[true,true]"}
+    ],
+    "Iterator wrappers reject valid receivers created in another realm": [
+        {"kind": "realm", "code": "let g=otherGlobal(),x=g.Iterator.from({next(){return 3}});return Iterator.from({}).next.call(x)", "expected": "3"},
+        {"kind": "realm", "code": "let g=otherGlobal(),x=g.Iterator.from({next(){return 3},return(){return 4}});return Iterator.from({}).return.call(x)", "expected": "4"}
+    ],
+    "Iterator helpers reject valid cross-realm next and return calls": [
+        {"kind": "realm", "code": "let g=otherGlobal(),x=g.Iterator.from([1]).map(v=>v);let i=[].values().map(x=>x);return i.next.call(x).value", "expected": "1"},
+        {"kind": "realm", "code": "let g=otherGlobal(),x=g.Iterator.from([1]).map(v=>v);let i=[].values().map(x=>x);return i.return.call(x).done", "expected": "true"}
+    ],
+    "Iterator take and drop accept BigInt limits": [
+        {"kind": "body", "code": "let a=[],o={get next(){a.push(\"next\");return ()=>({done:true})},return(){a.push(\"return\");return {}}};try{Iterator.prototype.take.call(o,1n)}catch(e){a.push(e.name)}return a", "expected": "[\"return\",\"TypeError\"]"},
+        {"kind": "body", "code": "let a=[],o={get next(){a.push(\"next\");return ()=>({done:true})},return(){a.push(\"return\");return {}}};try{Iterator.prototype.drop.call(o,1n)}catch(e){a.push(e.name)}return a", "expected": "[\"return\",\"TypeError\"]"}
+    ],
+    "Zip closes the wrong occurrence of a repeated iterator": [
+        {"kind": "body", "code": "let a=[],n=0,x={get next(){let last=n++>0;return ()=>({done:last})},return(){a.push('x');return {}}},y={next(){return {done:false}},return(){a.push('y');return {}}};Iterator.zip([x,y,x]).next();return a", "expected": "[\"y\",\"x\"]"},
+        {"kind": "body", "code": "let a=[],n=0,x={get next(){let last=n++>0;return ()=>({done:last})},return(){a.push('x');return {}}},y={next(){return {done:false}},return(){a.push('y');return {}}};Iterator.zipKeyed({p:x,q:y,r:x}).next();return a", "expected": "[\"y\",\"x\"]"}
+    ],
+    "DisposableStack methods reject a real stack from another realm": [
+        {"kind": "realm", "code": "let g=otherGlobal(),a=new g.DisposableStack();let method=DisposableStack.prototype.adopt;let ret=method.call(a,1,()=>{});return a.disposed", "expected": "false"},
+        {"kind": "realm", "code": "let g=otherGlobal(),a=new g.DisposableStack();let method=DisposableStack.prototype.defer;let ret=method.call(a,()=>{});return a.disposed", "expected": "false"},
+        {"kind": "realm", "code": "let g=otherGlobal(),a=new g.DisposableStack();let method=DisposableStack.prototype.move;let ret=method.call(a);return a.disposed", "expected": "true"},
+        {"kind": "realm", "code": "let g=otherGlobal(),a=new g.DisposableStack();let method=DisposableStack.prototype.use;let ret=method.call(a,null);return a.disposed", "expected": "false"},
+        {"kind": "realm", "code": "let g=otherGlobal(),a=new g.DisposableStack();let method=Object.getOwnPropertyDescriptor(DisposableStack.prototype,\"disposed\").get;let ret=method.call(a);return a.disposed", "expected": "false"},
+        {"kind": "realm", "code": "let g=otherGlobal(),a=new g.DisposableStack();let method=DisposableStack.prototype.dispose;let ret=method.call(a);return a.disposed", "expected": "true"}
+    ],
+    "AsyncDisposableStack methods reject a real stack from another realm": [
+        {"kind": "realm", "code": "let g=otherGlobal(),a=new g.AsyncDisposableStack();let method=AsyncDisposableStack.prototype.adopt;let ret=method.call(a,1,()=>{});return a.disposed", "expected": "false"},
+        {"kind": "realm", "code": "let g=otherGlobal(),a=new g.AsyncDisposableStack();let method=AsyncDisposableStack.prototype.defer;let ret=method.call(a,()=>{});return a.disposed", "expected": "false"},
+        {"kind": "realm", "code": "let g=otherGlobal(),a=new g.AsyncDisposableStack();let method=AsyncDisposableStack.prototype.move;let ret=method.call(a);return a.disposed", "expected": "true"},
+        {"kind": "realm", "code": "let g=otherGlobal(),a=new g.AsyncDisposableStack();let method=AsyncDisposableStack.prototype.use;let ret=method.call(a,null);return a.disposed", "expected": "false"},
+        {"kind": "realm", "code": "let g=otherGlobal(),a=new g.AsyncDisposableStack();let method=Object.getOwnPropertyDescriptor(AsyncDisposableStack.prototype,\"disposed\").get;let ret=method.call(a);return a.disposed", "expected": "false"},
+        {"kind": "realm", "code": "let g=otherGlobal(),a=new g.AsyncDisposableStack();let method=AsyncDisposableStack.prototype.disposeAsync;let ret=method.call(a);ret.catch(()=>{});return a.disposed", "expected": "true"}
+    ],
+    "Moving the stack during a dispose-method getter loses the resource": [
+        {"kind": "body", "code": "let a=new DisposableStack(),b,log=[];a.use({get [Symbol.dispose](){b=a.move();return ()=>log.push(1)}});b.dispose();return log", "expected": "[1]"},
+        {"kind": "body", "code": "return (async()=>{let a=new AsyncDisposableStack(),b,log=[];a.use({get [Symbol.asyncDispose](){b=a.move();return ()=>log.push(1)}});await b.disposeAsync();return log})()", "expected": "[1]"}
+    ],
+    "An abrupt PromiseResolve during stack disposal adds an extra job": [
+        {"kind": "body", "code": "return (async()=>{let a=[],d=new AsyncDisposableStack();d.use(null);let p=Promise.resolve(1);Object.defineProperty(p,'constructor',{get(){throw 2}});d.defer(()=>p);let v=d.disposeAsync().catch(()=>a.push('err'));Promise.resolve().then(()=>a.push(1));await v;await 0;return a})()", "expected": "[\"err\",1]"}
+    ],
+    "Promise jobs omit the recorded callback realm": [
+        {"kind": "realm", "code": "let g=otherGlobal(),f=g.eval('(function(r,j){r(Object.getPrototypeOf(r)===Function.prototype)})');let here=globalThis;Promise.resolve({then:f}).then(x=>here.out=x)", "out": true, "expected": "true"},
+        {"kind": "realm", "code": "let g=otherGlobal(),pair=g.Proxy.revocable(g.eval('(function(){})'),{}),T=g.TypeError,here=globalThis;Promise.resolve().then(pair.proxy).catch(e=>{here.out=Object.getPrototypeOf(e)===T.prototype});pair.revoke()", "out": true, "expected": "true"}
+    ],
+    "Changing Promise.prototype.constructor to a foreign Promise loses species": [
+        {"kind": "realm", "code": "let g=otherGlobal(),p=Promise.resolve(3);Promise.prototype.constructor=g.Promise;let q=p.then(x=>x);return [Object.getPrototypeOf(q)===Promise.prototype,Object.getPrototypeOf(q)===g.Promise.prototype]", "expected": "[false,true]"}
+    ],
+    "New Promise can return the executor\u2019s result": [
+        {"kind": "body", "code": "return new Promise(async resolve=>{resolve(3)})", "expected": "3"},
+        {"kind": "body", "code": "let p=new Promise(async resolve=>{await 0;resolve(4)});return p.then(x=>x)", "expected": "4"},
+        {"kind": "body", "code": "return (async()=>{let a=await new Promise(async r=>{r(3);return 6});return [a]})()", "expected": "[3]"},
+        {"kind": "body", "code": "return (async()=>{let f=function*(r){r(4)},p=new Promise(f);return [p instanceof Promise,typeof p.next]})()", "expected": "[true,\"undefined\"]"}
+    ],
+    "A getter for a proxy executor\u2019s apply trap leaves a promise pending": [
+        {"kind": "body", "code": "let a=new Promise(new Proxy(function(){},{get apply(){return(t,r,args)=>{args[0](9)}}}));return a", "expected": "9"},
+        {"kind": "body", "code": "let log=[];let a=new Promise(new Proxy(function(){},{get apply(){log.push(1);return(t,r,args)=>{log.push(2);args[0](9)}}}));a.then(x=>log.push(x));return Promise.resolve().then(()=>log)", "expected": "[1,2,9]"},
+        {"kind": "body", "code": "let log=[];let a=new Promise(new Proxy(function(r){log.push(1);r(9)},{get apply(){log.push(0)}}));a.then(x=>log.push(x));return Promise.resolve().then(()=>log)", "expected": "[0,1,9]"}
+    ],
+    "Promise combinator element callbacks discard a required return value": [
+        {"kind": "body", "code": "let yes,no;function C(exec){exec(()=> 'R',()=> 'J')}C.resolve=()=>({then(f,j){yes=f;no=j}});Promise.all.call(C,[0]);return yes(4)", "expected": "\"R\""},
+        {"kind": "body", "code": "let yes,no;function C(exec){exec(()=> 'R',()=> 'J')}C.resolve=()=>({then(f,j){yes=f;no=j}});Promise.allSettled.call(C,[0]);return yes(4)", "expected": "\"R\""},
+        {"kind": "body", "code": "let yes,no;function C(exec){exec(()=> 'R',()=> 'J')}C.resolve=()=>({then(f,j){yes=f;no=j}});Promise.allSettled.call(C,[0]);return no(4)", "expected": "\"R\""},
+        {"kind": "body", "code": "let yes,no;function C(exec){exec(()=> 'R',()=> 'J')}C.resolve=()=>({then(f,j){yes=f;no=j}});Promise.any.call(C,[0]);return no(4)", "expected": "\"J\""}
+    ],
+    "Calling %ThrowTypeError% with a sloppy function returns normally": [
+        {"kind": "body", "code": "let t=Object.getOwnPropertyDescriptor(Function.prototype,'caller').get;return typeof t.call(function a(){})", "expected": "throws TypeError"},
+        {"kind": "body", "code": "let t=Object.getOwnPropertyDescriptor(Function.prototype,'arguments').set;return typeof t.call(function a(){},3)", "expected": "throws TypeError"}
+    ],
+    "Dynamic generator and async constructors access prototype before parsing": [
+        {"kind": "body", "code": "let C=Object.getPrototypeOf(function*(){}).constructor;let a=[];let nt=new Proxy(function(){},{get(t,k){a.push(k);return t[k]}});try{Reflect.construct(C,['!('],nt)}catch(e){a.push(e.name)}return a", "expected": "[\"SyntaxError\"]"},
+        {"kind": "body", "code": "let C=Object.getPrototypeOf(async function*(){}).constructor;let a=[];let nt=new Proxy(function(){},{get(t,k){a.push(k);return t[k]}});try{Reflect.construct(C,['!('],nt)}catch(e){a.push(e.name)}return a", "expected": "[\"SyntaxError\"]"},
+        {"kind": "body", "code": "let C=Object.getPrototypeOf(async function(){}).constructor;let a=[];let nt=new Proxy(function(){},{get(t,k){a.push(k);return t[k]}});try{Reflect.construct(C,['!('],nt)}catch(e){a.push(e.name)}return a", "expected": "[\"SyntaxError\"]"}
+    ],
+    "Async-generator return with a primitive settles one job early": [
+        {"kind": "body", "code": "return (async()=>{let a=[],i=(async function*(){})();let p=i.return(1).then(r=>a.push('ret'));Promise.resolve().then(()=>a.push('tick'));await p;await 0;return a})()", "expected": "[\"tick\",\"ret\"]"},
+        {"kind": "body", "code": "return (async()=>{let i=(async function*(){})();await i.next();let a=[],p=i.return(3).then(()=>a.push(\"ret\"));Promise.resolve().then(()=>a.push(\"tick\"));await p;await 0;return a})()", "expected": "[\"tick\",\"ret\"]"}
+    ],
+    "A later next can overtake a pending async-generator return": [
+        {"kind": "body", "code": "return (async()=>{let a=[],i=(async function*(){})();let c=Promise.withResolvers();let p=i.return(c.promise).then(r=>a.push('ret'));let q=i.next().then(r=>a.push('next'));await 0;c.resolve(9);await Promise.all([p,q]);return a})()", "expected": "[\"ret\",\"next\"]"}
+    ],
+    "Queued async-generator returns expose a raw promise or thenable": [
+        {"kind": "body", "code": "return (async()=>{let i=(async function*(){await 0;return 1})();let p=i.next(),q=i.return(Promise.resolve(2));return [(await p).value,(await q).value===2]})()", "expected": "[1,true]"},
+        {"kind": "body", "code": "return (async()=>{let i=(async function*(){await 0;return 1})();let p=i.next(),q=i.return({then(f){f(5)}});await p;return (await q).value===5})()", "expected": "true"}
+    ],
+    "Completed async-generator next skips promise resolution": [
+        {"kind": "body", "code": "return (async()=>{let n=0,i=(async function*(){})();await i.next();Object.defineProperty(Object.prototype,'then',{get(){if(Object.hasOwn(this,'done'))n++},configurable:true});try{await i.next()}finally{delete Object.prototype.then}return n})()", "expected": "1"}
+    ],
+    "Async generator yield and queued return ignore a promise constructor getter": [
+        {"kind": "body", "code": "return (async()=>{let p=Promise.resolve(5);Object.defineProperty(p,'constructor',{get(){throw 7}});let i=(async function*(){yield p})();try{return (await i.next()).value}catch(e){return e}})()", "expected": "7"},
+        {"kind": "body", "code": "return (async()=>{let i=(async function*(){try{yield 1}catch(e){return e}})();let v=Promise.resolve(3);Object.defineProperty(v,\"constructor\",{get(){throw 4}});let p=i.next(),q=i.return(v);await p;let result=await q;return [result.value,result.done]})()", "expected": "[4,true]"}
+    ],
+    "Resumption allocates in the caller\u2019s realm": [
+        {"kind": "realm", "code": "let g=otherGlobal(),O=Object,f=g.eval(\"(async function*(){yield 3})\");let here=globalThis,i=f();i.next().then(r=>{here.out=[r.value,Object.getPrototypeOf(r)===g.Object.prototype,Object.getPrototypeOf(r)===O.prototype]})", "out": true, "expected": "[3,true,false]"},
+        {"kind": "realm", "code": "let g=otherGlobal(),here=globalThis,f=g.eval(\"(async function(){await 0;return []})\");f().then(x=>{here.out=Object.getPrototypeOf(x)===g.Array.prototype})", "out": true, "expected": "true"},
+        {"kind": "realm", "code": "let g=otherGlobal(),f=g.eval(\"(function*(){yield []})\"),i=f();let r=(function*(){}()).next.call(i);return [Object.getPrototypeOf(r.value)===g.Array.prototype,Object.getPrototypeOf(r)===g.Object.prototype]", "expected": "[true,true]"}
+    ],
+    "DataView rechecks the buffer at the wrong time during length conversion": [
+        {"kind": "body", "code": "const b=new ArrayBuffer(2,{maxByteLength:8});return new DataView(b,1,{valueOf(){b.resize(8);return 2}}).byteLength", "expected": "throws RangeError"},
+        {"kind": "body", "code": "const b=new ArrayBuffer(4,{maxByteLength:8}), C=new Proxy(function(){},{get(){throw new URIError()}});return Reflect.construct(DataView,[b,2,{valueOf(){b.resize(1);return 2}}],C)", "expected": "throws URIError"},
+        {"kind": "body", "code": "const b=new ArrayBuffer(4);return new DataView(b,0,{valueOf(){b.transfer();return 10}}).byteLength", "expected": "throws RangeError"}
+    ],
+    "Atomics.isLockFree wraps the byte count to a 32-bit integer": [
+        {"kind": "body", "code": "return [Atomics.isLockFree(2**32+4),Atomics.isLockFree(4.9),Atomics.isLockFree(4-2**32)]", "expected": "[false,true,false]"}
+    ],
+    "Raw JSON values lose their brand across realms": [
+        {"kind": "realm", "code": "return JSON.isRawJSON(otherGlobal().JSON.rawJSON(\"123\"))", "expected": "true"},
+        {"kind": "realm", "code": "return JSON.stringify({x:otherGlobal().JSON.rawJSON(\"123\")})", "expected": "\"{\\\"x\\\":123}\""},
+        {"kind": "realm", "code": "return otherGlobal().JSON.stringify(JSON.rawJSON(\"1e3\"))", "expected": "\"1e3\""}
+    ],
+    "Set predicates skip closing a native keys iterator on an early return": [
+        {"kind": "body", "code": "const a=new Set([1,2]), b=new Set([1]);let n=0;Object.getPrototypeOf(b.keys()).return=function(){n++;return {}};return [a.isDisjointFrom(b),n]", "expected": "[false,1]"},
+        {"kind": "body", "code": "const a=new Set([1]), b=new Set([2]);let n=0;Object.getPrototypeOf(b.keys()).return=function(){n++;return {}};return [a.isSupersetOf(b),n]", "expected": "[false,1]"},
+        {"kind": "body", "code": "const a=new Set([1]), b=new Set([2]);Object.getPrototypeOf(b.keys()).return=function(){throw new URIError};return a.isSupersetOf(b)", "expected": "throws URIError"},
+        {"kind": "body", "code": "const a=new Set([1,2]), b=new Set([1]);Object.defineProperty(Object.getPrototypeOf(b.keys()),\"return\",{get(){throw new URIError}});return a.isDisjointFrom(b)", "expected": "throws URIError"}
+    ],
+    "Array.from ignores an Array constructor from a different realm": [
+        {"kind": "realm", "code": "const o=otherGlobal(); const a=Array.from.call(o.Array,[1]); return Object.getPrototypeOf(a)===o.Array.prototype", "expected": "true"},
+        {"kind": "realm", "code": "const o=otherGlobal(); const a=Array.from.call(o.Array,new Set([1])); return Object.getPrototypeOf(a)===o.Array.prototype", "expected": "true"}
+    ],
+    "Radix conversion can miss the binary64 interval or emit excess digits": [
+        {"kind": "body", "code": "return (0.8).toString(6)", "expected": "\"0.44444444444444444445\""},
+        {"kind": "body", "code": "return (4/5).toString(6)", "expected": "\"0.44444444444444444445\""},
+        {"kind": "body", "code": "return (0.5).toString(29)", "expected": "\"0.eeeeeeeeeef\""},
+        {"kind": "body", "code": "return (0.9).toString(13)", "expected": "\"0.b913b913b913b9\""},
+        {"kind": "body", "code": "return (2**56).toString(36)", "expected": "\"jpia9pm8jr0\""}
+    ],
+    "U+0085 separates tokens in script input": [
+        {"kind": "body", "code": "return eval(\"1\\u0085+1\")", "expected": "throws SyntaxError"}
+    ],
+    "Setters accept rest parameters": [
+        {"kind": "body", "code": "return eval(\"class C {set x(...a){}};1\")", "expected": "throws SyntaxError"},
+        {"kind": "body", "code": "return eval(\"let y; ({set x(...a){y=a.length}}).x=4;y\")", "expected": "throws SyntaxError"}
+    ],
+    "Direct eval accepts super properties inside an ordinary nested function": [
+        {"kind": "body", "code": "class B{get x(){return 42}}class A extends B{m(){function f(){return eval(\"super.x\")}return f()}}return new A().m()", "expected": "throws SyntaxError"},
+        {"kind": "body", "code": "class A{m(){function f(){return eval(\"super.x\")}return f()}}return new A().m()", "expected": "throws SyntaxError"}
+    ],
+    "Object.values and Object.entries lose keys made enumerable by a getter": [
+        {"kind": "body", "code": "let o={get a(){Object.defineProperty(this,\"b\",{enumerable:true});return 1}};Object.defineProperty(o,\"b\",{configurable:true,value:2});return Object.entries(o)", "expected": "[[\"a\",1],[\"b\",2]]"}
+    ],
+    "Freezing mapped arguments fails to sever parameter aliases": [
+        {"kind": "body", "code": "function f(x){Object.freeze(arguments);x=2;return [arguments[0],Object.getOwnPropertyDescriptor(arguments,0).value]}return f(1)", "expected": "[1,1]"},
+        {"kind": "body", "code": "function f(x){x=2;Object.freeze(arguments);x=3;return [arguments[0],Object.getOwnPropertyDescriptor(arguments,0).value]}return f(1)", "expected": "[2,2]"}
+    ],
+    "Object.is compares BigInt allocations by identity": [
+        {"kind": "body", "code": "let x=3n;return [Object.is(x,x),Object.is(1000000000000000000000n,BigInt(\"1000000000000000000000\"))]", "expected": "[true,true]"},
+        {"kind": "body", "code": "let o=Object.freeze({x:3n});return Reflect.get(new Proxy(o,{get(){return 1n+2n}}),\"x\")===3n", "expected": "true"},
+        {"kind": "body", "code": "let count=0;let r={get lastIndex(){return BigInt(\"1234\")},set lastIndex(v){count++},exec(){return null}};RegExp.prototype[Symbol.search].call(r,\"\");return count", "expected": "1"}
+    ],
+    "Dense array elements are skipped by integrity tests": [
+        {"kind": "body", "code": "let a=Object.preventExtensions([1]);Object.defineProperty(a,\"length\",{writable:false});return [Object.isSealed(a),Object.isFrozen(a)]", "expected": "[false,false]"},
+        {"kind": "body", "code": "let a=Object.preventExtensions([1]);return [Object.isSealed(a),Object.isFrozen(a)]", "expected": "[false,false]"}
+    ],
+    "Writes to a sealed dense array update the descriptor but leave reads stale": [
+        {"kind": "body", "code": "let a=Object.seal([1]);a[0]=2;return [a[0],Reflect.get(a,0),Object.getOwnPropertyDescriptor(a,0).value]", "expected": "[2,2,2]"},
+        {"kind": "body", "code": "let a=[1];Object.seal(a);a[0]=2;return [a[0],Object.values(a)[0],Object.getOwnPropertyDescriptor(a,0).value]", "expected": "[2,2,2]"},
+        {"kind": "body", "code": "let a=Object.seal([1]);a[0]=2;Object.freeze(a);return [a[0],Object.getOwnPropertyDescriptor(a,0).value]", "expected": "[2,2]"},
+        {"kind": "body", "code": "let a=Object.seal([1]);a[0]=2;return JSON.stringify(a)", "expected": "\"[2]\""},
+        {"kind": "body", "code": "let a=Object.seal([1]);a[0]=2;return [...a]", "expected": "[2]"},
+        {"kind": "body", "code": "let a=Object.seal([1]);Object.assign(a,{0:2});return a[0]", "expected": "2"},
+        {"kind": "body", "code": "let a=Object.seal([1]);a[0]=2;return a[0]", "expected": "2"}
+    ],
+    "Object construction can mutate an argument when newTarget is a proxy": [
+        {"kind": "body", "code": "let x={},p={},N=new Proxy(function(){},{get(t,k){return k===\"prototype\"?p:t[k]}});let v=Reflect.construct(Object,[x],N);return [x===v,Object.getPrototypeOf(x)===p,Object.getPrototypeOf(v)===p]", "expected": "[false,false,true]"},
+        {"kind": "body", "code": "let p={},N=new Proxy(function(){},{get(t,k){return k===\"prototype\"?p:t[k]}});let v=Reflect.construct(Object,[3],N);try{return Number.prototype.valueOf.call(v)}catch(e){return e.name}", "expected": "\"TypeError\""},
+        {"kind": "body", "code": "let x=Object.freeze({});let N=new Proxy(function(){},{});let v=Reflect.construct(Object,[x],N);return Object.isExtensible(v)", "expected": "true"}
+    ],
+    "Dynamic functions do not parse parameters and body separately": [
+        {"kind": "body", "code": "return typeof Function(\"/*\",\"*/) {\")", "expected": "throws SyntaxError"},
+        {"kind": "body", "code": "return typeof Function(\"/*\",\"*/) {return 1;\")", "expected": "throws SyntaxError"}
+    ],
+    "Dynamic functions install an unintended anonymous binding": [
+        {"kind": "body", "code": "return (new Function(\"return typeof anonymous\"))()", "expected": "\"undefined\""},
+        {"kind": "body", "code": "let f=new Function(\"return anonymous\");try{return f()===f}catch(e){return e.name}", "expected": "\"ReferenceError\""}
+    ],
+    "A dynamic constructor reads a proxied newTarget before checking syntax": [
+        {"kind": "body", "code": "let log=[];let N=new Proxy(function(){},{get(t,k){log.push(k);return t[k]}});try{Reflect.construct(Function,[\"...\"],N)}catch(e){log.push(e.name)}return log", "expected": "[\"SyntaxError\"]"}
+    ],
+    "Function.prototype.apply skips arguments length conversions and inherited getters": [
+        {"kind": "body", "code": "function f(x){delete arguments[0];Object.setPrototypeOf(arguments,{get 0(){return 8}});return (function(a){return a}).apply(null,arguments)}return f(1)", "expected": "8"},
+        {"kind": "body", "code": "function f(){arguments.length={valueOf(){throw new RangeError()}};return (function(){return arguments.length}).apply(null,arguments)}return f()", "expected": "throws RangeError"},
+        {"kind": "body", "code": "function f(){arguments.length=1n;return (function(){return arguments.length}).apply(null,arguments)}return f()", "expected": "throws TypeError"}
+    ],
+    "Binding after deleting target name and length restores stale metadata": [
+        {"kind": "body", "code": "let f=function foo(x,y){};delete f.name;delete f.length;let g=f.bind(null);return [g.name,g.length]", "expected": "[\"bound \",0]"},
+        {"kind": "body", "code": "let f=function foo(x,y){};delete f.name;delete f.length;Object.setPrototypeOf(f,{name:\"inherited\"});let g=Function.prototype.bind.call(f,null);return [g.name,g.length]", "expected": "[\"bound inherited\",0]"},
+        {"kind": "body", "code": "let f=function foo(x){};delete f.name;delete f.length;Object.setPrototypeOf(f,null);let g=Function.prototype.bind.call(f,null);return Object.getPrototypeOf(g)===null", "expected": "true"}
+    ],
+    "Symbol descriptions lose object-produced undefined": [
+        {"kind": "body", "code": "return Symbol({toString(){return undefined}}).description===\"undefined\"", "expected": "true"},
+        {"kind": "body", "code": "let x={toString(){return undefined}};return typeof Symbol(x).description", "expected": "\"string\""},
+        {"kind": "body", "code": "let o=Object.create(null);o.toString=()=>undefined;return Symbol(o).description===\"undefined\"", "expected": "true"}
+    ],
+    "Symbol and BigInt constructors run conversion hooks before rejection": [
+        {"kind": "body", "code": "let o={toString(){throw new RangeError()}};return new Symbol(o)", "expected": "throws TypeError"},
+        {"kind": "body", "code": "let o={valueOf(){throw new RangeError()}};return new BigInt(o)", "expected": "throws TypeError"}
+    ],
+    "Plus-prefixed property names become array indices in Object operations": [
+        {"kind": "body", "code": "let a=[];Object.defineProperty(a,\"+1\",{value:3,writable:true,configurable:true,enumerable:true});return [a.length,a[\"+1\"],a[1],Object.keys(a)]", "expected": "[0,3,\"<undefined>\",[\"+1\"]]"},
+        {"kind": "body", "code": "return Object.keys({a:0,\"+1\":1,\"1\":2})", "expected": "[\"1\",\"a\",\"+1\"]"},
+        {"kind": "body", "code": "return [Object.getOwnPropertyNames({a:0,\"+1\":1}),Reflect.ownKeys({a:0,\"+1\":1})]", "expected": "[[\"a\",\"+1\"],[\"a\",\"+1\"]]"},
+        {"kind": "body", "code": "return Object.entries({a:0,\"+1\":1})", "expected": "[[\"a\",0],[\"+1\",1]]"},
+        {"kind": "body", "code": "let o={a:0,\"+1\":1};return Object.values(o)", "expected": "[0,1]"},
+        {"kind": "body", "code": "let o={a:0,\"+1\":1};let log=[];Object.assign(new Proxy({},{set(t,k){log.push(k);return true}}),o);return log", "expected": "[\"a\",\"+1\"]"},
+        {"kind": "body", "code": "let log=[];let t={a:{value:1},\"+1\":{value:2}};Object.defineProperties(new Proxy({},{defineProperty(t,k){log.push(k);return true}}),t);return log", "expected": "[\"a\",\"+1\"]"},
+        {"kind": "body", "code": "let log=[];Object.create(null,{get a(){log.push(\"a\");return {value:1}},get \"+1\"(){log.push(\"+1\");return {value:2}}});return log", "expected": "[\"a\",\"+1\"]"},
+        {"kind": "body", "code": "let x=Object.getOwnPropertyDescriptors({a:0,\"+1\":1});return Object.getOwnPropertyNames(x)", "expected": "[\"a\",\"+1\"]"}
+    ],
+    "String wrappers expose a phantom +1 descriptor": [
+        {"kind": "body", "code": "let o=new String(\"ab\");Object.defineProperty(o,\"+1\",{value:\"foo\"});return [o[\"+1\"],Object.getOwnPropertyDescriptor(o,\"+1\")?.value]", "expected": "[\"foo\",\"foo\"]"},
+        {"kind": "body", "code": "return Object.getOwnPropertyDescriptor(\"ab\",\"+1\")?.value", "expected": "\"<undefined>\""},
+        {"kind": "body", "code": "return Object.hasOwn(\"ab\",\"+1\")", "expected": "false"},
+        {"kind": "body", "code": "return Object.prototype.hasOwnProperty.call(\"ab\",\"+1\")", "expected": "false"},
+        {"kind": "body", "code": "return Object.prototype.propertyIsEnumerable.call(\"ab\",\"+1\")", "expected": "false"},
+        {"kind": "body", "code": "let x=new String(\"ab\");Object.defineProperty(x,\"+1\",{value:\"foo\"});return Object.getOwnPropertyDescriptors(x)[\"+1\"].value", "expected": "\"foo\""}
+    ],
+    "Exotic newTarget prototype access precedes required rejection": [
+        {"kind": "body", "code": "let n=0,p=new Proxy(function(){},{get(t,k){if(k===\"prototype\")n++;return t[k]}});try{Reflect.construct(Number,[Symbol()],p)}catch{}return n", "expected": "0"},
+        {"kind": "body", "code": "let n=0,p=new Proxy(function(){},{get(t,k){if(k===\"prototype\")n++;return t[k]}});try{Reflect.construct(String,[Symbol()],p)}catch{}return n", "expected": "0"},
+        {"kind": "body", "code": "let n=0,p=new Proxy(function(){},{get(t,k){if(k===\"prototype\")n++;return t[k]}});try{Reflect.construct(BigInt,[Symbol()],p)}catch{}return n", "expected": "0"},
+        {"kind": "body", "code": "let n=0,p=new Proxy(function(){},{get(t,k){if(k===\"prototype\")n++;return t[k]}});try{Reflect.construct(Symbol,[Symbol()],p)}catch{}return n", "expected": "0"},
+        {"kind": "body", "code": "let log=[],p=new Proxy(function(){},{get(t,k){if(k===\"prototype\")log.push(k);return t[k]}});try{Reflect.construct(BigInt,[{[Symbol.toPrimitive](h){log.push(h);return \"1\"}}],p)}catch(e){log.push(e.name)}return log", "expected": "[\"TypeError\"]"},
+        {"kind": "body", "code": "let log=[],p=new Proxy(function(){},{get(t,k){if(k===\"prototype\")log.push(k);return t[k]}});try{Reflect.construct(Symbol,[{[Symbol.toPrimitive](h){log.push(h);return \"1\"}}],p)}catch(e){log.push(e.name)}return log", "expected": "[\"TypeError\"]"}
+    ],
+    "MakeDay wraps enormous years into valid dates": [
+        {"kind": "body", "code": "return Date.UTC(50505469855535080,0,1)", "expected": "\"NaN\""},
+        {"kind": "body", "code": "return new Date(50505469855535080,0,1).getTime()", "expected": "\"NaN\""},
+        {"kind": "body", "code": "let d=new Date(0);d.setYear(50505469855535080);return d.getTime()", "expected": "\"NaN\""}
+    ],
+    "MakeDay changes the order of binary64 addition and subtraction": [
+        {"kind": "body", "code": "let d=9007199254740994;return Date.UTC(1972,0,d,0,0,0,-(730+d-1)*86400000)", "expected": "0"},
+        {"kind": "body", "code": "let d=9007199254740994;return new Date(1972,0,d,0,0,0,-(730+d-1)*86400000).getTime()", "expected": "0"}
+    ],
+    "Date setters clip intermediate values 400 years too early": [
+        {"kind": "body", "code": "return new Date(\"0000-01-01T00:00:00Z\").setDate(100719529)", "expected": "8640000000000000"},
+        {"kind": "body", "code": "return new Date(\"0000-01-01T00:00:00Z\").setFullYear(0,0,100719529)", "expected": "8640000000000000"},
+        {"kind": "body", "code": "return new Date(\"0000-01-01T00:00:00Z\").setHours(2417268672)", "expected": "8640000000000000"},
+        {"kind": "body", "code": "return new Date(\"0000-01-01T00:00:00Z\").setMilliseconds(8702167219200000)", "expected": "8640000000000000"},
+        {"kind": "body", "code": "return new Date(\"0000-01-01T00:00:00Z\").setMinutes(145036120320)", "expected": "8640000000000000"},
+        {"kind": "body", "code": "return new Date(\"0000-01-01T00:00:00Z\").setMonth(3309128)", "expected": "8639998963200000"},
+        {"kind": "body", "code": "return new Date(\"0000-01-01T00:00:00Z\").setSeconds(8702167219200)", "expected": "8640000000000000"},
+        {"kind": "body", "code": "return new Date(\"0000-01-01T00:00:00Z\").setUTCDate(100719529)", "expected": "8640000000000000"},
+        {"kind": "body", "code": "return new Date(\"0000-01-01T00:00:00Z\").setUTCFullYear(0,0,100719529)", "expected": "8640000000000000"},
+        {"kind": "body", "code": "return new Date(\"0000-01-01T00:00:00Z\").setUTCHours(2417268672)", "expected": "8640000000000000"},
+        {"kind": "body", "code": "return new Date(\"0000-01-01T00:00:00Z\").setUTCMilliseconds(8702167219200000)", "expected": "8640000000000000"},
+        {"kind": "body", "code": "return new Date(\"0000-01-01T00:00:00Z\").setUTCMinutes(145036120320)", "expected": "8640000000000000"},
+        {"kind": "body", "code": "return new Date(\"0000-01-01T00:00:00Z\").setUTCMonth(3309128)", "expected": "8639998963200000"},
+        {"kind": "body", "code": "return new Date(\"0000-01-01T00:00:00Z\").setUTCSeconds(8702167219200)", "expected": "8640000000000000"}
+    ],
+    "Local Date setters consult the zone rules for the shifted year": [
+        {"kind": "body", "code": "let d=new Date('0000-01-01T00:00:00'); return [d.setMonth(18000),new Date(1500,0,1).getTime(),d.toISOString()]", "expected": "[-14831772808000,-14831772808000,\"1499-12-31T23:06:32.000Z\"]", "timeZone": "Europe/Berlin"},
+        {"kind": "body", "code": "let d=new Date('0000-01-01T00:00:00'); return d.setMonth(18000)===new Date(1500,0,1).getTime()", "expected": "true", "timeZone": "Europe/Berlin"}
+    ],
+    "String call gives the Symbol exception to objects": [
+        {"kind": "body", "code": "return String(Object(Symbol(\"x\")))", "expected": "throws TypeError"},
+        {"kind": "body", "code": "return String({[Symbol.toPrimitive](){return Symbol(\"x\")}})", "expected": "throws TypeError"},
+        {"kind": "body", "code": "return [Object(Symbol(\"x\"))].map(String)", "expected": "throws TypeError"}
+    ],
+    "Copying a RegExp reparses escaped display text": [
+        {"kind": "body", "code": "let re=new RegExp(\"\\\\\"+\"\\n\");return new RegExp(re,\"u\").source", "expected": "throws SyntaxError"},
+        {"kind": "body", "code": "let re=new RegExp(\"\\\\\"+\"\\r\");return new RegExp(re,\"v\").source", "expected": "throws SyntaxError"}
+    ],
+    "RegExp split trusts a stale fast-path check across Symbol.match": [
+        {"kind": "body", "code": "let re=/a/;Object.defineProperty(re,Symbol.match,{get(){RegExp.prototype.exec=()=>null;return true}});return \"aba\".split(re)", "expected": "[\"aba\"]"},
+        {"kind": "body", "code": "let re=/x/g;Object.defineProperty(re,Symbol.match,{get(){RegExp.prototype.exec=()=>{throw new TypeError}; return true}});return \"\".split(re)", "expected": "throws TypeError"},
+        {"kind": "body", "code": "let re=/a/;Object.defineProperty(re,Symbol.match,{get(){re.compile(\"a\",\"i\");return true}});return \"AA\".split(re)", "expected": "[\"AA\"]"}
+    ],
+    "RegExp String iterator next rejects another realm\u2019s iterator": [
+        {"kind": "realm", "code": "let g=otherGlobal(),r=new g.RegExp(\"a\",\"g\"),it=r[Symbol.matchAll](\"a\");return \"a\".matchAll(/a/g).next.call(it).value[0]", "expected": "\"a\""}
+    ],
+    "Synthetic names collide with real RegExp captures and backreferences": [
+        {"kind": "body", "code": "let re=new RegExp(\"(?<x>a)|(?<x>b)(?<x$$1>c)\",\"d\");return re.exec(\"bc\").groups", "expected": "{\"x\":\"b\",\"x$$1\":\"c\"}"},
+        {"kind": "body", "code": "let re=new RegExp(\"(?:(?<x>a)|(?<x>b))\\\\k<x$$1>\");return re.test(\"bb\")", "expected": "throws SyntaxError"}
+    ],
+    "Word-boundary assertions accept quantifiers": [
+        {"kind": "body", "code": "return new RegExp(\"\\\\b?\",\"\").source", "expected": "throws SyntaxError"},
+        {"kind": "body", "code": "return new RegExp(\"\\\\B+\",\"u\").source", "expected": "throws SyntaxError"},
+        {"kind": "body", "code": "return new RegExp(\"\\\\b{2}\",\"v\").source", "expected": "throws SyntaxError"}
+    ],
+    "An incomplete legacy hexadecimal escape consumes following characters": [
+        {"kind": "body", "code": "return new RegExp(\"\\\\xZQ\",\"\").test(\"x\")", "expected": "false"},
+        {"kind": "body", "code": "return new RegExp(\"\\\\x1\",\"\").test(\"x\")", "expected": "false"},
+        {"kind": "body", "code": "return new RegExp(\"[\\\\xZ]\",\"\").test(\"Z\")", "expected": "true"}
+    ],
+    "BMP expressions parse Unicode-only code-point and surrogate-pair escapes": [
+        {"kind": "body", "code": "return new RegExp(\"^\\\\u{61}$\",\"\").test(\"a\")", "expected": "false"},
+        {"kind": "body", "code": "return new RegExp(\"^\\\\u{61}$\",\"\").test(\"u\".repeat(61))", "expected": "true"},
+        {"kind": "body", "code": "return new RegExp(\"[\\\\u{61}]\",\"\").test(\"{\")", "expected": "true"},
+        {"kind": "body", "code": "return new RegExp(\"\\\\uD800\\\\uDC00\",\"\").test(\"\\ud800\\udc00\")", "expected": "true"},
+        {"kind": "body", "code": "return new RegExp(\"[\\\\uD800\\\\uDC00]\",\"\").test(\"\\ud800\")", "expected": "true"}
+    ],
+    "A failed surrogate-pair parse consumes the next escape introducer": [
+        {"kind": "body", "code": "return new RegExp(\"\\\\uD800\\\\u0041\",\"u\").test(\"\\ud800A\")", "expected": "true"},
+        {"kind": "body", "code": "return new RegExp(\"\\\\uD800\\\\u0041\",\"u\").test(\"\\ud8000041\")", "expected": "false"},
+        {"kind": "body", "code": "return new RegExp(\"\\\\uD800\\\\uD801\\\\uDC00\",\"u\").test(\"\\ud800\\ud801\\udc00\")", "expected": "true"},
+        {"kind": "body", "code": "return new RegExp(\"\\\\uD800\\\\uZ\",\"u\").source", "expected": "throws SyntaxError"},
+        {"kind": "body", "code": "return new RegExp(\"\\\\uD800\\\\u{41}\",\"u\").test(\"\\ud800A\")", "expected": "true"}
+    ],
+    "Unicode escape parsing accepts a leading plus sign": [
+        {"kind": "body", "code": "return new RegExp(\"(?<\\\\u+0e9>a)\").exec(\"a\").groups", "expected": "throws SyntaxError"},
+        {"kind": "body", "code": "return new RegExp(\"(?<\\\\u{+e9}>a)\").exec(\"a\").groups", "expected": "throws SyntaxError"},
+        {"kind": "body", "code": "return new RegExp(\"\\\\u{+61}\",\"u\").source", "expected": "throws SyntaxError"},
+        {"kind": "body", "code": "return new RegExp(\"\\\\u+061\",\"v\").source", "expected": "throws SyntaxError"}
+    ],
+    "Escaped group-name characters bypass identifier validation": [
+        {"kind": "body", "code": "return new RegExp(\"(?<a\\\\u003e>b)\",\"u\").source", "expected": "throws SyntaxError"},
+        {"kind": "body", "code": "return new RegExp(\"(?<a\\\\u{3e}>b)\",\"\").source", "expected": "throws SyntaxError"},
+        {"kind": "body", "code": "return new RegExp(\"(?<\\\\u{D801}\\\\u{DC00}>x)\",\"u\").source", "expected": "throws SyntaxError"},
+        {"kind": "body", "code": "return new RegExp(\"(?<\\\\u{D801}\\\\u{DC00}>x)\").exec(\"x\").groups", "expected": "throws SyntaxError"}
+    ],
+    "Named capture mode does not disable the legacy k class escape": [
+        {"kind": "body", "code": "return new RegExp(\"[\\\\k](?<x>x)\",\"\").source", "expected": "throws SyntaxError"}
+    ],
+    "Large reversed quantifier bounds are accepted after saturation": [
+        {"kind": "body", "code": "return new RegExp(\"a{4294967296,4294967295}\",\"u\").source", "expected": "throws SyntaxError"},
+        {"kind": "body", "code": "return new RegExp(\"a{4294967296,4294967295}\",\"\").source", "expected": "throws SyntaxError"},
+        {"kind": "body", "code": "return new RegExp(\"a{999999999999999999999999,999999999999999999999998}\",\"u\").source", "expected": "throws SyntaxError"}
+    ],
+    "Unicode script value lookup omits Hrkt and its long alias": [
+        {"kind": "body", "code": "return new RegExp(\"\\\\p{sc=Hrkt}\",\"u\").test(\"a\")", "expected": "false"},
+        {"kind": "body", "code": "return new RegExp(\"\\\\p{Script=Katakana_Or_Hiragana}\",\"v\").test(\"a\")", "expected": "false"},
+        {"kind": "body", "code": "return new RegExp(\"\\\\p{scx=Hrkt}\",\"v\").test(\"a\")", "expected": "false"},
+        {"kind": "body", "code": "return new RegExp(\"\\\\p{Script_Extensions=Katakana_Or_Hiragana}\",\"u\").test(\"a\")", "expected": "false"}
+    ],
+    "Backtracking within a capture exposes the discarded capture value": [
+        {"kind": "body", "code": "return new RegExp(\"^(a|a\\\\1)b$\",\"\").test(\"aab\")", "expected": "false"},
+        {"kind": "body", "code": "return new RegExp(\"^(?<x>a|a\\\\k<x>)b$\",\"i\").test(\"aab\")", "expected": "false"},
+        {"kind": "body", "code": "return new RegExp(\"(?<=^b(a|\\\\1a))$\",\"\").test(\"baa\")", "expected": "false"},
+        {"kind": "body", "code": "return new RegExp(\"^(a*\\\\1)a$\",\"\").test(\"aa\")", "expected": "true"},
+        {"kind": "body", "code": "return new RegExp(\"^(a+?\\\\1)a$\",\"u\").test(\"aaa\")", "expected": "true"},
+        {"kind": "body", "code": "return new RegExp(\"(?<=^a(\\\\1a*))$\",\"u\").test(\"aaa\")", "expected": "true"}
+    ],
+    "An optional surrogate cannot match zero times against ASCII text": [
+        {"kind": "body", "code": "return new RegExp(\"^\\\\ud800*$\",\"\").test(\"\")", "expected": "true"},
+        {"kind": "body", "code": "return new RegExp(\"^\\\\ud800*$\",\"u\").test(\"\")", "expected": "true"},
+        {"kind": "body", "code": "return new RegExp(\"^\\\\ud800?x$\",\"u\").test(\"x\")", "expected": "true"},
+        {"kind": "body", "code": "return new RegExp(\"^\\\\ud800?x$\",\"\").test(\"x\")", "expected": "true"},
+        {"kind": "body", "code": "return new RegExp(\"^\\\\ud800*?x$\",\"\").test(\"x\")", "expected": "true"},
+        {"kind": "body", "code": "return new RegExp(\"^\\\\udc00{0,3}x$\",\"u\").test(\"x\")", "expected": "true"},
+        {"kind": "body", "code": "return new RegExp(\"^\\\\ud800?x$\",\"v\").test(\"x\")", "expected": "true"}
+    ],
+    "Unicode backreferences can stop inside a surrogate pair": [
+        {"kind": "body", "code": "return new RegExp(\"(\\\\ud800)\\\\1\",\"u\").test(\"\\ud800\\ud800\\udc00\")", "expected": "false"},
+        {"kind": "body", "code": "return new RegExp(\"(\\\\ud800)\\\\1\",\"v\").test(\"\\ud800\\ud800\\udc00\")", "expected": "false"},
+        {"kind": "body", "code": "return new RegExp(\"(\\\\ud800)\\\\1\",\"dgu\").exec(\"\\ud800\\ud800\\udc00\")?.indices", "expected": "\"<undefined>\""},
+        {"kind": "body", "code": "return new RegExp(\"(?<=\\\\1(\\\\udc00))\",\"u\").test(\"\\ud800\\udc00\\udc00\")", "expected": "false"},
+        {"kind": "body", "code": "return new RegExp(\"(?<=\\\\1(\\\\udc00))\",\"v\").test(\"\\ud800\\udc00\\udc00\")", "expected": "false"},
+        {"kind": "body", "code": "return new RegExp(\"(?<x>\\\\ud800)\\\\k<x>\",\"u\").test(\"\\ud800\\ud800\\udc00\")", "expected": "false"}
+    ],
+    "A scoped ignoreCase modifier misses uppercase C after a legacy escape": [
+        {"kind": "body", "code": "return new RegExp(\"(?i:\\\\c)\",\"\").test(\"\\\\C\")", "expected": "true"},
+        {"kind": "body", "code": "return new RegExp(\"(?i:\\\\c)A\",\"\").test(\"\\\\CA\")", "expected": "true"}
+    ],
+    "Proxy forwarding coerces an ordinary length property": [
+        {"kind": "body", "code": "let t={},p=new Proxy(t,{});Object.defineProperty(p,\"length\",{value:Symbol()});return typeof t.length", "expected": "\"symbol\""},
+        {"kind": "body", "code": "let t={},p=new Proxy(t,{});Object.defineProperty(p,\"length\",{value:1n});return typeof t.length", "expected": "\"bigint\""},
+        {"kind": "body", "code": "let n=0,v={valueOf(){n++;return 3}};let p=new Proxy({},{});Object.defineProperty(p,\"length\",{value:v});return n", "expected": "0"},
+        {"kind": "body", "code": "let p=new Proxy({},{});Object.defineProperties(p,{length:{value:1n}});return typeof p.length", "expected": "\"bigint\""},
+        {"kind": "body", "code": "let p=new Proxy({},{});Object.assign(p,{length:1n});return typeof p.length", "expected": "\"bigint\""},
+        {"kind": "body", "code": "let p=new Proxy({},{});Object.assign(p,{length:Symbol()});return typeof p.length", "expected": "\"symbol\""},
+        {"kind": "body", "code": "let n=0,p=new Proxy({},{});Object.assign(p,{length:{valueOf(){n++;throw new RangeError}}});return n", "expected": "0"},
+        {"kind": "body", "code": "let o={};Reflect.defineProperty(o,\"length\",{value:Symbol()});return typeof o.length", "expected": "\"symbol\""}
+    ],
+    "Proxy array length definition loses the RangeError for explicit undefined": [
+        {"kind": "body", "code": "let p=new Proxy([],{});Object.defineProperty(p,\"length\",{value:undefined});return p.length", "expected": "throws RangeError"}
+    ],
+    "Object key enumeration discards a target key removed during descriptor lookup": [
+        {"kind": "body", "code": "let x=Object.preventExtensions({a:1});let p=new Proxy(x,{getOwnPropertyDescriptor(t,k){delete t[k]}});return Object.keys(new Proxy(p,{ownKeys(){return []}}))", "expected": "throws TypeError"},
+        {"kind": "body", "code": "let x=Object.preventExtensions({a:1});let p=new Proxy(x,{getOwnPropertyDescriptor(t,k){delete t[k]}});return Object.getOwnPropertyNames(new Proxy(p,{ownKeys(){return [\"a\"]}}))", "expected": "[\"a\"]"}
+    ],
+    "Object.assign reports RangeError for BigInt and Symbol array lengths": [
+        {"kind": "body", "code": "return Object.assign([],{length:Symbol()}).length", "expected": "throws TypeError"},
+        {"kind": "body", "code": "return Object.assign([],{length:1n}).length", "expected": "throws TypeError"}
+    ],
+    "Nondecimal Number formatting rounds the integer quotient at each division": [
+        {"kind": "body", "code": "return (2**54).toString(5)", "expected": "\"122342140401121411410420\""}
+    ],
+    "Direct eval rejects escaped spellings of visible private names": [
+        {"kind": "body", "code": "class C{#x=2;get(){return eval(\"this.#\\\\u0078\")}}return new C().get()", "expected": "2"},
+        {"kind": "body", "code": "class C{#xy=2;get(){return eval(\"this.#x\\\\u0079\")}}return new C().get()", "expected": "2"},
+        {"kind": "body", "code": "class C{#x=2;get(){return eval(\"this.#\\\\u{78}\")}}return new C().get()", "expected": "2"}
+    ],
+    "Indirect eval inherits the caller's private name list during validation": [
+        {"kind": "body", "code": "class C{#x;test(){return (0,eval)(\"#x in {}\")}}return new C().test()", "expected": "throws SyntaxError"},
+        {"kind": "body", "code": "class C{#x;test(){return (0,eval)(\"false && ({}.#x)\")}}return new C().test()", "expected": "throws SyntaxError"},
+        {"kind": "body", "code": "class C{#x;test(){return (0,eval)(\"({}).#x\")}}return new C().test()", "expected": "throws SyntaxError"}
+    ],
+    "MakeDay rounds a large month quotient before taking the floor": [
+        {"kind": "body", "code": "return Date.UTC(-6004799503158692,2**56+16,1)", "expected": "20995200000"},
+        {"kind": "body", "code": "return new Date(-6004799503158692,2**56+16,1).toISOString()", "expected": "\"1970-09-01T00:00:00.000Z\""},
+        {"kind": "body", "code": "return Date.UTC(6004799503162632,-(2**56),1)", "expected": "20995200000"}
+    ],
+    "An earlier inherited match loses to a later own array element": [
+        {"kind": "body", "code": "let a=[,3]; Array.prototype[0]=3;return a.indexOf(3)", "expected": "0"},
+        {"kind": "body", "code": "let a=[,3];Object.defineProperty(Array.prototype,0,{get(){throw new RangeError()}});return a.indexOf(3)", "expected": "throws RangeError"}
+    ],
+    "Array entries, keys and values reject primitive receivers": [
+        {"kind": "body", "code": "return Array.prototype.entries.call('a').next().value", "expected": "[0,\"a\"]"},
+        {"kind": "body", "code": "return Array.prototype.keys.call('a').next().value", "expected": "0"},
+        {"kind": "body", "code": "return Array.prototype.values.call('a').next().value", "expected": "\"a\""}
+    ],
+    "Array Iterator next accepts unrelated iterators": [
+        {"kind": "body", "code": "return [].values().next.call(new Set([1]).values())", "expected": "throws TypeError"},
+        {"kind": "body", "code": "return [].values().next.call(new Map([[1,2]]).keys())", "expected": "throws TypeError"},
+        {"kind": "body", "code": "return [].values().next.call(\"a\"[Symbol.iterator]())", "expected": "throws TypeError"}
+    ],
+    "Concatenation misses a spreadability override above Array.prototype": [
+        {"kind": "body", "code": "Object.setPrototypeOf(Array.prototype,{[Symbol.isConcatSpreadable]:false});let a=[1];return a.concat([2])[0]===a", "expected": "true"},
+        {"kind": "body", "code": "let a=[1];Object.setPrototypeOf(Array.prototype,{get [Symbol.isConcatSpreadable](){throw new RangeError()}});return a.concat(2).length", "expected": "throws RangeError"}
+    ],
+    "Reentrant join returns an empty string for finite nested calls": [
+        {"kind": "body", "code": "let inner, o={length:1,0:'x'},sep={toString(){inner=Array.prototype.join.call(o);return ','}};return [Array.prototype.join.call(o,sep),inner]", "expected": "[\"x\",\"x\"]"},
+        {"kind": "body", "code": "let a={get length(){delete this.length;this.length=1;return Array.prototype.join.call(this)==='x'?1:0},0:'x'};return Array.prototype.join.call(a)", "expected": "\"x\""}
+    ],
+    "Splice methods lose one unit when checking the maximum safe length": [
+        {"kind": "body", "code": "let o={length:9007199254740991};try{Array.prototype.splice.call(o,-1,1,2,3)}catch(e){return e.name}return o.length", "expected": "\"TypeError\""},
+        {"kind": "body", "code": "let o={length:9007199254740991};Array.prototype.splice.call(o,-1,1,2,3);return [o.length,o[\"9007199254740991\"]]", "expected": "throws TypeError"},
+        {"kind": "body", "code": "return Array.prototype.toSpliced.call({length:9007199254740991},-1,1,2,3)", "expected": "throws TypeError"}
+    ],
+    "Typed-array set checks the numeric domain before the size": [
+        {"kind": "body", "code": "let t=new Uint8Array(1);t.set(new BigInt64Array(2));return true", "expected": "throws RangeError"},
+        {"kind": "body", "code": "let t=new BigInt64Array(1);t.set(new Uint8Array(1),Infinity);return true", "expected": "throws RangeError"},
+        {"kind": "body", "code": "let a=new BigUint64Array(0);a.set(new Uint8Array(0),Infinity);return 1", "expected": "throws RangeError"}
+    ],
+    "Typed-array with loses elements removed by coercion": [
+        {"kind": "body", "code": "let b=new ArrayBuffer(8,{maxByteLength:8}),t=new Float32Array(b);let x=t.with(0,{valueOf(){b.resize(4);return 2}});return Number.isNaN(x[1])", "expected": "true"},
+        {"kind": "body", "code": "let b=new ArrayBuffer(16,{maxByteLength:16}),t=new BigInt64Array(b);let x=t.with(0,{valueOf(){b.resize(8);return 2n}});return x[1]", "expected": "throws TypeError"}
+    ],
+    "Typed-array slice canonicalizes a NaN when its species shares the buffer": [
+        {"kind": "body", "code": "let b=new ArrayBuffer(8),a=new Float32Array(b),u=new Uint32Array(b);u[0]=0x7fc0abcd;a.constructor={[Symbol.species]:function(){return new Float32Array(b,4,1)}};a.slice(0,1);return u[1].toString(16)", "expected": "\"7fc0abcd\""},
+        {"kind": "body", "code": "let buffer=new ArrayBuffer(16),t=new Float64Array(buffer),u=new BigUint64Array(buffer);u[0]=0x7ff8000000001234n;t.constructor={[Symbol.species]:function(n){return new Float64Array(buffer,8,n)}}; t.slice(0,1);return u[1].toString(16)", "expected": "\"7ff8000000001234\""}
+    ],
+    "Allocation failure can suppress the new-target prototype getter": [
+        {"kind": "body", "code": "let p=new Proxy(function(){},{get(t,k){if(k===\"prototype\")throw new URIError();return t[k]}});return Reflect.construct(Uint8Array,[Number.MAX_SAFE_INTEGER],p)", "expected": "throws URIError"},
+        {"kind": "body", "code": "let log=[];let p=new Proxy(function(){},{get(t,k){log.push(k);return t[k]}});try{Reflect.construct(Uint8Array,[2**45],p)}catch(e){return [log,e.name]}", "expected": "[[\"prototype\"],\"RangeError\"]"}
+    ],
+    "Bounded Base64 decoding can read past its capacity": [
+        {"kind": "body", "code": "return new Uint8Array(1).setFromBase64(\"AAA!\")", "expected": "{\"read\":0,\"written\":0}"},
+        {"kind": "body", "code": "return new Uint8Array(1).setFromBase64(\"AAA\",{lastChunkHandling:\"strict\"})", "expected": "{\"read\":0,\"written\":0}"},
+        {"kind": "body", "code": "return new Uint8Array(1).setFromBase64(\"  AAA=\")", "expected": "{\"read\":0,\"written\":0}"},
+        {"kind": "body", "code": "return new Uint8Array(4).setFromBase64(\"AAAA  AAA=\")", "expected": "{\"read\":4,\"written\":3}"}
+    ],
+    "WeakMap and WeakSet accept each other\u2019s receivers": [
+        {"kind": "body", "code": "let key={},s=new WeakMap([[key,42]]);let v=WeakSet.prototype.add.call(s,key);return [v===s?\"self\":v,s.get(key)]", "expected": "throws TypeError"},
+        {"kind": "body", "code": "let key={},s=new WeakSet([key]);let v=WeakMap.prototype.get.call(s,key,1);return v===s?\"self\":v", "expected": "throws TypeError"},
+        {"kind": "body", "code": "let key={},s=new WeakSet([key]);let v=WeakMap.prototype.has.call(s,key,1);return v===s?\"self\":v", "expected": "throws TypeError"},
+        {"kind": "body", "code": "let key={},s=new WeakSet([key]);let v=WeakMap.prototype.delete.call(s,key,1);return v===s?\"self\":v", "expected": "throws TypeError"},
+        {"kind": "body", "code": "let key={},s=new WeakSet([key]);let v=WeakMap.prototype.set.call(s,key,1);return v===s?\"self\":v", "expected": "throws TypeError"},
+        {"kind": "body", "code": "let key={},s=new WeakSet([key]);let v=WeakMap.prototype.getOrInsert.call(s,key,1);return v===s?\"self\":v", "expected": "throws TypeError"},
+        {"kind": "body", "code": "let key={},s=new WeakSet([key]);let v=WeakMap.prototype.getOrInsertComputed.call(s,key,()=>1);return v===s?\"self\":v", "expected": "throws TypeError"},
+        {"kind": "body", "code": "let key={},s=new WeakMap([[key,42]]);let v=WeakSet.prototype.has.call(s,key);return [v===s?\"self\":v,s.get(key)]", "expected": "throws TypeError"},
+        {"kind": "body", "code": "let key={},s=new WeakMap([[key,42]]);let v=WeakSet.prototype.delete.call(s,key);return [v===s?\"self\":v,s.get(key)]", "expected": "throws TypeError"},
+        {"kind": "body", "code": "let s=new WeakSet([{}]);Object.setPrototypeOf(s,WeakMap.prototype);return s.get({})", "expected": "throws TypeError"},
+        {"kind": "body", "code": "let k={},m=new WeakMap([[k,3]]);Object.setPrototypeOf(m,null);WeakSet.prototype.add.call(m,k);return WeakMap.prototype.get.call(m,k)", "expected": "throws TypeError"}
+    ],
+    "An exotic new target masks invalid WeakRef and FinalizationRegistry arguments": [
+        {"kind": "body", "code": "let n=new Proxy(function(){},{get(t,k){throw new RangeError()}});return Reflect.construct(WeakRef,[0],n)", "expected": "throws TypeError"},
+        {"kind": "body", "code": "let n=new Proxy(function(){},{get(t,k){throw new RangeError()}});return Reflect.construct(FinalizationRegistry,[0],n)", "expected": "throws TypeError"}
+    ],
+    "ArrayBuffer limits mask detached-buffer errors": [
+        {"kind": "body", "code": "let a=new ArrayBuffer(1,{maxByteLength:3}); a.transfer();a.resize(4)", "expected": "throws TypeError"},
+        {"kind": "body", "code": "let a=new ArrayBuffer(1); a.transfer();a.transfer(67108865)", "expected": "throws TypeError"},
+        {"kind": "body", "code": "let a=new ArrayBuffer(1); a.transfer();a.transferToFixedLength(67108865)", "expected": "throws TypeError"},
+        {"kind": "body", "code": "let a=new ArrayBuffer(2,{maxByteLength:3}); a.resize({valueOf(){a.transfer(); return 4}});", "expected": "throws TypeError"}
+    ],
+    "A growable shared buffer can shrink": [
+        {"kind": "body", "code": "let a=new SharedArrayBuffer(2,{maxByteLength:3}); a.grow(1);return a.byteLength", "expected": "throws RangeError"}
+    ],
+    "SharedArrayBuffer grow converts the length before validating its receiver": [
+        {"kind": "body", "code": "let a=new SharedArrayBuffer(2); a.grow({valueOf(){throw new URIError()}})", "expected": "throws TypeError"},
+        {"kind": "body", "code": "SharedArrayBuffer.prototype.grow.call(null,{valueOf(){throw new URIError()}})", "expected": "throws TypeError"}
+    ],
+    "Script parser accepts a forbidden type annotation": [
+        {"kind": "script", "code": "eval(\"let x: number = 42; x\")", "expected": "throws SyntaxError"}
+    ],
+    "An ASI prepass changes template text": [
+        {"kind": "script", "code": "`a: let //\nb`", "expected": "\"a: let //\\nb\""},
+        {"kind": "script", "code": "String.raw`if(a) let // text\nb`", "expected": "\"if(a) let // text\\nb\""}
+    ],
+    "A comment after sloppy let terminates a valid expression": [
+        {"kind": "script", "code": "var let=2;label: let // hi\n+3", "expected": "5"},
+        {"kind": "script", "code": "var let=2;label: let // hi\n.toString()", "expected": "\"2\""},
+        {"kind": "script", "code": "var let=2;if(true) let // hi\n+3", "expected": "5"},
+        {"kind": "script", "code": "var let=2;with({}) let // hi\n+3", "expected": "5"}
+    ],
+    "Static block functions cause false lexical conflicts": [
+        {"kind": "script", "code": "class C{static {function f(){} var f;this.v=typeof f}}C.v", "expected": "\"function\""},
+        {"kind": "script", "code": "class C{static {function f(){return 1}function f(){return 2}this.v=f()}}C.v", "expected": "2"}
+    ],
+    "A nested function\u2019s var conflicts with the enclosing block": [
+        {"kind": "script", "code": "{let a;function f(){var a=3}};1", "expected": "1"},
+        {"kind": "script", "code": "class C{static {let a;function f(){var a=3}}};1", "expected": "1"},
+        {"kind": "script", "code": "switch(0){case 0:let a;function f(){var a=1}};1", "expected": "1"}
+    ],
+    "A computed member name admits top-level new.target or super": [
+        {"kind": "script", "code": "class C{[new.target](){}};1", "expected": "throws SyntaxError"},
+        {"kind": "script", "code": "class C{[new.target]=1};1", "expected": "throws SyntaxError"},
+        {"kind": "script", "code": "({[new.target](){}});1", "expected": "throws SyntaxError"},
+        {"kind": "script", "code": "class C{[super.x](){}};1", "expected": "throws SyntaxError"},
+        {"kind": "script", "code": "({[super.x](){}});1", "expected": "throws SyntaxError"},
+        {"kind": "script", "code": "class C{[super.x]=1};1", "expected": "throws SyntaxError"},
+        {"kind": "script", "code": "function f(){let o={ [super.x](){}}}", "expected": "throws SyntaxError"},
+        {"kind": "script", "code": "function f(){return class {[super.x](){}}}", "expected": "throws SyntaxError"},
+        {"kind": "script", "code": "function* f(){({[super.x](){}})};1", "expected": "throws SyntaxError"},
+        {"kind": "script", "code": "async function* f(){({[super.x](){}})};1", "expected": "throws SyntaxError"},
+        {"kind": "script", "code": "async function f(){({[super.x](){}})};1", "expected": "throws SyntaxError"}
+    ],
+    "A var initializer in with bypasses setters": [
+        {"kind": "script", "code": "let z=0,o={get x(){z++;return 1},set x(v){z+=10}};with(o){var [x]=[2]}[z,typeof x]", "expected": "[10,\"undefined\"]"},
+        {"kind": "script", "code": "let z=0,o={get x(){z++;return 1},set x(v){z+=10}};with(o){var {x}={x:2}}[z,typeof x]", "expected": "[10,\"undefined\"]"},
+        {"kind": "script", "code": "let z=0,o={get x(){z++;return 1},set x(v){z+=10}};with(o){var x=2}[z,typeof x]", "expected": "[10,\"undefined\"]"},
+        {"kind": "script", "code": "let z=0,o={get x(){z++;return 1},set x(v){z+=10}};with(o){var [x]=[2]}z", "expected": "10"},
+        {"kind": "script", "code": "let l=[];with({set x(v){l.push(v.a)}}){var {...x}={a:3}}[l,typeof x]", "expected": "[[3],\"undefined\"]"},
+        {"kind": "script", "code": "let l=[];with({set x(v){l.push(v)}}){var {x}={x:3}}[l,typeof x]", "expected": "[[3],\"undefined\"]"},
+        {"kind": "script", "code": "let l=[];with({set x(v){l.push(v)}}){for(var x of [1,2]){}}l", "expected": "[1,2]"},
+        {"kind": "script", "code": "let l=[];with({set x(v){l.push(v)}}){for(var x in {a:1,b:2}){}}l", "expected": "[\"a\",\"b\"]"},
+        {"kind": "script", "code": "let l=[];with({set x(v){l.push(v)}}){for(var x=1 in {});};l", "expected": "[1]"}
+    ],
+    "Parenthesized destructuring targets give anonymous functions a name": [
+        {"kind": "script", "code": "let x;[(x)=()=>1]=[];x.name", "expected": "\"\""},
+        {"kind": "script", "code": "let x;({a:(x)=()=>1}={});x.name", "expected": "\"\""}
+    ],
+    "Reads of a binding named undefined use a literal": [
+        {"kind": "script", "code": "(function(undefined){return [undefined,typeof undefined]})(2)", "expected": "[2,\"number\"]"},
+        {"kind": "script", "code": "(function(undefined){return undefined})(7)", "expected": "7"},
+        {"kind": "module", "code": "import {x as undefined} from \"d\";globalThis.result=[undefined,typeof undefined]", "files": {"d": "export let x=3"}, "expected": "[3,\"number\"]"}
+    ],
+    "Duplicate prototype setters inside a destructuring default escape validation": [
+        {"kind": "script", "code": "let a;({x:a={__proto__:1,__proto__:2}}={});1", "expected": "throws SyntaxError"}
+    ],
+    "Reassignment after deleting an eval binding leaks to globalThis": [
+        {"kind": "script", "code": "function f(){return eval(\"var x; x=(delete x,0);[x,Object.hasOwn(globalThis, \\\"x\\\")]\")}f()", "expected": "[0,false]"},
+        {"kind": "script", "code": "function f(){eval(\"var x; x=(delete x,0)\");return [x,Object.hasOwn(globalThis,\"x\")]}f()", "expected": "[0,false]"}
+    ],
+    "A proxy unscopables map is read as a property list": [
+        {"kind": "script", "code": "const p={x:1,[Symbol.unscopables]:new Proxy({x:false},{get(){throw new RangeError()}})};with(p){x}", "expected": "throws RangeError"},
+        {"kind": "script", "code": "var x=1,o={x:2,[Symbol.unscopables]:new Proxy({},{get(){return true}})};with(o){x}", "expected": "1"},
+        {"kind": "body", "code": "let x=4,m=new Proxy({},{get(){return true}}),a={x:5,get [Symbol.unscopables](){return m}}; with(a){return x}", "expected": "4"},
+        {"kind": "body", "code": "let x=4,m=new Proxy({},{get(){throw new URIError}}),a=new Proxy({x:5,[Symbol.unscopables]:m},{}); with(a){return x}", "expected": "throws URIError"},
+        {"kind": "body", "code": "let x=4,m=new Proxy({},{get(){return true}}),a={x:5,get [Symbol.unscopables](){return m}}; with(a){x=7};return [x,a.x]", "expected": "[7,5]"},
+        {"kind": "body", "code": "let x=4,m=new Proxy({},{get(){return true}}),a={x:5,get [Symbol.unscopables](){return m}}; with(a){delete x};return [x,a.x]", "expected": "[4,5]"}
+    ],
+    "A with environment skips exotic lookup on its binding object": [
+        {"kind": "script", "code": "(function(){let length=44;with([1,2,3]){return length}})()", "expected": "3"},
+        {"kind": "script", "code": "var x=1,o=Object.create(new Proxy({x:2},{}));with(o){x}", "expected": "2"},
+        {"kind": "script", "code": "let length=1;with([1,2,3]){length}", "expected": "3"},
+        {"kind": "script", "code": "let length=44;with([1,2,3]){length}", "expected": "3"}
+    ],
+    "Hidden this and new.target names can be intercepted by with": [
+        {"kind": "script", "code": "with({\"[this]\":42}){this===globalThis}", "expected": "true"},
+        {"kind": "script", "code": "function C(){with({\"[newTarget]\":42}){return new.target}}C()", "expected": "\"<undefined>\""},
+        {"kind": "script", "code": "let p=new Proxy({},{has(t,k){if(k===\"[this]\")throw 1;return k in t}});with(p){this===globalThis}", "expected": "true"}
+    ],
+    "Direct eval inherits a home object across an ordinary function": [
+        {"kind": "script", "code": "let o={__proto__:{x:2},m(){return function(){return eval(\"super.x\")}()}};o.m()", "expected": "throws SyntaxError"},
+        {"kind": "script", "code": "const o={m(){return function(){return eval(\"super.toString\")}.call(this)}};typeof o.m()", "expected": "throws SyntaxError"}
+    ],
+    "A global var initializer replaces a non-writable property or skips its setter": [
+        {"kind": "script", "code": "Object.defineProperty(globalThis,\"zz\",{value:1});eval(\"var zz=2\");zz", "expected": "1"},
+        {"kind": "script", "code": ["Object.defineProperty(globalThis,\"zz\",{value:1,configurable:false});0", "var zz=2;[zz,globalThis.zz]"], "expected": "[1,1]"},
+        {"kind": "script", "code": ["let hits=0;Object.defineProperty(globalThis,\"zz\",{set(){hits++}});0", "var zz=2;hits"], "expected": "1"},
+        {"kind": "script", "code": "var q=0;Object.defineProperty(globalThis,\"zz\",{set(){q++}});eval(\"var zz=2\");q", "expected": "1"}
+    ],
+    "A trailing var suppresses global function declaration validation": [
+        {"kind": "script", "code": ["Object.defineProperty(globalThis,\"zz\",{value:1,configurable:false});0", "function zz(){};var zz;typeof zz"], "expected": "throws TypeError"},
+        {"kind": "script", "code": ["Object.defineProperty(globalThis,\"zz\",{value:1,configurable:true});0", "function zz(){};var zz;Object.getOwnPropertyDescriptor(globalThis,\"zz\").configurable"], "expected": "false"}
+    ],
+    "Global delete updates the wrong storage": [
+        {"kind": "script", "code": "eval(\"var zz=1\"); [delete zz, Object.hasOwn(globalThis,\"zz\"),typeof zz]", "expected": "[true,false,\"undefined\"]"},
+        {"kind": "script", "code": "eval(\"var zz=1;delete zz\");[Object.hasOwn(globalThis,\"zz\"),typeof zz]", "expected": "[false,\"undefined\"]"},
+        {"kind": "script", "code": ["globalThis.zz=1", "var zz; [delete zz,Object.hasOwn(globalThis,\"zz\")]"], "expected": "[true,false]"},
+        {"kind": "script", "code": "eval(\"var zz=1\");Object.defineProperty(globalThis,\"zz\",{configurable:false});[delete zz,typeof zz]", "expected": "[false,\"number\"]"}
+    ],
+    "Identifier lookup misses proxy properties above the global object": [
+        {"kind": "script", "code": "Object.setPrototypeOf(globalThis,new Proxy({},{has(t,k){return k===\"z\"},get(){return 3}}));typeof z", "expected": "\"number\""}
+    ],
+    "Eval loses the active module for relative import": [
+        {"kind": "module", "code": "import 'https://x/a';", "files": {"https://x/a": "globalThis.result=(await eval(\"import('./b')\")).x", "https://x/b": "export let x=1;"}, "expected": "1"},
+        {"kind": "module", "code": "import 'https://x/a';", "files": {"https://x/a": "globalThis.result=(await (0,eval)(\"import('./b')\")).x", "https://x/b": "export let x=1;"}, "expected": "1"},
+        {"kind": "module", "code": "import 'https://x/a';", "files": {"https://x/a": "globalThis.result=(await Function(\"return import('./b')\")()).x", "https://x/b": "export let x=1;"}, "expected": "1"},
+        {"kind": "module", "code": "import 'https://x/a';", "files": {"https://x/a": "globalThis.result=(await Promise.resolve(\"import('./b')\").then(eval)).x", "https://x/b": "export let x=1;"}, "expected": "1"},
+        {"kind": "module", "code": "import 'https://x/a';", "files": {"https://x/a": "globalThis.result=(await Promise.resolve(\"import('./b')\").then(s=>eval(s))).x", "https://x/b": "export let x=1;"}, "expected": "1"}
+    ],
+    "An async continuation switches to the caller\u2019s global": [
+        {"kind": "script", "code": "let r=new ShadowRealm();globalThis.z=3;r.evaluate(\"globalThis.z=2\");new Promise(r.evaluate(\"cb=>{(async()=>{let before=globalThis.z;await 0;cb(before*10+globalThis.z)})()}\"))", "expected": "22"},
+        {"kind": "script", "code": "let r=new ShadowRealm();globalThis.z=3;r.evaluate(\"globalThis.z=2\");new Promise(r.evaluate(\"cb=>{(async()=>{await 0;cb(globalThis.z)})()}\"))", "expected": "2"}
+    ],
+    "Synchronous Atomics.wait bypasses the nonblocking agent check": [
+        {"kind": "script", "code": "let a=new Int32Array(new SharedArrayBuffer(4)); [Atomics.wait(a,0,0,2),Atomics.wait(a,0,1),Atomics.wait(a,0,0,0)]", "expected": "throws TypeError"},
+        {"kind": "body", "code": "const a=new Int32Array(new SharedArrayBuffer(4));return Atomics.wait(a,0,0,1)", "expected": "throws TypeError"},
+        {"kind": "body", "code": "const a=new Int32Array(new SharedArrayBuffer(4));return Atomics.wait(a,0,1,0)", "expected": "throws TypeError"}
+    ],
+    "Top-level await reorders synchronous ancestors": [
+        {"kind": "module", "code": "import \"c\";import \"d\";globalThis.result=log.join(\"\")", "files": {"a": "globalThis.log=[];await 0", "b": "import \"a\";log.push(\"b\")", "c": "import \"b\";log.push(\"c\")", "d": "import \"a\";log.push(\"d\")"}, "expected": "\"bcd\""},
+        {"kind": "module", "code": "import \"a\";import \"d\";globalThis.result=log", "files": {"a": "import \"b\";log.push(\"a\")", "b": "globalThis.log=[];await 0;Promise.resolve().then(()=>log.push(\"tick1\")).then(()=>log.push(\"tick2\"))", "d": "import \"b\";log.push(\"d\")"}, "expected": "[\"tick1\",\"a\",\"d\",\"tick2\"]"}
+    ],
+    "Array spread preserves holes in the destination": [
+        {"kind": "script", "code": "Object.hasOwn([...[,]],0)", "expected": "true"},
+        {"kind": "script", "code": "let x = [...Array(2)]; [Object.keys(x),x[0]===undefined]", "expected": "[[\"0\",\"1\"],true]"},
+        {"kind": "script", "code": "let a=[,,,...[1,,3],,7,,];[a.length,Object.keys(a),a[4],4 in a]", "expected": "[9,[\"3\",\"4\",\"5\",\"7\"],\"<undefined>\",true]"}
+    ],
+    "Object spread reads stale mapped arguments": [
+        {"kind": "script", "code": "function f(x){x=5;return {...arguments}[0]} f(3)", "expected": "5"}
+    ],
+    "Object spread loses live namespace values": [
+        {"kind": "module", "code": "import * as n from \"d\";globalThis.result=[n.x,Object.keys(n),Object.keys({...n}),{...n}.x]", "files": {"d": "export let x=3;"}, "expected": "[3,[\"x\"],[\"x\"],3]"},
+        {"kind": "module", "code": "import * as n from \"d\";globalThis.result={...n}.x", "files": {"d": "export let x=3;"}, "expected": "3"}
+    ],
+    "Parenthesized template tag loses its receiver": [
+        {"kind": "script", "code": "let a={tag(){return this===a}};(a.tag)`x`", "expected": "true"}
+    ],
+    "Optional call on a with binding discards its receiver": [
+        {"kind": "script", "code": "let o={f(){return this===o}}; with(o){[f(),f?.(),(f)(),(f)?.()]}", "expected": "[true,true,true,true]"}
+    ],
+    "Strict tail calls accumulate call frames": [
+        {"kind": "script", "code": "\"use strict\"; function f(n){return n?f(n-1):0};f(15000)", "expected": "0"},
+        {"kind": "script", "code": "\"use strict\"; function f(n){if(n===0)return 0;return f?.(n-1)}f(11000)", "expected": "0"},
+        {"kind": "script", "code": "\"use strict\";let n=11000; function f(){return n--?f`x`:0}f()", "expected": "0"},
+        {"kind": "script", "code": "\"use strict\";function f(n) { return n ? f(n - 1) : \"end\" } f(50000)", "expected": "\"end\""},
+        {"kind": "script", "code": "\"use strict\";function f(n) { return n ? f.call(null, n - 1) : \"end\" } f(50000)", "expected": "\"end\""},
+        {"kind": "script", "code": "\"use strict\";function f(n) { return n ? f.apply(null, [n - 1]) : \"end\" } f(50000)", "expected": "\"end\""},
+        {"kind": "script", "code": "\"use strict\";function f(n) { return n ? Reflect.apply(f, null, [n - 1]) : \"end\" } f(50000)", "expected": "\"end\""},
+        {"kind": "script", "code": "\"use strict\";let g; function f(n) { return n ? g(n - 1) : \"end\" } g = f.bind(null); f(50000)", "expected": "\"end\""},
+        {"kind": "script", "code": "\"use strict\";let g; function f(n) { return n ? g(n - 1) : \"end\" } g = new Proxy(f, {}); f(50000)", "expected": "\"end\""},
+        {"kind": "script", "code": "\"use strict\";const o = { m(n) { return n && this.m(n - 1) } }; o.m(50000)", "expected": "0"},
+        {"kind": "script", "code": "\"use strict\";const even = (n) => n === 0 || odd(n - 1), odd = (n) => n !== 0 && even(n - 1); even(50000)", "expected": "true"},
+        {"kind": "script", "code": "\"use strict\";function f(n) { try { throw 1 } catch { return n ? f(n - 1) : \"end\" } } f(50000)", "expected": "\"end\""},
+        {"kind": "script", "code": "\"use strict\";function f(n) { try {} finally { return n ? f(n - 1) : \"end\" } } f(50000)", "expected": "\"end\""},
+        {"kind": "script", "code": "\"use strict\";function f(...a) { return a[0] ? f(a[0] - 1, 1, 2, 3, ...a.slice(0, 5)) : a.length } f(50000)", "expected": "9"},
+        {"kind": "script", "code": "\"use strict\";function f(n) { try { return n ? f(n - 1) : \"end\" } finally {} } f(50000)", "expected": "throws RangeError"},
+        {"kind": "script", "code": "\"use strict\";function f(n) { try { return g(n) } catch (e) { return \"caught \" + e } } function g(n) { throw n } f(1)", "expected": "\"caught 1\""},
+        {"kind": "script", "code": "\"use strict\";function f(n) { for (const x of [n]) return n ? f(n - 1) : \"end\" } f(50000)", "expected": "throws RangeError"},
+        {"kind": "script", "code": "\"use strict\";let log = []; function g() { log.push(\"g\"); return 1 } function f() { using x = { [Symbol.dispose]() { log.push(\"d\") } }; return g() } f(); log", "expected": "[\"g\",\"d\"]"},
+        {"kind": "script", "code": "\"use strict\";class A { constructor() { return f() } } function f() { return 1 } new A() instanceof A", "expected": "true"},
+        {"kind": "script", "code": "\"use strict\";[3, 4].map((x) => g(x)); function g(x) { return h(x) } function h(x) { return x * 2 } [3, 4].map((x) => g(x))", "expected": "[6,8]"},
+        {"kind": "script", "code": "\"use strict\";const o = { get a() { return f(5) } }; function f(x) { return x } [o.a, `${{ toString() { return f(\"s\") } }}`]", "expected": "[5,\"s\"]"},
+        {"kind": "script", "code": "\"use strict\";function* f() { yield 1; return g() } function g() { return 2 } const i = f(); i.next(); i.next()", "expected": "{\"value\":2,\"done\":true}"},
+        {"kind": "script", "code": "\"use strict\";async function f() { await 0; return g() } function g() { return 2 } f()", "expected": "2"},
+        {"kind": "script", "code": "function f(n) { return n ? f(n - 1) : \"end\" } f(50000)", "expected": "throws RangeError"}
+    ],
+    "A derived constructor snapshots the superclass before super()": [
+        {"kind": "script", "code": "class A {constructor(){this.v=\"a\"}};class B {constructor(){this.v=\"b\"}};class C extends A {constructor(){Object.setPrototypeOf(C,B);super()}}; new C().v", "expected": "\"b\""},
+        {"kind": "script", "code": "class A{};class C extends A {constructor(){Object.setPrototypeOf(C,null);super()}};typeof new C()", "expected": "throws TypeError"}
+    ],
+    "Delete skips optional chain short-circuiting": [
+        {"kind": "script", "code": "let n=0;[delete null?.[n++],n]", "expected": "[true,0]"},
+        {"kind": "script", "code": "let n=0;[delete null?.x.y,n]", "expected": "[true,0]"},
+        {"kind": "script", "code": "let n=0;try{ delete null?.x[n++] }catch(e){n+=10}n", "expected": "0"}
+    ],
+    "Grouping an optional property before a call suppresses arguments": [
+        {"kind": "script", "code": "let n=0;try{ (null?.x)(n++) }catch(e){}n", "expected": "1"}
+    ],
+    "An optional call short-circuits across parentheses": [
+        {"kind": "script", "code": "(null?.x).y?.()", "expected": "throws TypeError"},
+        {"kind": "script", "code": "let n=0;try{ (null?.x).y?.(n++) }catch(e){n+=10}n", "expected": "10"}
+    ],
+    "Unknown import attributes are silently discarded": [
+        {"kind": "module", "code": "globalThis.result=await import('d',{with:{nonsense:'v'}}).then(m=>m.x,e=>e.name)", "files": {"d": "export let x=1"}, "expected": "\"TypeError\""},
+        {"kind": "module", "code": "import {x} from \"d\" with {nonsense:\"v\"};globalThis.result=x", "files": {"d": "export let x=1"}, "expected": "throws SyntaxError"}
+    ],
+    "A with property intercepts the import syntax": [
+        {"kind": "script", "code": "let called=0;with({\"[import]\":()=>++called}){let p=import(\"d\");if(p&&p.catch)p.catch(()=>{})};called", "files": {"d": "export let x=1"}, "expected": "0"}
+    ],
+    "Dynamic import resolves a synchronous module\u2019s namespace too early": [
+        {"kind": "module", "code": "let x=await import(\"d\"); globalThis.result=typeof x===\"number\"?x:\"ns\"", "files": {"d": "export let then; Promise.resolve().then(()=>{then=resolve=>resolve(42)})"}, "expected": "42"},
+        {"kind": "module", "code": "let x=await import(\"d\"); globalThis.result=typeof x===\"number\"?x:\"ns\"", "files": {"d": "export let then=resolve=>resolve(42); Promise.resolve().then(()=>{then=undefined})"}, "expected": "\"ns\""}
+    ],
+    "Deletion ignores nonconfigurable properties of primitive strings": [
+        {"kind": "script", "code": "[delete \"abc\"[0],delete \"abc\".length,delete \"abc\"[3],delete \"abc\"[-0],delete \"abc\"[\"-0\"]]", "expected": "[false,false,true,false,true]"},
+        {"kind": "script", "code": "\"use strict\"; delete \"abc\"[1]", "expected": "throws TypeError"}
+    ],
+    "A multiword BigInt exponent fails for constant-size results": [
+        {"kind": "script", "code": "0n**4294967296n", "expected": "\"0n\""},
+        {"kind": "script", "code": "1n**4294967296n", "expected": "\"1n\""},
+        {"kind": "script", "code": "(-1n)**4294967297n", "expected": "\"-1n\""}
+    ],
+    "Shifting zero by a wide BigInt count fails": [
+        {"kind": "script", "code": "0n<<4294967296n", "expected": "\"0n\""},
+        {"kind": "script", "code": "0n >> -4294967296n", "expected": "\"0n\""}
+    ],
+    "Object assignment rest accepts a nested pattern": [
+        {"kind": "script", "code": "let a; ({...{a}}={a:2});a", "expected": "throws SyntaxError"},
+        {"kind": "script", "code": "let a; ({...[a]}={a:2});a", "expected": "throws SyntaxError"},
+        {"kind": "script", "code": "for({...{a}} of [{a:1}]){};typeof a", "expected": "throws SyntaxError"}
+    ],
+    "Destructuring into a super property fails during compilation": [
+        {"kind": "script", "code": "let o={m(){[super.x]=[2];return this.x}};o.m()", "expected": "2"},
+        {"kind": "script", "code": "let o={m(){[super['x']]=[2];return this.x}};o.m()", "expected": "2"},
+        {"kind": "script", "code": "let o={m(){({a:super.x}={a:2});return this.x}};o.m()", "expected": "2"},
+        {"kind": "script", "code": "let o={m(){({...super.x}={a:2});return this.x}};o.m()", "expected": "{\"a\":2}"}
+    ],
+    "A line terminator is accepted between await and using": [
+        {"kind": "script", "code": "(async()=>{let l=[];{await\nusing a={[Symbol.asyncDispose](){l.push(1)}}}return l})()", "expected": "throws SyntaxError"},
+        {"kind": "script", "code": "async function f(){await\nusing a=null;}", "expected": "throws SyntaxError"},
+        {"kind": "script", "code": "(async()=>{let l=[];{await/*\n*/using a={[Symbol.asyncDispose](){l.push(1)}}}return l})()", "expected": "throws SyntaxError"},
+        {"kind": "script", "code": "async function f(){for(await\nusing x of []){}};1", "expected": "throws SyntaxError"},
+        {"kind": "script", "code": "async function f(){for await(await\nusing x of []){}};1", "expected": "throws SyntaxError"}
+    ],
+    "Sloppy object methods and accessors reject with": [
+        {"kind": "script", "code": "({m(){with({x:1})return x}}).m()", "expected": "1"},
+        {"kind": "script", "code": "({get x(){with({x:1})return x}}).x", "expected": "1"},
+        {"kind": "script", "code": "({m(){label: function f(){return 1};return f()}}).m()", "expected": "1"}
+    ],
+    "Loop declaration defaults can read a previous iteration\u2019s value": [
+        {"kind": "script", "code": "let l=[];for(let [x=x] of [[1],[]])l.push(x);l", "expected": "throws ReferenceError"},
+        {"kind": "script", "code": "let l=[];for(const {x=x} of [{x:1},{}])l.push(x);l", "expected": "throws ReferenceError"},
+        {"kind": "script", "code": "let l=[];for(let [x=x] in {a:1,\"\":2})l.push(x);l", "expected": "throws ReferenceError"},
+        {"kind": "script", "code": "(async()=>{let l=[];for await(let [x=x] of [[1],[]])l.push(x);return l})()", "expected": "throws ReferenceError"},
+        {"kind": "script", "code": "let l=[];for(let [a=b,b] of [[1,2],[,3]])l.push(a);l", "expected": "throws ReferenceError"}
+    ],
+    "Loop heads allow optional and import calls as assignment targets": [
+        {"kind": "script", "code": "for((()=>0)?.() of []){}", "expected": "throws SyntaxError"},
+        {"kind": "script", "code": "for(import(\"d\") of []){}", "expected": "throws SyntaxError"},
+        {"kind": "script", "code": "for(import(\"d\") in {}){}", "expected": "throws SyntaxError"}
+    ],
+    "For-in exposes an inherited length hidden by an array": [
+        {"kind": "script", "code": "let l=[];let o=[];Object.setPrototypeOf(o,{length:3});for(let k in o)l.push(k);l", "expected": "[]"},
+        {"kind": "script", "code": "let l=[];let a=Object.create({length:3,x:2});let ar=[];Object.setPrototypeOf(ar,a);for(let k in ar)l.push(k);l", "expected": "[\"x\"]"}
+    ],
+    "Array destructuring can read next after evaluating the assignment destination": [
+        {"kind": "script", "code": "let l=[],o={};let it={[Symbol.iterator](){return this},get next(){l.push(\"get\");return ()=>({done:true})}};[o[(l.push(\"key\"),\"x\")]]=it;l", "expected": "[\"get\",\"key\"]"},
+        {"kind": "script", "code": "let l=[];let it={[Symbol.iterator](){return this},get next(){l.push(\"get\");return ()=>({done:true})},return(){l.push(\"r\");return {}}};[]=it;l", "expected": "[\"get\",\"r\"]"},
+        {"kind": "script", "code": "let l=[];let it={[Symbol.iterator](){return 1}};[]=it;l", "expected": "throws TypeError"}
+    ],
+    "Argument spread accepts a primitive iterator result": [
+        {"kind": "script", "code": "Number.prototype.next=()=>({done:true});let it={[Symbol.iterator](){return 1}}; ((...a)=>a.length)(...it)", "expected": "throws TypeError"}
+    ],
+    "A jump crossing two try regions leaks an inner binding": [
+        {"kind": "script", "code": "let x=1; while(true){try {let x=2; try{break}catch{}}catch{}} x", "expected": "1"},
+        {"kind": "script", "code": "let x=1; lab:{try {let x=2; try{break lab}finally{}}catch{}} x", "expected": "1"},
+        {"kind": "script", "code": "let x=1,i=0; while(i++<1){try {let x=2; try{continue}catch{}}catch{}} x", "expected": "1"},
+        {"kind": "script", "code": "let x=1; while(true){try {throw 2}catch(x){try{break}catch{}}} x", "expected": "1"}
+    ],
+    "Destructured catch parameters can conflict with var": [
+        {"kind": "script", "code": "try{}catch({x}){var x}", "expected": "throws SyntaxError"},
+        {"kind": "script", "code": "try{}catch({x}){{var x}}", "expected": "throws SyntaxError"}
+    ],
+    "Sloppy generator and async declarations reject valid duplicate parameters": [
+        {"kind": "script", "code": "function* f(a,a){yield a}f(1,2).next().value", "expected": "2"},
+        {"kind": "script", "code": "async function f(a,a){return a}f(1,2)", "expected": "2"},
+        {"kind": "script", "code": "async function* f(a,a){yield a}f(1,2).next().then(r=>r.value)", "expected": "2"},
+        {"kind": "script", "code": "let f=function*(a,a){yield a};f(1,2).next().value", "expected": "2"},
+        {"kind": "script", "code": "let f=async function(a,a){return a};f(1,2)", "expected": "2"},
+        {"kind": "script", "code": "let f=async function*(a,a){yield a};f(1,2).next().then(r=>r.value)", "expected": "2"}
+    ],
+    "Specialized updates overwrite a function expression\u2019s immutable self binding": [
+        {"kind": "script", "code": "let f=function self(){\"use strict\";self++;return typeof self};f()", "expected": "throws TypeError"},
+        {"kind": "script", "code": "let f=function self(){self++;return typeof self};f()", "expected": "\"function\""},
+        {"kind": "script", "code": "let f=function self(){self+=1;return typeof self};f()", "expected": "\"function\""},
+        {"kind": "script", "code": "let f=function self(){\"use strict\";self+=1;return typeof self};f()", "expected": "throws TypeError"},
+        {"kind": "script", "code": "let f=function self(){\"use strict\";self--;return typeof self};f()", "expected": "throws TypeError"},
+        {"kind": "script", "code": "let f=function self(){\"use strict\";++self;return typeof self};f()", "expected": "throws TypeError"},
+        {"kind": "script", "code": "let f=function self(){\"use strict\";--self;return typeof self};f()", "expected": "throws TypeError"},
+        {"kind": "script", "code": "let f=function self(){\"use strict\";self-=0;return typeof self};f()", "expected": "throws TypeError"},
+        {"kind": "script", "code": "let f=function self(){\"use strict\";self/=1;return typeof self};f()", "expected": "throws TypeError"},
+        {"kind": "script", "code": "let f=function self(){\"use strict\";self*=0;return typeof self};f()", "expected": "throws TypeError"},
+        {"kind": "script", "code": "let f=function self(){\"use strict\";self>>>=0;return typeof self};f()", "expected": "throws TypeError"},
+        {"kind": "script", "code": "let f=function* self(){self++;yield typeof self};f().next().value", "expected": "\"function\""},
+        {"kind": "script", "code": "let f=async function* self(){self++;yield typeof self};f().next().then(r=>r.value)", "expected": "\"function\""},
+        {"kind": "script", "code": "let f=async function self(){self++;return typeof self};f()", "expected": "\"function\""},
+        {"kind": "script", "code": "let f=function self(){return (()=>{self++;return typeof self})()};f()", "expected": "\"function\""}
+    ],
+    "A var binding loses its matching parameter value": [
+        {"kind": "script", "code": "function f(a=5,b=()=>a){var a;let x=a;a=7;return [x,b(),a]}f()", "expected": "[5,5,7]"},
+        {"kind": "script", "code": "function f({a=5},b=()=>a){var a;let x=a;a=7;return [x,b(),a]}f({})", "expected": "[5,5,7]"},
+        {"kind": "script", "code": "function* g(x=1){var x;yield x};g().next().value", "expected": "1"},
+        {"kind": "script", "code": "async function* g(x=1){var x;yield x};g().next().then(r=>r.value)", "expected": "1"},
+        {"kind": "script", "code": "async function g(x=1){var x;return x};g()", "expected": "1"},
+        {"kind": "script", "code": "(async (x=1)=>{var x;return x})()", "expected": "1"}
+    ],
+    "Computed keys can hide a forbidden super call": [
+        {"kind": "script", "code": "({m(){ ({[super()](){}}) }}) ;1", "expected": "throws SyntaxError"},
+        {"kind": "script", "code": "class A extends Object{m(){ ({[super()](){}}) }} ;1", "expected": "throws SyntaxError"},
+        {"kind": "script", "code": "class A extends Object{m(){ class C {[super()]() {}} }} ;1", "expected": "throws SyntaxError"},
+        {"kind": "script", "code": "class A extends Object{m(){ let f=()=>({[super()](){}}) }};1", "expected": "throws SyntaxError"},
+        {"kind": "script", "code": "class A extends Object{m(){ function f(){ ({[super()](){}}) } }};1", "expected": "throws SyntaxError"},
+        {"kind": "script", "code": "class A extends Object{x=({[super()](){}})};1", "expected": "throws SyntaxError"},
+        {"kind": "script", "code": "class A extends Object{static { ({[super()](){}}) }};1", "expected": "throws SyntaxError"}
+    ],
+    "A static block rejects a property named await": [
+        {"kind": "script", "code": "class C{ static {let {await:x}={await:1};this.v=x}};C.v", "expected": "1"},
+        {"kind": "script", "code": "class C{ static {let z=({await:x})=>x;this.v=z({await:1})}};C.v", "expected": "1"}
+    ],
+    "A binding property named arguments is treated as an arguments reference": [
+        {"kind": "script", "code": "class C{ static {let {arguments:x}={arguments:1};this.v=x}};C.v", "expected": "1"},
+        {"kind": "script", "code": "class C{ x=(({arguments:v})=>v)({arguments:3})};new C().x", "expected": "3"}
+    ],
+    "A default derived constructor can allocate without calling its parent": [
+        {"kind": "script", "code": "class C extends null{};new C() instanceof C", "expected": "throws TypeError"},
+        {"kind": "script", "code": "class C extends Object{};Object.setPrototypeOf(C,null);new C() instanceof C", "expected": "throws TypeError"},
+        {"kind": "script", "code": "class C extends Object{};Object.setPrototypeOf(C,Function.prototype);new C() instanceof C", "expected": "throws TypeError"}
+    ],
+    "Changing the prototype makes a default base constructor call a parent": [
+        {"kind": "script", "code": "class C{};Object.setPrototypeOf(C,function X(){this.extra=1});new C().extra", "expected": "\"<undefined>\""},
+        {"kind": "script", "code": "class Base{};class D extends Base{};Object.setPrototypeOf(Base,function E(){this.x=1});new D().x", "expected": "\"<undefined>\""}
+    ],
+    "A computed static prototype field fails before evaluation of keys and initializers": [
+        {"kind": "script", "code": "let l=[];try{class C{static z=l.push(\"init\");static [\"prototype\"]=l.push(\"rhs\");static [(l.push(\"key\"),\"k\")]=2}}catch(e){l.push(e.name)}l", "expected": "[\"key\",\"init\",\"rhs\",\"TypeError\"]"}
+    ],
+    "A nested class shadows private names in its own heritage": [
+        {"kind": "script", "code": "class A{#x=class{}; f(){let B=class extends this.#x{#x};return new B() instanceof this.#x}};new A().f()", "expected": "true"},
+        {"kind": "script", "code": "class A{#x=class{}; f(){let z=this;let B=class extends eval(\"z.#x\"){#x};return new B() instanceof this.#x}};new A().f()", "expected": "true"}
+    ],
+    "A second yield* reuses a failed iterator": [
+        {"kind": "script", "code": "let count=0,it={ [Symbol.iterator](){return this}, next(){if(!count++)throw 1;return {value:3,done:false}}};let g=(function*(){try{yield* it}catch{}yield* [2]})();g.next().value", "expected": "2"},
+        {"kind": "script", "code": "let count=0,it={ [Symbol.iterator](){return this}, next(){if(!count++)return 42;return {value:3,done:false}}};let g=(function*(){try{yield* it}catch{}yield* [2]})();g.next().value", "expected": "2"},
+        {"kind": "script", "code": "let count=0,it={ [Symbol.iterator](){return this}, next(){if(!count++)return {get done(){throw 1}};return {value:3,done:false}}};let g=(function*(){try{yield* it}catch{}yield* [2]})();g.next().value", "expected": "2"},
+        {"kind": "script", "code": "let it={ [Symbol.iterator](){return this}, next(){return {value:3,done:false}},throw(){throw 4}};let g=(function*(){try{yield* it}catch{}yield* [2]})();[g.next().value,g.throw(1).value]", "expected": "[3,2]"},
+        {"kind": "script", "code": "let it={ [Symbol.iterator](){return this}, next(){return {value:3,done:false}},return(){throw 4}};let g=(function*(){try{yield* it}catch{}yield* [2]})();[g.next().value,g.return(1).value]", "expected": "[3,2]"},
+        {"kind": "script", "code": "let count=0,it={ [Symbol.asyncIterator](){return this}, next(){if(!count++)throw 1;return {value:3,done:false}}};let g=(async function*(){try{yield* it}catch{}yield* [2]})();g.next().then(r=>r.value)", "expected": "2"},
+        {"kind": "script", "code": "let it={ [Symbol.iterator](){return this}, next(){return {get value(){throw 1},done:true}}};let g=(function*(){try{yield* it}catch{}yield* [2]})();g.next().value", "expected": "2"},
+        {"kind": "script", "code": "let it={ [Symbol.iterator](){return this}, next(){return {done:false,value:1}},throw(){return undefined}};let g=(function*(){try{yield* it}catch{}yield* [2]})();g.next();g.throw(1).value", "expected": "2"},
+        {"kind": "script", "code": "let it={ [Symbol.iterator](){return this}, next(){return {done:false,value:1}},get return(){throw 1}};let g=(function*(){try{yield* it}catch{}yield* [2]})();g.next();g.return(1).value", "expected": "2"}
+    ],
+    "A rejected async yield causes the next yield to skip Await": [
+        {"kind": "script", "code": "let g=(async function*(){try{yield Promise.reject(7)}catch(e){yield Promise.resolve(e+1)}})();g.next().then(r=>r.value instanceof Promise)", "expected": "false"}
+    ],
+    "A rejected delegate step corrupts a later async yield*": [
+        {"kind": "script", "code": "let it={ [Symbol.asyncIterator](){return this}, next(){return Promise.reject(1)}};let g=(async function*(){try{yield* it}catch{}yield* [2]})();g.next().then(r=>r.value,e=>\"rejected \"+e)", "expected": "2"}
+    ],
+    "A rejected return during async delegation skips the delegate\u2019s throw method": [
+        {"kind": "script", "code": "let l=[], it={ [Symbol.asyncIterator](){return this}, next(){return {value:3}},throw(x){l.push(x);return {value:4,done:true}}}; let g=(async function*(){try{return yield* it}catch(e){return e}})();g.next().then(()=>g.return(Promise.reject(7))).then(r=>[r.value,l])", "expected": "[4,[7]]"},
+        {"kind": "script", "code": "let l=[], it={ [Symbol.iterator](){return this}, next(){return {value:3}},throw(x){l.push(x);return {value:4,done:true}}}; let g=(async function*(){try{return yield* it}catch(e){return e}})();g.next().then(()=>g.return(Promise.reject(7))).then(r=>[r.value,l])", "expected": "[4,[7]]"}
+    ],
+    "Type inference aborts compilation of a valid async generator": [
+        {"kind": "script", "code": "let i=(async function*(){yield 1;yield {then(){}}})();1", "expected": "1"},
+        {"kind": "script", "code": "let i=(async function*(){yield 1;yield {then(r){r(2)}}})();1", "expected": "1"},
+        {"kind": "script", "code": "let i=(async function*(){yield Promise.reject(1);yield {then(r){r(2)}}})();1", "expected": "1"},
+        {"kind": "script", "code": "let i=(async function*(){yield 1;yield {then(r){r(2)}}})();i.next().then(r=>r.value)", "expected": "1"},
+        {"kind": "script", "code": "let i=(async function*(){yield 1;yield {then(r){r(2)}}})();i.next().then(r=>typeof r.value)", "expected": "\"number\""},
+        {"kind": "script", "code": "let i=(async function*(){try{yield 1}catch{yield {then(r){r(2)}}}})();i.next().then(r=>typeof r.value)", "expected": "\"number\""},
+        {"kind": "script", "code": "let i=(async function*(){try{yield Promise.reject(1)}catch{yield {then(r){r(2)}}}})();1", "expected": "1"},
+        {"kind": "script", "code": "let i=(async function*(){try{yield Promise.reject(1)}catch{yield {then(r){r(2)}}}})();i.next().then(r=>typeof r.value)", "expected": "\"number\""},
+        {"kind": "script", "code": "let i=(async function*(){yield Promise.reject(1);yield {then(r){r(2)}}})();typeof i", "expected": "\"object\""},
+        {"kind": "script", "code": "let i=(async function*(){yield 1;yield {then(r){r(2)}}})();typeof i", "expected": "\"object\""},
+        {"kind": "script", "code": "let g=(async function*(){try{yield Promise.reject(7)}catch(e){yield {then(res){res(e+1)}}}})();g.next().then(r=>typeof r.value)", "expected": "\"number\""},
+        {"kind": "script", "code": "let g=(async function*(){try{yield Promise.reject(7)}catch(e){yield {then(r){r(8)}}}})();g.next().then(r=>typeof r.value)", "expected": "\"number\""}
+    ],
+    "A script accepts conflicting lexical and var-scoped names": [
+        {"kind": "script", "code": "let x; function x(){};1", "expected": "throws SyntaxError"},
+        {"kind": "script", "code": "function x(){}; let x; 1", "expected": "throws SyntaxError"},
+        {"kind": "script", "code": "var x;let x;1", "expected": "throws SyntaxError"},
+        {"kind": "script", "code": "class x{};var x;1", "expected": "throws SyntaxError"},
+        {"kind": "script", "code": "let x;function* x(){};1", "expected": "throws SyntaxError"},
+        {"kind": "script", "code": "const x=1;async function x(){};1", "expected": "throws SyntaxError"},
+        {"kind": "script", "code": "let x;lbl:function x(){};1", "expected": "throws SyntaxError"},
+        {"kind": "script", "code": "eval(\"let x;function x(){};1\")", "expected": "throws SyntaxError"}
+    ],
+    "A function body accepts conflicting lexical and var-scoped names": [
+        {"kind": "script", "code": "function f(){let x;function x(){}};1", "expected": "throws SyntaxError"},
+        {"kind": "script", "code": "function f(){let x;function* x(){}};1", "expected": "throws SyntaxError"},
+        {"kind": "script", "code": "function f(){class x{};var x};1", "expected": "throws SyntaxError"}
+    ],
+    "Global properties are installed in reverse declaration order": [
+        {"kind": "script", "code": "var zzA;function zzB(){};var zzC;function zzD(){};Object.keys(globalThis).filter(k=>k.startsWith(\"zz\"))", "expected": "[\"zzB\",\"zzD\",\"zzA\",\"zzC\"]"},
+        {"kind": "script", "code": "function zzA(){};function zzB(){};var zzC;var zzD;Object.keys(globalThis).filter(k=>k.startsWith(\"zz\"))", "expected": "[\"zzA\",\"zzB\",\"zzC\",\"zzD\"]"},
+        {"kind": "script", "code": "var zzA,zzB,zzC;Object.keys(globalThis).filter(k=>k.startsWith(\"zz\"))", "expected": "[\"zzA\",\"zzB\",\"zzC\"]"},
+        {"kind": "script", "code": "function zzA(){};function zzB(){};Object.keys(globalThis).filter(k=>k.startsWith(\"zz\"))", "expected": "[\"zzA\",\"zzB\"]"},
+        {"kind": "script", "code": "function zzA(){};var zzB;function zzC(){};var zzD;Object.keys(globalThis).filter(k=>k.startsWith(\"zz\"))", "expected": "[\"zzA\",\"zzC\",\"zzB\",\"zzD\"]"}
+    ],
+    "Global validation can report TypeError before an earlier required SyntaxError": [
+        {"kind": "script", "code": ["Object.defineProperty(globalThis,\"f\",{value:1,writable:false,configurable:false});let x=1;0", "let x=2;function f(){};0"], "expected": "throws SyntaxError"},
+        {"kind": "script", "code": ["Object.preventExtensions(globalThis);let x=1;0", "let x=2;var f;0"], "expected": "throws SyntaxError"},
+        {"kind": "script", "code": ["let known=1;Object.defineProperty(globalThis,\"bad\",{value:1});0", "var known;function bad(){}"], "expected": "throws SyntaxError"}
+    ],
+    "A static method\u2019s source text can include leading whitespace": [
+        {"kind": "script", "code": "class A{static\u00a0x(){}};A.x.toString()", "expected": "\"x(){}\""},
+        {"kind": "script", "code": "class A{static\u2028x(){}};A.x.toString()", "expected": "\"x(){}\""},
+        {"kind": "script", "code": "class A{static //foo\u2028x(){}};A.x.toString()", "expected": "\"x(){}\""},
+        {"kind": "script", "code": "class A{static \u3000*x(){}};A.x.toString()", "expected": "\"*x(){}\""}
+    ],
+    "Direct eval can read the anonymous default export binding": [
+        {"kind": "module", "code": "export default 5; globalThis.result=eval(\"typeof __flat\"+\"Default\")", "expected": "\"undefined\""},
+        {"kind": "module", "code": "export default class {}; globalThis.result=eval(\"typeof __flat\"+\"Default\")", "expected": "\"undefined\""},
+        {"kind": "module", "code": "export default function(){}; globalThis.result=eval(\"typeof __flat\"+\"Default\")", "expected": "\"undefined\""}
+    ],
+    "An escaped identifier collides with an anonymous default export": [
+        {"kind": "module", "code": "const __flat\\u0044efault=3;export default 5;globalThis.result=__flat\\u0044efault", "expected": "3"}
+    ],
+    "JSON module text loses lone surrogate code units": [
+        {"kind": "module", "code": "import v from \"d\" with {type:\"json\"};globalThis.result=v.charCodeAt(0)", "files": {"d": "\"\ud800\""}, "expected": "55296"}
+    ],
+    "A JSON request can receive a JavaScript module": [
+        {"kind": "module", "code": "import x from \"json:d\";import y from \"d\" with {type:\"json\"};globalThis.result=[typeof x,typeof y,x===y]", "files": {"json:d": "export default function(){};", "d": "null"}, "expected": "[\"function\",\"object\",false]"},
+        {"kind": "module", "code": "import x from \"json:d\";import y from \"d\" with {type:\"json\"};globalThis.result=[x,y]", "files": {"json:d": "export default 1;", "d": "2"}, "expected": "[1,2]"},
+        {"kind": "module", "code": "import x from \"json:d\";globalThis.result=[x,(await import(\"d\",{with:{type:\"json\"}})).default]", "files": {"json:d": "export default 1;", "d": "2"}, "expected": "[1,2]"}
+    ],
+    "ResolveExport mistakes two module-name pairs for a cycle": [
+        {"kind": "module", "code": "import {\"y\\x00z\" as x} from \"d\";globalThis.result=x", "files": {"d": "export {z as \"y\\x00z\"} from \"d\\x00y\"", "d\u0000y": "export const z=3"}, "expected": "3"},
+        {"kind": "module", "code": "import * as n from \"d\";globalThis.result=[Object.keys(n),n[\"y\\x00z\"]]", "files": {"d": "export {z as \"y\\x00z\"} from \"d\\x00y\"", "d\u0000y": "export const z=3"}, "expected": "[[\"y\\u0000z\"],3]"}
+    ],
+    "A pending module in a failed cycle can later lose or replace the recorded error": [
+        {"kind": "module", "code": "let a=await import(\"a\").catch(e=>e);let b=await import(\"b\").then(()=>\"ok\",e=>e);globalThis.result=[a,b]", "files": {"a": "import \"b\";import \"c\";", "b": "import \"a\";await 0;", "c": "throw 2"}, "expected": "[2,2]"},
+        {"kind": "module", "code": "let a=await import(\"a\").catch(e=>e);let b=await import(\"b\").then(()=>\"ok\",e=>e);globalThis.result=[a,b]", "files": {"a": "import \"b\";import \"c\";", "b": "import \"a\";await 0;throw 7", "c": "throw 2"}, "expected": "[2,2]"}
+    ],
+    "A later async module failure can win over the first failure": [
+        {"kind": "module", "code": "globalThis.result=await import(\"a\").catch(e=>e)", "files": {"a": "import \"b\";import \"d\"", "b": "import \"c\";", "c": "await 0;throw 1;", "d": "await 0;throw 2;"}, "expected": "1"},
+        {"kind": "module", "code": "globalThis.result=await import(\"a\").catch(e=>e)", "files": {"a": "import \"b\";import \"d\"", "b": "import \"c\";", "c": "await 0;throw 1;", "d": "await 0;await 0;throw 2;"}, "expected": "1"}
+    ],
+    "Duplicate import attribute keys named __proto__ pass validation": [
+        {"kind": "module", "code": "import \"d\" with {\"__proto__\":\"foo\",\"__proto__\":\"bar\"};globalThis.result=1", "files": {"d": ""}, "expected": "throws SyntaxError"},
+        {"kind": "module", "code": "import \"d\" with {__proto__:\"1\",__proto__:\"2\"};globalThis.result=1", "files": {"d": ""}, "expected": "throws SyntaxError"},
+        {"kind": "module", "code": "import \"d\" with {\"__proto__\":\"1\",__proto__:\"2\"};globalThis.result=1", "files": {"d": ""}, "expected": "throws SyntaxError"},
+        {"kind": "module", "code": "export * from \"d\" with {\"__proto__\":\"1\",__proto__:\"2\"};globalThis.result=1", "files": {"d": ""}, "expected": "throws SyntaxError"}
+    ],
+    "Function source text replaces unpaired surrogates": [
+        {"kind": "script", "code": "eval('function f(){return \"\\uD800\"};[f().charCodeAt(0),f.toString().split(\\'\"\\')[1].charCodeAt(0)]')", "expected": "[55296,55296]"},
+        {"kind": "script", "code": "function f(){return \"\ud800\"};[f().charCodeAt(0),f.toString().split('\"')[1].charCodeAt(0)]", "expected": "[55296,55296]"},
+        {"kind": "script", "code": "function f(){return \"\udfff\"};[f().charCodeAt(0),f.toString().split('\"')[1].charCodeAt(0)]", "expected": "[57343,57343]"},
+        {"kind": "script", "code": "class C{m(){return \"\ud800\"}};[new C().m().charCodeAt(0),C.toString().split('\"')[1].charCodeAt(0)]", "expected": "[55296,55296]"},
+        {"kind": "body", "code": "let f=Function('return \"'+String.fromCharCode(0xd800)+'\"');return [f().charCodeAt(0),f.toString().split('\"')[1].charCodeAt(0)]", "expected": "[55296,55296]"},
+        {"kind": "body", "code": "let f=eval('(function(){return \"'+String.fromCharCode(0xd800)+'\"})');return [f().charCodeAt(0),f.toString().split('\"')[1].charCodeAt(0)]", "expected": "[55296,55296]"}
+    ],
+    "A destructured catch can read or write the wrong outer slot": [
+        {"kind": "script", "code": "(function(){ let a=5;try{throw [2]}catch([x]){return [x,a]}})()", "expected": "[2,5]"},
+        {"kind": "script", "code": "(function(){ let a=1;try{throw [2]}catch([x]){a=x}return a})()", "expected": "2"},
+        {"kind": "script", "code": "(function(){ let a=5;try{throw [2]}catch([x]){{function x(){}};return [x,a]}})()", "expected": "[2,5]"},
+        {"kind": "script", "code": "(function(){ let a=5;try{throw [2]}catch([x]){{function y(){}};return [x,a]}})()", "expected": "[2,5]"},
+        {"kind": "script", "code": "(function(){ let a=5;try{throw [2]}catch([x]){a=x}return [typeof x,a]})()", "expected": "[\"undefined\",2]"},
+        {"kind": "script", "code": "(function(){ let a=5;try{throw {x:2}}catch({x}){a=x}return [typeof x,a]})()", "expected": "[\"undefined\",2]"},
+        {"kind": "script", "code": "(function(){let x=0;try{throw [1]}catch([f]){ {function f(){return 3}}x=f}return [x,typeof f]})()", "expected": "[1,\"undefined\"]"}
+    ],
+    "Direct eval rejects a var over a destructured catch parameter": [
+        {"kind": "script", "code": "(function(){try{throw {x:1}}catch({x}){eval(\"var x=2\");return x}})()", "expected": "2"},
+        {"kind": "script", "code": "(function(){try{throw [1]}catch([x]){eval(\"var x=2\");return x}})()", "expected": "2"},
+        {"kind": "script", "code": "(function(){try{throw [1]}catch([x]){eval(\"function x(){}\");return x}})()", "expected": "1"},
+        {"kind": "script", "code": "(function(){let x;try{throw [1]}catch([f]){eval(\"var f=3\");x=f}return [x,typeof f]})()", "expected": "[3,\"undefined\"]"},
+        {"kind": "script", "code": "(function(){try{throw [1]}catch([x]){eval(\"{function x(){return 7}}\")}return typeof x})()", "expected": "\"function\""}
+    ],
+    "An eval function declaration overwrites a catch or with binding": [
+        {"kind": "script", "code": "(function(){let v;try{throw 1}catch(x){eval(\"function x(){return 2}\");v=typeof x}return [v,typeof x]})()", "expected": "[\"number\",\"function\"]"},
+        {"kind": "script", "code": "(function(){let v;try{throw 1}catch(x){eval(\"function x(){return 2}\");v=x}return [v===1,typeof v,typeof x]})()", "expected": "[true,\"number\",\"function\"]"},
+        {"kind": "script", "code": "(function(){let v;try{throw 1}catch(x){eval(\"function x(){return 2}\");v=x}return [v===1,typeof v,typeof x,x()]})()", "expected": "[true,\"number\",\"function\",2]"},
+        {"kind": "script", "code": "(function(){let v;try{throw 1}catch(x){eval(\"function x(){return 2}\");return [x===1,typeof x]}})()", "expected": "[true,\"number\"]"},
+        {"kind": "script", "code": "(function(){let o={a:1};with(o){eval(\"function a(){return 2}\")};return [typeof o.a,typeof a]})()", "expected": "[\"number\",\"function\"]"}
+    ],
+    "An arrow with a block function named arguments shadows its outer binding too early": [
+        {"kind": "script", "code": "(function(){return (()=>{let before=typeof arguments; if(false){function arguments(){return 3}} return [before,typeof arguments]})()})()", "expected": "[\"object\",\"object\"]"},
+        {"kind": "script", "code": "(function(){return (()=>{let before=typeof arguments; {function arguments(){return 3}} return [before,typeof arguments]})()})()", "expected": "[\"object\",\"function\"]"},
+        {"kind": "script", "code": "(function(){return (()=>{if(false){function arguments(){return 3}} return arguments[0]})()})(4)", "expected": "4"}
+    ],
+    "The realm of an error from a call in tail position": [
+        {"kind": "realm", "code": "const g = otherGlobal(); const f = g.eval(\"(function (p) { \\\"use strict\\\"; return p() })\"); const { proxy, revoke } = Proxy.revocable(function () {}, {}); revoke(); try { f(proxy) } catch (e) { return [e instanceof TypeError, e instanceof g.TypeError] }", "expected": "[false,true]"},
+        {"kind": "realm", "code": "const g = otherGlobal(); const f = g.eval(\"(function (c) { \\\"use strict\\\"; return c() })\"); try { f(class {}) } catch (e) { return [e instanceof TypeError, e instanceof g.TypeError] }", "expected": "[true,false]"},
+        {"kind": "realm", "code": "const g = otherGlobal(); const code = \"(function () { \\\"use strict\\\"; let o; return [(n) => n ? o(n - 1) : \\\"end\\\", (f) => { o = f }] })()\"; const [f, setF] = eval(code), [h, setH] = g.eval(code); setF(h); setH(f); return f(50000)", "expected": "\"end\""}
+    ],
+    "Finalization callbacks adopt an ignored thenable result": [
+        {"kind": "script", "code": ["globalThis.log = []; globalThis.r = new FinalizationRegistry((x) => { log.push(x); return { get then() { log.push(\"get\") } } }); r.register({}, \"cleaned\"); 0", "for (let i = 0; i < 50000; i++) { let a = { i } } 0", "log.slice()"], "expected": "[\"cleaned\"]"}
+    ]
+}
