@@ -205,8 +205,8 @@ test.each([
 test.each([
     ['non-simple ordinary function', 'function f(x = 0, x) {}'],
     ['strict ordinary function', '"use strict"; function f(x, x) {}'],
-    ['async function', 'async function f(x, x) {}'],
-    ['generator function', 'function* f(x, x) {}'],
+    ['strict async function', '"use strict"; async function f(x, x) {}'],
+    ['strict generator function', '"use strict"; function* f(x, x) {}'],
     ['method', '({ m(x, x) {} })'],
     ['body lexical declaration', 'async (x) => { let x }'],
 ])('Function duplicate/conflicting %s parameter is a syntax error', (_name, code) => {

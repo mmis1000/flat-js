@@ -305,6 +305,14 @@ export function createCodegenContext(
             ) {
                 return { depth, index: 0, type: VariableType.Var }
             }
+            // The variables of a pattern are found by name
+            if (
+                ts.isCatchClause(current)
+                && current.variableDeclaration != null
+                && extractVariable(current.variableDeclaration.name).some((variable) => variable.text === name)
+            ) {
+                return null
+            }
 
             const evaluatedIn = runtimeScopes.evaluatedIn(current)
             if (evaluatedIn) {

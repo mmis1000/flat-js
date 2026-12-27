@@ -1,10 +1,11 @@
 import { hasResources, resourceScope } from './resources'
 import * as ts from 'typescript'
 
-import { getFunctionBodyScopeNode, hasParameterExpressions, type Functions, type ParentMap, type Scopes, type VariableRoot } from '../analysis'
+import { extractVariable, getFunctionBodyScopeNode, hasParameterExpressions, type Functions, type ParentMap, type Scopes, type VariableRoot } from '../analysis'
 import { FunctionTypes, OpCode, SpecialVariable, StatementFlag, VariableType } from '../shared'
 import { generateBindingInitialization } from './binding-patterns'
 import { createCodegenContext } from './context'
+import { slotNames } from '../runtime-scopes'
 import { generateClassValue } from './handlers/classes'
 import { generateFunctionDefinitionWithStackName, getExpectedArgumentCount } from './handlers/functions'
 import { generateVariableList, getScopeDebugNames, markInternal, markInternals, op } from './helpers'
@@ -192,11 +193,25 @@ export function generateSegment(
         bodyScopeEnter.scopeDebugNames = getScopeDebugNames(bodyScopeNode, scopes)
     }
 
+    // A `var` in the body starts with the value of the parameter of the same name, or with the arguments object
+    const outerNames = new Set(functionNode?.parameters.flatMap((parameter) => extractVariable(parameter.name).map((variable) => variable.text)))
+    if (functionNode != null && !ts.isArrowFunction(functionNode)) outerNames.add('arguments')
+    const copiedNames = bodyScopeNode == null
+        ? []
+        : [...scopes.get(bodyScopeNode)!].filter(([name, { type }]) => type === VariableType.Var && outerNames.has(name)).map(([name]) => name)
+
     const bodyActivationNodes = bodyScopeEnter == null
         ? []
         : markInternals([
+            ...copiedNames.flatMap((name) => [op(OpCode.GetRecord), op(OpCode.Literal, 2, [name]), op(OpCode.Get)]),
             ...(bodyScopeNode != null ? generateVariableList(bodyScopeNode, scopes, ctx.getVariableRuntimeName) : [op(OpCode.Literal, 2, [0])]),
             bodyScopeEnter,
+            ...copiedNames.reverse().flatMap((name) => [
+                op(OpCode.Literal, 2, [0]),
+                op(OpCode.Literal, 2, [slotNames(scopes, bodyScopeNode!).indexOf(name)]),
+                op(OpCode.SetInitializedStatic),
+                op(OpCode.Pop),
+            ]),
         ])
 
     const functionDeclarationNodes = markInternals(ctx.functionDeclarations.map((declaration) => {

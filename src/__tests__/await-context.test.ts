@@ -9,7 +9,7 @@ test.each([
 })
 
 test('the error has the position', () => {
-    expect(() => compile('let a\n  await a')).toThrow('at 2, 3 await is only valid in async functions and modules')
+    expect(() => compile('let a\n  await a')).toThrow('await is only valid in async functions and modules (2:2)')
 })
 
 test.each([

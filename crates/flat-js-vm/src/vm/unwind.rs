@@ -554,7 +554,7 @@ impl Vm {
     }
 
     pub(super) fn execute_break(&mut self) {
-        let mut frame = self.try_frames.pop().expect("break without try frame");
+        let frame = self.try_frames.pop().expect("break without try frame");
         let mut depth = frame.break_depth;
         let break_addr = frame.break_addr;
         loop {
@@ -576,8 +576,9 @@ impl Vm {
                     self.pc = finally_addr as usize;
                     return;
                 } else {
-                    frame = self.try_frames.pop().unwrap();
-                    let _ = frame;
+                    self.scope = next.saved_scope;
+                    self.sp = next.saved_sp;
+                    self.try_frames.pop();
                 }
             } else {
                 self.pc = break_addr;

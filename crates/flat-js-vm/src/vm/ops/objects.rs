@@ -709,7 +709,11 @@ impl Vm {
                     if let Some(ar) = arr_val.as_obj() {
                         if !iterable.is_nullish() {
                             let fast_items: Option<Vec<JsValue>> = match iterable.as_obj().map(|ir| (ir, self.heap.get(ir))) {
-                                Some((ir, HeapObj::Array(src))) if self.is_plain_iterable(ir) => Some(src.to_vec()),
+                                Some((ir, HeapObj::Array(src))) if self.is_plain_iterable(ir) => {
+                                    // Iteration gives undefined for a hole
+                                    let items = src.to_vec();
+                                    Some(items.into_iter().map(|v| if v.is_empty() { JsValue::UNDEFINED } else { v }).collect())
+                                }
                                 _ => None,
                             };
                             if let Some(items) = fast_items {

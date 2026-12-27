@@ -1,50 +1,46 @@
 import * as acorn from 'acorn'
 import * as ts from 'typescript'
+import { parseGoal, type GrammarOptions } from './grammar'
 
-export function parseScriptGrammar(source: string, strict: boolean) {
-    const prefix = strict ? '"use strict";\n' : ''
-    let tree: acorn.Program
-    try {
-        tree = acorn.parse(prefix + source, { ecmaVersion: 'latest' })
-    } catch {
-        return
+/** What TypeScript reports about valid programs even though it parses them correctly */
+const harmlessDiagnostics = new Set([
+    1121, 1487, 1488, 1489, // Octal and similar literals and escapes, which sloppy code has
+    18030, // `a?.#b`
+])
+
+function checkTree(file: ts.SourceFile): ts.SourceFile {
+    const { parseDiagnostics } = file as ts.SourceFile & { parseDiagnostics: ts.DiagnosticWithLocation[] }
+    const problem = parseDiagnostics.find(diagnostic => !harmlessDiagnostics.has(diagnostic.code))
+    if (problem) {
+        const { line, character } = file.getLineAndCharacterOfPosition(problem.start)
+        throw new SyntaxError(`at ${line + 1}, ${character + 1} TS${problem.code} ${ts.flattenDiagnosticMessageText(problem.messageText, ' ')}`)
     }
-    return { prefix, tree }
+    return file
 }
 
-/** Turns the HTML-like comments of Annex B.1.1 into line comments without moving any code. */
-export function replaceHtmlComments(source: string): string {
-    if (!/<!--|-->/.test(source)) return source
+/** Validates a script and turns its HTML-like comments (Annex B.1.1) into line comments without moving any code. */
+export function parseScript(source: string, goal: GrammarOptions): { source: string, tree: acorn.Program } {
     const starts = new Set<number>()
-    try {
-        acorn.parse(source, {
-            ecmaVersion: 'latest',
-            allowReturnOutsideFunction: true,
-            allowSuperOutsideMethod: true,
-            checkPrivateFields: false,
-            onComment: (block, _text, start) => {
-                if (!block && source[start] !== '/' && source[start] !== '#') starts.add(start)
-            },
-        })
-    } catch {
-        // The compiler reports the error. Comments before it still count.
-    }
-    if (!starts.size) return source
-    return source.replace(/<!--|-->/g, (text, start) => starts.has(start) ? '//'.padEnd(text.length) : text)
+    const tree = parseGoal(source, goal, {
+        onComment: (block, _text, start) => {
+            if (!block && source[start] !== '/' && source[start] !== '#') starts.add(start)
+        },
+    })
+    if (!starts.size) return { source, tree }
+    return { source: source.replace(/<!--|-->/g, (text, start) => starts.has(start) ? '//'.padEnd(text.length) : text), tree }
 }
 
-// Only retry a rejected script after the JS parser has validated the entire
-// input. Keep TypeScript's tree shape for codegen and restore source positions.
-export function recoverScriptGrammar(source: string, strict: boolean): ts.SourceFile | undefined {
-    const parsed = parseScriptGrammar(source, strict)
-    if (!parsed) return
-    const { prefix, tree } = parsed
+/**
+ * Creates the TypeScript tree of a valid script. TypeScript misreads some names in sloppy code, such as `let` at the
+ * end of a line, and an `in` in the head of a loop. It gets other names and parentheses there, which this then undoes.
+ */
+export function createScriptTree(source: string, tree: acorn.Program): ts.SourceFile {
     const names = new Map<number, string>()
     const groups = new Map<number, string>()
     const input = source.split('')
     function visit(node: acorn.Node, loopHead = false) {
-        const start = node.start - prefix.length
-        const end = node.end - prefix.length
+        const start = node.start
+        const end = node.end
         if (node.type === 'Identifier' || node.type === 'PrivateIdentifier') {
             const { name } = node as acorn.Identifier
             const ambiguous = name === 'let' || name === 'await' || (name === 'async' && source[start] === '\\')
@@ -67,7 +63,9 @@ export function recoverScriptGrammar(source: string, strict: boolean): ts.Source
         }
     }
     visit(tree)
-    if (!names.size && !groups.size) return
+    if (!names.size && !groups.size) {
+        return checkTree(ts.createSourceFile('output.ts', source, ts.ScriptTarget.ESNext, true, ts.ScriptKind.TS))
+    }
 
     const offsets: number[] = []
     let text = ''
@@ -80,7 +78,7 @@ export function recoverScriptGrammar(source: string, strict: boolean): ts.Source
         text += input[i] ?? ''
     }
     const file = ts.createSourceFile('output.ts', text, ts.ScriptTarget.ESNext, true, ts.ScriptKind.TS)
-    if ((file as ts.SourceFile & { parseDiagnostics: ts.Diagnostic[] }).parseDiagnostics.length) return
+    checkTree(file)
     function restore(node: ts.Node) {
         if (ts.isIdentifier(node) || ts.isPrivateIdentifier(node)) {
             const name = names.get(offsets[node.getStart(file)])

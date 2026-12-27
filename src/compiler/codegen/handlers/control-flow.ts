@@ -29,20 +29,6 @@ function unwrapLabeledIterationTarget(statement: ts.Statement): ts.IterationStat
     return null
 }
 
-function unwrapLabeledStatementItem(statement: ts.Statement): ts.Statement {
-    let current = statement
-
-    while (ts.isLabeledStatement(current)) {
-        current = current.statement
-    }
-
-    return current
-}
-
-function isAsyncModifier(modifier: ts.ModifierLike): boolean {
-    return modifier.kind === ts.SyntaxKind.AsyncKeyword
-}
-
 function hasSyntheticRuntimeScope(node: ts.Node): boolean {
     return ts.isSwitchStatement(node) || ts.isWithStatement(node)
 }
@@ -112,94 +98,6 @@ function generateJump(node: ts.Node, target: ts.Node, destination: Op, continues
         op(OpCode.NodeOffset, 2, [destination]),
         op(OpCode.Jump),
     ]
-}
-
-function hasUseStrictDirective(statements: readonly ts.Statement[]): boolean {
-    for (const statement of statements) {
-        if (!ts.isExpressionStatement(statement) || !ts.isStringLiteral(statement.expression)) {
-            return false
-        }
-
-        const raw = statement.expression.getText()
-        if (raw === "'use strict'" || raw === '"use strict"') {
-            return true
-        }
-    }
-
-    return false
-}
-
-function isStrictContext(node: ts.Node, ctx: CodegenContext): boolean {
-    if (ctx.withStrict) {
-        return true
-    }
-
-    let current: ts.Node | undefined = node
-
-    while (current != null) {
-        if (ts.isClassLike(current)) {
-            return true
-        }
-
-        if (ts.isSourceFile(current)) {
-            return ts.isExternalModule(current) || hasUseStrictDirective(current.statements)
-        }
-
-        if (ts.isBlock(current)) {
-            const owner = ctx.parentMap.get(current)?.node
-            if (owner != null && ts.isFunctionLike(owner)) {
-                if (
-                    ts.isMethodDeclaration(owner)
-                    || ts.isGetAccessorDeclaration(owner)
-                    || ts.isSetAccessorDeclaration(owner)
-                    || ts.isConstructorDeclaration(owner)
-                ) {
-                    return true
-                }
-
-                if (hasUseStrictDirective(current.statements)) {
-                    return true
-                }
-            }
-        }
-
-        current = ctx.parentMap.get(current)?.node
-    }
-
-    return false
-}
-
-function isInvalidLabeledStatementItem(statement: ts.Statement, withStrict: boolean): boolean {
-    const item = unwrapLabeledStatementItem(statement)
-
-    if (ts.isVariableStatement(item)) {
-        return !!(item.declarationList.flags & ts.NodeFlags.BlockScoped)
-    }
-
-    if (ts.isClassDeclaration(item)) {
-        return true
-    }
-
-    if (ts.isFunctionDeclaration(item)) {
-        const isAsync = item.modifiers?.some(isAsyncModifier) ?? false
-        if (item.asteriskToken || isAsync) {
-            return true
-        }
-
-        return withStrict
-    }
-
-    return false
-}
-
-function isInvalidWithStatementItem(statement: ts.Statement): boolean {
-    const item = unwrapLabeledStatementItem(statement)
-
-    if (ts.isVariableStatement(item)) {
-        return !!(item.declarationList.flags & ts.NodeFlags.BlockScoped)
-    }
-
-    return ts.isClassDeclaration(item) || ts.isFunctionDeclaration(item)
 }
 
 function generateCatchScope(names: string[]): Segment {
@@ -441,14 +339,6 @@ export function generateControlFlow(node: ts.Node, flag: number, ctx: CodegenCon
     }
 
     if (ts.isWithStatement(node)) {
-        if (isStrictContext(node, ctx)) {
-            throw new SyntaxError('with statements are not allowed in strict mode')
-        }
-
-        if (isInvalidWithStatementItem(node.statement)) {
-            throw new SyntaxError('invalid with statement item')
-        }
-
         return [
             ...(flag & StatementFlag.Eval
                 ? [op(OpCode.UndefinedLiteral), op(OpCode.SetEvalResult), op(OpCode.Pop)]
@@ -461,16 +351,6 @@ export function generateControlFlow(node: ts.Node, flag: number, ctx: CodegenCon
     }
 
     if (ts.isLabeledStatement(node)) {
-        const strictContext = isStrictContext(node, ctx)
-
-        if (strictContext && node.label.text === 'yield') {
-            throw new SyntaxError('yield is not a valid label in strict mode')
-        }
-
-        if (isInvalidLabeledStatementItem(node.statement, strictContext)) {
-            throw new SyntaxError('invalid labeled statement item')
-        }
-
         const nextOp = op(OpCode.Nop, 0)
         ctx.nextOps.set(node, nextOp)
 

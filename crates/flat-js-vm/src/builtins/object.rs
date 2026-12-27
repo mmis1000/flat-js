@@ -687,7 +687,7 @@ pub(super) fn call_integrity(
                         for (_, d) in props.iter_mut() {
                             d.configurable = false;
                         }
-                        for (i, v) in elems {
+                        for &(i, v) in &elems {
                             let k = PropKey::Str(strings.intern_str(&i.to_string()));
                             if prop_list_get(props, k).is_none() {
                                 prop_list_define(props, k, PropDesc {
@@ -696,6 +696,10 @@ pub(super) fn call_integrity(
                                     configurable: false,
                                 });
                             }
+                        }
+                        // The values can still change, so there must only be one copy
+                        for (i, _) in elems {
+                            a.clear(i);
                         }
                     }
                     _ => return Ok(JsValue::UNDEFINED),

@@ -1,7 +1,7 @@
 /** Which scopes exist when the code runs. */
 import * as ts from 'typescript'
 
-import { getFunctionBodyScopeNode, hasParameterExpressions, type Functions, type ParentMap, type Scopes, type VariableRoot } from './analysis'
+import { extractVariable, getFunctionBodyScopeNode, hasParameterExpressions, type Functions, type ParentMap, type Scopes, type VariableRoot } from './analysis'
 
 export interface RuntimeScopes {
     /** Whether code in the node runs in a scope of its own, which has the variables that `Scopes` lists */
@@ -25,7 +25,13 @@ export function findRuntimeScopes(scopes: Scopes, parentMap: ParentMap, function
         countHidden(node) {
             let count = 0
             if (!ts.isSourceFile(node) && functions.has(node as VariableRoot) && hasParameterExpressions(node as VariableRoot)) count++
-            if (ts.isSwitchStatement(node) || ts.isCatchClause(node) && node.variableDeclaration != null) count++
+            if (ts.isSwitchStatement(node)) count++
+            if (ts.isCatchClause(node) && node.variableDeclaration != null) {
+                count++
+                // A pattern has a scope for its variables within the one for the thrown value
+                const { name } = node.variableDeclaration
+                if (!ts.isIdentifier(name) && extractVariable(name).length > 0) count++
+            }
             // The body of such an arrow function runs in a scope of its own
             const parent = parentMap.get(node)?.node
             if (parent != null && ts.isArrowFunction(parent) && parent.body === node && !ts.isBlock(node) && hasParameterExpressions(parent)) count++

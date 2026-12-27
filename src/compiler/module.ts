@@ -1,36 +1,9 @@
-import * as ts from 'typescript'
 import * as acorn from 'acorn'
-import importPhases from 'acorn-import-phases'
 import { compile, type DebugInfo } from './compile'
-
-const parser = acorn.Parser.extend(importPhases({ source: true, defer: true }))
-
-// Acorn handles imports and exports. Preserve offsets while leaving decorator
-// expressions and auto-accessor names to the class compiler.
-function parseGoal(source: string, options: acorn.Options) {
-    try {
-        return parser.parse(source, options)
-    } catch (error) {
-        if (!source.includes('@') && !source.includes('accessor')) throw error
-        const file = ts.createSourceFile('goal.ts', source, ts.ScriptTarget.ESNext, true)
-        const input = source.split('')
-        let changed = false
-        const visit = (node: ts.Node) => {
-            if (ts.isDecorator(node) || node.kind === ts.SyntaxKind.AccessorKeyword) {
-                for (let i = node.getStart(file); i < node.end; i++) {
-                    if (input[i] !== '\n' && input[i] !== '\r') input[i] = ' '
-                }
-                changed = true
-            } else node.forEachChild(visit)
-        }
-        visit(file)
-        if (!changed) throw error
-        return parser.parse(input.join(''), options)
-    }
-}
+import { parseGoal } from './grammar'
 
 export function validateScript(source: string) {
-    parseGoal(source, { ecmaVersion: 'latest', sourceType: 'script' })
+    parseGoal(source)
 }
 export type ModuleRequest = {
     specifier: string
@@ -88,7 +61,7 @@ export function compileModule(source: string, debug: { range?: boolean } = {}): 
             input = input.slice(0, tokens[i + 1].start) + '      ' + input.slice(tokens[i + 1].end)
         }
     }
-    const ast = parseGoal(input, options)
+    const ast = parseGoal(input, { module: true })
     const requests: ModuleRequest[] = []
     const imports = new Map<string, ModuleReference>()
     const exports = new Map<string, string | ModuleReference>()

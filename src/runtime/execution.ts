@@ -1842,23 +1842,17 @@ export const getExecution = (
                 // try to jump to next try catch
                 const nextFrame = peak(stack) as TryFrame
                 const finallyAddr = nextFrame[Fields.finally]
-                if (finallyAddr >= 0) {
-                    const state = nextFrame[Fields.state]
-                    switch (state) {
-                        case TryCatchFinallyState.Try:
-                        case TryCatchFinallyState.Catch: {
-                            nextFrame[Fields.state] = TryCatchFinallyState.Finally
-                            nextFrame[Fields.resolveType] = ResolveType.break
-                            nextFrame[Fields.depth] = depth
-                            nextFrame[Fields.break] = frame[Fields.break]
-                            nextFrame[Fields.savedEvalResult] = evalResult
-                            ptr = finallyAddr
-                            break loop
-                        }
-                    }
-                } else {
-                    stack.pop()
+                if (finallyAddr >= 0 && nextFrame[Fields.state] !== TryCatchFinallyState.Finally) {
+                    nextFrame[Fields.state] = TryCatchFinallyState.Finally
+                    nextFrame[Fields.resolveType] = ResolveType.break
+                    nextFrame[Fields.depth] = depth
+                    nextFrame[Fields.break] = frame[Fields.break]
+                    nextFrame[Fields.savedEvalResult] = evalResult
+                    nextFrame[Fields.scopes] = nextFrame[Fields.savedScopes].slice(0)
+                    ptr = finallyAddr
+                    break loop
                 }
+                stack.pop()
             }
         }
     }
