@@ -146,6 +146,27 @@ impl JsString {
         }
     }
 
+    pub(crate) fn push_latin1(&mut self, bytes: &[u8]) {
+        match self {
+            Self::Latin1(out) => out.extend_from_slice(bytes),
+            Self::Utf16(out) => out.extend(bytes.iter().copied().map(u16::from)),
+        }
+    }
+
+    pub(crate) fn push_string(&mut self, piece: &Self) {
+        match piece {
+            Self::Latin1(bytes) => self.push_latin1(bytes),
+            Self::Utf16(units) => {
+                if let Self::Latin1(bytes) = self {
+                    *self = Self::Utf16(bytes.iter().copied().map(u16::from).collect());
+                }
+                if let Self::Utf16(out) = self {
+                    out.extend_from_slice(units);
+                }
+            }
+        }
+    }
+
     pub fn code_unit_at(&self, idx: usize) -> Option<u16> {
         match self {
             JsString::Latin1(b) => b.get(idx).map(|&c| c as u16),
@@ -200,7 +221,7 @@ impl JsString {
     }
 
     /// Whether `part` occurs at code unit `at`, which must leave room for it.
-    fn has_at(&self, at: usize, part: &Self) -> bool {
+    pub(crate) fn has_at(&self, at: usize, part: &Self) -> bool {
         match (self, part) {
             (JsString::Latin1(w), JsString::Latin1(p)) => w[at..at + p.len()] == p[..],
             (JsString::Utf16(w), JsString::Utf16(p)) => w[at..at + p.len()] == p[..],
@@ -211,6 +232,9 @@ impl JsString {
     }
 
     pub fn cmp_utf16(&self, other: &Self) -> core::cmp::Ordering {
+        if let (Self::Latin1(a), Self::Latin1(b)) = (self, other) {
+            return a.cmp(b);
+        }
         let len = self.len().min(other.len());
         for i in 0..len {
             let a = self.code_unit_at(i).unwrap();
@@ -239,8 +263,26 @@ const MAX_ROPE_DEPTH: u32 = 1024;
 /// concatenation (`hash(a + b) == hash(a) * MUL^len(b) + hash(b)`), so `a + b` is
 /// hashed without rescanning either operand.
 #[inline]
-fn hash_units(units: impl Iterator<Item = u16>) -> u64 {
-    units.fold(0u64, |h, u| h.wrapping_mul(HASH_MUL).wrapping_add(u as u64 + 1))
+fn hash_units<T: Copy + Into<u64>>(units: &[T]) -> u64 {
+    // Expand four terms of the same polynomial so the products are independent.
+    const M2: u64 = HASH_MUL.wrapping_mul(HASH_MUL);
+    const M3: u64 = M2.wrapping_mul(HASH_MUL);
+    const M4: u64 = M3.wrapping_mul(HASH_MUL);
+    const OFFSET: u64 = M3.wrapping_add(M2).wrapping_add(HASH_MUL).wrapping_add(1);
+    let (blocks, tail) = units.as_chunks::<4>();
+    let mut h = 0u64;
+    for &[a, b, c, d] in blocks {
+        h = h.wrapping_mul(M4)
+            .wrapping_add(a.into().wrapping_mul(M3))
+            .wrapping_add(b.into().wrapping_mul(M2))
+            .wrapping_add(c.into().wrapping_mul(HASH_MUL))
+            .wrapping_add(d.into())
+            .wrapping_add(OFFSET);
+    }
+    for &unit in tail {
+        h = h.wrapping_mul(HASH_MUL).wrapping_add(unit.into() + 1);
+    }
+    h
 }
 
 #[inline]
@@ -429,14 +471,16 @@ impl StringPool {
         StrRef(i)
     }
 
-    pub fn intern_utf16(&mut self, units: &[u16]) -> StrRef {
-        let hash = hash_units(units.iter().copied());
-        // `JsString` is canonical: `Utf16` is only used when some unit is above 0xFF.
-        let found = self.find(hash, units.len(), |_, r| match self.get(r) {
+    fn find_utf16(&self, units: &[u16], hash: u64) -> Option<StrRef> {
+        self.find(hash, units.len(), |_, r| match self.get(r) {
             JsString::Latin1(b) => b.iter().zip(units).all(|(&x, &y)| x as u16 == y),
             JsString::Utf16(u) => u == units,
-        });
-        found.unwrap_or_else(|| self.insert(StringEntry::flat(JsString::from_utf16(units), hash)))
+        })
+    }
+
+    pub fn intern_utf16(&mut self, units: &[u16]) -> StrRef {
+        let hash = hash_units(units);
+        self.find_utf16(units, hash).unwrap_or_else(|| self.insert(StringEntry::flat(JsString::from_utf16(units), hash)))
     }
 
     pub fn intern_str(&mut self, s: &str) -> StrRef {
@@ -444,49 +488,53 @@ impl StringPool {
             let units: Vec<u16> = s.encode_utf16().collect();
             return self.intern_utf16(&units);
         }
-        let bytes = s.as_bytes();
-        let hash = hash_units(bytes.iter().map(|&b| b as u16));
+        self.intern_latin1(s.as_bytes())
+    }
+
+    pub(crate) fn intern_latin1(&mut self, bytes: &[u8]) -> StrRef {
+        let hash = hash_units(bytes);
         let found = self.find(hash, bytes.len(), |_, r| matches!(self.get(r), JsString::Latin1(b) if b == bytes));
         found.unwrap_or_else(|| self.insert(StringEntry::flat(JsString::Latin1(bytes.to_vec()), hash)))
     }
 
     /// The decimal form of `n`.
     pub fn intern_int(&mut self, n: i32) -> StrRef {
-        let mut buf = [0u8; 11];
-        let mut at = buf.len();
-        let mut rest = n.unsigned_abs();
-        loop {
-            at -= 1;
-            buf[at] = b'0' + (rest % 10) as u8;
-            rest /= 10;
-            if rest == 0 {
-                break;
-            }
+        self.intern_latin1(crate::value::decimal_i32(n, &mut [0; 11]))
+    }
+
+    /// The property name for an element. Most indices fit the allocation-free integer formatter.
+    #[inline]
+    pub fn intern_index(&mut self, i: usize) -> StrRef {
+        if let Ok(n) = i32::try_from(i) {
+            self.intern_int(n)
+        } else {
+            self.intern_str(&i.to_string())
         }
-        if n < 0 {
-            at -= 1;
-            buf[at] = b'-';
-        }
-        let bytes = &buf[at..];
-        let hash = hash_units(bytes.iter().map(|&b| b as u16));
-        let found = self.find(hash, bytes.len(), |_, r| matches!(self.get(r), JsString::Latin1(b) if b == bytes));
-        found.unwrap_or_else(|| self.insert(StringEntry::flat(JsString::Latin1(bytes.to_vec()), hash)))
     }
 
     /// The one-unit string `unit`, if it is in the pool.
     pub fn find_unit(&self, unit: u16) -> Option<StrRef> {
-        let one = JsString::from_utf16(&[unit]);
-        self.find(hash_units(core::iter::once(unit)), 1, |_, r| *self.get(r) == one)
+        self.find_utf16(&[unit], hash_units(&[unit]))
     }
 
     pub fn intern_js(&mut self, s: JsString) -> StrRef {
         match s {
             JsString::Latin1(b) => {
-                let hash = hash_units(b.iter().map(|&b| b as u16));
+                let hash = hash_units(&b);
                 let found = self.find(hash, b.len(), |_, r| matches!(self.get(r), JsString::Latin1(x) if *x == b));
                 found.unwrap_or_else(|| self.insert(StringEntry::flat(JsString::Latin1(b), hash)))
             }
-            JsString::Utf16(u) => self.intern_utf16(&u),
+            JsString::Utf16(u) => {
+                let hash = hash_units(&u);
+                self.find_utf16(&u, hash).unwrap_or_else(|| {
+                    let text = if u.iter().all(|&c| c <= 255) {
+                        JsString::Latin1(u.into_iter().map(|c| c as u8).collect())
+                    } else {
+                        JsString::Utf16(u)
+                    };
+                    self.insert(StringEntry::flat(text, hash))
+                })
+            }
         }
     }
 
@@ -500,11 +548,29 @@ impl StringPool {
 
     /// Code units `start..end` of `s`.
     pub fn slice(&mut self, s: StrRef, start: usize, end: usize) -> StrRef {
-        let part = match self.get(s) {
-            JsString::Latin1(b) => JsString::Latin1(b[start..end].to_vec()),
-            JsString::Utf16(u) => JsString::Utf16(u[start..end].to_vec()),
+        if start == 0 && end == self.len_of(s) {
+            return s;
+        }
+        // A split or repeated substring search often finds a string already in the pool.
+        let (text, hash) = match self.get(s) {
+            JsString::Latin1(bytes) => {
+                let part = &bytes[start..end];
+                let hash = hash_units(part);
+                if let Some(r) = self.find(hash, part.len(), |_, r| matches!(self.get(r), JsString::Latin1(b) if b == part)) {
+                    return r;
+                }
+                (JsString::Latin1(part.to_vec()), hash)
+            }
+            JsString::Utf16(units) => {
+                let part = &units[start..end];
+                let hash = hash_units(part);
+                if let Some(r) = self.find_utf16(part, hash) {
+                    return r;
+                }
+                (JsString::from_utf16(part), hash)
+            }
         };
-        self.intern_js(part)
+        self.insert(StringEntry::flat(text, hash))
     }
 
     /// Intern `a + b`, which must not be longer than `MAX_STRING_LEN`.
@@ -524,9 +590,19 @@ impl StringPool {
         if let Some(r) = found {
             return r;
         }
+        if len < MIN_ROPE_LEN {
+            let mut text = if ea.wide || eb.wide {
+                JsString::Utf16(Vec::with_capacity(len))
+            } else {
+                JsString::Latin1(Vec::with_capacity(len))
+            };
+            text.push_string(self.get(a));
+            text.push_string(self.get(b));
+            return self.insert(StringEntry::flat(text, hash));
+        }
         let path = |e: &StringEntry| if e.text.get().is_some() { 0 } else { e.depth };
         let depth = 1 + path(ea).max(path(eb));
-        let mut entry = StringEntry {
+        let entry = StringEntry {
             text: OnceCell::new(),
             halves: Some((a, b)),
             hash,
@@ -536,14 +612,10 @@ impl StringPool {
             wide: ea.wide || eb.wide,
             live: true,
         };
-        if len < MIN_ROPE_LEN {
-            entry.text = OnceCell::from(self.build(&entry));
-            entry.halves = None;
-        }
         let r = self.insert(entry);
         // Flatten a rope of many tiny pieces, so that GC can free them and walks stay short.
         // Waiting for depth to reach a share of the length keeps the total copying linear.
-        if len >= MIN_ROPE_LEN && depth >= MAX_ROPE_DEPTH.max(len as u32 / 8) {
+        if depth >= MAX_ROPE_DEPTH.max(len as u32 / 8) {
             self.get(r);
         }
         r
@@ -733,58 +805,45 @@ pub const ENV_CATCH: u8 = 4;
 
 const INLINE_ENV_CAP: usize = 6;
 
+#[derive(Clone)]
 pub struct JsEnv {
     pub parent: Option<GcRef>,
     pub with_obj: Option<GcRef>,
     pub env_kind: u8,
     /// Live ES module indirect bindings: `(local_name, target_env, target_name)`.
     pub indirect: Option<Box<Vec<(StrRef, GcRef, StrRef)>>>,
-    len: usize,
-    inline_names: [StrRef; INLINE_ENV_CAP],
-    inline_slots: [JsValue; INLINE_ENV_CAP],
-    inline_flags: [u8; INLINE_ENV_CAP],
-    spill_names: Vec<StrRef>,
-    spill_slots: Vec<JsValue>,
-    spill_flags: Vec<u8>,
+    bindings: Bindings,
+}
+
+/// Small scopes keep their bindings inline. Only larger scopes need the three growable lists.
+#[derive(Clone)]
+enum Bindings {
+    Inline {
+        len: u8,
+        names: [StrRef; INLINE_ENV_CAP],
+        slots: [JsValue; INLINE_ENV_CAP],
+        flags: [u8; INLINE_ENV_CAP],
+    },
+    Large { names: Vec<StrRef>, slots: Vec<JsValue>, flags: Vec<u8> },
 }
 
 impl JsEnv {
     #[inline]
     pub fn new(parent: Option<GcRef>, names: &[StrRef]) -> Self {
         let len = names.len();
-        let mut inline_names = [StrRef(0); INLINE_ENV_CAP];
-        let inline_slots = [JsValue::UNDEFINED; INLINE_ENV_CAP];
-        let inline_flags = [0u8; INLINE_ENV_CAP];
-        if len <= INLINE_ENV_CAP {
-            inline_names[..len].copy_from_slice(names);
-            Self {
-                parent,
-                with_obj: None,
-                env_kind: ENV_BLOCK,
-                indirect: None,
-                len,
-                inline_names,
-                inline_slots,
-                inline_flags,
-                spill_names: Vec::new(),
-                spill_slots: Vec::new(),
-                spill_flags: Vec::new(),
+        let bindings = if len <= INLINE_ENV_CAP {
+            let mut keys = [StrRef(0); INLINE_ENV_CAP];
+            keys[..len].copy_from_slice(names);
+            Bindings::Inline {
+                len: len as u8,
+                names: keys,
+                slots: [JsValue::UNDEFINED; INLINE_ENV_CAP],
+                flags: [0; INLINE_ENV_CAP],
             }
         } else {
-            Self {
-                parent,
-                with_obj: None,
-                env_kind: ENV_BLOCK,
-                indirect: None,
-                len,
-                inline_names,
-                inline_slots,
-                inline_flags,
-                spill_names: names.to_vec(),
-                spill_slots: vec![JsValue::UNDEFINED; len],
-                spill_flags: vec![0u8; len],
-            }
-        }
+            Bindings::Large { names: names.to_vec(), slots: vec![JsValue::UNDEFINED; len], flags: vec![0; len] }
+        };
+        Self { parent, with_obj: None, env_kind: ENV_BLOCK, indirect: None, bindings }
     }
 
     pub fn new_with_obj(parent: Option<GcRef>, with_obj: GcRef) -> Self {
@@ -795,10 +854,9 @@ impl JsEnv {
 
     pub fn new_with_flags(parent: Option<GcRef>, names: &[StrRef], flags: &[u8]) -> Self {
         let mut env = Self::new(parent, names);
-        if env.len <= INLINE_ENV_CAP {
-            env.inline_flags[..env.len].copy_from_slice(flags);
-        } else {
-            env.spill_flags.copy_from_slice(flags);
+        match &mut env.bindings {
+            Bindings::Inline { flags: dst, .. } => dst[..names.len()].copy_from_slice(flags),
+            Bindings::Large { flags: dst, .. } => dst.copy_from_slice(flags),
         }
         env
     }
@@ -809,26 +867,29 @@ impl JsEnv {
             self.set_flag(idx, flag);
             return idx;
         }
-        if self.len < INLINE_ENV_CAP && self.spill_names.is_empty() {
-            let idx = self.len;
-            self.inline_names[idx] = name;
-            self.inline_slots[idx] = value;
-            self.inline_flags[idx] = flag;
-            self.len += 1;
-            idx
-        } else {
-            if self.spill_names.is_empty() && self.len > 0 {
-                self.spill_names.extend_from_slice(&self.inline_names[..self.len]);
-                self.spill_slots.extend_from_slice(&self.inline_slots[..self.len]);
-                self.spill_flags.extend_from_slice(&self.inline_flags[..self.len]);
+        if let Bindings::Inline { len, names, slots, flags } = &mut self.bindings {
+            let idx = *len as usize;
+            if idx < INLINE_ENV_CAP {
+                names[idx] = name;
+                slots[idx] = value;
+                flags[idx] = flag;
+                *len += 1;
+                return idx;
             }
-            let idx = self.len;
-            self.spill_names.push(name);
-            self.spill_slots.push(value);
-            self.spill_flags.push(flag);
-            self.len += 1;
-            idx
+            // Reserve for the new binding before copying the inline ones.
+            fn grow<T: Copy>(a: &[T]) -> Vec<T> {
+                let mut v = Vec::with_capacity(a.len() * 2);
+                v.extend_from_slice(a);
+                v
+            }
+            self.bindings = Bindings::Large { names: grow(names), slots: grow(slots), flags: grow(flags) };
         }
+        let Bindings::Large { names, slots, flags } = &mut self.bindings else { unreachable!() };
+        let idx = names.len();
+        names.push(name);
+        slots.push(value);
+        flags.push(flag);
+        idx
     }
 
     /// Whether `delete` removed a variable of an eval
@@ -837,85 +898,77 @@ impl JsEnv {
     }
 
     pub fn delete_slot(&mut self, idx: usize) {
-        if idx >= self.len {
-            return;
-        }
-        if self.spill_names.is_empty() {
-            self.inline_names[idx] = StrRef(u32::MAX);
-            self.inline_slots[idx] = JsValue::UNDEFINED;
-            self.inline_flags[idx] = 0;
-        } else {
-            self.spill_names[idx] = StrRef(u32::MAX);
-            self.spill_slots[idx] = JsValue::UNDEFINED;
-            self.spill_flags[idx] = 0;
+        if idx < self.len() {
+            match &mut self.bindings {
+                Bindings::Inline { names, .. } => names[idx] = StrRef(u32::MAX),
+                Bindings::Large { names, .. } => names[idx] = StrRef(u32::MAX),
+            }
+            self.set_slot(idx, JsValue::UNDEFINED);
+            self.set_flag(idx, 0);
         }
     }
 
     #[inline(always)]
     pub fn len(&self) -> usize {
-        self.len
+        match &self.bindings {
+            Bindings::Inline { len, .. } => *len as usize,
+            Bindings::Large { names, .. } => names.len(),
+        }
     }
 
     #[inline(always)]
     pub fn slots(&self) -> &[JsValue] {
-        if self.spill_names.is_empty() {
-            &self.inline_slots[..self.len]
-        } else {
-            &self.spill_slots
+        match &self.bindings {
+            Bindings::Inline { len, slots, .. } => &slots[..*len as usize],
+            Bindings::Large { slots, .. } => slots,
         }
     }
 
     #[inline(always)]
     pub fn names(&self) -> &[StrRef] {
-        if self.spill_names.is_empty() {
-            &self.inline_names[..self.len]
-        } else {
-            &self.spill_names
+        match &self.bindings {
+            Bindings::Inline { len, names, .. } => &names[..*len as usize],
+            Bindings::Large { names, .. } => names,
         }
     }
 
     #[inline(always)]
     pub fn flags(&self) -> &[u8] {
-        if self.spill_names.is_empty() {
-            &self.inline_flags[..self.len]
-        } else {
-            &self.spill_flags
+        match &self.bindings {
+            Bindings::Inline { len, flags, .. } => &flags[..*len as usize],
+            Bindings::Large { flags, .. } => flags,
         }
     }
 
     #[inline(always)]
     pub fn get_slot(&self, idx: usize) -> JsValue {
-        if self.spill_names.is_empty() {
-            self.inline_slots[idx]
-        } else {
-            self.spill_slots[idx]
+        match &self.bindings {
+            Bindings::Inline { slots, .. } => slots[idx],
+            Bindings::Large { slots, .. } => slots[idx],
         }
     }
 
     #[inline(always)]
-    pub fn set_slot(&mut self, idx: usize, v: JsValue) {
-        if self.spill_names.is_empty() {
-            self.inline_slots[idx] = v;
-        } else {
-            self.spill_slots[idx] = v;
+    pub fn set_slot(&mut self, idx: usize, value: JsValue) {
+        match &mut self.bindings {
+            Bindings::Inline { slots, .. } => slots[idx] = value,
+            Bindings::Large { slots, .. } => slots[idx] = value,
         }
     }
 
     #[inline(always)]
     pub fn get_flag(&self, idx: usize) -> u8 {
-        if self.spill_names.is_empty() {
-            self.inline_flags[idx]
-        } else {
-            self.spill_flags[idx]
+        match &self.bindings {
+            Bindings::Inline { flags, .. } => flags[idx],
+            Bindings::Large { flags, .. } => flags[idx],
         }
     }
 
     #[inline(always)]
-    pub fn set_flag(&mut self, idx: usize, f: u8) {
-        if self.spill_names.is_empty() {
-            self.inline_flags[idx] = f;
-        } else {
-            self.spill_flags[idx] = f;
+    pub fn set_flag(&mut self, idx: usize, value: u8) {
+        match &mut self.bindings {
+            Bindings::Inline { flags, .. } => flags[idx] = value,
+            Bindings::Large { flags, .. } => flags[idx] = value,
         }
     }
 
@@ -1278,7 +1331,7 @@ pub struct JsFn {
     pub length: u32,
     pub proto: Option<GcRef>,
     pub home_object: Option<GcRef>,
-    pub props: Option<Box<PropList>>,
+    pub props: Option<PropList>,
 }
 
 /// Leaf native Rust builtin function.
@@ -1363,9 +1416,10 @@ impl JsMap {
 
     /// `heap` is only for BigInts.
     pub fn set(&mut self, key: JsValue, value: JsValue, heap: &Heap) {
-        match self.position(key, heap) {
+        let hash = heap.hash_value(key);
+        match self.entries.find(hash, |k| same_value_zero_heap(k, key, heap)) {
             Some(i) => self.entries.replace(i, (key, value)),
-            None => self.entries.push((key, value), heap.hash_value(key)),
+            None => self.entries.push((key, value), hash),
         }
     }
 }
@@ -1389,8 +1443,9 @@ impl JsSet {
 
     /// `heap` is only for BigInts.
     pub fn add(&mut self, value: JsValue, heap: &Heap) {
-        if self.position(value, heap).is_none() {
-            self.entries.push(value, heap.hash_value(value));
+        let hash = heap.hash_value(value);
+        if self.entries.find(hash, |k| same_value_zero_heap(k, value, heap)).is_none() {
+            self.entries.push(value, hash);
         }
     }
 }
@@ -1757,15 +1812,15 @@ pub enum HeapObj {
     NativeFn(JsNativeFn),
     BoundFn(JsBoundFn),
     BigInt(JsBigInt),
-    RegExp(JsRegExp),
+    RegExp(Box<JsRegExp>),
     Map(JsMap),
     Set(JsSet),
-    WeakMap(JsWeakMap),
+    WeakMap(Box<JsWeakMap>),
     ArrayBuffer(JsArrayBuffer),
     TypedArray(JsTypedArray),
     DataView(JsDataView),
     Iterator(JsIterator),
-    Generator(JsGenerator),
+    Generator(Box<JsGenerator>),
     Promise(JsPromise),
     PromiseResolver(JsPromiseResolver),
     Proxy(JsProxy),
@@ -1964,7 +2019,9 @@ impl Tracer<'_> {
                 self.str(f.name);
                 self.opt(f.proto);
                 self.opt(f.home_object);
-                self.opt_props(&f.props);
+                if let Some(props) = &f.props {
+                    self.props(props);
+                }
             }
             HeapObj::NativeFn(f) => {
                 self.str(f.name);
@@ -2114,7 +2171,10 @@ impl Tracer<'_> {
 
 pub(crate) struct HeapSlot {
     pub(crate) obj: Option<HeapObj>,
+    // Survivors keep the mark until the next full collection. A write means the next
+    // young collection must visit the slot again, even if it still has the mark.
     marked: bool,
+    changed: bool,
     /// See `portable.rs`
     pub(crate) boot: bool,
     /// See `Heap::mark_htmldda`
@@ -2165,6 +2225,8 @@ pub struct Heap {
     live_count: usize,
     gc_threshold: usize,
     total_collections: usize,
+    /// How many young collections may run before the next full one.
+    minors_left: u8,
     mark_stack: Vec<GcRef>,
     /// Reachable objects with weak contents, found while marking
     weak: Vec<GcRef>,
@@ -2205,6 +2267,7 @@ impl Heap {
             live_count: 0,
             gc_threshold: 8192,
             total_collections: 0,
+            minors_left: 0,
             mark_stack: Vec::with_capacity(128),
             weak: Vec::new(),
             kept: Vec::new(),
@@ -2240,6 +2303,7 @@ impl Heap {
         self.free_list.clear();
         self.live_count = 0;
         self.gc_threshold = 8192;
+        self.minors_left = 0;
         self.mark_stack.clear();
         self.weak.clear();
         self.kept.clear();
@@ -2273,6 +2337,11 @@ impl Heap {
 
     pub fn set_gc_threshold(&mut self, threshold: usize) {
         self.gc_threshold = threshold.max(1);
+        self.minors_left = 0;
+    }
+
+    pub(crate) fn can_collect_young(&self) -> bool {
+        self.minors_left != 0 && self.should_collect()
     }
 
     #[inline(always)]
@@ -2280,6 +2349,10 @@ impl Heap {
         match &mut obj {
             HeapObj::Fn(f) => f.realm_id = self.alloc_realm_id,
             HeapObj::NativeFn(nf) => nf.realm_id = self.alloc_realm_id,
+            // Losing the last strong reference can be observable for these.
+            HeapObj::Registry(_) | HeapObj::Native(_) => self.minors_left = 0,
+            HeapObj::Object(o) if o.cls == CLS_WEAKREF => self.minors_left = 0,
+            HeapObj::ArrayBuffer(b) if b.shared => self.minors_left = 0,
             HeapObj::Iterator(it) => {
                 if let Some(r) = it.collection() {
                     match self.get_mut(r) {
@@ -2296,6 +2369,7 @@ impl Heap {
             let slot = &mut self.slots[idx as usize];
             slot.obj = Some(obj);
             slot.marked = false;
+            slot.changed = false;
             slot.boot = false;
             slot.htmldda = false;
             slot.ext = None;
@@ -2305,6 +2379,7 @@ impl Heap {
             self.slots.push(HeapSlot {
                 obj: Some(obj),
                 marked: false,
+                changed: false,
                 boot: false,
                 htmldda: false,
                 ext: None,
@@ -2400,12 +2475,17 @@ impl Heap {
         self.slots.get(idx).and_then(|s| s.obj.as_ref())
     }
 
+    /// The write barrier covers the object and any extra properties in this slot.
+    #[inline(always)]
+    fn writable_slot(&mut self, r: GcRef) -> &mut HeapSlot {
+        let slot = &mut self.slots[r.0 as usize];
+        slot.changed = true;
+        slot
+    }
+
     #[inline(always)]
     pub fn get_mut(&mut self, r: GcRef) -> &mut HeapObj {
-        self.slots[r.0 as usize]
-            .obj
-            .as_mut()
-            .expect("dangling GcRef")
+        self.writable_slot(r).obj.as_mut().expect("dangling GcRef")
     }
 
     #[inline(always)]
@@ -2513,7 +2593,7 @@ impl Heap {
             HeapObj::Array(a) => a.props.as_deref(),
             HeapObj::TypedArray(t) => t.props.as_deref(),
             HeapObj::DataView(dv) => dv.props.as_deref(),
-            HeapObj::Fn(f) => f.props.as_deref(),
+            HeapObj::Fn(f) => f.props.as_ref(),
             HeapObj::NativeFn(f) => f.props.as_deref(),
             HeapObj::BoundFn(f) => f.props.as_deref(),
             HeapObj::RegExp(re) => re.props.as_deref(),
@@ -2543,7 +2623,7 @@ impl Heap {
             HeapObj::Array(a) => Some(a.props.get_or_insert_with(|| Box::new(PropList::new()))),
             HeapObj::TypedArray(t) => Some(t.props.get_or_insert_with(|| Box::new(PropList::new()))),
             HeapObj::DataView(dv) => Some(dv.props.get_or_insert_with(|| Box::new(PropList::new()))),
-            HeapObj::Fn(f) => Some(f.props.get_or_insert_with(|| Box::new(PropList::new()))),
+            HeapObj::Fn(f) => Some(f.props.get_or_insert_with(PropList::new)),
             HeapObj::NativeFn(f) => Some(f.props.get_or_insert_with(|| Box::new(PropList::new()))),
             HeapObj::BoundFn(f) => Some(f.props.get_or_insert_with(|| Box::new(PropList::new()))),
             HeapObj::RegExp(re) => Some(re.props.get_or_insert_with(|| Box::new(PropList::new()))),
@@ -2584,7 +2664,18 @@ impl Heap {
 
     /// Fill an object that was just made and that nothing has looked at.
     pub(crate) fn replace_obj(&mut self, r: GcRef, obj: HeapObj) {
-        self.slots[r.0 as usize].obj = Some(obj);
+        self.writable_slot(r).obj = Some(obj);
+    }
+
+    /// Borrow both sides of a copy only when the backing stores are distinct. Two
+    /// SharedArrayBuffer objects can refer to the same bytes even in different slots.
+    pub(crate) fn distinct_buffers(&mut self, from: GcRef, to: GcRef) -> Option<(&[u8], &mut [u8])> {
+        let [a, b] = self.slots.get_disjoint_mut([from.0 as usize, to.0 as usize]).ok()?;
+        let (HeapObj::ArrayBuffer(src), HeapObj::ArrayBuffer(dst)) = (a.obj.as_ref()?, b.obj.as_mut()?) else { return None };
+        if src.data.is_same(&dst.data) {
+            return None;
+        }
+        Some((&src.data, &mut dst.data))
     }
 
     pub fn array_len(&self, r: GcRef) -> usize {
@@ -2627,7 +2718,7 @@ impl Heap {
             HeapObj::PromiseResolver(_) if self.slots[r.0 as usize].ext.is_none() => self.resolver_props.clone(),
             _ => PropList::new(),
         };
-        self.slots[r.0 as usize].ext.get_or_insert_with(|| Box::new(SlotExt { non_extensible: false, props: shared, class: None }))
+        self.writable_slot(r).ext.get_or_insert_with(|| Box::new(SlotExt { non_extensible: false, props: shared, class: None }))
     }
 
     pub(crate) fn class_ext(&self, r: GcRef) -> Option<&ClassExt> {
@@ -2713,20 +2804,29 @@ impl Heap {
                         }
                     }
                 }
-                match obj {
-                    HeapObj::WeakMap(JsWeakMap { objects, .. }) | HeapObj::PrivateBrand(JsPrivateBrand { entries: objects, .. }) => {
+                let entries = match obj {
+                    HeapObj::WeakMap(w) => Some(&w.objects),
+                    HeapObj::PrivateBrand(brand) => Some(&brand.entries),
+                    HeapObj::Registry(_) | HeapObj::Object(JsObject { cls: CLS_WEAKREF, .. }) => {
+                        self.minors_left = 0;
                         self.weak.push(r);
-                        for &(key, value) in objects.entries() {
-                            if self.slots[key as usize].marked {
-                                tracer.val(value);
-                            } else if value.as_gc_ref().is_some() || value.is_str() {
-                                values.push((value, waiting.insert(key, values.len()).unwrap_or(usize::MAX)));
-                            }
+                        None
+                    }
+                    HeapObj::Native(_) | HeapObj::ArrayBuffer(JsArrayBuffer { shared: true, .. }) => {
+                        self.minors_left = 0;
+                        None
+                    }
+                    _ => None,
+                };
+                if let Some(objects) = entries {
+                    self.weak.push(r);
+                    for &(key, value) in objects.entries() {
+                        if self.slots[key as usize].marked {
+                            tracer.val(value);
+                        } else if value.as_gc_ref().is_some() || value.is_str() {
+                            values.push((value, waiting.insert(key, values.len()).unwrap_or(usize::MAX)));
                         }
                     }
-                    HeapObj::Registry(_) => self.weak.push(r),
-                    HeapObj::Object(o) if o.cls == CLS_WEAKREF => self.weak.push(r),
-                    _ => {}
                 }
                 if !waiting.is_empty() {
                     let mut next = waiting.remove(&r.0).unwrap_or(usize::MAX);
@@ -2795,11 +2895,28 @@ impl Heap {
         self.weak = Vec::new();
     }
 
-    /// Run a full precise mark-and-sweep collection of objects and strings from the explicit
-    /// root set. Strings and programs that are roots themselves must already be marked. Adds the programs in use to `marks`.
-    pub(crate) fn collect(&mut self, strings: &mut StringPool, marks: &mut ProgramMarks, programs: &[CompiledProgram], root_refs: &[GcRef]) {
+    /// A full collection starts without marks. For a young collection, unchanged survivors
+    /// are already marked, and every changed survivor is a root. All survivors become old.
+    pub(crate) fn collect(
+        &mut self, strings: &mut StringPool, marks: &mut ProgramMarks, programs: &[CompiledProgram],
+        root_refs: &[GcRef], young_only: bool,
+    ) {
         self.mark_stack.clear();
         self.weak.clear();
+        if young_only {
+            debug_assert!(self.minors_left > 0);
+            self.minors_left -= 1;
+            for (i, slot) in self.slots.iter().enumerate() {
+                if slot.marked && slot.changed {
+                    self.mark_stack.push(GcRef(i as u32));
+                }
+            }
+        } else {
+            self.minors_left = 3;
+            for slot in &mut self.slots {
+                slot.marked = false;
+            }
+        }
 
         for &r in root_refs {
             self.mark_ref(r);
@@ -2812,7 +2929,8 @@ impl Heap {
         }
         self.drain_mark_stack(strings, marks, programs);
 
-        for r in core::mem::take(&mut self.weak) {
+        let mut weak = core::mem::take(&mut self.weak);
+        for r in weak.drain(..) {
             // Taken out, so that it can look at the other slots
             let mut obj = self.slots[r.0 as usize].obj.take();
             let is_live = |id: GcRef| self.slots[id.0 as usize].marked;
@@ -2834,6 +2952,8 @@ impl Heap {
             self.slots[r.0 as usize].obj = obj;
         }
 
+        self.weak = weak;
+
         // Sweep: drop unmarked objects (running Rust Drop finalizers immediately).
         let mut live = 0usize;
         let mut dead_iters = Vec::new();
@@ -2841,7 +2961,7 @@ impl Heap {
         for (i, slot) in self.slots.iter_mut().enumerate().rev() {
             if slot.obj.is_some() {
                 if slot.marked {
-                    slot.marked = false;
+                    slot.changed = false;
                     live += 1;
                 } else {
                     if let Some(HeapObj::Iterator(it)) = &slot.obj {
@@ -2860,7 +2980,103 @@ impl Heap {
         self.live_count = live;
         self.gc_threshold = (live * 2).max(live + 8192);
         self.total_collections += 1;
-        strings.sweep();
+        if young_only {
+            // An unvisited old object may still refer to any string.
+            strings.marks.fill(false);
+        } else {
+            strings.sweep();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hashes_agree_for_all_tail_lengths_and_encodings() {
+        let mut pool = StringPool::new();
+        let bytes: Vec<_> = (0u8..=255).collect();
+        let units: Vec<_> = bytes.iter().map(|&b| u16::from(b) * 257).collect();
+        for len in 0..=bytes.len() {
+            let expected = |s: &[u16]| {
+                s.iter().fold(0u64, |h, &u| h.wrapping_mul(HASH_MUL).wrapping_add(u as u64 + 1))
+            };
+            let latin: Vec<_> = bytes[..len].iter().copied().map(u16::from).collect();
+            assert_eq!(hash_units(&bytes[..len]), expected(&latin));
+            assert_eq!(hash_units(&units[..len]), expected(&units[..len]));
+            let a = pool.intern_latin1(&bytes[..len]);
+            let b = pool.intern_utf16(&units[len..]);
+            let rope = pool.concat(a, b);
+            assert_eq!(rope, pool.intern_utf16(&[latin.as_slice(), &units[len..]].concat()));
+        }
+    }
+
+    #[test]
+    fn heap_slot_size() {
+        // Large, infrequent objects should not increase the cost of every scope, object and array.
+        assert!(core::mem::size_of::<HeapObj>() <= 120);
+        assert!(core::mem::size_of::<HeapSlot>() <= 136);
+    }
+
+    #[test]
+    fn young_collection_traces_changes_to_survivors_and_weak_tables() {
+        let mut heap = Heap::new();
+        let mut strings = StringPool::new();
+        let key = heap.alloc(HeapObj::Object(JsObject::new(None)));
+        let parent = heap.alloc(HeapObj::Array(JsArray::new(None)));
+        let weak = heap.alloc(HeapObj::WeakMap(Box::new(JsWeakMap::new(None))));
+        let iter = heap.alloc(HeapObj::Iterator(JsIterator { kind: JsIterKind::Array(parent), index: 0, done: false, proto: None }));
+        let roots = [key, parent, weak, iter];
+        heap.collect(&mut strings, &mut ProgramMarks::new(0), &[], &roots, false);
+        let name = strings.intern_str("child");
+        let value = heap.alloc(HeapObj::Object(JsObject::new(None)));
+        let unrooted = heap.alloc(HeapObj::Object(JsObject::new(None)));
+        let dead = heap.alloc(HeapObj::Array(JsArray::new(None)));
+        if let HeapObj::WeakMap(w) = heap.get_mut(weak) {
+            w.set(key, JsValue::from_obj(value));
+            w.set(unrooted, JsValue::from_obj(dead));
+        }
+        let child = heap.alloc(HeapObj::Object(JsObject::new(None)));
+        let extra = heap.alloc(HeapObj::Object(JsObject::new(None)));
+        heap.define_own_str_prop(iter, name, PropDesc::data(JsValue::from_obj(extra)));
+        if let HeapObj::Array(a) = heap.get_mut(parent) {
+            a.elements.push(JsValue::from_obj(child));
+        }
+        heap.collect(&mut strings, &mut ProgramMarks::new(0), &[], &roots, true);
+        assert!(heap.is_live(child) && heap.is_live(value) && heap.is_live(extra));
+        assert!(!heap.is_live(unrooted) && !heap.is_live(dead));
+
+        let nested = heap.alloc(HeapObj::Array(JsArray::new(None)));
+        heap.define_own_str_prop(child, name, PropDesc::data(JsValue::from_obj(nested)));
+        heap.collect(&mut strings, &mut ProgramMarks::new(0), &[], &roots, true);
+        assert!(heap.is_live(nested));
+        heap.collect(&mut strings, &mut ProgramMarks::new(0), &[], &[weak], false);
+        assert_eq!(heap.live_count(), 1);
+        assert_eq!(strings.len(), 0);
+    }
+
+    #[test]
+    fn bindings_survive_growing_and_rebinding() {
+        let mut env = JsEnv::new(None, &[]);
+        for i in 0..2 * INLINE_ENV_CAP + 1 {
+            let key = StrRef(i as u32);
+            assert_eq!(env.push_binding(key, JsValue::from_i32(i as i32), SLOT_TDZ), i);
+            assert_eq!(env.push_binding(key, JsValue::from_i32(i as i32 + 1), SLOT_VAR), i);
+            assert_eq!(env.len(), i + 1);
+        }
+        env.delete_slot(1);
+        for i in 0..env.len() {
+            if i == 1 {
+                assert_eq!(env.names()[i], StrRef(u32::MAX));
+                assert!(env.slots()[i].is_undefined());
+                assert_eq!(env.flags()[i], 0);
+            } else {
+                assert_eq!(env.names()[i], StrRef(i as u32));
+                assert_eq!(env.slots()[i], JsValue::from_i32(i as i32 + 1));
+                assert_eq!(env.flags()[i], SLOT_VAR);
+            }
+        }
     }
 }
 

@@ -73,18 +73,17 @@ impl Vm {
                             match self.heap.get(cur) {
                                 HeapObj::Array(arr) => {
                                     seen.insert(self.wk.length);
-                                    let present: Vec<u32> = arr.present().map(|(i, _)| i as u32).collect();
-                                    for i in present {
-                                        let ks = self.strings.intern_str(&i.to_string());
+                                    for (i, _) in arr.present() {
+                                        let ks = self.strings.intern_index(i);
                                         if seen.insert(ks) {
-                                            idx_keys.push((i, ks));
+                                            idx_keys.push((i as u32, ks));
                                         }
                                     }
                                 }
                                 HeapObj::TypedArray(ta) => {
                                     let live_len = ta.effective_length(&self.heap).unwrap_or(0);
                                     for i in 0..live_len {
-                                        let ks = self.strings.intern_str(&i.to_string());
+                                        let ks = self.strings.intern_index(i);
                                         if seen.insert(ks) {
                                             idx_keys.push((i as u32, ks));
                                         }
@@ -96,7 +95,7 @@ impl Vm {
                                             seen.insert(self.wk.length);
                                             let slen = self.strings.get(pv.as_str_unchecked()).len();
                                             for i in 0..slen {
-                                                let ks = self.strings.intern_str(&i.to_string());
+                                                let ks = self.strings.intern_index(i);
                                                 if seen.insert(ks) {
                                                     idx_keys.push((i as u32, ks));
                                                 }

@@ -400,7 +400,7 @@ impl Vm {
                             }
                             HeapObj::Array(_) => {
                                 if let Some(idx) = self.parse_array_index(key) {
-                                    let k_idx = PropKey::Str(self.strings.intern_str(&idx.to_string()));
+                                    let k_idx = PropKey::Str(self.strings.intern_index(idx));
                                     if let Some(props) = self.heap.own_props_mut(r) {
                                         ok = prop_list_delete(props, k_idx);
                                     }
@@ -558,7 +558,7 @@ impl Vm {
                         let sr = src.as_str_unchecked();
                         let units: Vec<u16> = self.strings.get(sr).to_utf16();
                         for (i, u) in units.into_iter().enumerate() {
-                            let k = PropKey::Str(self.strings.intern_str(&i.to_string()));
+                            let k = PropKey::Str(self.strings.intern_index(i));
                             if !crate::limits::scanned(&excluded).contains(&k) {
                                 let ch = JsValue::from_str(self.strings.intern_utf16(&[u]));
                                 prop_list_set_data(&mut out.props, k, ch);
@@ -688,7 +688,7 @@ impl Vm {
                     let flg_s = self.strings.get(flg_sr).to_rust_string();
                     match JsRegExp::compile(&src_s, &flg_s, &mut self.strings, Some(self.realm.regexp_proto)) {
                         Ok(re) => {
-                            let r = self.heap.alloc(HeapObj::RegExp(re));
+                            let r = self.heap.alloc(HeapObj::RegExp(Box::new(re)));
                             self.stack[sp] = JsValue::from_obj(r);
                             sp += 1;
                         }
@@ -780,7 +780,7 @@ impl Vm {
                         let rv = self.stack[raw_start + i];
                         cooked.elements.push(cv);
                         raw.elements.push(rv);
-                        let ik = PropKey::Str(self.strings.intern_str(&i.to_string()));
+                        let ik = PropKey::Str(self.strings.intern_index(i));
                         prop_list_define(&mut cooked_props, ik, PropDesc::readonly(cv, true, false));
                         prop_list_define(&mut raw_props, ik, PropDesc::readonly(rv, true, false));
                     }

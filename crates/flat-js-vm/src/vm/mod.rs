@@ -8,6 +8,7 @@ mod classes;
 mod coercion;
 mod continuations;
 mod disposal;
+mod entries;
 mod fast_paths;
 mod generators;
 mod host;
@@ -47,7 +48,7 @@ use crate::builtins::{
     B_AGGREGATE_ERROR_CTOR, B_ERROR_CTOR, B_VM_CALL, B_VM_MOD_SET_DEFERRED_NS, B_VM_EXEC_MOD_BODY, B_VM_CALLER_NAME, B_VM_MOD_INFO, B_VM_MOD_SET_STATUS,
 };
 use crate::heap::{
-    is_plain_array, prop_list_define, prop_list_delete, prop_list_get, prop_list_get_mut, prop_list_set_data, ENV_CATCH, ENV_GLOBAL,
+    is_plain_array, prop_list_define, prop_list_delete, prop_list_get, prop_list_set_data, ENV_CATCH, ENV_GLOBAL,
     ENV_PARAM, ENV_VAR, Heap, HeapObj, JsArray,
     JsAutoAccessorFn, JsEnv, JsFn, JsGenerator, JsIterKind, JsIterator, JsObject, JsPrivateBrand,
     JsPromise, JsPromiseResolver, JsProxy, JsRegExp, JsSuperRef,
@@ -65,7 +66,6 @@ use crate::value::{
 };
 
 const INITIAL_STACK_CAP: usize = 4096;
-const INITIAL_CODE_CAP: usize = 16384;
 
 pub(crate) const INVOKE_APPLY: u8 = 0;
 const INVOKE_CONSTRUCT: u8 = 1;
@@ -221,6 +221,7 @@ pub struct CompiledProgram {
     pub code: Vec<i32>,
     pub negative_zero: Vec<bool>,
     pub pool: Vec<JsValue>,
+    pool_index: program::PoolIndex,
     pub source_utf16: Vec<u16>,
     pub fn_spans: Vec<(usize, u32, u32)>,
     /// Shown in error stacks and given to the host as the referrer of `import()`
@@ -231,8 +232,7 @@ pub struct CompiledProgram {
     pub(crate) lines: Vec<(u32, u32, u32)>,
     /// Strings and GC references held by `pool`, so root collection need not walk every pool word.
     pub(crate) pool_refs: Vec<JsValue>,
-    /// Lazily computed by `analyze_arguments_use`; empty until then.
-    pub(crate) args_unused: Vec<bool>,
+    hints: Vec<program::Hint>,
     pub(crate) templates: Vec<Template>,
 }
 
@@ -241,8 +241,10 @@ type Template = (u16, usize, GcRef);
 
 impl CompiledProgram {
     fn new(code: Vec<i32>, negative_zero: Vec<bool>) -> Self {
+        let (hints, pool_index, pool) = program::analyze(&code, &negative_zero);
         Self {
-            pool: vec![JsValue::EMPTY; code.len()],
+            pool,
+            pool_index,
             code,
             negative_zero,
             source_utf16: Vec::new(),
@@ -251,7 +253,7 @@ impl CompiledProgram {
             referrer: String::new(),
             lines: Vec::new(),
             pool_refs: Vec::new(),
-            args_unused: Vec::new(),
+            hints,
             templates: Vec::new(),
         }
     }
@@ -264,91 +266,6 @@ impl CompiledProgram {
     }
 }
 
-/// Find every `EnterFunction` whose activation can skip its implicit `arguments` binding.
-///
-/// The result is indexed by pc and is `true` only when no code that could resolve `arguments` to
-/// that binding exists: the function and all nested functions without an `arguments` binding of
-/// their own (arrows) neither mention the name `"arguments"` nor contain a direct `eval`. All
-/// non-static name accesses carry their name as a string literal, and the compiler never resolves
-/// the implicit binding to a static slot, so the literal scan is exhaustive.
-fn analyze_arguments_use(code: &[i32]) -> Vec<bool> {
-    let word = |i: usize| (code[i] as u32 ^ Vm::literal_pool_word_mask(i)) as i32;
-    let pool_str_is = |pos: usize, want: &[u8]| {
-        pos + 2 + want.len() <= code.len()
-            && word(pos) == 3
-            && word(pos + 1) as usize == want.len()
-            && want.iter().enumerate().all(|(j, &c)| word(pos + 2 + j) == c as i32)
-    };
-
-    let mut enters: Vec<usize> = Vec::new();
-    let mut uses: Vec<usize> = Vec::new();
-    let mut defs: Vec<(usize, usize, u8)> = Vec::new(); // (site pc, entry, fn_type)
-    // Literal operands immediately preceding the current op (entry, body offset, fn type).
-    let mut lits = [None::<i32>; 3];
-    // The literal pool directly follows the code, so its lowest referenced position ends the scan.
-    let mut end = code.len();
-    let mut pc = 0;
-    while pc < end {
-        let op = code[pc];
-        if op == op::LITERAL {
-            let Some(&w) = code.get(pc + 1) else { break };
-            if w < 0 {
-                let pos = (w & 0x7fff_ffff) as usize;
-                end = end.min(pos);
-                if pool_str_is(pos, b"arguments") || pool_str_is(pos, b"eval") {
-                    uses.push(pc);
-                }
-                lits = [lits[1], lits[2], None];
-            } else {
-                lits = [lits[1], lits[2], Some(w)];
-            }
-            pc += 2;
-            continue;
-        }
-        match op {
-            op::ENTER_FUNCTION => enters.push(pc),
-            op::CALL_AS_EVAL | op::CALL_AS_EVAL_RESOLVED => uses.push(pc),
-            op::DEFINE_FUNCTION => match lits {
-                [Some(entry), Some(_), Some(ty)] => defs.push((pc, entry as usize, ty as u8)),
-                // Unknown producer: keep every `arguments` binding.
-                _ => return vec![false; code.len()],
-            },
-            _ => {}
-        }
-        lits = [None; 3];
-        pc += 1;
-    }
-
-    // Each function is one contiguous segment starting at its entry.
-    let mut entries: Vec<usize> = defs.iter().map(|d| d.1).collect();
-    entries.push(0);
-    entries.sort_unstable();
-    entries.dedup();
-    let owner = |pc: usize| entries.partition_point(|&e| e <= pc) - 1;
-    let mut needs = vec![false; entries.len()];
-    for &u in &uses {
-        needs[owner(u)] = true;
-    }
-    loop {
-        let mut changed = false;
-        for &(site, entry, ty) in &defs {
-            let binds_own = ty >= fn_type::FUNCTION_DECLARATION && ty != fn_type::ARROW_FUNCTION && ty != fn_type::ASYNC_ARROW_FUNCTION;
-            let parent = owner(site);
-            if !binds_own && needs[owner(entry)] && !needs[parent] {
-                needs[parent] = true;
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-    let mut unused = vec![false; code.len()];
-    for &e in &enters {
-        unused[e] = !needs[owner(e)];
-    }
-    unused
-}
 
 #[derive(Clone, Debug)]
 pub struct PendingCompile {
@@ -816,6 +733,7 @@ const MAX_PROXY_CHAIN: u32 = 10_000;
 
 /// Entries in `Vm::global_cache`.
 const GLOBAL_CACHE_LEN: usize = 64;
+const PROP_CACHE_LEN: usize = 256;
 
 /// Where a global name was last seen; see `Vm::fast_get_global`.
 #[derive(Copy, Clone, Default)]
@@ -837,15 +755,11 @@ fn fast_number_binop(op: i32, a: JsValue, b: JsValue) -> Option<JsValue> {
         let exact = match op {
             op::B_PLUS => x.checked_add(y),
             op::B_MINUS => x.checked_sub(y),
-            op::B_CARET => Some(x ^ y),
-            op::B_AMPERSAND => Some(x & y),
-            op::B_BAR => Some(x | y),
+            op::B_CARET | op::B_AMPERSAND | op::B_BAR | op::B_GREATER_THAN_GREATER_THAN
+            | op::B_GREATER_THAN_GREATER_THAN_GREATER_THAN | op::B_LESS_THAN_LESS_THAN => return number_bitwise(op, x, y),
             op::B_GREATER_THAN => return Some(JsValue::from_bool(x > y)),
-            op::B_GREATER_THAN_GREATER_THAN => Some(x >> (y & 31)),
-            op::B_GREATER_THAN_GREATER_THAN_GREATER_THAN => return Some(JsValue::from_number(((x as u32) >> (y & 31)) as f64)),
             op::B_GREATER_THAN_EQUALS => return Some(JsValue::from_bool(x >= y)),
             op::B_LESS_THAN => return Some(JsValue::from_bool(x < y)),
-            op::B_LESS_THAN_LESS_THAN => Some(x << (y & 31)),
             op::B_LESS_THAN_EQUALS => return Some(JsValue::from_bool(x <= y)),
             // Leave results that may be -0 to the f64 path.
             op::B_ASTERISK if x != 0 && y != 0 => x.checked_mul(y),
@@ -869,8 +783,21 @@ fn fast_number_binop(op: i32, a: JsValue, b: JsValue) -> Option<JsValue> {
         op::B_ASTERISK => JsValue::from_f64(x * y),
         op::B_SLASH => JsValue::from_f64(x / y),
         op::B_PERCENT => JsValue::from_f64(x % y),
-        _ => return None,
+        _ => return number_bitwise(op, to_int32_f64(x), to_int32_f64(y)),
     })
+}
+
+#[inline]
+fn number_bitwise(op: i32, x: i32, y: i32) -> Option<JsValue> {
+    Some(JsValue::from_i32(match op {
+        op::B_CARET => x ^ y,
+        op::B_AMPERSAND => x & y,
+        op::B_BAR => x | y,
+        op::B_GREATER_THAN_GREATER_THAN => x >> (y & 31),
+        op::B_GREATER_THAN_GREATER_THAN_GREATER_THAN => return Some(JsValue::from_number(((x as u32) >> (y & 31)) as f64)),
+        op::B_LESS_THAN_LESS_THAN => x << (y & 31),
+        _ => return None,
+    }))
 }
 
 pub struct Vm {
@@ -881,9 +808,10 @@ pub struct Vm {
     pub(crate) negative_zero: Vec<bool>,
     pub(crate) code_len: usize,
     pub(crate) pool: Vec<JsValue>,
-    /// Main-program counterparts of `CompiledProgram::{pool_refs, args_unused}`.
+    pool_index: program::PoolIndex,
+    /// Main-program counterparts of `CompiledProgram::{pool_refs, hints}`.
     pub(crate) pool_refs: Vec<JsValue>,
-    args_unused: Vec<bool>,
+    hints: Vec<program::Hint>,
     pub(crate) main_source_utf16: Vec<u16>,
     pub(crate) main_fn_spans: Vec<(usize, u32, u32)>,
     /// Those of the main program
@@ -983,8 +911,11 @@ pub struct Vm {
     pub(crate) root_refs_scratch: Vec<GcRef>,
     #[cfg(feature = "gc-stress")]
     gc_stress_tick: u32,
-    arg_scratch: Vec<JsValue>,
+    /// How many arguments the leaf built-in saw, for retry after a collection.
+    leaf_arg_count: usize,
     global_cache: [GlobalHint; GLOBAL_CACHE_LEN],
+    prop_cache: [u32; PROP_CACHE_LEN],
+    entries: entries::Entries,
 }
 
 /// Trace execution state that a running or debugger-suspended VM keeps outside its registers.

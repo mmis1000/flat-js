@@ -15,10 +15,14 @@ pub(super) fn call_json(
 ) -> Result<JsValue, JsValue> {
     let arg = |i: usize| args.get(i).copied().unwrap_or(JsValue::UNDEFINED);
     match id {
-        B_JSON_STRINGIFY => Ok(match json_stringify_val(arg(0), strings) {
-            Some(out) => JsValue::from_str(strings.intern_utf16(&out)),
-            None => JsValue::UNDEFINED,
-        }),
+        B_JSON_STRINGIFY => {
+            let mut out = Vec::new();
+            Ok(if json_primitive(arg(0), strings, &mut out) {
+                JsValue::from_str(strings.intern_utf16(&out))
+            } else {
+                JsValue::UNDEFINED
+            })
+        }
         // Argument 1 asks for the node tree instead of the bare value
         B_JSON_PARSE => {
             parse_text(arg(0), arg(1) == JsValue::TRUE, heap, strings, wk, realm)
@@ -49,32 +53,41 @@ fn parse_text(
     res.map_err(|msg| make_error_obj(heap, strings, wk, realm.syntax_error_proto, "SyntaxError", msg))
 }
 
-/// JSON text of a primitive; the JS side walks objects.
-pub(super) fn json_stringify_val(v: JsValue, strings: &StringPool) -> Option<Vec<u16>> {
-    let text = if v.is_null() {
-        "null".to_string()
+/// Append the JSON text of a primitive directly to the surrounding document.
+pub(super) fn json_primitive(v: JsValue, strings: &StringPool, out: &mut Vec<u16>) -> bool {
+    if v.is_null() || (v.is_f64() && !v.as_f64_unchecked().is_finite()) {
+        out.extend("null".encode_utf16());
     } else if v.is_bool() {
-        v.as_bool_unchecked().to_string()
-    } else if v.is_number() {
-        let f = v.to_f64();
-        if f.is_finite() { js_number_to_string(f) } else { "null".to_string() }
+        out.extend(if v.as_bool_unchecked() { "true" } else { "false" }.encode_utf16());
+    } else if v.is_int32() {
+        let mut buf = [0; 11];
+        out.extend(crate::value::decimal_i32(v.as_i32_unchecked(), &mut buf).iter().copied().map(u16::from));
+    } else if v.is_f64() {
+        out.extend(js_number_to_string(v.as_f64_unchecked()).bytes().map(u16::from));
     } else if let Some(sr) = v.as_str() {
-        let mut out = Vec::new();
-        json_escape_str(strings.get(sr), &mut out);
-        return Some(out);
+        json_escape_str(strings.get(sr), out);
     } else {
-        return None;
-    };
-    Some(text.encode_utf16().collect())
+        return false;
+    }
+    true
 }
 
 pub(super) fn json_escape_str(s: &crate::heap::JsString, out: &mut Vec<u16>) {
-    let units = s.to_utf16();
+    use crate::heap::JsString;
+    if let JsString::Latin1(bytes) = s {
+        if bytes.iter().all(|&b| b >= 0x20 && !matches!(b, b'"' | b'\\')) {
+            out.push(b'"' as u16);
+            out.extend(bytes.iter().copied().map(u16::from));
+            out.push(b'"' as u16);
+            return;
+        }
+    }
     out.push(b'"' as u16);
-    for (i, &u) in units.iter().enumerate() {
+    for i in 0..s.len() {
+        let u = s.code_unit_at(i).unwrap();
         let lone_surrogate = match u {
-            0xD800..=0xDBFF => !matches!(units.get(i + 1), Some(0xDC00..=0xDFFF)),
-            0xDC00..=0xDFFF => i == 0 || !matches!(units[i - 1], 0xD800..=0xDBFF),
+            0xD800..=0xDBFF => !matches!(s.code_unit_at(i + 1), Some(0xDC00..=0xDFFF)),
+            0xDC00..=0xDFFF => i == 0 || !matches!(s.code_unit_at(i - 1), Some(0xD800..=0xDBFF)),
             _ => false,
         };
         let short = match u {
@@ -90,7 +103,10 @@ pub(super) fn json_escape_str(s: &crate::heap::JsString, out: &mut Vec<u16>) {
         if short != 0 {
             out.extend([b'\\' as u16, short as u16]);
         } else if u < 0x20 || lone_surrogate {
-            out.extend(format!("\\u{u:04x}").encode_utf16());
+            out.extend([b'\\' as u16, b'u' as u16]);
+            for shift in [12, 8, 4, 0] {
+                out.push(b"0123456789abcdef"[((u >> shift) & 15) as usize] as u16);
+            }
         } else {
             out.push(u);
         }
@@ -220,8 +236,15 @@ impl<'a> JsonParser<'a> {
                     if !self.eat(b'+') { self.eat(b'-'); }
                     self.digits()?;
                 }
-                let s: String = self.units[start..self.pos].iter().map(|&u| u as u8 as char).collect();
-                JsValue::from_number(s.parse::<f64>().map_err(|_| "Invalid number")?)
+                let units = &self.units[start..self.pos];
+                let digits = if units[0] == b'-' as u16 { &units[1..] } else { units };
+                if digits.len() <= 9 && digits.iter().all(|&u| (48..=57).contains(&u)) {
+                    let n = digits.iter().fold(0i32, |n, &u| n * 10 + (u as i32 - 48));
+                    if units.len() == digits.len() { JsValue::from_i32(n) } else { JsValue::from_number(-(n as f64)) }
+                } else {
+                    let s: String = units.iter().map(|&u| u as u8 as char).collect();
+                    JsValue::from_number(s.parse::<f64>().map_err(|_| "Invalid number")?)
+                }
             }
             None => return Err("Unexpected end of JSON input"),
             _ => return Err("Unexpected token in JSON"),
@@ -231,15 +254,24 @@ impl<'a> JsonParser<'a> {
         Ok((value, self.node(value, source, heap)))
     }
 
-    fn parse_string(&mut self) -> Result<Vec<u16>, &'static str> {
+    fn parse_string(&mut self) -> Result<std::borrow::Cow<'a, [u16]>, &'static str> {
         self.pos += 1; // skip '"'
+        let mut start = self.pos;
         let mut out = Vec::new();
         while let Some(&u) = self.units.get(self.pos) {
             self.pos += 1;
             match u {
-                0x22 => return Ok(out),
+                0x22 => {
+                    let tail = &self.units[start..self.pos - 1];
+                    if out.is_empty() {
+                        return Ok(std::borrow::Cow::Borrowed(tail));
+                    }
+                    out.extend_from_slice(tail);
+                    return Ok(std::borrow::Cow::Owned(out));
+                }
                 0..=0x1F => return Err("Bad control character in string literal in JSON"),
                 0x5C => {
+                    out.extend_from_slice(&self.units[start..self.pos - 1]);
                     let esc = self.peek().ok_or("Unterminated escape")?;
                     self.pos += 1;
                     out.push(match esc {
@@ -260,8 +292,9 @@ impl<'a> JsonParser<'a> {
                         }
                         _ => return Err("Invalid escape sequence"),
                     });
+                    start = self.pos;
                 }
-                _ => out.push(u),
+                _ => {}
             }
         }
         Err("Unterminated string")

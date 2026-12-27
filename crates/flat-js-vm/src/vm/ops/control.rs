@@ -3,6 +3,57 @@
 use super::*;
 
 impl Vm {
+    pub(in crate::vm) fn enter_try(&mut self, scope: GcRef, sp: usize) {
+        let exit_addr = self.stack[sp].to_i32_fast() as usize;
+        let catch_addr = self.stack[sp + 1].to_i32_fast();
+        let finally_addr = self.stack[sp + 2].to_i32_fast();
+        let catch_name = self.stack[sp + 3].as_str();
+        self.try_frames.push(TryFrame {
+            saved_scope: scope,
+            saved_sp: sp,
+            state: TryState::Try,
+            resolve_kind: ResolveKind::Normal,
+            value: JsValue::UNDEFINED,
+            exit_addr,
+            catch_addr,
+            finally_addr,
+            catch_var: catch_name,
+            break_addr: 0,
+            break_depth: 0,
+            saved_eval_result: JsValue::UNDEFINED,
+            disposables_id: 0,
+            awaiting_disposal: false,
+            needs_await: false,
+            has_awaited: false,
+        });
+    }
+
+    /// Restore the registers on normal completion. Abrupt completions still
+    /// go through the unwinder, which may call user code or switch programs.
+    #[inline]
+    pub(in crate::vm) fn leave_try(&mut self) -> Option<(usize, usize, GcRef)> {
+        let frame = self.try_frames.last_mut()?;
+        let saved = (frame.exit_addr, frame.saved_sp, frame.saved_scope);
+        match frame.state {
+            TryState::Finally => {
+                if frame.resolve_kind != ResolveKind::Normal {
+                    return None;
+                }
+                self.eval_result = frame.saved_eval_result;
+            }
+            TryState::Try | TryState::Catch if frame.finally_addr >= 0 => {
+                frame.state = TryState::Finally;
+                frame.resolve_kind = ResolveKind::Normal;
+                frame.value = JsValue::UNDEFINED;
+                frame.saved_eval_result = self.eval_result;
+                return Some((frame.finally_addr as usize, frame.saved_sp, frame.saved_scope));
+            }
+            _ => {}
+        }
+        self.try_frames.pop();
+        Some(saved)
+    }
+
     /// Leaving functions and `try` blocks, `using`, and `debugger`
     pub(super) fn op_control(&mut self, op: i32) -> StepResult {
         let op_pc = self.pc;
@@ -62,74 +113,30 @@ impl Vm {
                 op::EXIT_TRY_CATCH_FINALLY => {
                     sync_to_self!();
                     let tf = *self.try_frames.last().expect("ExitTryCatchFinally without TryFrame");
+                    debug_assert_eq!(tf.state, TryState::Finally);
                     self.scope = tf.saved_scope;
                     self.sp = tf.saved_sp;
-                    match tf.state {
-                        TryState::Finally => {
-                            self.eval_result = tf.saved_eval_result;
-                            match tf.resolve_kind {
-                                ResolveKind::Normal => {
-                                    self.try_frames.pop();
-                                    self.pc = tf.exit_addr;
-                                }
-                                ResolveKind::Throw => {
-                                    self.try_frames.pop();
-                                    if !self.throw_value(tf.value) {
-                                        self.last_error = tf.value;
-                                        return StepResult::Thrown(tf.value);
-                                    }
-                                }
-                                ResolveKind::Return => {
-                                    self.try_frames.pop();
-                                    if let Some(final_val) = self.execute_return(tf.value) {
-                                        return StepResult::Done(final_val);
-                                    }
-                                }
-                                ResolveKind::Break => {
-                                    self.execute_break();
-                                }
+                    self.eval_result = tf.saved_eval_result;
+                    match tf.resolve_kind {
+                        ResolveKind::Throw => {
+                            self.try_frames.pop();
+                            if !self.throw_value(tf.value) {
+                                self.last_error = tf.value;
+                                return StepResult::Thrown(tf.value);
                             }
                         }
-                        TryState::Try | TryState::Catch => {
-                            if tf.finally_addr >= 0 {
-                                let last = self.try_frames.last_mut().unwrap();
-                                last.state = TryState::Finally;
-                                last.resolve_kind = ResolveKind::Normal;
-                                last.value = JsValue::UNDEFINED;
-                                last.saved_eval_result = self.eval_result;
-                                self.pc = tf.finally_addr as usize;
-                            } else {
-                                self.try_frames.pop();
-                                self.pc = tf.exit_addr;
+                        ResolveKind::Return => {
+                            self.try_frames.pop();
+                            if let Some(final_val) = self.execute_return(tf.value) {
+                                return StepResult::Done(final_val);
                             }
                         }
+                        ResolveKind::Break => {
+                            self.execute_break();
+                        }
+                        ResolveKind::Normal => unreachable!(),
                     }
                     sync_from_self!();
-                }
-                op::INIT_TRY_CATCH => {
-                    sp -= 4;
-                    let exit_addr = self.stack[sp].to_i32_fast() as usize;
-                    let catch_addr = self.stack[sp + 1].to_i32_fast();
-                    let finally_addr = self.stack[sp + 2].to_i32_fast();
-                    let catch_name = self.stack[sp + 3].as_str();
-                    self.try_frames.push(TryFrame {
-                        saved_scope: scope,
-                        saved_sp: sp,
-                        state: TryState::Try,
-                        resolve_kind: ResolveKind::Normal,
-                        value: JsValue::UNDEFINED,
-                        exit_addr,
-                        catch_addr,
-                        finally_addr,
-                        catch_var: catch_name,
-                        break_addr: 0,
-                        break_depth: 0,
-                        saved_eval_result: JsValue::UNDEFINED,
-                        disposables_id: 0,
-                        awaiting_disposal: false,
-                        needs_await: false,
-                        has_awaited: false,
-                    });
                 }
                 op::THROW_REFERENCE_ERROR => {
                     sp -= 1;
@@ -284,16 +291,6 @@ impl Vm {
                             tf.has_awaited = false;
                         }
                     }
-                }
-                op::PENDING_COMPLETION => {
-                    let completion = match self.try_frames.last().map(|tf| tf.resolve_kind) {
-                        Some(ResolveKind::Throw) => resolve_type::THROW,
-                        Some(ResolveKind::Return) => resolve_type::RETURN,
-                        _ => resolve_type::NORMAL,
-                    };
-                    self.ensure_stack(sp + 1);
-                    self.stack[sp] = JsValue::from_i32(completion);
-                    sp += 1;
                 }
                 _ => unreachable!(),
             }

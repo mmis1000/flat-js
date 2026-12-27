@@ -3,9 +3,67 @@
 use super::*;
 
 impl Vm {
+    /// Same-realm built-ins which cannot call back or throw with these operands. Keep the
+    /// usual fallback checks and native work accounting, and borrow the arguments in place.
+    #[inline(never)]
+    pub(super) fn fast_leaf_call(&mut self, callee: JsValue, receiver: JsValue, start: usize, count: usize) -> Option<JsValue> {
+        use crate::builtins::*;
+        let r = callee.as_obj()?;
+        let HeapObj::NativeFn(f) = self.heap.get(r) else { return None };
+        let id = f.id;
+        let args = &self.stack[start..start + count];
+        match id {
+            B_VM_NEXT_PRESENT_INDEX | B_VM_PREV_PRESENT_INDEX | B_VM_CREATE_DATA
+            | B_VM_IS_OBJ | B_VM_IS_CALLABLE | B_VM_RECORD_OF
+            | B_NUMBER_IS_NAN | B_NUMBER_IS_FINITE | B_NUMBER_IS_INTEGER | B_NUMBER_IS_SAFE_INTEGER => {}
+            B_MAP_GET..=B_MAP_CLEAR if matches!(receiver.as_obj().map(|r| self.heap.get(r)), Some(HeapObj::Map(_))) => {}
+            B_SET_ADD..=B_SET_CLEAR if matches!(receiver.as_obj().map(|r| self.heap.get(r)), Some(HeapObj::Set(_))) => {}
+            B_STRING_CHAR_AT | B_STRING_CHAR_CODE_AT | B_STRING_AT | B_STRING_CODE_POINT_AT
+                if receiver.is_str() && count <= 1 && args.iter().all(|v| v.is_number()) => {}
+            B_STRING_SLICE | B_STRING_SUBSTRING
+                if receiver.is_str() && count <= 2 && args.iter().all(|v| v.is_number() || v.is_undefined()) => {}
+            B_STRING_INDEX_OF | B_STRING_LAST_INDEX_OF | B_STRING_INCLUDES | B_STRING_STARTS_WITH | B_STRING_ENDS_WITH
+                if receiver.is_str() && (1..=2).contains(&count) && args[0].is_str() && (count == 1 || args[1].is_number()) => {}
+            B_MATH_ABS..=B_MATH_IMUL | B_MATH_ACOS..=B_MATH_TANH if count <= 2 && args.iter().all(|v| v.is_number()) => {}
+            B_ARRAY_PUSH | B_ARRAY_POP if receiver.is_obj() => {}
+            _ => return None,
+        }
+        if f.fb_mode != 0 && (f.fb_mode & crate::heap::FB_LAZY_GLOBALS != 0
+            || self.native_fallback(r, id, f.fb_mode, receiver, start, count, JsValue::UNDEFINED).is_some())
+        {
+            return None;
+        }
+        let first = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+        let result = call_leaf_builtin(id, receiver, args, &mut self.heap, &mut self.strings, &mut self.symbols, &self.wk, &self.realm);
+        self.count_native_work(receiver, first, &result);
+        result.ok()
+    }
+
+    /// String addition without user conversions. Let js_add create the RangeError
+    /// when the result is too long.
+    #[inline(never)]
+    pub(super) fn fast_concat(strings: &mut StringPool, a: JsValue, b: JsValue) -> Option<JsValue> {
+        let (a, b) = match (a.as_str(), b.as_str()) {
+            (Some(a), Some(b)) => (a, b),
+            (Some(a), None) if b.is_int32() => (a, strings.intern_int(b.as_i32_unchecked())),
+            (None, Some(b)) if a.is_int32() => (strings.intern_int(a.as_i32_unchecked()), b),
+            _ => return None,
+        };
+        (strings.len_of(a) + strings.len_of(b) <= MAX_STRING_LEN).then(|| JsValue::from_str(strings.concat(a, b)))
+    }
+
     /// Value of a binding found without `with` objects, module indirection, TDZ or accessors.
     #[inline]
-    pub(super) fn fast_get_name(&mut self, start: GcRef, name: StrRef) -> Option<JsValue> {
+    pub(super) fn fast_get_name(&mut self, start: GcRef, name: StrRef, local: Option<&JsEnv>) -> Option<JsValue> {
+        let read = |env: &JsEnv, slot| {
+            let v = env.get_slot(slot);
+            ((env.get_flag(slot) & SLOT_TDZ) == 0 && !v.is_empty()).then_some(v)
+        };
+        if let Some(env) = local {
+            if let Some(slot) = env.resolve_index(name) {
+                return read(env, slot);
+            }
+        }
         let mut cur = start;
         loop {
             let env = self.heap.get_env(cur);
@@ -16,8 +74,7 @@ impl Vm {
                 return self.fast_get_global(name);
             }
             if let Some(slot) = env.resolve_index(name) {
-                let v = env.get_slot(slot);
-                return if (env.get_flag(slot) & SLOT_TDZ) != 0 || v.is_empty() { None } else { Some(v) };
+                return read(env, slot);
             }
             cur = env.parent?;
         }
@@ -67,7 +124,8 @@ impl Vm {
 
     /// Data property found on a chain of non-exotic objects; `None` means "take the slow path".
     #[inline]
-    pub(super) fn fast_get_chain(&self, start: GcRef, key: PropKey) -> Option<JsValue> {
+    pub(super) fn fast_get_chain(&mut self, start: GcRef, name: StrRef) -> Option<JsValue> {
+        let hint = &mut self.prop_cache[name.0 as usize % PROP_CACHE_LEN];
         let mut cur = start;
         loop {
             let (props, proto) = match self.heap.get(cur) {
@@ -77,17 +135,29 @@ impl Vm {
                 // The caller checked the elements and `length` of `start` itself
                 HeapObj::Array(a) if cur == start => (a.props.as_deref(), a.proto),
                 // Array.prototype
-                HeapObj::Array(a) if a.len() == 0 && key != PropKey::Str(self.wk.length) => (a.props.as_deref(), a.proto),
-                HeapObj::Fn(f) => (f.props.as_deref(), f.proto),
+                HeapObj::Array(a) if a.len() == 0 && name != self.wk.length => (a.props.as_deref(), a.proto),
+                HeapObj::Fn(f) => (f.props.as_ref(), f.proto),
+                HeapObj::NativeFn(f) => (f.props.as_deref(), f.proto),
+                HeapObj::Map(m) => (m.props.as_deref(), m.proto),
+                HeapObj::Set(s) => (s.props.as_deref(), s.proto),
                 _ => return None,
             };
-            if let Some(d) = props.and_then(|p| prop_list_get(p, key)) {
+            if let Some(d) = props.and_then(|p| p.get_hinted(name, hint)) {
                 return match d.kind {
                     PropKind::Data { value, .. } => Some(value),
+                    PropKind::Accessor { get: Some(get), .. } if name == self.wk.size => {
+                        let get = JsValue::from_obj(get);
+                        match self.heap.get(start) {
+                            HeapObj::Map(m) if self.is_native(get, crate::builtins::B_MAP_SIZE_GET) => Some(JsValue::from_i32(m.len() as i32)),
+                            HeapObj::Set(s) if self.is_native(get, crate::builtins::B_SET_SIZE_GET) => Some(JsValue::from_i32(s.len() as i32)),
+                            _ => None,
+                        }
+                    }
                     PropKind::Accessor { .. } => None,
                 };
             }
-            cur = proto?;
+            let Some(next) = proto else { return Some(JsValue::UNDEFINED) };
+            cur = next;
         }
     }
 
@@ -95,9 +165,29 @@ impl Vm {
     /// `get_property_or_env`, which handles every `None`.
     #[inline]
     pub(super) fn fast_get(&mut self, target: JsValue, key: JsValue) -> Option<JsValue> {
-        let r = target.as_obj()?;
+        let Some(r) = target.as_obj() else {
+            if key.is_int32() {
+                let unit = self.strings.get(target.as_str()?).code_unit_at(key.as_i32_unchecked() as usize)?;
+                return Some(JsValue::from_str(self.strings.intern_utf16(&[unit])));
+            }
+            let name = key.as_str()?;
+            if let Some(s) = target.as_str() {
+                if name == self.wk.length {
+                    return Some(JsValue::from_i32(self.strings.len_of(s) as i32));
+                }
+                if self.strings.get(name).code_unit_at(0).is_some_and(|c| (48..58).contains(&c)) {
+                    return None;
+                }
+            }
+            let proto = self.primitive_proto(target)?;
+            let hint = &mut self.prop_cache[name.0 as usize % PROP_CACHE_LEN];
+            return match self.heap.own_props(proto)?.get_hinted(name, hint)?.kind {
+                PropKind::Data { value, .. } => Some(value),
+                PropKind::Accessor { .. } => None,
+            };
+        };
         match self.heap.get(r) {
-            HeapObj::Env(_) => self.fast_get_name(r, key.as_str()?),
+            HeapObj::Env(_) => self.fast_get_name(r, key.as_str()?, None),
             HeapObj::Array(a) => {
                 if key.is_int32() {
                     return a.get_present(usize::try_from(key.as_i32_unchecked()).ok()?);
@@ -110,14 +200,17 @@ impl Vm {
                 if self.strings.get(name).code_unit_at(0).map_or(true, |c| (48..58).contains(&c)) {
                     return None;
                 }
-                self.fast_get_chain(r, PropKey::Str(name))
+                self.fast_get_chain(r, name)
             }
-            HeapObj::Object(_) | HeapObj::Fn(_) => self.fast_get_chain(r, PropKey::Str(key.as_str()?)),
+            HeapObj::Object(_) | HeapObj::Fn(_) | HeapObj::NativeFn(_) | HeapObj::Map(_) | HeapObj::Set(_) => {
+                self.fast_get_chain(r, key.as_str()?)
+            }
+            HeapObj::TypedArray(_) if key.is_int32() => Some(self.read_typed_array(r, key.as_i32_unchecked() as usize)),
             _ => None,
         }
     }
 
-    /// Overwrite an existing, writable own data property or array element of a non-exotic object.
+    /// Write a data property, element or local binding without calling user code.
     /// Returns `false`, having changed nothing, when `set_property_or_env` must handle the write.
     #[inline]
     pub(super) fn fast_set(&mut self, target: JsValue, key: JsValue, val: JsValue) -> bool {
@@ -125,20 +218,45 @@ impl Vm {
         if r == self.realm.global_obj {
             return false;
         }
-        match self.heap.get_mut(r) {
-            HeapObj::Array(a) if key.is_int32() && a.props.is_none() && a.extensible => {
-                // Negative indices wrap to out-of-range positions.
-                match a.elements.get_mut(key.as_i32_unchecked() as usize) {
-                    Some(e) if !e.is_empty() => {
-                        *e = val;
-                        true
+        if key.is_int32() {
+            let Ok(idx) = usize::try_from(key.as_i32_unchecked()) else { return false };
+            match self.heap.get(r) {
+                HeapObj::TypedArray(t) if !t.is_immutable(&self.heap) => {
+                    let big = matches!(t.kind, TypedArrayKind::BigInt64 | TypedArrayKind::BigUint64);
+                    if (big && !val.is_bigint()) || (!big && !val.is_number()) {
+                        return false;
                     }
-                    _ => false,
+                    self.write_typed_array(r, idx, val);
+                    return true;
                 }
+                HeapObj::Array(a) if a.props.is_none() => {
+                    if a.get_present(idx).is_none()
+                        && (!a.extensible || idx > a.elements.len() || self.inherits_indexes(a.proto))
+                    {
+                        return false;
+                    }
+                    if let HeapObj::Array(a) = self.heap.get_mut(r) {
+                        a.set(idx, val);
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+            return false;
+        }
+        let Some(name) = key.as_str() else { return false };
+        match self.heap.get_mut(r) {
+            HeapObj::Env(env) if r != self.root_env && env.with_obj.is_none() && env.indirect.is_none() => {
+                let Some(i) = env.resolve_index(name) else { return false };
+                if env.get_flag(i) & (SLOT_TDZ | SLOT_FROZEN | SLOT_FN_NAME) != 0 {
+                    return false;
+                }
+                env.set_slot(i, val);
+                true
             }
             HeapObj::Object(o) if o.mapped_args.is_none() && o.module_ns.is_none() => {
-                let Some(name) = key.as_str() else { return false };
-                match prop_list_get_mut(&mut o.props, PropKey::Str(name)) {
+                let hint = &mut self.prop_cache[name.0 as usize % PROP_CACHE_LEN];
+                match o.props.get_hinted_mut(name, hint) {
                     Some(PropDesc { kind: PropKind::Data { value, writable: true }, .. }) => {
                         *value = val;
                         true

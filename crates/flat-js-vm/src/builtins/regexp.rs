@@ -21,7 +21,7 @@ pub(super) fn call_regexp(
             if arg(2) == JsValue::TRUE {
                 re.legacy_home = None;
             }
-            Ok(JsValue::from_obj(heap.alloc(HeapObj::RegExp(re))))
+            Ok(JsValue::from_obj(heap.alloc(HeapObj::RegExp(Box::new(re)))))
         }
         // (R, pattern string, flags string): make R match something else, except for `lastIndex`
         B_VM_REGEXP_INIT => {

@@ -294,14 +294,6 @@ impl Vm {
                         }
                     }
                 }
-                op::DE_TDZ_STATIC => {
-                    let idx = self.stack[sp - 1].to_i32_fast() as usize;
-                    let depth = self.stack[sp - 2].to_i32_fast() as u32;
-                    sp -= 2;
-                    let er = self.heap.env_outer(scope, depth);
-                    let env = self.heap.get_env_mut(er);
-                    env.set_flag(idx, env.get_flag(idx) & !SLOT_TDZ);
-                }
                 op::FREEZE_VARIABLE => {
                     let key = self.stack[sp - 1];
                     let target = self.stack[sp - 2];
@@ -314,14 +306,6 @@ impl Vm {
                             }
                         }
                     }
-                }
-                op::FREEZE_VARIABLE_STATIC => {
-                    let idx = self.stack[sp - 1].to_i32_fast() as usize;
-                    let depth = self.stack[sp - 2].to_i32_fast() as u32;
-                    sp -= 2;
-                    let er = self.heap.env_outer(scope, depth);
-                    let env = self.heap.get_env_mut(er);
-                    env.set_flag(idx, env.get_flag(idx) | SLOT_FROZEN);
                 }
                 op::TYPEOF => {
                     let v = self.stack[sp - 1];

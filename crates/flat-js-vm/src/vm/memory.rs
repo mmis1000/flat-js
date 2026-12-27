@@ -17,11 +17,24 @@ impl Vm {
 
     /// Trigger a precise mark-and-sweep GC from all explicit VM roots.
     pub fn collect_garbage(&mut self) {
+        self.collect(false);
+    }
+
+    pub(super) fn collect_at_safepoint(&mut self) {
+        let young = !cfg!(feature = "gc-stress") && self.heap.can_collect_young()
+            && !self.strings.should_collect() && !crate::limits::collection_is_due();
+        self.collect(young);
+    }
+
+    fn collect(&mut self, young_only: bool) {
         let mut refs = core::mem::take(&mut self.root_refs_scratch);
         refs.clear();
         let mut marks = ProgramMarks::new(self.extra_programs.len());
         let mut t = Tracer { refs: &mut refs, strings: &mut self.strings, programs: &mut marks };
-        for prog_id in 1..=self.stdlib_prog_count {
+        // Old functions can keep programs alive. Their pools and template sites may
+        // have gained references since the previous collection.
+        let keep = if young_only { self.extra_programs.len() } else { self.stdlib_prog_count };
+        for prog_id in 1..=keep {
             t.program(prog_id);
         }
         t.program(self.prog_id);
@@ -121,8 +134,11 @@ impl Vm {
         }
         t.vals(&self.pool_refs);
         t.vals(&self.stack[..self.sp]);
-        self.heap.collect(&mut self.strings, &mut marks, &self.extra_programs, &refs);
+        self.heap.collect(&mut self.strings, &mut marks, &self.extra_programs, &refs, young_only);
         self.root_refs_scratch = refs;
+        if young_only {
+            return;
+        }
         for (i, program) in self.extra_programs.iter_mut().enumerate() {
             if !marks.is_marked(i + 1) && !program.code.is_empty() {
                 *program = CompiledProgram::new(Vec::new(), Vec::new());
@@ -131,6 +147,7 @@ impl Vm {
         }
         // A freed `StrRef` may come to mean another name.
         self.global_cache = [GlobalHint::default(); GLOBAL_CACHE_LEN];
+        self.entries.clear();
         crate::limits::collection_done();
     }
 

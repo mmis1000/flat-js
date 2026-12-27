@@ -456,7 +456,7 @@ impl Vm {
                         })
                         .unwrap_or(default_gen_proto);
                     let saved_args = self.stack[arg_start..arg_start + arg_count].to_vec();
-                    let gen_ref = self.heap.alloc(HeapObj::Generator(JsGenerator {
+                    let gen_ref = self.heap.alloc(HeapObj::Generator(Box::new(JsGenerator {
                         state: GEN_SUSPENDED_START,
                         prog_id,
                         pc: entry,
@@ -476,7 +476,7 @@ impl Vm {
                         is_async_gen,
                         awaiting: AWAIT_NONE,
                         proto: Some(gen_proto),
-                    }));
+                    })));
                     if body_offset > entry {
                         // Run prologue synchronously until `pc == body_offset` at generator base frame depth.
                         let gen_sp_base = self.sp;
@@ -525,7 +525,7 @@ impl Vm {
                     let result_promise = self.alloc_promise(PROMISE_PENDING, JsValue::UNDEFINED);
                     self.switch_realm(caller_realm);
                     let saved_args = self.stack[arg_start..arg_start + arg_count].to_vec();
-                    let gen_ref = self.heap.alloc(HeapObj::Generator(JsGenerator {
+                    let gen_ref = self.heap.alloc(HeapObj::Generator(Box::new(JsGenerator {
                         state: GEN_SUSPENDED_START,
                         prog_id,
                         pc: entry,
@@ -545,7 +545,7 @@ impl Vm {
                         is_async_gen: false,
                         awaiting: AWAIT_NONE,
                         proto: Some(self.realm.generator_proto),
-                    }));
+                    })));
                     return self.resume_generator(JsValue::from_obj(gen_ref), GEN_RESUME_NEXT, JsValue::UNDEFINED, ret_dst, false);
                 }
                 let effective_this = if invoke_type == INVOKE_CONSTRUCT {
@@ -1238,7 +1238,7 @@ impl Vm {
         let (arg_base, arg_count) = (self.arg_base, self.arg_count);
         let mut args_obj = JsObject::new(Some(self.realm.object_proto));
         for i in 0..arg_count {
-            let idx_k = self.strings.intern_str(&i.to_string());
+            let idx_k = self.strings.intern_index(i);
             args_obj.props.push((PropKey::Str(idx_k), PropDesc::data(self.stack[arg_base + i])));
         }
         args_obj.props.push((
@@ -1266,7 +1266,7 @@ impl Vm {
                     }
                     seen.push(pk);
                     if i < arg_count {
-                        let idx_k = self.strings.intern_str(&i.to_string());
+                        let idx_k = self.strings.intern_index(i);
                         map.push((PropKey::Str(idx_k), param_slots[i]));
                     }
                 }
@@ -1292,7 +1292,7 @@ impl Vm {
     pub(super) fn enter_function(&mut self) -> Result<(), JsValue> {
         // First, while every operand is still a root on the stack.
         if self.gc_due() {
-            self.collect_garbage();
+            self.collect_at_safepoint();
         }
         let op_pc = self.pc;
         let mut sp = self.sp;
@@ -1384,6 +1384,7 @@ impl Vm {
             }
         }
 
+        let mut self_slot = None;
         // Bind immutable self-name for named function expressions (`FunctionExpression`,
         // `GeneratorExpression`, `AsyncGeneratorExpression`, `AsyncFunctionExpression`).
         if matches!(
@@ -1395,7 +1396,7 @@ impl Vm {
                     let self_name = f.name;
                     if self_name != self.wk.empty {
                         // The compiler picks another type if something in the function hides the name
-                        self.heap.get_env_mut(scope).push_binding(self_name, self.callee, SLOT_FN_NAME);
+                        self_slot = Some(self.heap.get_env_mut(scope).push_binding(self_name, self.callee, SLOT_FN_NAME));
                     }
                 }
             }
@@ -1470,6 +1471,14 @@ impl Vm {
             if fn_type == fn_type::DERIVED_CONSTRUCTOR {
                 env.push_binding(derived_ctor_key, self.callee, 0);
             }
+        }
+        if !self.is_eval && !self.is_top_level && self.invoke_type == INVOKE_APPLY && !self.debug_enabled
+            && !binds_arguments && !has_param_exprs && rest_idx < 0
+            && (matches!(fn_type, fn_type::FUNCTION_DECLARATION | fn_type::ARROW_FUNCTION
+                | fn_type::METHOD_DECLARATION | fn_type::GET_ACCESSOR | fn_type::SET_ACCESSOR)
+                || fn_type == fn_type::FUNCTION_EXPRESSION && self_slot.is_some())
+        {
+            self.remember_function(op_pc, scope, param_count as usize, sp, self_slot);
         }
         self.sp = sp;
         self.scope = private_scope.unwrap_or(scope);

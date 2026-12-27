@@ -728,8 +728,20 @@ fn substitute(
         }
         emit(true, from..len);
     };
-    let mut size = 0usize;
-    pieces(&mut |_, r| size = size.saturating_add(r.len()));
+    let literal = match template {
+        [] => Some(0..0),
+        [Part::Literal(r)] => Some(r.clone()),
+        _ => None,
+    };
+    let size = if let Some(r) = &literal {
+        // Matches are disjoint. Empty matches insert text without removing any.
+        let removed = ranges.iter().map(Range::len).sum::<usize>();
+        (len - removed).saturating_add(r.len().saturating_mul(ranges.len()))
+    } else {
+        let mut size = 0usize;
+        pieces(&mut |_, r| size = size.saturating_add(r.len()));
+        size
+    };
     // Ropes share the text, so the JS version may succeed; if not, it throws the right error
     if size > MAX_STRING_LEN || !limits::fits(size.saturating_mul(4)) || !limits::spend(size as u64 / 8) {
         return None;
@@ -737,14 +749,29 @@ fn substitute(
     Some(match (text, replacement) {
         (JsString::Latin1(t), JsString::Latin1(r)) => {
             let mut out: Vec<u8> = Vec::with_capacity(size);
-            pieces(&mut |in_text, range| out.extend_from_slice(&(if in_text { t } else { r })[range]));
+            if let Some(range) = literal {
+                let replacement = &r[range];
+                let mut from = 0;
+                for m in ranges {
+                    out.extend_from_slice(&t[from..m.start]);
+                    out.extend_from_slice(replacement);
+                    from = m.end;
+                }
+                out.extend_from_slice(&t[from..]);
+            } else {
+                pieces(&mut |in_text, range| out.extend_from_slice(&(if in_text { t } else { r })[range]));
+            }
             JsString::Latin1(out)
         }
         _ => {
-            let (t, r) = (text.to_utf16(), replacement.to_utf16());
             let mut out: Vec<u16> = Vec::with_capacity(size);
-            pieces(&mut |in_text, range| out.extend_from_slice(&(if in_text { &t } else { &r })[range]));
-            JsString::from_utf16(&out)
+            pieces(&mut |in_text, range| {
+                match if in_text { text } else { replacement } {
+                    JsString::Latin1(b) => out.extend(b[range].iter().copied().map(u16::from)),
+                    JsString::Utf16(u) => out.extend_from_slice(&u[range]),
+                }
+            });
+            JsString::Utf16(out)
         }
     })
 }
@@ -773,7 +800,7 @@ fn parse_template(template: &JsString, names: &[(String, Vec<usize>)], group_cou
     let at = |i: usize| template.code_unit_at(i).filter(|&u| u < 0x80).map_or(0, |u| u as u8);
     let digit = |i: usize| at(i).is_ascii_digit().then(|| (at(i) - b'0') as usize);
     let find = |c: u8, from: usize| (from..len).find(|&i| at(i) == c);
-    let last_close = (0..len).rev().find(|&i| at(i) == b'>').unwrap_or(0);
+    let last_close = if names.is_empty() { 0 } else { (0..len).rev().find(|&i| at(i) == b'>').unwrap_or(0) };
     let mut parts = Vec::new();
     // Where the text that was not added yet starts
     let mut from = 0;

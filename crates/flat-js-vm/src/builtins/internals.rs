@@ -44,7 +44,7 @@ pub(super) fn call_internal(
             let n = arg(1).as_obj().and_then(|r| lookup_data_prop_chain(heap, r, PropKey::Str(wk.length)));
             let mut items = Vec::new();
             for i in 0..n.map_or(0, |v| v.to_i32_fast().max(0)) {
-                let k = PropKey::Str(strings.intern_str(&i.to_string()));
+                let k = PropKey::Str(strings.intern_int(i));
                 items.push(match prop_list_get(&list, k).map(|d| d.kind) {
                     Some(PropKind::Data { value, .. }) => value,
                     _ => JsValue::UNDEFINED,
@@ -183,8 +183,11 @@ pub(super) fn call_internal(
             if let Some(r) = arg(0).as_obj() {
                 if let HeapObj::Array(arr) = heap.get(r) {
                     if arr.props.is_none() && start >= 0.0 {
-                        let safe = no_inherited_indices(heap, strings, arr.proto);
-                        if safe {
+                        // Only holes can require a lookup on the prototypes.
+                        if start < len_f && arg(1).is_int32() && arr.get_present(start as usize).is_some() {
+                            return Ok(arg(1));
+                        }
+                        if no_inherited_indices(heap, strings, arr.proto) {
                             let next = arr.next_present(start as usize, (len_f as usize).min(arr.len()));
                             return Ok(JsValue::from_number(next.map_or(len_f, |i| i as f64)));
                         }
@@ -198,8 +201,10 @@ pub(super) fn call_internal(
             if let Some(r) = arg(0).as_obj() {
                 if let HeapObj::Array(arr) = heap.get(r) {
                     if arr.props.is_none() && start >= 0.0 {
-                        let safe = no_inherited_indices(heap, strings, arr.proto);
-                        if safe {
+                        if arg(1).is_int32() && arr.get_present(start as usize).is_some() {
+                            return Ok(arg(1));
+                        }
+                        if no_inherited_indices(heap, strings, arr.proto) {
                             return Ok(JsValue::from_number(arr.prev_present(start as usize).map_or(-1.0, |i| i as f64)));
                         }
                     }

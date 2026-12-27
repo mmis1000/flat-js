@@ -91,17 +91,14 @@ pub(super) fn call_string(
         }
         B_STRING_SLICE => {
             let sr = value_to_string(this_val, heap, strings, wk);
-            let units = strings.get(sr).to_utf16();
-            let len = units.len();
+            let len = strings.len_of(sr);
             let s = if args.is_empty() || arg(0).is_undefined() { 0 } else { resolve_slice_index(value_to_f64(arg(0), strings) as i64, len) };
             let e = if args.len() < 2 || arg(1).is_undefined() { len } else { resolve_slice_index(value_to_f64(arg(1), strings) as i64, len) };
-            let slice = if s < e { &units[s..e] } else { &[] };
-            Ok(JsValue::from_str(strings.intern_utf16(slice)))
+            Ok(JsValue::from_str(strings.slice(sr, s.min(e), e)))
         }
         B_STRING_SUBSTRING => {
             let sr = value_to_string(this_val, heap, strings, wk);
-            let units = strings.get(sr).to_utf16();
-            let len = units.len();
+            let len = strings.len_of(sr);
             let clamp = |v: JsValue, def: usize| {
                 if v.is_undefined() { def } else {
                     let f = value_to_f64(v, strings);
@@ -111,7 +108,7 @@ pub(super) fn call_string(
             let mut s = clamp(arg(0), 0);
             let mut e = clamp(arg(1), len);
             if s > e { core::mem::swap(&mut s, &mut e); }
-            Ok(JsValue::from_str(strings.intern_utf16(&units[s..e])))
+            Ok(JsValue::from_str(strings.slice(sr, s, e)))
         }
         B_STRING_INDEX_OF | B_STRING_INCLUDES | B_STRING_STARTS_WITH | B_STRING_ENDS_WITH => {
             let sr = value_to_string(this_val, heap, strings, wk);
@@ -120,7 +117,7 @@ pub(super) fn call_string(
             let default = if id == B_STRING_ENDS_WITH { hay.len() } else { 0 };
             let pos = if arg(1).is_undefined() { default } else { clamp_index(value_to_f64(arg(1), strings), hay.len()) };
             let matches_at = |p: usize| {
-                p + needle.len() <= hay.len() && (0..needle.len()).all(|i| hay.code_unit_at(p + i) == needle.code_unit_at(i))
+                p + needle.len() <= hay.len() && hay.has_at(p, needle)
             };
             Ok(match id {
                 B_STRING_INDEX_OF => JsValue::from_i32(find_units(hay, needle, pos).map_or(-1, |i| i as i32)),
@@ -135,21 +132,20 @@ pub(super) fn call_string(
             let sep_sr = value_to_string(arg(0), heap, strings, wk);
             let limit = if arg(1).is_undefined() { usize::MAX } else { value_to_f64(arg(1), strings) as usize };
             let (len, sep_len) = (strings.len_of(sr), strings.len_of(sep_sr));
-            let mut cuts: Vec<(usize, usize)> = Vec::new();
+            let mut parts = Vec::new();
             if sep_len == 0 {
-                cuts.extend((0..len.min(limit)).map(|i| (i, i + 1)));
+                parts.extend((0..len.min(limit)).map(|i| JsValue::from_str(strings.slice(sr, i, i + 1))));
             } else {
                 let mut from = 0;
-                while cuts.len() < limit {
+                while parts.len() < limit {
                     let at = find_units(strings.get(sr), strings.get(sep_sr), from);
-                    cuts.push((from, at.unwrap_or(len)));
+                    parts.push(JsValue::from_str(strings.slice(sr, from, at.unwrap_or(len))));
                     match at {
                         Some(at) => from = at + sep_len,
                         None => break,
                     }
                 }
             }
-            let parts = cuts.into_iter().map(|(a, b)| JsValue::from_str(strings.slice(sr, a, b))).collect();
             Ok(JsValue::from_obj(heap.alloc(HeapObj::Array(JsArray::from_vec(parts, Some(realm.array_proto))))))
         }
         B_STRING_TRIM | B_STRING_TRIM_START | B_STRING_TRIM_END => {
@@ -165,11 +161,7 @@ pub(super) fn call_string(
             if id != B_STRING_TRIM_START {
                 while end > start && is_space(end - 1) { end -= 1; }
             }
-            if end - start == s.len() {
-                return Ok(JsValue::from_str(sr));
-            }
-            let units: Vec<u16> = (start..end).filter_map(|i| s.code_unit_at(i)).collect();
-            Ok(JsValue::from_str(strings.intern_utf16(&units)))
+            Ok(JsValue::from_str(strings.slice(sr, start, end)))
         }
         B_STRING_TO_LOWER => {
             let sr = value_to_string(this_val, heap, strings, wk);
@@ -223,29 +215,28 @@ pub(super) fn call_string(
         }
         B_STRING_AT => {
             let sr = value_to_string(this_val, heap, strings, wk);
-            let units = strings.get(sr).to_utf16();
-            let len = units.len() as i64;
+            let len = strings.len_of(sr) as i64;
             let idx_f = value_to_f64(arg(0), strings);
             let mut k = if idx_f.is_nan() { 0 } else { idx_f.trunc() as i64 };
             if k < 0 { k += len; }
             if k >= 0 && k < len {
-                Ok(JsValue::from_str(strings.intern_utf16(&[units[k as usize]])))
+                Ok(JsValue::from_str(strings.slice(sr, k as usize, k as usize + 1)))
             } else {
                 Ok(JsValue::UNDEFINED)
             }
         }
         B_STRING_CODE_POINT_AT => {
             let sr = value_to_string(this_val, heap, strings, wk);
-            let units = strings.get(sr).to_utf16();
+            let units = strings.get(sr);
             let pf = value_to_f64(arg(0), strings);
             let pos = if pf.is_nan() { 0 } else { pf.trunc() as i64 };
             if pos < 0 || pos as usize >= units.len() {
                 return Ok(JsValue::UNDEFINED);
             }
             let p = pos as usize;
-            let first = units[p] as u32;
+            let first = units.code_unit_at(p).unwrap() as u32;
             if (0xD800..=0xDBFF).contains(&first) && p + 1 < units.len() {
-                let second = units[p + 1] as u32;
+                let second = units.code_unit_at(p + 1).unwrap() as u32;
                 if (0xDC00..=0xDFFF).contains(&second) {
                     let cp = ((first - 0xD800) << 10) + (second - 0xDC00) + 0x10000;
                     return Ok(JsValue::from_i32(cp as i32));
@@ -267,7 +258,10 @@ pub(super) fn call_string(
             }
             let mut out = Vec::with_capacity(len);
             for part in parts {
-                out.extend(strings.get(part).to_utf16());
+                match strings.get(part) {
+                    JsString::Latin1(b) => out.extend(b.iter().copied().map(u16::from)),
+                    JsString::Utf16(u) => out.extend_from_slice(u),
+                }
             }
             Ok(JsValue::from_str(strings.intern_utf16(&out)))
         }
@@ -444,7 +438,11 @@ pub(crate) fn find_units(hay: &crate::heap::JsString, needle: &crate::heap::JsSt
         let mut i = from;
         while i <= last {
             i += h[i..=last].iter().position(|&c| c == first)?;
-            if n.len() < 64 {
+            if n.len() <= 2 {
+                if n.len() == 1 || h[i + 1] == n[1] {
+                    return Some(i);
+                }
+            } else if n.len() < 64 {
                 if h[i..i + n.len()] == *n {
                     return Some(i);
                 }
@@ -465,6 +463,23 @@ pub(crate) fn find_units(hay: &crate::heap::JsString, needle: &crate::heap::JsSt
     match (hay, needle) {
         (Latin1(h), Latin1(n)) => find(h, n, from),
         (Utf16(h), Utf16(n)) => find(h, n, from),
-        _ => find(&hay.to_utf16(), &needle.to_utf16(), from),
+        (Latin1(_), Utf16(_)) => None,
+        (Utf16(h), Latin1(n)) => {
+            let Some(&first) = n.first() else { return (from <= h.len()).then_some(from) };
+            let last = h.len().checked_sub(n.len())?;
+            let mut i = from;
+            while i <= last {
+                i += h[i..=last].iter().position(|&c| c == u16::from(first))?;
+                let same = n.iter().zip(&h[i..]).take_while(|(a, b)| u16::from(**a) == **b).count();
+                if same == n.len() {
+                    return Some(i);
+                }
+                if n.len() >= 64 && !crate::limits::spend(same as u64 / 2 + 1) {
+                    return None;
+                }
+                i += 1;
+            }
+            None
+        }
     }
 }

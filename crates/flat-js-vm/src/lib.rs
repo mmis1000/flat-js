@@ -1236,7 +1236,7 @@ mod tests {
         assert_eq!(heap.live_count(), 2);
         assert!(!dropped.get());
 
-        heap.collect(&mut StringPool::new(), &mut crate::heap::ProgramMarks::new(0), &[], &[kept]);
+        heap.collect(&mut StringPool::new(), &mut crate::heap::ProgramMarks::new(0), &[], &[kept], false);
         assert_eq!(heap.live_count(), 1);
         assert!(heap.is_live(kept));
         assert!(!heap.is_live(dead));
@@ -1256,9 +1256,9 @@ mod tests {
         wm.set(key_live, JsValue::from_obj(val_chained_key));
         wm.set(val_chained_key, JsValue::from_obj(val_leaf));
         wm.set(key_dead, JsValue::from_obj(val_dead));
-        let wm_ref = heap.alloc(HeapObj::WeakMap(wm));
+        let wm_ref = heap.alloc(HeapObj::WeakMap(Box::new(wm)));
 
-        heap.collect(&mut StringPool::new(), &mut crate::heap::ProgramMarks::new(0), &[], &[wm_ref, key_live]);
+        heap.collect(&mut StringPool::new(), &mut crate::heap::ProgramMarks::new(0), &[], &[wm_ref, key_live], false);
 
         assert!(heap.is_live(wm_ref));
         assert!(heap.is_live(key_live));
@@ -1317,7 +1317,7 @@ mod tests {
             if let HeapObj::Array(a) = heap.get_mut(holder) {
                 a.elements.push(JsValue::from_str(s));
             }
-            heap.collect(pool, &mut crate::heap::ProgramMarks::new(0), &[], &[holder]);
+            heap.collect(pool, &mut crate::heap::ProgramMarks::new(0), &[], &[holder], false);
         };
         // Deep on both sides, and far too deep for a recursive walk.
         let mut s = pool.intern_str(&"-".repeat(1_000_000));
@@ -1356,18 +1356,19 @@ mod tests {
         let mut wm = JsWeakMap::new(None);
         wm.set(obj, JsValue::from_str(weak_val));
         wm.set(dead_key, JsValue::from_str(weak_dead));
-        let wm = heap.alloc(HeapObj::WeakMap(wm));
+        let wm = heap.alloc(HeapObj::WeakMap(Box::new(wm)));
 
-        heap.collect(&mut pool, &mut crate::heap::ProgramMarks::new(0), &[], &[obj, wm]);
+        heap.collect(&mut pool, &mut crate::heap::ProgramMarks::new(0), &[], &[obj, wm], false);
 
         assert_eq!(pool.len(), 4);
         for (r, s) in [(pinned, "pinned"), (key, "key"), (val, "val"), (weak_val, "weak-val")] {
             assert_eq!(pool.get(r).to_rust_string(), s);
             assert_eq!(pool.intern_str(s), r, "live strings must stay interned");
         }
-        // A freed slot is reused, and the old content interns afresh.
+        // Stress builds keep freed slots vacant to detect stale references.
         let again = pool.intern_str("dead");
-        assert!([dead, weak_dead].contains(&again));
+        assert_eq!([dead, weak_dead].contains(&again), !cfg!(feature = "gc-stress"));
+        assert_eq!(pool.get(again).to_rust_string(), "dead");
         assert_eq!(pool.len(), 5);
     }
 

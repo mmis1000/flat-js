@@ -142,7 +142,7 @@ impl Vm {
     }
 
     /// The prototype of the wrapper object of a string, number, boolean, symbol or BigInt
-    fn primitive_proto(&self, value: JsValue) -> Option<GcRef> {
+    pub(super) fn primitive_proto(&self, value: JsValue) -> Option<GcRef> {
         if value.is_str() {
             Some(self.realm.string_proto)
         } else if value.is_number() {
@@ -495,27 +495,11 @@ impl Vm {
             if ab.detached || ab.immutable || off + esize > ab.data.len() {
                 return;
             }
-            match kind {
-                TypedArrayKind::Int8 => ab.data[off] = to_int32_f64(f) as i8 as u8,
-                TypedArrayKind::Uint8 => ab.data[off] = to_int32_f64(f) as u8,
-                TypedArrayKind::Uint8Clamped => {
-                    ab.data[off] = if f.is_nan() || f <= 0.0 { 0 } else if f >= 255.0 { 255 } else { f.round_ties_even() as u8 };
-                }
-                TypedArrayKind::Int16 => ab.data[off..off + 2].copy_from_slice(&(to_int32_f64(f) as i16).to_le_bytes()),
-                TypedArrayKind::Uint16 => ab.data[off..off + 2].copy_from_slice(&(to_int32_f64(f) as u16).to_le_bytes()),
-                TypedArrayKind::Int32 => ab.data[off..off + 4].copy_from_slice(&to_int32_f64(f).to_le_bytes()),
-                TypedArrayKind::Uint32 => ab.data[off..off + 4].copy_from_slice(&to_uint32_f64(f).to_le_bytes()),
-                TypedArrayKind::Float16 => write_ta_elem_f64(&mut ab.data, off, kind, f),
-                TypedArrayKind::Float32 => ab.data[off..off + 4].copy_from_slice(&(f as f32).to_le_bytes()),
-                TypedArrayKind::Float64 => ab.data[off..off + 8].copy_from_slice(&f.to_le_bytes()),
-                TypedArrayKind::BigInt64 => {
-                    let v = bi_i64.unwrap_or(f as i64);
+            match (kind, bi_i64) {
+                (TypedArrayKind::BigInt64 | TypedArrayKind::BigUint64, Some(v)) => {
                     ab.data[off..off + 8].copy_from_slice(&v.to_le_bytes());
                 }
-                TypedArrayKind::BigUint64 => {
-                    let v = bi_i64.map_or(f as u64, |x| x as u64);
-                    ab.data[off..off + 8].copy_from_slice(&v.to_le_bytes());
-                }
+                _ => write_ta_elem_f64(&mut ab.data, off, kind, f),
             }
         }
     }

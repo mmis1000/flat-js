@@ -15,12 +15,13 @@ impl Vm {
         let realm = init_realm(&mut heap, &mut strings, &wk, root_env);
         let global_this = JsValue::from_obj(realm.global_obj);
         let mut vm = Self {
-            code: vec![0; INITIAL_CODE_CAP],
-            negative_zero: vec![false; INITIAL_CODE_CAP],
+            code: Vec::new(),
+            negative_zero: Vec::new(),
             code_len: 0,
             pool: Vec::new(),
+            pool_index: Default::default(),
             pool_refs: Vec::new(),
-            args_unused: Vec::new(),
+            hints: Vec::new(),
             main_source_utf16: Vec::new(),
             main_fn_spans: Vec::new(),
             templates: Vec::new(),
@@ -100,8 +101,10 @@ impl Vm {
             root_refs_scratch: Vec::with_capacity(128),
             #[cfg(feature = "gc-stress")]
             gc_stress_tick: 0,
-            arg_scratch: Vec::with_capacity(16),
+            leaf_arg_count: 0,
             global_cache: [GlobalHint::default(); GLOBAL_CACHE_LEN],
+            prop_cache: [0; PROP_CACHE_LEN],
+            entries: Default::default(),
         };
         vm.boot_precompiled_builtins();
         vm
@@ -111,7 +114,6 @@ impl Vm {
         // Written by `scripts/build-vm-builtins.cjs`
         let (words, _) = include_bytes!("../precompiled_builtins.bin").as_chunks::<4>();
         let code: Vec<i32> = words.iter().map(|w| i32::from_le_bytes(*w)).collect();
-        let negative_zero = vec![false; code.len()];
         let internals = crate::builtins::make_stdlib_internals(
             &mut self.heap,
             &mut self.strings,
@@ -125,7 +127,7 @@ impl Vm {
         let mut boot_env_obj = JsEnv::new(Some(self.root_env), &[vm_key]);
         boot_env_obj.set_slot(0, JsValue::from_obj(internals));
         let boot_env = self.heap.alloc(HeapObj::Env(boot_env_obj));
-        let prog_id = self.add_program(code, negative_zero);
+        let prog_id = self.add_program(code, Vec::new());
         self.stdlib_prog_count = prog_id;
         self.prog_id = prog_id;
         self.pc = 0;
@@ -327,6 +329,7 @@ impl Vm {
     }
 
     pub fn reset_execution(&mut self) {
+        self.entries.clear();
         self.sp = 0;
         self.frames.clear();
         self.try_frames.clear();

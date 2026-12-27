@@ -367,7 +367,7 @@ impl Vm {
         } else {
             let saved_stack = self.stack[0..self.sp].to_vec();
             let saved_try_frames: Vec<TryFrame> = self.try_frames.drain(..).collect();
-            let gen_ref = self.heap.alloc(HeapObj::Generator(JsGenerator {
+            let gen_ref = self.heap.alloc(HeapObj::Generator(Box::new(JsGenerator {
                 state: GEN_SUSPENDED_YIELD,
                 prog_id: self.prog_id,
                 pc: self.pc,
@@ -387,7 +387,7 @@ impl Vm {
                 is_async_gen: false,
                 awaiting: AWAIT_NONE,
                 proto: Some(self.realm.generator_proto),
-            }));
+            })));
             self.attach_promise_reaction(awaited_p, PromiseReaction::ResumeAsync { gen_ref });
             self.last_result = JsValue::UNDEFINED;
             self.pc = usize::MAX;

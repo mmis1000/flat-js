@@ -334,7 +334,11 @@ impl JsValue {
 /// ES262 `ToInt32` for `f64`.
 #[inline]
 pub fn to_int32_f64(x: f64) -> i32 {
-    if !x.is_finite() || x == 0.0 {
+    // Within the i64 range the casts truncate and keep exactly the low 32 bits.
+    if x.abs() < i64::MAX as f64 {
+        return x as i64 as i32;
+    }
+    if !x.is_finite() {
         return 0;
     }
     let trunc = x.trunc();
@@ -361,6 +365,26 @@ pub fn shortest_exponential(n: f64) -> String {
         }
     }
     shortest
+}
+
+/// The decimal digits of an integer, including its sign.
+#[inline]
+pub(crate) fn decimal_i32(n: i32, buf: &mut [u8; 11]) -> &[u8] {
+    let mut at = buf.len();
+    let mut rest = n.unsigned_abs();
+    loop {
+        at -= 1;
+        buf[at] = b'0' + (rest % 10) as u8;
+        rest /= 10;
+        if rest == 0 {
+            break;
+        }
+    }
+    if n < 0 {
+        at -= 1;
+        buf[at] = b'-';
+    }
+    &buf[at..]
 }
 
 /// Format a JS `f64` to its ECMAScript string representation.

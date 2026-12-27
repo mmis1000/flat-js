@@ -645,7 +645,7 @@ impl Vm {
                     };
                     if m_has_tla {
                         let result_promise = self.alloc_promise(PROMISE_PENDING, JsValue::UNDEFINED);
-                        let gen_ref = self.heap.alloc(HeapObj::Generator(JsGenerator {
+                        let gen_ref = self.heap.alloc(HeapObj::Generator(Box::new(JsGenerator {
                             state: GEN_SUSPENDED_START,
                             prog_id: m_prog_id,
                             pc: m_body_off,
@@ -665,7 +665,7 @@ impl Vm {
                             is_async_gen: false,
                             awaiting: AWAIT_NONE,
                             proto: Some(self.realm.generator_proto),
-                        }));
+                        })));
                         return self.resume_generator(JsValue::from_obj(gen_ref), GEN_RESUME_NEXT, JsValue::UNDEFINED, ret_dst, false);
                     }
                     self.frames.push(CallFrame {
@@ -857,22 +857,21 @@ impl Vm {
                     return self.start_array_callback(id, this_val, arg_start, arg_count, ret_dst);
                 }
 
-                // Leaf native builtin
-                self.arg_scratch.clear();
-                self.arg_scratch.extend_from_slice(&self.stack[arg_start..arg_start + arg_count]);
-                let args = core::mem::take(&mut self.arg_scratch);
+                // Leaf built-ins cannot re-enter the VM or move the operand stack.
+                let args = &self.stack[arg_start..arg_start + arg_count];
+                let first = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+                self.leaf_arg_count = arg_count;
                 let res = call_leaf_builtin(
                     id,
                     this_val,
-                    &args,
+                    args,
                     &mut self.heap,
                     &mut self.strings,
                     &mut self.symbols,
                     &self.wk,
                     &self.realm,
                 );
-                self.arg_scratch = args;
-                self.count_native_work(this_val, &res);
+                self.count_native_work(this_val, first, &res);
                 if let (Ok(v), B_ERROR_CTOR..=B_AGGREGATE_ERROR_CTOR) = (&res, id) {
                     self.note_error(*v);
                 }
@@ -884,7 +883,7 @@ impl Vm {
                                     JsObject::new_boxed(Some(self.realm.number_proto), v),
                                 ))),
                                 B_STRING_CTOR => {
-                                    if !self.arg_scratch.is_empty() && self.arg_scratch[0].is_sym() {
+                                    if first.is_sym() {
                                         let err = make_error_obj(
                                             &mut self.heap, &mut self.strings, &self.wk,
                                             self.realm.type_error_proto, "TypeError",

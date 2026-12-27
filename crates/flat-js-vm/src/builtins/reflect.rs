@@ -257,14 +257,14 @@ pub(super) fn call_reflect(
             match heap.get(r) {
                 HeapObj::Array(a) => {
                     for (i, _) in a.present() {
-                        str_keys.push((strings.intern_str(&i.to_string()), ()));
+                        str_keys.push((strings.intern_index(i), ()));
                     }
                     str_keys.push((wk.length, ()));
                 }
                 HeapObj::TypedArray(t) => {
                     if let Some(len) = t.effective_length(heap) {
                         for i in 0..len {
-                            str_keys.push((strings.intern_str(&i.to_string()), ()));
+                            str_keys.push((strings.intern_index(i), ()));
                         }
                     }
                 }
@@ -273,7 +273,7 @@ pub(super) fn call_reflect(
                         if let Some(sr) = bp.as_str() {
                             let len = strings.len_of(sr);
                             for i in 0..len {
-                                str_keys.push((strings.intern_str(&i.to_string()), ()));
+                                str_keys.push((strings.intern_index(i), ()));
                             }
                             str_keys.push((wk.length, ()));
                         }

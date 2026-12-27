@@ -43,14 +43,14 @@ impl Vm {
                         }
                     }
                 }
-                let k = PropKey::Str(self.strings.intern_str(&idx.to_string()));
+                let k = PropKey::Str(self.strings.intern_index(idx));
                 self.lookup_proto_prop(Some(r), k).and_then(|d| match d.kind {
                     PropKind::Data { value, .. } => Some(value),
                     _ => None,
                 })
             }
             _ => {
-                let k = PropKey::Str(self.strings.intern_str(&idx.to_string()));
+                let k = PropKey::Str(self.strings.intern_index(idx));
                 self.lookup_proto_prop(Some(r), k).and_then(|d| match d.kind {
                     PropKind::Data { value, .. } => Some(value),
                     _ => None,

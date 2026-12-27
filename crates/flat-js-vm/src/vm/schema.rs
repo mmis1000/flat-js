@@ -84,10 +84,10 @@ portable_fields! {
         // The new VM has its own
         wk, realm, realms, root_env, internals, dispatcher, stdlib_prog_count, free_programs,
         // Only other hosts use the main program
-        code, negative_zero, code_len, pool, pool_refs, args_unused, main_source_utf16, main_fn_spans, templates,
+        code, negative_zero, code_len, pool, pool_index, pool_refs, hints, main_source_utf16, main_fn_spans, templates,
         // Caches, limits, and what is only used within a step
         no_index_state, staging_extra_code, staging_extra_neg_zero, last_vm_error, max_depth, fuel_left, name_scratch, flag_scratch,
-        root_refs_scratch, #[cfg(feature = "gc-stress")] gc_stress_tick, arg_scratch, global_cache,
+        root_refs_scratch, #[cfg(feature = "gc-stress")] gc_stress_tick, leaf_arg_count, global_cache, prop_cache, entries,
         // Snapshots are refused if these are in use
         outer_calls,
     }
@@ -95,7 +95,10 @@ portable_fields! {
 
 impl Portable for CompiledProgram {
     fn save(&self, w: &mut Writer) {
-        let CompiledProgram { code, negative_zero, source_utf16, fn_spans, name, referrer, lines, templates, pool: _, pool_refs: _, args_unused: _ } = self;
+        let CompiledProgram {
+            code, negative_zero, source_utf16, fn_spans, name, referrer, lines, templates,
+            pool: _, pool_index: _, pool_refs: _, hints: _,
+        } = self;
         code.save(w);
         negative_zero.iter().enumerate().filter(|(_, is_set)| **is_set).map(|(i, _)| i as u32).collect::<Vec<_>>().save(w);
         source_utf16.save(w);
@@ -108,12 +111,16 @@ impl Portable for CompiledProgram {
 
     fn load(r: &mut Reader) -> Res<Self> {
         let code: Vec<i32> = Portable::load(r)?;
-        let mut negative_zero = vec![false; code.len()];
+        let mut negative_zero = Vec::new();
         for i in Vec::<u32>::load(r)? {
-            match negative_zero.get_mut(i as usize) {
-                Some(word) => *word = true,
-                None => return crate::portable::codec::damaged(),
+            let i = i as usize;
+            if i >= code.len() {
+                return crate::portable::codec::damaged();
             }
+            if i >= negative_zero.len() {
+                negative_zero.resize(i + 1, false);
+            }
+            negative_zero[i] = true;
         }
         let mut program = CompiledProgram::new(code, negative_zero);
         program.source_utf16 = Portable::load(r)?;

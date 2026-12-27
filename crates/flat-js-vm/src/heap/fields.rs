@@ -150,7 +150,7 @@ impl Heap {
     /// Tell `sink` about all fields of an object. Entries of weak tables come in any order.
     pub fn each_field(&self, r: GcRef, sink: &mut impl Sink) {
         let mut f = Fields { sink };
-        let HeapSlot { obj: Some(obj), marked: _, boot: _, htmldda, ext } = &self.slots[r.0 as usize] else { return };
+        let HeapSlot { obj: Some(obj), marked: _, changed: _, boot: _, htmldda, ext } = &self.slots[r.0 as usize] else { return };
         if *htmldda {
             f.raw("htmldda", &[1]);
         }
@@ -185,7 +185,7 @@ impl Heap {
         }
         match obj {
             HeapObj::Env(env) => {
-                let JsEnv { parent, with_obj, env_kind, indirect, len, inline_names, inline_slots, inline_flags, spill_names, spill_slots, spill_flags } = env;
+                let JsEnv { parent, with_obj, env_kind, indirect, bindings: _ } = env;
                 f.opt("parent", *parent);
                 f.opt("with", *with_obj);
                 f.raw("kind", &[*env_kind as u64]);
@@ -194,12 +194,8 @@ impl Heap {
                     f.at("binding", i, "", JsValue::from_obj(target));
                     f.at("binding", i, "target", JsValue::from_str(target_name));
                 }
-                let (names, slots, flags) = if spill_names.is_empty() {
-                    (&inline_names[..*len], &inline_slots[..*len], &inline_flags[..*len])
-                } else {
-                    (&spill_names[..], &spill_slots[..], &spill_flags[..])
-                };
-                for i in 0..*len {
+                let (names, slots, flags) = (env.names(), env.slots(), env.flags());
+                for i in 0..env.len() {
                     let step = |about| if names[i].0 == u32::MAX { Step::At("deleted", i, about) } else { Step::Var(names[i], about) };
                     f.add(Reach::Internal, step(""), Content::Value(slots[i]));
                     f.add(Reach::Internal, step("flags"), Content::Raw(flags[i] as u64));
@@ -241,7 +237,9 @@ impl Heap {
             HeapObj::Fn(func) => {
                 let JsFn { prog_id, entry, body_offset, capture, fn_type, is_builtin, in_class_init, realm_id, name, length, proto, home_object, props } = func;
                 f.proto(*proto);
-                f.opt_props(props);
+                if let Some(props) = props {
+                    f.props(props);
+                }
                 f.obj("scope", *capture);
                 f.opt("home", *home_object);
                 f.val("name", JsValue::from_str(*name));
@@ -294,7 +292,7 @@ impl Heap {
                 }
             }
             HeapObj::WeakMap(w) => {
-                let JsWeakMap { objects, symbols, is_set, proto, props } = w;
+                let JsWeakMap { objects, symbols, is_set, proto, props } = &**w;
                 f.proto(*proto);
                 f.raw("set", &[*is_set as u64]);
                 f.opt_props(props);

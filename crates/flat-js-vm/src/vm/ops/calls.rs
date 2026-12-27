@@ -7,7 +7,7 @@ impl Vm {
     /// `call`, `apply` and the like move them.
     fn can_call_again(&self, callee: JsValue, count: usize) -> bool {
         !self.heap.gc_suspended
-            && self.arg_scratch.len() == count
+            && self.leaf_arg_count == count
             && callee.as_obj().is_some_and(|r| matches!(self.heap.get(r), HeapObj::NativeFn(_)))
     }
 
@@ -75,17 +75,6 @@ impl Vm {
                     } else {
                         self.wk.empty
                     };
-                    let mut fn_props = PropList::with_capacity(3);
-                    prop_list_define(
-                        &mut fn_props,
-                        PropKey::Str(self.wk.length),
-                        PropDesc::readonly(JsValue::from_i32(length as i32), false, true),
-                    );
-                    prop_list_define(
-                        &mut fn_props,
-                        PropKey::Str(self.wk.name),
-                        PropDesc::readonly(JsValue::from_str(name), false, true),
-                    );
                     let is_builtin = self.prog_id > 0 && self.prog_id <= self.stdlib_prog_count;
                     let is_gen = matches!(
                         fn_type,
@@ -108,10 +97,15 @@ impl Vm {
                     } else {
                         self.realm.function_proto
                     };
-                    let synth_key = self.strings.intern_str("[syntheticScope]");
+                    let constructible = matches!(fn_type, fn_type::FUNCTION_DECLARATION | fn_type::FUNCTION_EXPRESSION
+                        | fn_type::CONSTRUCTOR | fn_type::DERIVED_CONSTRUCTOR);
+                    let has_prototype = constructible || is_gen || is_async_gen;
+                    let mut fn_props = PropList::with_capacity(if has_prototype { 3 } else { 2 });
+                    fn_props.push((PropKey::Str(self.wk.length), PropDesc::readonly(JsValue::from_i32(length as i32), false, true)));
+                    fn_props.push((PropKey::Str(self.wk.name), PropDesc::readonly(JsValue::from_str(name), false, true)));
                     let mut capture_scope = scope;
                     while let Some(p) = self.heap.get_env(capture_scope).parent {
-                        if self.heap.get_env(capture_scope).resolve_index(synth_key).is_some() {
+                        if self.heap.get_env(capture_scope).resolve_index(self.wk.synthetic_scope).is_some() {
                             capture_scope = p;
                         } else {
                             break;
@@ -130,51 +124,27 @@ impl Vm {
                         length,
                         proto: Some(fn_obj_proto),
                         home_object: None,
-                        props: Some(Box::new(fn_props)),
+                        props: Some(fn_props),
                     }));
-                    // Create `.prototype` for constructible functions & generators
-                    if is_gen || is_async_gen {
-                        let parent_proto = if is_async_gen {
+                    if has_prototype {
+                        let parent = if is_async_gen {
                             self.realm.async_generator_proto
-                        } else {
+                        } else if is_gen {
                             self.realm.generator_proto
+                        } else {
+                            self.realm.object_proto
                         };
-                        let fn_proto = self
-                            .heap
-                            .alloc(HeapObj::Object(JsObject::new(Some(parent_proto))));
-                        self.heap.define_own_str_prop(
-                            fn_ref,
-                            self.wk.prototype,
-                            PropDesc {
-                                kind: PropKind::Data {
-                                    value: JsValue::from_obj(fn_proto),
-                                    writable: true,
-                                },
-                                enumerable: false,
-                                configurable: false,
-                            },
-                        );
-                    } else if matches!(fn_type, fn_type::FUNCTION_DECLARATION | fn_type::FUNCTION_EXPRESSION | fn_type::CONSTRUCTOR | fn_type::DERIVED_CONSTRUCTOR) {
-                        let fn_proto = self
-                            .heap
-                            .alloc(HeapObj::Object(JsObject::new(Some(self.realm.object_proto))));
-                        self.heap.define_own_str_prop(
-                            fn_proto,
-                            self.wk.constructor,
-                            PropDesc::method(JsValue::from_obj(fn_ref), false),
-                        );
-                        self.heap.define_own_str_prop(
-                            fn_ref,
-                            self.wk.prototype,
-                            PropDesc {
-                                kind: PropKind::Data {
-                                    value: JsValue::from_obj(fn_proto),
-                                    writable: true,
-                                },
-                                enumerable: false,
-                                configurable: false,
-                            },
-                        );
+                        let mut proto = JsObject::new(Some(parent));
+                        if constructible {
+                            proto.props = PropList::with_capacity(1);
+                            proto.props.push((PropKey::Str(self.wk.constructor), PropDesc::method(JsValue::from_obj(fn_ref), false)));
+                        }
+                        let fn_proto = self.heap.alloc(HeapObj::Object(proto));
+                        self.heap.define_own_str_prop(fn_ref, self.wk.prototype, PropDesc {
+                            kind: PropKind::Data { value: JsValue::from_obj(fn_proto), writable: true },
+                            enumerable: false,
+                            configurable: false,
+                        });
                     }
                     self.stack[sp] = JsValue::from_obj(fn_ref);
                     sp += 1;

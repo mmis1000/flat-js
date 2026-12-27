@@ -50,6 +50,7 @@ pub struct WellKnownStrings {
     pub add: StrRef,
     pub callee: StrRef,
     pub return_: StrRef,
+    pub synthetic_scope: StrRef,
 }
 
 impl WellKnownStrings {
@@ -100,6 +101,7 @@ impl WellKnownStrings {
             set: strings.intern_str("set"),
             add: strings.intern_str("add"),
             callee: strings.intern_str("callee"),
+            synthetic_scope: strings.intern_str("[syntheticScope]"),
         }
     }
 }
@@ -1291,7 +1293,7 @@ pub(super) fn apply_builtin_fn_meta(
                 f.fn_type = fn_type::METHOD_DECLARATION;
             }
         }
-        let props = f.props.get_or_insert_with(|| Box::new(PropList::new()));
+        let props = f.props.get_or_insert_with(PropList::new);
         if let Some(ns) = name_opt {
             prop_list_define(props, PropKey::Str(wk.name), PropDesc {
                 kind: PropKind::Data { value: JsValue::from_str(ns), writable: false },

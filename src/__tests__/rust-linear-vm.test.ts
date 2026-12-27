@@ -35,6 +35,281 @@ test('several scripts, strings and host errors', () => {
     expect(session.runToCompletion()).toBe(2)
 })
 
+test('sliced and single-instruction execution stop at the same original program positions', () => {
+    const source = `
+        function sum(n) {
+            let total = 0
+            for (let i = 0; i < n; ++i) total += i
+            return total
+        }
+        let result = 0
+        for (const n of [1, 2, 3, 4, 5, 6]) result += sum(n)
+        result
+    `
+    const a = new RustVmSession()
+    let b = new RustVmSession()
+    for (const vm of [a, b]) vm.loadSource(source)
+    const position = (vm: RustVmSession) => {
+        const exp = vm.exp as typeof vm.exp & { vm_current_pc(handle: number): number }
+        return [exp.vm_current_prog_id(0), exp.vm_current_pc(0)]
+    }
+    let status: number = RUST_VM_STATUS_YIELD_FUEL
+    for (let i = 0; i < 1000; ++i) {
+        const fuel = [7, 1, 2, 37, 11, 3, 16, 67][i % 8]
+        for (let j = 0; j < fuel && status === RUST_VM_STATUS_YIELD_FUEL; j++) status = a.step(1)
+        expect(b.step(fuel)).toBe(status)
+        expect(position(b)).toEqual(position(a))
+        if (status === RUST_VM_STATUS_DONE) break
+        expect(status).toBe(RUST_VM_STATUS_YIELD_FUEL)
+        if (i === 20) b = RustVmSession.restore(b.snapshot())
+    }
+    expect(status).toBe(RUST_VM_STATUS_DONE)
+    expect(a.readResult()).toBe(35)
+    expect(b.readResult()).toBe(35)
+})
+
+test('Float16 searches compare exact values, signed zeros and different NaN payloads', () => {
+    expect(evalRustVm(`
+        const bits = new Uint16Array([0xbc00, 0x8000, 0, 0x7e01, 0xfc01, 1, 0xfc00])
+        const a = new Float16Array(bits.buffer)
+        ;[a.includes(-1), a.indexOf(-1), a.lastIndexOf(-1), a.indexOf(-1.0001),
+          a.indexOf(0), a.lastIndexOf(-0), a.includes(NaN), a.indexOf(NaN),
+          a.indexOf(2 ** -24), a.indexOf(-Infinity)].join()
+    `)).toBe('true,0,0,-1,1,2,true,-1,5,6')
+})
+
+test('a large argument list can cross several stack growth boundaries', () => {
+    const args = Array.from({ length: 8201 }, (_, i) => i).join(',')
+    expectSameAsNode(`function last() { return arguments[8200] } last(${args})`)
+})
+
+test.each([
+    ['conditional jumps with object coercion, changing types and a TDZ error', `
+        let out = [], calls = 0
+        function check(x) { if (x < 3) return true; if (x >= 4) return false; return x }
+        for (const v of [1, 5, 2.5, -0, "0", false, 2n, NaN, { valueOf() { calls++; return 1 } }]) out.push(check(v))
+        try { if (y < 1) out.push(y); let y = 0 } catch (e) { out.push(e.name) }
+        out.push(calls); out.join()
+    `],
+    ['named functions keep their own identity and activation', `
+        const make = n => function inner(x) { return x > 0 ? inner(x-1) : [n, inner] }
+        const a = make(1), b = make(2)
+        const out = []
+        for (let i = 0; i < 8; i++) out.push(a(i)[1] === a, b(i)[1] === b, a(i)[0], b(i)[0])
+        out.join()
+    `],
+    ['different receivers, duplicate parameters, missing arguments and captured loop bindings', `
+        function pick(x, x, z) { var local = x; return [this.n, x, z, local].join(":") }
+        let out = [], fns = []
+        for (let i = 0; i < 12; ++i) {
+            const p = { n:i, pick }
+            out.push(p.pick(i, i + 1, i + 2), p.pick(i))
+            fns.push(() => i)
+        }
+        out.join() + "/" + fns.map(f => f()).join()
+    `],
+    ['fresh closures and home objects at the same function entry', `
+        function make(x) {
+            const base = {get y() { return x }}
+            return { __proto__:base, value(z) { return super.y + z + x } }
+        }
+        const items = []
+        for (let i = 0; i < 10; i++) items.push(make(i))
+        items.map((p, i) => p.value(i)).join()
+    `],
+    ['changing data properties, order, prototypes and accessors at a warm site', `
+        'use strict'
+        const p = { a:0, b:1, x:2 }, q = { x:3, b:4 }
+        function read(o) { return o.x }
+        function write(o, v) { o.x = v }
+        const out = []
+        for (let i = 0; i < 30; i++) { write(p, i); out.push(read(p), read(q)) }
+        delete p.b; p.b = 5
+        delete p.x; Object.setPrototypeOf(p, { x:6 }); out.push(read(p))
+        Object.defineProperty(p, "x", { configurable:true, get() { return this.b }, set(v) { this.b = v + 1 } })
+        write(p, 7); out.push(read(p))
+        Object.defineProperty(p, "x", { value:8, writable:false })
+        try { write(p, 9) } catch (e) { out.push(e.name) }
+        out.push(read(p), read(new Proxy(p, {get() { return 99 }})))
+        out.join()
+    `],
+    ['built-in iterators reflect holes, prototype lookups and mutations', `
+        const a = [1, 2, 3, 4], out = []
+        const proto = Object.create(Array.prototype, {1:{get() { out.push("getter"); return 7 }}})
+        Object.setPrototypeOf(a, proto)
+        for (const v of a) {
+            out.push(v)
+            if (v === 1) { delete a[1]; delete a[2]; a.push(8) }
+        }
+        const m = new Map([[1, 10], [2, 20]])
+        for (const [k, v] of m) {
+            out.push(k, v)
+            if (k === 1) { m.delete(2); m.set(3, 30) }
+        }
+        for (const c of "A😂B") out.push(c)
+        out.join()
+    `],
+    ['a custom iterator observes next, result getters and close on break or throw', `
+        const trace = []
+        const custom = {
+            [Symbol.iterator]() {
+                let i = 0
+                return {
+                    next() { return { get value() { trace.push("value"); return ++i }, get done() { trace.push("done"); return i > 2 } } },
+                    return() { trace.push("closed"); return {} }
+                }
+            }
+        }
+        for (let round = 0; round < 4; round++) {
+            try {
+                for (const value of custom) {
+                    trace.push(value)
+                    if (round === 1) break
+                    if (round === 2) throw "stop"
+                }
+            } catch (error) { trace.push(error) } finally { trace.push("finally") }
+        }
+        trace.join()
+    `],
+    ['inherited array elements and mutation during callbacks', `
+        const a = [1, 2, 3, 4, 5], out = []
+        const proto = Object.create(Array.prototype)
+        Object.setPrototypeOf(a, proto)
+        a.forEach((x, i) => {
+            out.push(x)
+            if (i === 0) { delete a[1]; proto[1] = 12; delete a[2] }
+            if (i === 3) { delete a[4]; Object.defineProperty(proto, "4", { get() { return 14 } }) }
+        })
+        out.join()
+    `],
+    ['resizable and detached views, conversions and numeric kinds', `
+        const buf = new ArrayBuffer(8, {maxByteLength:16})
+        const a = new Uint16Array(buf, 2), b = new BigInt64Array(1), out = []
+        for (let i = 0; i < 10; i++) { a[1] = i; b[0] = BigInt(i); out.push(a[1], b[0]) }
+        buf.resize(2); a[1] = 99; out.push(a[1])
+        buf.resize(8); a[1] = { valueOf() { return 300 } }; out.push(a[1])
+        try { b[0] = 2 } catch (e) { out.push(e.name) }
+        buf.transfer(); a[1] = 333; out.push(a[1])
+        out.join()
+    `],
+    ['indexOf, lastIndexOf and includes compare numbers, objects, BigInts and holes', `
+        const obj = {}, needle = 3n ** 53n, out = []
+        const a = [1, 1 / 1, -0, , NaN, needle, 2 ** 40, obj, 0, NaN]
+        for (const v of [1, 1 / 1, -0, 0, NaN, 3n ** 53n, 2 ** 40, obj, {}, undefined, "1"]) {
+            for (const from of [-99, -4, 0, 3, 11, Infinity]) {
+                out.push(a.indexOf(v, from), a.lastIndexOf(v, from), a.includes(v, from))
+            }
+        }
+        const proto = Object.create(Array.prototype, {3:{get() { out.push("inherited"); return 9 }}})
+        Object.setPrototypeOf(a, proto)
+        out.push(a.indexOf(9), a.lastIndexOf(9), a.includes(9))
+        out.join()
+    `],
+    ['holes and overlap in array copies', `
+        const a = [1, , 2, 3, , 4]
+        a.copyWithin(2, 0, 4)
+        const b = a.toSpliced(1, 3, "new"), c = a.toReversed()
+        const show = x => Object.keys(x).join("") + ":" + x.join("-")
+        ;[show(a), show(b), show(c), show(a.copyWithin(0, 2)), show(a.fill(7, 4, 2))].join("/")
+    `],
+    ['typed-array range checks, equality and integer wrapping', `
+        const values = [0, -0, 1, -1, 0.1, -0.75, 255.5, 65535, 2**32+3, -(2**40)-3.5, 2**63, 1e100, Infinity, NaN]
+        const out = values.map(v => v | 0)
+        for (const T of [Int8Array, Uint8ClampedArray, Uint16Array, Int32Array, Uint32Array, Float32Array, Float64Array]) {
+            const v = new T(values)
+            out.push(v.join(" "), v.join("漢"))
+            for (const n of values) out.push(v.includes(n), v.indexOf(n), v.lastIndexOf(n))
+        }
+        const b = new BigUint64Array([0n, -1n, 3n])
+        out.push(b.join(), b.includes(-1n), b.indexOf(2n**64n), b.lastIndexOf(2n**64n-1n))
+        out.join("/")
+    `],
+    ['typed-array copies across overlapping views and distinct buffers', `
+        const a = new Uint8Array([1,2,3,4,5,6,7,8])
+        a.set(a.subarray(0, 5), 2)
+        const out = [a.join()]
+        const b = new Uint16Array(a.buffer)
+        b.set(a.subarray(0, 3), 1)
+        out.push(b.join())
+        const c = new Float32Array(5)
+        c.set(b, 1)
+        out.push(c.reverse().join())
+        const bits = new Uint32Array([0x7fc01234, 0x80000000, 1])
+        const d = new Float32Array(3)
+        d.set(new Float32Array(bits.buffer))
+        out.push(new Uint32Array(d.reverse().buffer).join())
+        out.join("/")
+    `],
+    ['collection method receivers and replaced size accessors', `
+        const m = new Map(), s = new Set(), out = []
+        for (let i = 0; i < 8; i++) {
+            m.set(i, i+1); s.add(i)
+            out.push(m.get(i), s.has(i), m.size, s.size)
+        }
+        m.get = function(k) { return k * 3 }
+        Object.defineProperty(s, "size", { get() { return 42 } })
+        const parent = Object.create(Map.prototype, {size:{get(){ return this.get(2) }}})
+        Object.setPrototypeOf(m, parent)
+        out.push(m.get(3), m.size, s.size)
+        try { Map.prototype.has.call(s, 0) } catch (e) { out.push(e.name) }
+        try { Set.prototype.add.call(new Proxy(s, {}), 9) } catch (e) { out.push(e.name) }
+        out.join()
+    `],
+    ['string indexes, prototype fallback and observable coercions', String.raw`
+        const s = "a\uD834\uDD1Eb", log = []
+        Object.defineProperty(String.prototype, "5", {get() { log.push("getter"); return "end" }})
+        const pos = {valueOf() { log.push("pos"); return 1 }}
+        const rhs = {[Symbol.toPrimitive](hint) { log.push(hint); return "obj" }}
+        const values = [s[1], s[2], s[5], s[-1], s.slice(pos), s.substring(3, 1), s.includes("a", pos)]
+        let text = s + 2 + rhs
+        text += rhs
+        try { text += Symbol() } catch (e) { log.push(e.name) }
+        JSON.stringify([values, text, log])
+    `],
+    ['SameValueZero, deleted entries and set result order', `
+        const obj = {}, n = 2n**80n
+        const a = new Set([obj, 1, -0, NaN, n, "x", 1, 2, 3, 4, 5, 6, 7, 8])
+        const b = new Set([2, NaN, 0, 1n << 80n, obj, "b", 0])
+        const map = new Map([[0,1], [-0,2], [NaN,3], [n,4], [obj,5]])
+        a.delete(1); a.add(1); b.delete(obj); b.add(obj)
+        map.set(1n << 80n, 7); map.set(NaN, 8)
+        const show = s => Array.from(s).join()
+        ;[show(a.union(b)), show(a.intersection(b)), show(a.difference(b)), show(b.symmetricDifference(a)),
+          a.isSupersetOf(b), b.isSubsetOf(a), a.isDisjointFrom(b), map.size, map.get(0), map.get(n), map.get(NaN)].join("/")
+    `],
+    ['plain and regular expression replacement with empty matches and templates', `
+        const out = []
+        for (const s of ["ababa", "a漢b🍎", "é", ""]) {
+            for (const r of ["", "x", "漢", "$$", "$&", "x$1y"]) {
+                out.push(s.replaceAll("a", r), s.replaceAll("", r), s.replace(/(a)?b/g, r), s.replace(/(?:)/gu, r))
+            }
+        }
+        JSON.stringify(out)
+    `],
+    ['surrogate pairs, unpaired units, escapes and JSON number spellings', String.raw`
+        const s = "aé漢\uD834\uDD1E\uD800-\uDC00\n\t\"\\"
+        const obj = JSON.parse('{"a":-0,"b":-123456789,"c":1000000000,"d":1.25e3,"e":"a\\n\\u0031"}')
+        const parts = [s, s.at(2), s.codePointAt(3), s.slice(4, -2), s.substring(2, 0),
+            s.indexOf("é"), s.lastIndexOf("漢"), s.split("-"), s.split(""), s.trim()]
+        JSON.stringify([obj, Object.is(obj.a, -0), parts, JSON.parse(JSON.stringify(parts))])
+    `],
+    ['objects, environments, arrays and weak tables updated between collections', `
+        const owner = {}, list = [], table = new Map(), weak = new WeakMap(), out = []
+        let read, temp
+        for (let i = 0; i < 12; i++) {
+            const captured = {n:i}
+            read = () => captured.n
+            owner.x = {n:i+1}
+            list[0] = {n:i+2}
+            table.set(owner, {n:i+3})
+            weak.set(owner, {n:i+4})
+            for (let j = 0; j < 9000; j++) temp = {j}
+            out.push(read(), owner.x.n, list[0].n, table.get(owner).n, weak.get(owner).n, temp.j)
+        }
+        out.join()
+    `],
+])('%s', (_name, source) => expectSameAsNode(source))
+
 describe('Rust linear-memory Wasm VM conformance', () => {
     test('arithmetic, bitwise, shifts, exponentiation, and equality', () => {
         expectSameAsNode('1 + 2 * 3 - 4 / 2')

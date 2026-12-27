@@ -209,6 +209,12 @@ impl<E: Entry> Entries<E> {
         self.list[self.first..].iter().copied().filter(|e| !e.key().is_empty())
     }
 
+    /// Each live entry with the hash already computed for its key.
+    pub fn hashed(&self) -> impl Iterator<Item = (E, u32)> + '_ {
+        self.list[self.first..].iter().copied().zip(self.index.hashes[self.first..].iter().copied())
+            .filter(|(entry, _)| !entry.key().is_empty())
+    }
+
     /// The first entry that is there at this position or behind it
     pub fn next(&self, position: usize) -> Option<(usize, E)> {
         (position.max(self.first)..self.list.len()).map(|i| (i, self.list[i])).find(|(_, e)| !e.key().is_empty())
@@ -344,6 +350,30 @@ impl PropList {
         self.position(key).map(|i| &mut self.list[i].1)
     }
 
+    /// A position can be shared across objects with the same keys in the same order.
+    /// Always check the current key and read the current descriptor, even after a hit.
+    #[inline]
+    fn hinted_position(&self, name: StrRef, hint: &mut u32) -> Option<usize> {
+        let key = PropKey::Str(name);
+        if self.list.get(*hint as usize).is_some_and(|p| p.0 == key) {
+            return Some(*hint as usize);
+        }
+        let i = self.position(key)?;
+        *hint = i as u32;
+        Some(i)
+    }
+
+    #[inline]
+    pub fn get_hinted(&self, name: StrRef, hint: &mut u32) -> Option<&PropDesc> {
+        self.hinted_position(name, hint).map(|i| &self.list[i].1)
+    }
+
+    #[inline]
+    pub fn get_hinted_mut(&mut self, name: StrRef, hint: &mut u32) -> Option<&mut PropDesc> {
+        let i = self.hinted_position(name, hint)?;
+        Some(&mut self.list[i].1)
+    }
+
     pub fn first(&self) -> Option<&PropDesc> {
         self.list.first().map(|p| &p.1)
     }
@@ -365,7 +395,7 @@ impl PropList {
 
     #[cold]
     fn build_index(&mut self) {
-        let mut index = Index::default();
+        let mut index = Index { hashes: Vec::with_capacity(self.list.len()), table: Vec::new() };
         self.list.iter().for_each(|(k, _)| index.push(hash_key(*k)));
         self.index = Some(Box::new(PropIndex { index, deleted: 0 }));
     }

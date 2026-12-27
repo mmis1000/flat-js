@@ -2,29 +2,231 @@
 
 use super::*;
 
-impl Vm {
-    #[inline]
-    fn put_word(&mut self, idx: usize, word: f64) {
-        if idx >= self.code.len() {
-            let next = (idx + 1).next_power_of_two();
-            self.code.resize(next, 0);
-            self.negative_zero.resize(next, false);
-        }
-        self.code[idx] = word as i32;
-        self.negative_zero[idx] = word.to_bits() == 0x8000_0000_0000_0000;
+/// One byte per code word. The original instructions remain addressable, including in the
+/// middle of a sequence, for jumps, small fuel budgets, debugging and snapshots.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(super) enum Hint {
+    None,
+    NegativeZero,
+    Integer,
+    Pool,
+    Property,
+    ReadName,
+    Static,
+    NextIteration,
+    CompareBranch,
+    IteratorValue,
+    Immediate,
+    NoArguments,
+    Warm,
+    Entry,
+}
+
+/// Store one decoded value per distinct literal, even for a string with millions of
+/// code units. Each group of 32 pool words records its first slot and which words
+/// start literals. Counting the earlier starts gives a slot in constant time.
+#[derive(Default)]
+pub(super) struct PoolIndex(Vec<(u32, u32)>);
+
+impl PoolIndex {
+    fn build(words: &[Hint]) -> (Self, Vec<JsValue>) {
+        let mut len = 0u32;
+        let blocks = words.chunks(32).map(|block| {
+            let first = len;
+            let mut starts = 0u32;
+            for (i, hint) in block.iter().enumerate() {
+                if *hint == Hint::Pool {
+                    starts |= 1 << i;
+                }
+            }
+            len += starts.count_ones();
+            (first, starts)
+        }).collect();
+        (Self(blocks), vec![JsValue::EMPTY; len as usize])
     }
 
+    #[inline(always)]
+    pub(super) fn slot(&self, word: usize) -> usize {
+        let (first, starts) = self.0[word / 32];
+        let bit = 1 << (word % 32);
+        debug_assert!(starts & bit != 0);
+        (first + (starts & (bit - 1)).count_ones()) as usize
+    }
+}
+
+/// Recognize adjacent literal operands and find activations that can skip the implicit `arguments` binding.
+///
+/// `NoArguments` is set only when no code that could resolve `arguments` to
+/// that binding exists: the function and all nested functions without an `arguments` binding of
+/// their own (arrows) neither mention the name `"arguments"` nor contain a direct `eval`. All
+/// non-static name accesses carry their name as a string literal, and the compiler never resolves
+/// the implicit binding to a static slot, so the literal scan is exhaustive.
+pub(super) fn analyze(code: &[i32], negative_zero: &[bool]) -> (Vec<Hint>, PoolIndex, Vec<JsValue>) {
+    let mut hints = vec![Hint::None; code.len()];
+    let mut unknown = false;
+    let word = |i: usize| (code[i] as u32 ^ Vm::literal_pool_word_mask(i)) as i32;
+    let pool_str_is = |pos: usize, want: &[u8]| {
+        pos + 2 + want.len() <= code.len()
+            && word(pos) == literal_kind::STRING
+            && word(pos + 1) as usize == want.len()
+            && want.iter().enumerate().all(|(j, &c)| word(pos + 2 + j) == c as i32)
+    };
+
+    let mut enters: Vec<usize> = Vec::new();
+    let mut uses: Vec<usize> = Vec::new();
+    let mut defs: Vec<(usize, usize, u8)> = Vec::new(); // (site pc, entry, fn_type)
+    // Literal operands immediately preceding the current op (entry, body offset, fn type).
+    let mut lits = [None::<i32>; 3];
+    // The literal pool directly follows the code, so its lowest referenced position ends the scan.
+    let mut end = code.len();
+    let mut pc = 0;
+    while pc < end {
+        let op = code[pc];
+        if op == op::LITERAL {
+            let Some(&w) = code.get(pc + 1) else { break };
+            if w < 0 {
+                let pos = (w & 0x7fff_ffff) as usize;
+                end = end.min(pos);
+                hints[pc] = Hint::Pool;
+                if let Some(mark) = hints.get_mut(pos) {
+                    *mark = Hint::Pool;
+                }
+                if pool_str_is(pos, b"arguments") || pool_str_is(pos, b"eval") {
+                    uses.push(pc);
+                }
+                lits = [lits[1], lits[2], None];
+            } else {
+                hints[pc] = if negative_zero.get(pc + 1) == Some(&true) { Hint::NegativeZero } else { Hint::Integer };
+                lits = [lits[1], lits[2], Some(w)];
+            }
+            pc += 2;
+            continue;
+        }
+        match op {
+            op::GET_RECORD if matches!(code[pc..], [_, op::LITERAL, name, op::GET, ..] if name < 0) => {
+                hints[pc] = Hint::ReadName;
+            }
+            op::ITERATOR_NEXT => {
+                // The built-in iterator result is first stored in a temporary, then
+                // replaced with its own value if the iterator is not done.
+                if let [op::ITERATOR_NEXT, op::SET, op::ENTRY_IS_DONE, op::JUMP_IF,
+                    op::GET_RECORD, op::LITERAL, dst, op::GET_RECORD, op::LITERAL, src, op::GET,
+                    op::LITERAL, key, op::GET, op::SET, op::POP, ..] = code[pc..]
+                {
+                    if dst == src && dst < 0 && key < 0 && pool_str_is((dst & i32::MAX) as usize, b"[entry]")
+                        && pool_str_is((key & i32::MAX) as usize, b"value")
+                    {
+                        hints[pc] = Hint::IteratorValue;
+                    }
+                }
+            }
+            op::ENTER_FUNCTION => enters.push(pc),
+            op::CALL_AS_EVAL | op::CALL_AS_EVAL_RESOLVED => uses.push(pc),
+            op::DEFINE_FUNCTION => match lits {
+                [Some(entry), Some(_), Some(ty)] => defs.push((pc, entry as usize, ty as u8)),
+                // Unknown producer: keep every `arguments` binding.
+                _ => unknown = true,
+            },
+            _ => {}
+        }
+        if matches!(lits, [_, Some(_), Some(_)]) && hints[pc - 4] == Hint::Integer && hints[pc - 2] == Hint::Integer
+            && matches!(op, op::GET_STATIC..=op::GET_STATIC_UNCHECKED_KEEP_CTX
+                | op::SET_INITIALIZED_STATIC | op::SET_STATIC | op::SET_STATIC_UNCHECKED
+                | op::DE_TDZ_STATIC | op::FREEZE_VARIABLE_STATIC
+                | op::POST_FIX_MINUS_MINUS_STATIC | op::POST_FIX_MINUS_MINUS_STATIC_UNCHECKED
+                | op::POST_FIX_PLUS_PLUS_STATIC | op::POST_FIX_PLUS_PLUS_STATIC_UNCHECKED
+                | op::PREFIX_PLUS_PLUS_STATIC | op::PREFIX_PLUS_PLUS_STATIC_UNCHECKED
+                | op::PREFIX_MINUS_MINUS_STATIC | op::PREFIX_MINUS_MINUS_STATIC_UNCHECKED)
+        {
+            hints[pc - 4] = Hint::Static;
+            // A single let binding carried across iterations. The sequence reads the
+            // old slot, replaces the scope and initializes the new slot to that value.
+            if op == op::GET_STATIC && matches!(code[pc - 4..],
+                [op::LITERAL, 0, op::LITERAL, 0, op::GET_STATIC, op::LEAVE_SCOPE,
+                 op::LITERAL, name, op::LITERAL, var_type::LET, op::LITERAL, 1, op::ENTER_SCOPE,
+                 op::LITERAL, 0, op::LITERAL, 0, op::SET_INITIALIZED_STATIC, op::POP, ..] if name < 0)
+            {
+                hints[pc - 4] = Hint::NextIteration;
+            }
+        } else if lits[2].is_some() && hints[pc - 2] == Hint::Integer && matches!(op, op::JUMP | op::CALL_VALUE | op::CALL_RESOLVED
+            | op::B_PLUS..=op::B_LESS_THAN_EQUALS | op::B_ASTERISK..=op::B_PERCENT | op::B_EQUALS_EQUALS_EQUALS | op::B_EXCLAMATION_EQUALS_EQUALS)
+        {
+            hints[pc - 2] = Hint::Immediate;
+        }
+        // A common loop test puts the destination, a binding and a constant on the
+        // stack, then consumes all three in the comparison and conditional jump.
+        if pc >= 9 && matches!(op, op::B_LESS_THAN | op::B_LESS_THAN_EQUALS | op::B_GREATER_THAN | op::B_GREATER_THAN_EQUALS)
+            && hints[pc - 9] == Hint::Integer && hints[pc - 7] == Hint::Static
+            && matches!(code[pc - 3], op::GET_STATIC | op::GET_STATIC_UNCHECKED)
+            && hints[pc - 2] == Hint::Immediate && matches!(code.get(pc + 1).copied(), Some(op::JUMP_IF_NOT | op::JUMP_IF))
+        {
+            hints[pc - 9] = Hint::CompareBranch;
+        }
+        if matches!(op, op::GET | op::GET_KEEP_CTX) && pc >= 2 && hints[pc - 2] == Hint::Pool {
+            hints[pc - 2] = Hint::Property;
+        }
+        lits = [None; 3];
+        pc += 1;
+    }
+
+    let (pool_index, pool) = PoolIndex::build(&hints[end..]);
+    hints.truncate(end);
+    hints.shrink_to_fit();
+    if unknown {
+        return (hints, pool_index, pool);
+    }
+
+    // Each function is one contiguous segment starting at its entry.
+    let mut entries: Vec<usize> = defs.iter().map(|d| d.1).collect();
+    entries.push(0);
+    entries.sort_unstable();
+    entries.dedup();
+    let owner = |pc: usize| entries.partition_point(|&e| e <= pc) - 1;
+    let mut needs = vec![false; entries.len()];
+    for &u in &uses {
+        needs[owner(u)] = true;
+    }
+    loop {
+        let mut changed = false;
+        for &(site, entry, ty) in &defs {
+            let binds_own = ty >= fn_type::FUNCTION_DECLARATION && ty != fn_type::ARROW_FUNCTION && ty != fn_type::ASYNC_ARROW_FUNCTION;
+            let parent = owner(site);
+            if !binds_own && needs[owner(entry)] && !needs[parent] {
+                needs[parent] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for e in enters {
+        if !needs[owner(e)] && e < end {
+            hints[e] = Hint::NoArguments;
+        }
+    }
+    (hints, pool_index, pool)
+}
+
+impl Vm {
     /// Take the words of a program. See `vm_put_words`.
     pub fn put_words(&mut self, target: u32, words: impl ExactSizeIterator<Item = f64>) -> bool {
-        if target == PROGRAM_MAIN {
-            words.enumerate().for_each(|(i, word)| self.put_word(i, word));
-            return true;
-        }
-        let (code, negative_zero) = words.map(|word| (word as i32, word.to_bits() == (-0.0f64).to_bits())).unzip();
-        match (target, &mut self.pending_compile) {
-            (PROGRAM_EXTRA, _) => (self.staging_extra_code, self.staging_extra_neg_zero) = (code, negative_zero),
-            (PROGRAM_EVAL, Some(pending)) => (pending.staging_code, pending.staging_neg_zero) = (code, negative_zero),
+        let (code, neg) = match (target, &mut self.pending_compile) {
+            (PROGRAM_MAIN, _) => (&mut self.code, &mut self.negative_zero),
+            (PROGRAM_EXTRA, _) => (&mut self.staging_extra_code, &mut self.staging_extra_neg_zero),
+            (PROGRAM_EVAL, Some(pending)) => (&mut pending.staging_code, &mut pending.staging_neg_zero),
             _ => return false,
+        };
+        code.clear();
+        neg.clear();
+        code.reserve_exact(words.len());
+        for word in words {
+            // Most programs have no negative-zero words at all.
+            if word.to_bits() == (-0.0f64).to_bits() {
+                neg.resize(code.len(), false);
+                neg.push(true);
+            }
+            code.push(word as i32);
         }
         true
     }
@@ -44,72 +246,35 @@ impl Vm {
         x ^ (x >> 15) ^ (x << 15)
     }
 
-    pub(super) fn decode_pool_literal(&mut self, prog_id: usize, pos: usize) -> JsValue {
-        let decode_word = |code: &[i32], i: usize| -> i32 {
-            (code[i] as u32 ^ Self::literal_pool_word_mask(i)) as i32
-        };
-        let (tag, len) = if prog_id == 0 {
-            (decode_word(&self.code, pos), decode_word(&self.code, pos + 1) as usize)
+    #[cold]
+    pub(super) fn decode_pool_literal(&mut self, prog_id: usize, pos: usize, slot: usize) -> JsValue {
+        let (code, pool, refs) = if prog_id == 0 {
+            (&self.code, &mut self.pool, &mut self.pool_refs)
         } else {
-            let ep = &self.extra_programs[prog_id - 1];
-            (decode_word(&ep.code, pos), decode_word(&ep.code, pos + 1) as usize)
+            let ep = &mut self.extra_programs[prog_id - 1];
+            (&ep.code, &mut ep.pool, &mut ep.pool_refs)
         };
-        let val = match tag {
-            literal_kind::BOOLEAN => {
-                let w = if prog_id == 0 {
-                    decode_word(&self.code, pos + 2)
-                } else {
-                    decode_word(&self.extra_programs[prog_id - 1].code, pos + 2)
-                };
-                JsValue::from_bool(w != 0)
-            }
+        let word = |i: usize| (code[i] as u32 ^ Self::literal_pool_word_mask(i)) as i32;
+        let len = word(pos + 1) as usize;
+        let val = match word(pos) {
+            literal_kind::BOOLEAN => JsValue::from_bool(word(pos + 2) != 0),
             literal_kind::NUMBER => {
-                let (lo, hi) = if prog_id == 0 {
-                    (decode_word(&self.code, pos + 2) as u32 as u64, decode_word(&self.code, pos + 3) as u32 as u64)
-                } else {
-                    let ep = &self.extra_programs[prog_id - 1];
-                    (decode_word(&ep.code, pos + 2) as u32 as u64, decode_word(&ep.code, pos + 3) as u32 as u64)
-                };
+                let lo = word(pos + 2) as u32 as u64;
+                let hi = word(pos + 3) as u32 as u64;
                 JsValue::from_number(f64::from_bits((hi << 32) | lo))
             }
             literal_kind::STRING => {
-                let mut utf16_buf: Vec<u16> = Vec::with_capacity(len);
-                if prog_id == 0 {
-                    for j in 0..len {
-                        utf16_buf.push(decode_word(&self.code, pos + 2 + j) as u16);
-                    }
-                } else {
-                    let ep = &self.extra_programs[prog_id - 1];
-                    for j in 0..len {
-                        utf16_buf.push(decode_word(&ep.code, pos + 2 + j) as u16);
-                    }
-                }
-                JsValue::from_str(self.strings.intern_utf16(&utf16_buf))
+                let units: Vec<u16> = (0..len).map(|j| word(pos + 2 + j) as u16).collect();
+                JsValue::from_str(self.strings.intern_utf16(&units))
             }
             literal_kind::BIG_INT => {
-                let mut text = String::with_capacity(len);
-                if prog_id == 0 {
-                    for j in 0..len {
-                        text.push((decode_word(&self.code, pos + 2 + j) as u8) as char);
-                    }
-                } else {
-                    let ep = &self.extra_programs[prog_id - 1];
-                    for j in 0..len {
-                        text.push((decode_word(&ep.code, pos + 2 + j) as u8) as char);
-                    }
-                }
+                let text: String = (0..len).map(|j| word(pos + 2 + j) as u8 as char).collect();
                 let bi = JsBigInt::parse_str(&text).unwrap_or_else(JsBigInt::zero);
                 JsValue::from_bigint(self.heap.alloc(HeapObj::BigInt(bi)))
             }
             _ => JsValue::UNDEFINED,
         };
-        let (pool, refs) = if prog_id == 0 {
-            (&mut self.pool, &mut self.pool_refs)
-        } else {
-            let ep = &mut self.extra_programs[prog_id - 1];
-            (&mut ep.pool, &mut ep.pool_refs)
-        };
-        pool[pos] = val;
+        pool[slot] = val;
         if val.is_str() || val.as_gc_ref().is_some() {
             refs.push(val);
         }
@@ -118,22 +283,13 @@ impl Vm {
 
     /// Whether the `EnterFunction` at `pc` of the current program must create `arguments`.
     #[inline]
-    pub(super) fn needs_arguments(&mut self, pc: usize) -> bool {
-        // A paused debugger can evaluate any name in any frame of a script. The built-ins stay the same with one,
-        // because portable snapshots compare them.
+    pub(super) fn needs_arguments(&self, pc: usize) -> bool {
+        // A debugger can evaluate any name in any frame of a script. Built-ins stay the same for portable snapshots.
         if self.debug_enabled && !(1..=self.stdlib_prog_count).contains(&self.prog_id) {
             return true;
         }
-        let (code, unused) = if self.prog_id == 0 {
-            (&self.code[..self.code_len], &mut self.args_unused)
-        } else {
-            let ep = &mut self.extra_programs[self.prog_id - 1];
-            (&ep.code[..], &mut ep.args_unused)
-        };
-        if unused.is_empty() {
-            *unused = analyze_arguments_use(code);
-        }
-        !unused.get(pc).copied().unwrap_or(false)
+        let hints = if self.prog_id == 0 { &self.hints } else { &self.extra_programs[self.prog_id - 1].hints };
+        hints.get(pc) != Some(&Hint::NoArguments)
     }
 
     pub fn prepare(&mut self, end: usize) -> Result<(), VmError> {
@@ -141,10 +297,8 @@ impl Vm {
             return Err(VmError::InvalidProgram);
         }
         self.code_len = end;
-        self.pool.clear();
-        self.pool.resize(end, JsValue::EMPTY);
+        (self.hints, self.pool_index, self.pool) = analyze(&self.code[..end], &self.negative_zero);
         self.pool_refs.clear();
-        self.args_unused.clear();
         self.reset_execution();
         Ok(())
     }

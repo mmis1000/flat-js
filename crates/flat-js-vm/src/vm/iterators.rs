@@ -3,7 +3,36 @@
 use super::*;
 
 impl Vm {
-    /// The first matching object that `start` inherits from, unless one before it has the property
+    /// For an uninterrupted for-of step the intermediate {value, done} object
+    /// cannot escape. Keep the regular path for user iterators, holes and accessors.
+    #[inline(never)]
+    pub(super) fn next_loop_value(&mut self, scope: GcRef, sp: usize) -> Option<bool> {
+        if sp < 4 || self.stack[sp - 3].as_obj() != Some(scope) || scope == self.root_env {
+            return None;
+        }
+        let key = self.stack[sp - 2].as_str()?;
+        if !matches!(self.strings.get(key), crate::heap::JsString::Latin1(bytes) if bytes == b"[entry]") {
+            return None;
+        }
+        let env = self.heap.get_env(scope);
+        let slot = env.resolve_index(key)?;
+        if env.with_obj.is_some() || env.indirect.is_some() || env.get_flag(slot) & (SLOT_TDZ | SLOT_FROZEN | SLOT_FN_NAME) != 0 {
+            return None;
+        }
+        let iter = self.stack[sp - 1].as_obj()?;
+        if !matches!(self.heap.get(iter), HeapObj::Iterator(it) if !matches!(it.kind, JsIterKind::Custom(..))) {
+            return None;
+        }
+        let (done, value) = advance_builtin_iterator(iter, &mut self.heap, &mut self.strings, &self.realm)?;
+        if done || crate::limits::slice_is_over() {
+            // Only ITERATOR_NEXT ran. The following instructions still need the result.
+            self.stack[sp - 1] = self.make_iter_result(value, done);
+            return Some(false);
+        }
+        self.heap.get_env_mut(scope).set_slot(slot, value);
+        Some(true)
+    }
+
     /// Whether `iter` is a built-in iterator and `f` its own `next`, so that the VM can do a step without the call.
     pub(super) fn is_builtin_next(&self, iter: GcRef, f: JsValue) -> bool {
         use crate::builtins::{B_MAP_ITER_NEXT, B_SET_ITER_NEXT, B_STRING_ITER_NEXT};
@@ -891,8 +920,9 @@ impl Vm {
 
     pub(super) fn make_iter_result(&mut self, value: JsValue, done: bool) -> JsValue {
         let mut entry = JsObject::new(Some(self.realm.object_proto));
-        prop_list_define(&mut entry.props, PropKey::Str(self.wk.value), PropDesc::data(value));
-        prop_list_define(&mut entry.props, PropKey::Str(self.wk.done), PropDesc::data(JsValue::from_bool(done)));
+        entry.props = PropList::with_capacity(2);
+        entry.props.push((PropKey::Str(self.wk.value), PropDesc::data(value)));
+        entry.props.push((PropKey::Str(self.wk.done), PropDesc::data(JsValue::from_bool(done))));
         JsValue::from_obj(self.heap.alloc(HeapObj::Object(entry)))
     }
 }

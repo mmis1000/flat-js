@@ -347,7 +347,7 @@ impl Vm {
 
     /// A built-in goes through its receiver, its first argument and its result about once.
     #[inline]
-    pub(super) fn count_native_work(&self, this_val: JsValue, res: &Result<JsValue, JsValue>) {
+    pub(super) fn count_native_work(&self, this_val: JsValue, first: JsValue, res: &Result<JsValue, JsValue>) {
         let len = |v: JsValue| {
             if v.is_str() {
                 self.strings.len_of(v.as_str_unchecked())
@@ -361,7 +361,6 @@ impl Vm {
                 0
             }
         };
-        let first = self.arg_scratch.first().copied().unwrap_or(JsValue::UNDEFINED);
         let total = len(this_val) + len(first) + res.map_or(0, len);
         if total > crate::limits::LONG {
             // Most built-ins copy or look at a part only

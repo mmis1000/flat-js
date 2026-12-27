@@ -1,6 +1,29 @@
 //! The main loop and the instructions it runs itself
 
 use super::*;
+use super::program::{Hint, PoolIndex};
+
+/// Slices for the program that owns the current instruction pointer.
+struct ActiveProgram<'a> {
+    code: &'a [i32],
+    hints: &'a [Hint],
+    pool: &'a [JsValue],
+    index: &'a PoolIndex,
+}
+
+impl ActiveProgram<'_> {
+    #[inline(always)]
+    fn slot(&self, pos: usize) -> usize {
+        self.index.slot(pos - self.hints.len())
+    }
+
+    /// The caller has already identified a pool operand. An empty slot means
+    /// this instruction must take the normal path to decode it first.
+    #[inline(always)]
+    fn cached(&self, operand: usize) -> JsValue {
+        self.pool[self.slot((self.code[operand] & i32::MAX) as usize)]
+    }
+}
 
 impl Vm {
     #[inline(always)]
@@ -10,9 +33,20 @@ impl Vm {
         }
     }
 
+    #[cold]
+    fn extend_stack(stack: &mut Vec<JsValue>, sp: usize, value: JsValue) {
+        stack.resize((sp + 65).next_power_of_two(), JsValue::UNDEFINED);
+        stack[sp] = value;
+    }
+
     #[inline(always)]
     pub(super) fn must_watch_pc(&self) -> bool {
         self.pc == usize::MAX || self.stop_at_pc != usize::MAX || !self.gen_callers.is_empty()
+    }
+
+    #[inline(never)]
+    fn materialize_scope(heap: &mut Heap, local: &mut Option<JsEnv>) -> GcRef {
+        heap.alloc(HeapObj::Env(local.take().unwrap()))
     }
 
     /// Execute up to `fuel` VM instructions in a flat non-reentrant dispatch loop.
@@ -24,6 +58,63 @@ impl Vm {
         let mut pc = self.pc;
         let mut sp = self.sp;
         let mut scope = self.scope;
+
+        // Keep the innermost scope on the Rust stack until a reference to it can escape.
+        // While it is here, `scope` is its parent. At every observable boundary the heap
+        // and the VM registers have the same representation as for single stepping.
+        let mut local: Option<JsEnv> = None;
+        macro_rules! materialize {
+            () => {
+                if local.is_some() {
+                    scope = Self::materialize_scope(&mut self.heap, &mut local);
+                }
+            };
+        }
+        macro_rules! read_env {
+            ($depth:expr) => {
+                match (&local, $depth) {
+                    (Some(env), 0) => env,
+                    (_, depth) => self.heap.get_env(self.heap.env_outer(scope, depth - local.is_some() as u32)),
+                }
+            };
+        }
+        macro_rules! binding_env {
+            ($depth:expr) => {{
+                match (&mut local, $depth) {
+                    (Some(env), 0) => (env, false),
+                    (current, depth) => {
+                        let r = self.heap.env_outer(scope, depth - current.is_some() as u32);
+                        (self.heap.get_env_mut(r), r == self.root_env)
+                    }
+                }
+            }};
+        }
+
+        // Use the bounds check on a push to grow the stack. Slow instructions reserve
+        // their own headroom before dispatch and can still push several values at once.
+        macro_rules! push {
+            ($value:expr) => {{
+                let value = $value;
+                match self.stack.get_mut(sp) {
+                    Some(slot) => *slot = value,
+                    None => Self::extend_stack(&mut self.stack, sp, value),
+                }
+                sp += 1;
+            }};
+        }
+
+        // These borrows end whenever a call could have changed or reclaimed a program.
+        macro_rules! active_program {
+            () => {{
+                if self.prog_id == 0 {
+                    ActiveProgram { code: &self.code, hints: &self.hints, pool: &self.pool, index: &self.pool_index }
+                } else {
+                    let p = &self.extra_programs[self.prog_id - 1];
+                    ActiveProgram { code: &p.code, hints: &p.hints, pool: &p.pool, index: &p.pool_index }
+                }
+            }};
+        }
+        let mut program = active_program!();
         // An opaque function pointer keeps LLVM and wasm-opt from inlining the only call.
         self.uncaught = None;
         let step_slow: fn(&mut Self) -> StepResult = core::hint::black_box(Self::step_slow);
@@ -33,6 +124,7 @@ impl Vm {
 
         macro_rules! sync_to_self {
             () => {{
+                materialize!();
                 self.pc = pc;
                 self.sp = sp;
                 self.scope = scope;
@@ -44,6 +136,7 @@ impl Vm {
                 sp = self.sp;
                 scope = self.scope;
                 watch_pc = self.must_watch_pc();
+                program = active_program!();
             }};
         }
 
@@ -54,7 +147,7 @@ impl Vm {
             () => {
                 if self.gc_due() {
                     sync_to_self!();
-                    self.collect_garbage();
+                    self.collect_at_safepoint();
                     if crate::limits::exceeded() {
                         return self.end_slice();
                     }
@@ -68,6 +161,7 @@ impl Vm {
                 pc = $addr;
                 if pc < $op_pc {
                     maybe_gc!();
+                    program = active_program!();
                 }
             }};
         }
@@ -92,23 +186,106 @@ impl Vm {
                     }
                 }
             }
-            if sp + 8 >= self.stack.len() {
-                self.ensure_stack(sp + 64);
-            }
             if fuel == 0 {
                 sync_to_self!();
                 return StepResult::Yielded;
             }
             fuel -= 1;
 
-            let op_pc = pc;
-            let code: &[i32] = if self.prog_id == 0 {
-                &self.code
-            } else {
-                &self.extra_programs[self.prog_id - 1].code
-            };
-            let op = code[pc];
+            let code = program.code;
+            let mut op_pc = pc;
+            let mut op = code[pc];
             pc += 1;
+
+            // Fuse literal operands with their consumer. Every word keeps its original address,
+            // and the slow path sees exactly the operands and pc it would see after single steps.
+            if op == op::LITERAL {
+                let word = code[pc];
+                let hint = program.hints[op_pc];
+                pc += 1;
+                if matches!(hint, Hint::Static | Hint::NextIteration) && fuel >= 2 && !watch_pc {
+                    if hint == Hint::NextIteration && fuel >= 11 {
+                        if self.next_iteration(&mut scope, &mut local, program.cached(op_pc + 7)) {
+                            pc = op_pc + 19;
+                            fuel -= 11;
+                            maybe_gc!();
+                            program = active_program!();
+                            continue;
+                        }
+                    }
+                    push!(JsValue::from_i32(word));
+                    push!(JsValue::from_i32(code[pc + 1]));
+                    fuel -= 2;
+                    op_pc = pc + 2;
+                    op = code[op_pc];
+                    pc = op_pc + 1;
+                } else if hint == Hint::Immediate && fuel != 0 && !watch_pc {
+                    fuel -= 1;
+                    op_pc = pc;
+                    op = code[pc];
+                    pc += 1;
+                    if op == op::JUMP {
+                        jump_to!(word as usize, op_pc);
+                        continue;
+                    }
+                    push!(JsValue::from_i32(word));
+                } else {
+                    if hint == Hint::CompareBranch && fuel >= 6 && !watch_pc {
+                        let env = read_env!(code[op_pc + 3] as u32);
+                        let slot = code[op_pc + 5] as usize;
+                        let lhs = env.get_slot(slot);
+                        if lhs.is_number() && (code[op_pc + 6] == op::GET_STATIC_UNCHECKED || env.get_flag(slot) & SLOT_TDZ == 0) {
+                            let rhs = JsValue::from_i32(code[op_pc + 8]);
+                            let result = fast_number_binop(code[op_pc + 9], lhs, rhs).unwrap();
+                            fuel -= 6;
+                            if result.as_bool_unchecked() == (code[op_pc + 10] == op::JUMP_IF) {
+                                jump_to!(word as usize, op_pc + 10);
+                            } else {
+                                pc = op_pc + 11;
+                            }
+                            continue;
+                        }
+                    }
+                    if hint == Hint::Entry && !watch_pc {
+                        materialize!();
+                        if let Some((end, env, strict)) = self.cached_entry(op_pc, scope, fuel) {
+                            // The current program roots the names, the callee roots its home and
+                            // all arguments and the receiver are still in the current frame.
+                            maybe_gc!();
+                            program = active_program!();
+                            self.strict = strict;
+                            local = Some(env);
+                            fuel -= ((end - op_pc) / 2) as u32;
+                            pc = end;
+                            continue;
+                        }
+                    }
+                    let value = match hint {
+                        _ if word < 0 => {
+                            let pos = (word & 0x7fff_ffff) as usize;
+                            let slot = program.slot(pos);
+                            let cached = program.pool[slot];
+                            if cached.is_empty() {
+                                let value = self.decode_pool_literal(self.prog_id, pos, slot);
+                                program = active_program!();
+                                value
+                            } else {
+                                cached
+                            }
+                        }
+                        Hint::NegativeZero => JsValue::from_f64(-0.0),
+                        _ => JsValue::from_i32(word),
+                    };
+                    push!(value);
+                    if hint != Hint::Property || fuel == 0 || watch_pc {
+                        continue;
+                    }
+                    fuel -= 1;
+                    op_pc = pc;
+                    op = program.code[pc];
+                    pc += 1;
+                }
+            }
 
             // Arms finish with `continue`. Falling out of the match, before changing any state,
             // hands the instruction to `step_slow`.
@@ -119,33 +296,8 @@ impl Vm {
                     self.strict = self.is_truthy(self.stack[sp]);
                     continue;
                 }
-                op::LITERAL => {
-                    let word = code[pc];
-                    let v = if word > 0 {
-                        JsValue::from_i32(word)
-                    } else {
-                        let (neg, pool) = if self.prog_id == 0 {
-                            (&self.negative_zero, &self.pool)
-                        } else {
-                            let ep = &self.extra_programs[self.prog_id - 1];
-                            (&ep.negative_zero, &ep.pool)
-                        };
-                        if word == 0 {
-                            if neg[pc] { JsValue::from_f64(-0.0) } else { JsValue::from_i32(0) }
-                        } else {
-                            let pos = (word & 0x7fff_ffff) as usize;
-                            let cached = pool[pos];
-                            if cached.is_empty() { self.decode_pool_literal(self.prog_id, pos) } else { cached }
-                        }
-                    };
-                    pc += 1;
-                    self.stack[sp] = v;
-                    sp += 1;
-                    continue;
-                }
                 op::NULL_LITERAL | op::UNDEFINED_LITERAL => {
-                    self.stack[sp] = if op == op::NULL_LITERAL { JsValue::NULL } else { JsValue::UNDEFINED };
-                    sp += 1;
+                    push!(if op == op::NULL_LITERAL { JsValue::NULL } else { JsValue::UNDEFINED });
                     continue;
                 }
                 op::JUMP_IF_NOT | op::JUMP_IF => {
@@ -171,6 +323,7 @@ impl Vm {
                     continue;
                 }
                 op::ENTER_FUNCTION => {
+                    materialize!();
                     self.pc = op_pc;
                     self.sp = sp;
                     self.scope = scope;
@@ -187,17 +340,22 @@ impl Vm {
                     continue;
                 }
                 op::ENTER_SCOPE | op::ENTER_BODY_SCOPE => {
+                    materialize!();
                     maybe_gc!();
                     self.pop_names_and_flags(&mut sp);
                     let mut env = JsEnv::new_with_flags(Some(scope), &self.name_scratch, &self.flag_scratch);
                     if op == op::ENTER_BODY_SCOPE {
                         env.env_kind = ENV_VAR;
                     }
+                    self.remember_scope(op_pc, &env);
                     scope = self.heap.alloc(HeapObj::Env(env));
+                    program = active_program!();
                     continue;
                 }
                 op::LEAVE_SCOPE => {
-                    scope = self.heap.get_env(scope).parent.expect("no parent scope");
+                    if local.take().is_none() {
+                        scope = self.heap.get_env(scope).parent.expect("no parent scope");
+                    }
                     continue;
                 }
                 op::POP => {
@@ -209,13 +367,11 @@ impl Vm {
                     continue;
                 }
                 op::DUPLICATE => {
-                    self.stack[sp] = self.stack[sp - 1];
-                    sp += 1;
+                    push!(self.stack[sp - 1]);
                     continue;
                 }
                 op::DUPLICATE_SECOND => {
-                    self.stack[sp] = self.stack[sp - 2];
-                    sp += 1;
+                    push!(self.stack[sp - 2]);
                     continue;
                 }
                 op::SWAP => {
@@ -223,21 +379,35 @@ impl Vm {
                     continue;
                 }
                 op::GET_RECORD => {
-                    self.stack[sp] = JsValue::from_obj(scope);
-                    sp += 1;
+                    // A plain name read consumes the reference immediately. Keep the
+                    // current scope local even when this resolves an outer binding.
+                    if !watch_pc && fuel >= 2 && program.hints[op_pc] == Hint::ReadName {
+                        let key = program.cached(op_pc + 2);
+                        if let Some(name) = key.as_str() {
+                            let value = self.fast_get_name(scope, name, local.as_ref());
+                            program = active_program!();
+                            if let Some(value) = value {
+                                push!(value);
+                                pc = op_pc + 4;
+                                fuel -= 2;
+                                continue;
+                            }
+                        }
+                    }
+                    materialize!();
+                    push!(JsValue::from_obj(scope));
                     continue;
                 }
                 op::GET_STATIC..=op::GET_STATIC_UNCHECKED_KEEP_CTX => {
                     let idx = self.stack[sp - 1].to_i32_fast() as usize;
                     let depth = self.stack[sp - 2].to_i32_fast() as u32;
-                    let env = self.heap.get_env(self.heap.env_outer(scope, depth));
+                    let env = read_env!(depth);
                     let val = env.get_slot(idx);
                     if op >= op::GET_STATIC_UNCHECKED || ((env.get_flag(idx) & SLOT_TDZ) == 0 && !val.is_empty()) {
                         if op == op::GET_STATIC || op == op::GET_STATIC_UNCHECKED {
                             sp -= 2;
                         }
-                        self.stack[sp] = val;
-                        sp += 1;
+                        push!(val);
                         continue;
                     }
                 }
@@ -245,11 +415,10 @@ impl Vm {
                     let idx = self.stack[sp - 1].to_i32_fast() as usize;
                     let depth = self.stack[sp - 2].to_i32_fast() as u32;
                     let val = self.stack[sp - 3];
-                    let env_ref = self.heap.env_outer(scope, depth);
-                    let env = self.heap.get_env_mut(env_ref);
+                    let (env, global) = binding_env!(depth);
                     let flag = env.get_flag(idx);
                     // Global `var`s are mirrored on `globalThis`.
-                    if env_ref != self.root_env
+                    if !global
                         && (op != op::SET_STATIC || (flag & (SLOT_TDZ | SLOT_FROZEN | SLOT_FN_NAME)) == 0)
                     {
                         if op == op::SET_INITIALIZED_STATIC {
@@ -260,44 +429,167 @@ impl Vm {
                         continue;
                     }
                 }
-                op::SET => {
+                op::DE_TDZ_STATIC | op::FREEZE_VARIABLE_STATIC => {
+                    sp -= 2;
+                    let depth = self.stack[sp].to_i32_fast() as u32;
+                    let idx = self.stack[sp + 1].to_i32_fast() as usize;
+                    let (env, _) = binding_env!(depth);
+                    let flags = env.get_flag(idx);
+                    env.set_flag(idx, if op == op::DE_TDZ_STATIC { flags & !SLOT_TDZ } else { flags | SLOT_FROZEN });
+                    continue;
+                }
+                op::SET | op::SET_KEEP_CTX => {
                     let val = self.stack[sp - 1];
                     if self.fast_set(self.stack[sp - 3], self.stack[sp - 2], val) {
+                        program = active_program!();
                         sp -= 2;
-                        self.stack[sp - 1] = val;
+                        if op == op::SET {
+                            self.stack[sp - 1] = val;
+                        }
                         continue;
+                    }
+                }
+                op::DEFINE_KEEP_CTX => {
+                    let key = self.stack[sp - 2];
+                    let val = self.stack[sp - 1];
+                    if let Some(r) = self.stack[sp - 3].as_obj() {
+                        match self.heap.get_mut(r) {
+                            HeapObj::Object(o) if key.is_str() => {
+                                prop_list_define(&mut o.props, PropKey::Str(key.as_str_unchecked()), PropDesc::data(val));
+                                sp -= 2;
+                                continue;
+                            }
+                            HeapObj::Array(a) if key.is_int32() && key.as_i32_unchecked() >= 0 => {
+                                a.set(key.as_i32_unchecked() as usize, val);
+                                sp -= 2;
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                op::B_IN => {
+                    let key = self.stack[sp - 2];
+                    if key.is_int32() && key.as_i32_unchecked() >= 0 {
+                        if let Some(HeapObj::Array(a)) = self.stack[sp - 1].as_obj().map(|r| self.heap.get(r)) {
+                            if a.get_present(key.as_i32_unchecked() as usize).is_some() {
+                                sp -= 1;
+                                self.stack[sp - 1] = JsValue::TRUE;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                op::INIT_TRY_CATCH => {
+                    materialize!();
+                    sp -= 4;
+                    self.enter_try(scope, sp);
+                    program = active_program!();
+                    continue;
+                }
+                op::EXIT_TRY_CATCH_FINALLY => {
+                    if let Some(registers) = self.leave_try() {
+                        (pc, sp, scope) = registers;
+                        local = None;
+                        program = active_program!();
+                        continue;
+                    }
+                }
+                op::PENDING_COMPLETION => {
+                    let completion = match self.try_frames.last().map(|tf| tf.resolve_kind) {
+                        Some(ResolveKind::Throw) => resolve_type::THROW,
+                        Some(ResolveKind::Return) => resolve_type::RETURN,
+                        _ => resolve_type::NORMAL,
+                    };
+                    push!(JsValue::from_i32(completion));
+                    continue;
+                }
+                op::ITERATOR_NEXT if !watch_pc && !self.debug_enabled && local.is_none()
+                    && fuel >= 12 && program.hints[op_pc] == Hint::IteratorValue =>
+                {
+                    if let Some(consumed) = self.next_loop_value(scope, sp) {
+                        program = active_program!();
+                        if consumed {
+                            sp -= 4;
+                            pc = op_pc + 16;
+                            fuel -= 12;
+                        } else if crate::limits::slice_is_over() {
+                            sync_to_self!();
+                            return self.end_slice();
+                        }
+                        continue;
+                    }
+                }
+                op::ENTRY_IS_DONE | op::ENTRY_GET_VALUE => {
+                    let key = if op == op::ENTRY_IS_DONE { self.wk.done } else { self.wk.value };
+                    if let Some(r) = self.stack[sp - 1].as_obj() {
+                        if let Some(v) = self.fast_get_chain(r, key) {
+                            program = active_program!();
+                            self.stack[sp - 1] = if op == op::ENTRY_IS_DONE { JsValue::from_bool(self.is_truthy(v)) } else { v };
+                            continue;
+                        }
                     }
                 }
                 op::GET | op::GET_KEEP_CTX => {
                     if let Some(val) = self.fast_get(self.stack[sp - 2], self.stack[sp - 1]) {
+                        program = active_program!();
                         if op == op::GET {
                             sp -= 2;
                         }
-                        self.stack[sp] = val;
-                        sp += 1;
+                        push!(val);
                         continue;
                     }
                 }
                 op::RETURN => {
                     if self.try_return_to_plain_frame(self.stack[sp - 1]) {
+                        local = None;
                         sync_from_self!();
                         continue;
                     }
                 }
-                op::CALL_RESOLVED => {
+                op::CALL_VALUE | op::CALL_RESOLVED => {
                     let count = self.stack[sp - 1].to_i32_fast() as usize;
                     let arg_start = sp - 1 - count;
-                    let target = self.stack[arg_start - 3];
-                    let this_val = match target.as_obj().map(|r| self.heap.get(r)) {
-                        Some(HeapObj::Env(_) | HeapObj::SuperRef(_)) => self.call_receiver(target),
-                        _ => target,
+                    let (this_val, ret_dst) = if op == op::CALL_RESOLVED {
+                        let target = self.stack[arg_start - 3];
+                        let receiver = match target.as_obj().map(|r| self.heap.get(r)) {
+                            Some(HeapObj::Env(_) | HeapObj::SuperRef(_)) => self.call_receiver(target),
+                            _ => target,
+                        };
+                        (receiver, arg_start - 3)
+                    } else {
+                        (JsValue::UNDEFINED, arg_start - 1)
                     };
+                    let callee = self.stack[arg_start - 1];
+                    if let Some(HeapObj::NativeFn(f)) = callee.as_obj().map(|r| self.heap.get(r)) {
+                        if f.realm_id == self.cur_realm_id && self.pending_new_target.is_none() && self.native_depth < MAX_NATIVE_DEPTH {
+                            if f.id == B_VM_CALL && count >= 2 {
+                                materialize!();
+                                self.pc = pc;
+                                self.sp = sp - 1;
+                                self.scope = scope;
+                                if self.try_enter_plain_function(self.stack[arg_start], self.stack[arg_start + 1], arg_start + 2, count - 2, ret_dst) {
+                                    sync_from_self!();
+                                    continue;
+                                }
+                            } else if let Some(result) = self.fast_leaf_call(callee, this_val, arg_start, count) {
+                                program = active_program!();
+                                sp = ret_dst + 1;
+                                self.stack[ret_dst] = result;
+                                if crate::limits::slice_is_over() {
+                                    sync_to_self!();
+                                    return self.end_slice();
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    materialize!();
                     self.pc = pc;
                     self.sp = sp - 1;
                     self.scope = scope;
-                    let callee = self.stack[arg_start - 1];
-                    if self.try_replace_function(callee, this_val, arg_start, count)
-                        || self.try_enter_plain_function(callee, this_val, arg_start, count, arg_start - 3)
+                    if (op == op::CALL_RESOLVED && self.try_replace_function(callee, this_val, arg_start, count))
+                        || self.try_enter_plain_function(callee, this_val, arg_start, count, ret_dst)
                     {
                         sync_from_self!();
                         continue;
@@ -305,20 +597,22 @@ impl Vm {
                 }
                 op::ARRAY_LITERAL | op::OBJECT_LITERAL => {
                     maybe_gc!();
+                    program = active_program!();
                     let obj = if op == op::ARRAY_LITERAL {
                         HeapObj::Array(JsArray::new(Some(self.realm.array_proto)))
                     } else {
                         HeapObj::Object(JsObject::new(Some(self.realm.object_proto)))
                     };
-                    self.stack[sp] = JsValue::from_obj(self.heap.alloc(obj));
-                    sp += 1;
+                    push!(JsValue::from_obj(self.heap.alloc(obj)));
                     continue;
                 }
                 // Binary operators on numbers
                 op::B_PLUS..=op::B_LESS_THAN_EQUALS | op::B_ASTERISK..=op::B_PERCENT => {
                     let b = self.stack[sp - 1];
                     let a = self.stack[sp - 2];
-                    if let Some(v) = fast_number_binop(op, a, b) {
+                    if let Some(v) = fast_number_binop(op, a, b).or_else(|| {
+                        if op == op::B_PLUS { Self::fast_concat(&mut self.strings, a, b) } else { None }
+                    }) {
                         sp -= 1;
                         self.stack[sp - 1] = v;
                         continue;
@@ -345,9 +639,11 @@ impl Vm {
                         op::B_SLASH_EQUAL_STATIC | op::B_SLASH_EQUAL_STATIC_UNCHECKED => op::B_SLASH,
                         _ => op::B_ASTERISK,
                     };
-                    let env = self.heap.get_env_mut(self.heap.env_outer(scope, depth));
-                    if (env.get_flag(idx) & SLOT_FROZEN) == 0 {
-                        if let Some(res) = fast_number_binop(bin_op, a, b) {
+                    let (env, _) = binding_env!(depth);
+                    if (env.get_flag(idx) & (SLOT_FROZEN | SLOT_FN_NAME)) == 0 {
+                        if let Some(res) = fast_number_binop(bin_op, a, b).or_else(|| {
+                            if bin_op == op::B_PLUS { Self::fast_concat(&mut self.strings, a, b) } else { None }
+                        }) {
                             env.set_slot(idx, res);
                             sp -= 3;
                             self.stack[sp - 1] = res;
@@ -362,7 +658,7 @@ impl Vm {
                 | op::PREFIX_MINUS_MINUS_STATIC | op::PREFIX_MINUS_MINUS_STATIC_UNCHECKED => {
                     let idx = self.stack[sp - 1].to_i32_fast() as usize;
                     let depth = self.stack[sp - 2].to_i32_fast() as u32;
-                    let env = self.heap.get_env_mut(self.heap.env_outer(scope, depth));
+                    let (env, _) = binding_env!(depth);
                     let old = env.get_slot(idx);
                     if old.is_int32() && (env.get_flag(idx) & SLOT_FROZEN) == 0 {
                         let delta = if matches!(op, op::POST_FIX_PLUS_PLUS_STATIC | op::POST_FIX_PLUS_PLUS_STATIC_UNCHECKED | op::PREFIX_PLUS_PLUS_STATIC | op::PREFIX_PLUS_PLUS_STATIC_UNCHECKED) { 1 } else { -1 };
@@ -375,6 +671,15 @@ impl Vm {
                         }
                     }
                 }
+                op::PREFIX_UNARY_PLUS if self.stack[sp - 1].is_number() => continue,
+                op::PREFIX_UNARY_MINUS if self.stack[sp - 1].is_number() => {
+                    self.stack[sp - 1] = JsValue::from_number(-self.stack[sp - 1].to_f64());
+                    continue;
+                }
+                op::PREFIX_TILDE if self.stack[sp - 1].is_number() => {
+                    self.stack[sp - 1] = JsValue::from_i32(!self.stack[sp - 1].to_i32_fast());
+                    continue;
+                }
                 op::PREFIX_EXCLAMATION => {
                     self.stack[sp - 1] = JsValue::from_bool(!self.is_truthy(self.stack[sp - 1]));
                     continue;
@@ -386,9 +691,11 @@ impl Vm {
                 _ => {}
             }
 
+            materialize!();
             self.pc = op_pc;
             self.sp = sp;
             self.scope = scope;
+            self.ensure_stack(sp + 8);
             let result = step_slow(self);
             if let Some(err) = self.uncaught.take() {
                 self.last_error = err;

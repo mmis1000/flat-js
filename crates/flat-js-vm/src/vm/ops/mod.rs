@@ -32,7 +32,7 @@ macro_rules! instruction_macros {
             () => {
                 if $vm.gc_due() {
                     sync_to_self!();
-                    $vm.collect_garbage();
+                    $vm.collect_at_safepoint();
                     if crate::limits::exceeded() {
                         return $vm.end_slice();
                     }
@@ -121,7 +121,7 @@ impl Vm {
             op::ENTER_WITH | op::GET_STATIC | op::GET_STATIC_KEEP_CTX | op::GET_STATIC_UNCHECKED
             | op::GET_STATIC_UNCHECKED_KEEP_CTX | op::SET_INITIALIZED | op::SET_INITIALIZED_STATIC
             | op::SET_STATIC | op::SET_STATIC_UNCHECKED | op::RESOLVE_SCOPE | op::RESOLVE_SCOPE_GET_VALUE
-            | op::DE_TDZ | op::DE_TDZ_STATIC | op::FREEZE_VARIABLE | op::FREEZE_VARIABLE_STATIC | op::TYPEOF
+            | op::DE_TDZ | op::FREEZE_VARIABLE | op::TYPEOF
             | op::TYPEOF_REFERENCE | op::TYPEOF_STATIC_REFERENCE | op::TYPEOF_STATIC_REFERENCE_UNCHECKED
             | op::RESOLVE_FUNCTION_VAR => self.op_variable(op),
             op::SET | op::SET_KEEP_CTX | op::SET_MULTIPLE | op::DEFINE_KEEP_CTX | op::SET_PROTOTYPE_KEEP_CTX
@@ -132,9 +132,8 @@ impl Vm {
             op::DEFINE_FUNCTION | op::CALL | op::CALL_RESOLVED | op::CALL_AS_EVAL | op::CALL_AS_EVAL_RESOLVED
             | op::NEW | op::CALL_VALUE | op::EXPAND_ARGUMENT_ARRAY | op::SUPER_CALL => self.op_call(op),
             op::RETURN | op::RETURN_IN_TRY_CATCH_FINALLY | op::THROW | op::THROW_IN_TRY_CATCH_FINALLY
-            | op::BREAK_IN_TRY_CATCH_FINALLY | op::EXIT_TRY_CATCH_FINALLY | op::INIT_TRY_CATCH
-            | op::THROW_REFERENCE_ERROR | op::DEBUGGER | op::ADD_DISPOSABLE_RESOURCE | op::DISPOSE_RESOURCES
-            | op::PENDING_COMPLETION => self.op_control(op),
+            | op::BREAK_IN_TRY_CATCH_FINALLY | op::EXIT_TRY_CATCH_FINALLY | op::THROW_REFERENCE_ERROR
+            | op::DEBUGGER | op::ADD_DISPOSABLE_RESOURCE | op::DISPOSE_RESOURCES => self.op_control(op),
             op::GET_PROPERTY_ITERATOR | op::GET_ITERATOR | op::GET_ASYNC_ITERATOR | op::ITERATOR_NEXT
             | op::ASYNC_ITERATOR_NEXT | op::NEXT_ENTRY | op::ASYNC_ITERATOR_RETURN => self.op_iterator(op),
             op::ITERATOR_CLOSE | op::ENTRY_IS_DONE | op::ENTRY_GET_VALUE => self.op_iterator_result(op),

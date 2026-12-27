@@ -769,6 +769,20 @@ describe('globals', () => {
         expect(() => session.evaluateSync('atob("a")')).toThrow(/not correctly encoded/)
     })
 
+    test('base64 tails, whitespace and invalid alphabets agree with the host', () => {
+        const session = start({ globals: true })
+        const input = String.fromCharCode(...Array.from({ length: 256 }, (_, i) => i))
+        const encodings = [input, input.slice(1), input.slice(2)].map(text => btoa(text))
+        const cases = [
+            ...encodings, ...encodings.map(text => text.replace(/=+$/, '')),
+            '', 'Y Q\t=\n=', 'Y\fWI=', 'YX\rJj', 'Y\vQ==', 'YQ=', 'YQ===', 'A', 'A=B=', 'A===', '///_', 'é', '漢',
+        ]
+        const check = `items => items.map(text => {
+            try { return btoa(atob(text)) } catch (error) { return error.name }
+        })`
+        expect(session.evaluateSync(`(${check})(__args__[0])`, { args: [cases] })).toEqual((0, eval)(check)(cases))
+    })
+
     test('decoding in parts and encodeInto agree with the host', () => {
         const session = start({ globals: true })
         const source = `((bytes, text) => {

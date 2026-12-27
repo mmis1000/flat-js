@@ -67,7 +67,7 @@ portable_fields! {
     saved { received, kept_for_modules, time_zone: Zone, kept, finalized, random_state, last_matches, has_htmldda, wait_resolvers, last_wait }
     not_saved {
         // Caches and counters
-        zones, live_count, gc_threshold, total_collections, mark_stack, weak, kept_limit, gc_suspended,
+        zones, live_count, gc_threshold, total_collections, mark_stack, weak, kept_limit, gc_suspended, minors_left,
         // The objects themselves, and what the new VM has already
         slots, free_list, boot_groups, resolver_props, alloc_realm_id,
         // What the host decides
@@ -146,13 +146,13 @@ impl Adapter<Option<usize>> for Zone {
 
 impl Portable for JsEnv {
     fn save(&self, w: &mut Writer) {
-        let JsEnv { parent, with_obj, env_kind, indirect, len, inline_names: _, inline_slots: _, inline_flags: _, spill_names: _, spill_slots: _, spill_flags: _ } = self;
+        let JsEnv { parent, with_obj, env_kind, indirect, bindings: _ } = self;
         parent.save(w);
         with_obj.save(w);
         env_kind.save(w);
         indirect.save(w);
-        w.number(*len as u64);
-        for i in 0..*len {
+        w.number(self.len() as u64);
+        for i in 0..self.len() {
             self.names()[i].save(w);
             self.slots()[i].save(w);
             self.flags()[i].save(w);
@@ -263,7 +263,7 @@ impl Portable for NativeFinalizer {
 impl Heap {
     /// Save an object.
     pub(crate) fn save_slot(&self, r: GcRef, w: &mut Writer) {
-        let HeapSlot { obj, marked: _, boot: _, htmldda, ext } = &self.slots[r.0 as usize];
+        let HeapSlot { obj, marked: _, changed: _, boot: _, htmldda, ext } = &self.slots[r.0 as usize];
         htmldda.save(w);
         ext.save(w);
         match obj {
@@ -282,7 +282,7 @@ impl Heap {
         let htmldda = bool::load(r)?;
         let ext = Portable::load(r)?;
         let obj = Some(HeapObj::load(r)?);
-        self.slots[at.0 as usize] = HeapSlot { obj, marked: false, boot: false, htmldda, ext };
+        self.slots[at.0 as usize] = HeapSlot { obj, marked: false, changed: false, boot: false, htmldda, ext };
         Ok(())
     }
 

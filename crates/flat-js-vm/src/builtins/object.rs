@@ -570,7 +570,7 @@ pub(crate) fn fill_string_object(heap: &mut Heap, strings: &mut StringPool, wk: 
     let units = strings.get(text).to_utf16();
     crate::limits::copied(units.len());
     for (i, &u) in units.iter().enumerate() {
-        let key = PropKey::Str(strings.intern_str(&i.to_string()));
+        let key = PropKey::Str(strings.intern_index(i));
         let unit = JsValue::from_str(strings.intern_utf16(&[u]));
         heap.define_own_prop(r, key, PropDesc::readonly(unit, true, false));
     }
@@ -637,7 +637,7 @@ pub(super) fn call_integrity(
                             }
                         }
                         for (i, v) in elems {
-                            let k = PropKey::Str(strings.intern_str(&i.to_string()));
+                            let k = PropKey::Str(strings.intern_index(i));
                             if prop_list_get(props, k).is_none() {
                                 prop_list_define(props, k, PropDesc::readonly(v, true, false));
                             }
@@ -733,7 +733,7 @@ pub(super) fn call_integrity(
                             d.configurable = false;
                         }
                         for &(i, v) in &elems {
-                            let k = PropKey::Str(strings.intern_str(&i.to_string()));
+                            let k = PropKey::Str(strings.intern_index(i));
                             if prop_list_get(props, k).is_none() {
                                 prop_list_define(props, k, PropDesc {
                                     kind: PropKind::Data { value: v, writable: true },
@@ -814,7 +814,7 @@ pub(super) fn call_object(
             if target.is_str() {
                 let units = strings.get(target.as_str_unchecked()).to_utf16();
                 for (i, &u) in units.iter().enumerate() {
-                    let k = strings.intern_str(&i.to_string());
+                    let k = strings.intern_index(i);
                     let v = JsValue::from_str(strings.intern_utf16(&[u]));
                     match id {
                         B_OBJECT_KEYS => out.elements.push(JsValue::from_str(k)),
@@ -873,7 +873,7 @@ pub(super) fn call_object(
                             let mut v: Vec<(StrRef, JsValue)> = a
                                 .present()
                                 .filter(|(i, _)| !described.contains(i))
-                                .map(|(i, val)| (strings.intern_str(&i.to_string()), val))
+                                .map(|(i, val)| (strings.intern_index(i), val))
                                 .collect();
                             if let Some(props) = &a.props {
                                 for (k, d) in props.iter().filter(|(_, d)| d.enumerable) {
@@ -892,7 +892,7 @@ pub(super) fn call_object(
                                 _ => 0,
                             };
                             let mut v: Vec<(StrRef, JsValue)> =
-                                (0..elements).map(|i| (strings.intern_str(&i.to_string()), JsValue::UNDEFINED)).collect();
+                                (0..elements).map(|i| (strings.intern_index(i), JsValue::UNDEFINED)).collect();
                             v.extend(heap.own_props(r).into_iter().flatten().filter(|(_, d)| d.enumerable).filter_map(|(k, d)| {
                                 match (k, d.kind) {
                                     (PropKey::Str(sr), PropKind::Data { value, .. }) => Some((*sr, value)),
@@ -1044,7 +1044,7 @@ pub(super) fn call_object(
                         }
                     }
                     HeapObj::Fn(f) => {
-                        f.props.as_deref().map_or(false, |p| prop_list_get(p, key).is_some())
+                        f.props.as_ref().map_or(false, |p| prop_list_get(p, key).is_some())
                     }
                     _ => heap.own_props(r).map_or(false, |p| prop_list_get(p, key).is_some()),
                 }
@@ -1062,7 +1062,7 @@ pub(super) fn call_object(
             if arg(0).is_str() {
                 let len = strings.get(arg(0).as_str_unchecked()).len();
                 for i in 0..len {
-                    out.elements.push(JsValue::from_str(strings.intern_str(&i.to_string())));
+                    out.elements.push(JsValue::from_str(strings.intern_index(i)));
                 }
                 out.elements.push(JsValue::from_str(wk.length));
                 return Ok(JsValue::from_obj(heap.alloc(HeapObj::Array(out))));
@@ -1074,14 +1074,14 @@ pub(super) fn call_object(
                     HeapObj::Array(a) => {
                         let described = described_indices(a, strings);
                         for (i, _) in a.present().filter(|(i, _)| !described.contains(i)) {
-                            str_keys.push((strings.intern_str(&i.to_string()), ()));
+                            str_keys.push((strings.intern_index(i), ()));
                         }
                         str_keys.push((wk.length, ()));
                         is_array = true;
                     }
                     HeapObj::TypedArray(t) => {
                         for i in 0..t.effective_length(heap).unwrap_or(0) {
-                            str_keys.push((strings.intern_str(&i.to_string()), ()));
+                            str_keys.push((strings.intern_index(i), ()));
                         }
                     }
                     _ => {}

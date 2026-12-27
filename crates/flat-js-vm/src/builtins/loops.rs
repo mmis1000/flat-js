@@ -43,8 +43,13 @@ pub(super) fn call_loop(
                 let (from, to) = (number(2).min(len), number(3).min(len));
                 if from < to && limits::spend((to - from) as u64 / 4) {
                     if let HeapObj::ArrayBuffer(b) = heap.get_mut(buffer) {
-                        for chunk in b.data[start + from * size..start + to * size].chunks_exact_mut(size) {
-                            chunk.copy_from_slice(&item[..size]);
+                        let data = &mut b.data[start + from * size..start + to * size];
+                        match size {
+                            1 => data.fill(item[0]),
+                            2 => data.as_chunks_mut::<2>().0.fill(item[..2].try_into().unwrap()),
+                            4 => data.as_chunks_mut::<4>().0.fill(item[..4].try_into().unwrap()),
+                            8 => data.as_chunks_mut::<8>().0.fill(item),
+                            _ => unreachable!(),
                         }
                     }
                 }
@@ -61,9 +66,13 @@ pub(super) fn call_loop(
                 if limits::spend(len as u64 / 2) {
                     if let HeapObj::ArrayBuffer(b) = heap.get_mut(buffer) {
                         let data = &mut b.data[start..start + len * size];
-                        // Every element backwards, then the bytes in each element again
-                        data.reverse();
-                        data.chunks_exact_mut(size).for_each(|item| item.reverse());
+                        match size {
+                            1 => data.reverse(),
+                            2 => data.as_chunks_mut::<2>().0.reverse(),
+                            4 => data.as_chunks_mut::<4>().0.reverse(),
+                            8 => data.as_chunks_mut::<8>().0.reverse(),
+                            _ => unreachable!(),
+                        }
                     }
                 }
             }
@@ -149,9 +158,6 @@ pub(super) fn number_at(data: &[u8], at: usize, kind: TypedArrayKind) -> f64 {
     }
 }
 
-/// How many elements are copied at once from one buffer to another
-const COPY_PIECE: usize = 4096;
-
 /// Whether two buffer objects are for the same memory
 pub(super) fn shares_memory(a: GcRef, b: GcRef, heap: &Heap) -> bool {
     a == b || matches!((heap.get(a), heap.get(b)), (HeapObj::ArrayBuffer(a), HeapObj::ArrayBuffer(b)) if a.data.is_same(&b.data))
@@ -176,33 +182,44 @@ fn copy(to: GcRef, to_index: usize, from: GcRef, from_index: usize, count: usize
     if !limits::spend(if raw { count as u64 * to_size as u64 / 16 } else { count as u64 / 2 }) {
         return true;
     }
-    if forward && is_same_memory {
+    let bytes = count * from_size;
+    if is_same_memory && raw {
         let HeapObj::ArrayBuffer(b) = heap.get_mut(target.buffer) else { return true };
-        for i in 0..count * to_size {
-            b.data[to_start + i] = b.data[from_start + i];
+        if forward && from_start < to_start && to_start < from_start + bytes {
+            // A forward copy that overlaps its source repeats the prefix already written.
+            let mut copied = 0;
+            while copied < bytes {
+                let n = (to_start - from_start + copied).min(bytes - copied);
+                b.data.copy_within(from_start..from_start + n, to_start + copied);
+                copied += n;
+            }
+        } else {
+            b.data.copy_within(from_start..from_start + bytes, to_start);
         }
         return true;
     }
-    // What was written must not be read again, so only other memory can be copied in pieces
-    let piece = if is_same_memory { count } else { count.min(COPY_PIECE) };
-    if !limits::fits(piece * from_size) {
-        limits::exceed(Exceeded::Memory);
-        return true;
-    }
-    let mut items = Vec::with_capacity(piece * from_size);
-    for first in (0..count).step_by(piece) {
-        let count = piece.min(count - first);
-        let (to_start, from_start) = (to_start + first * to_size, from_start + first * from_size);
-        let HeapObj::ArrayBuffer(b) = heap.get(source.buffer) else { return true };
-        items.clear();
-        items.extend_from_slice(&b.data[from_start..from_start + count * from_size]);
+    let convert = |src: &[u8], dst: &mut [u8]| {
+        for i in 0..count {
+            write_ta_elem_f64(dst, i * to_size, target.kind, number_at(src, i * from_size, source.kind));
+        }
+    };
+    if is_same_memory {
+        // Different element types can overlap at any byte, so convert a snapshot of the source.
+        if !limits::fits(bytes) {
+            limits::exceed(Exceeded::Memory);
+            return true;
+        }
         let HeapObj::ArrayBuffer(b) = heap.get_mut(target.buffer) else { return true };
+        let src = b.data[from_start..from_start + bytes].to_vec();
+        convert(&src, &mut b.data[to_start..to_start + count * to_size]);
+    } else {
+        let Some((src, dst)) = heap.distinct_buffers(source.buffer, target.buffer) else { return false };
+        let src = &src[from_start..from_start + bytes];
+        let dst = &mut dst[to_start..to_start + count * to_size];
         if raw {
-            b.data[to_start..to_start + items.len()].copy_from_slice(&items);
+            dst.copy_from_slice(src);
         } else {
-            for i in 0..count {
-                write_ta_elem_f64(&mut b.data, to_start + i * to_size, target.kind, number_at(&items, i * from_size, source.kind));
-            }
+            convert(src, dst);
         }
     }
     true
@@ -214,33 +231,57 @@ fn find(array: GcRef, value: JsValue, from: usize, to: usize, mode: i32, heap: &
     let HeapObj::ArrayBuffer(b) = heap.get(buffer) else { return None };
     let size = kind.elem_size();
     let data = &b.data[start..start + len * size];
-    let range = if mode == FIND_LAST { 0..(from + 1).min(len) } else { from..to.min(len) };
+    let range = if mode == FIND_LAST { 0..from.saturating_add(1).min(len) } else { from..to.min(len) };
     limits::scan(range.len() * 4);
-    fn search(mut range: core::ops::Range<usize>, mode: i32, is_match: impl Fn(usize) -> bool) -> Option<usize> {
-        if mode == FIND_LAST { range.rev().find(|&i| is_match(i)) } else { range.find(|&i| is_match(i)) }
+    if range.is_empty() {
+        return None;
     }
-    if is_big(kind) {
+
+    // Compare fixed-width representations after checking that conversion is exact.
+    // Floating-point zero and NaN can each have more than one representation.
+    let item = if is_big(kind) {
         let HeapObj::BigInt(wanted) = heap.get(value.as_bigint()?) else { return None };
         let item = wanted.to_i64_wrapping();
         let same = if kind == TypedArrayKind::BigInt64 { JsBigInt::from_i64(item) } else { JsBigInt::from_u64(item as u64) };
         if same != *wanted {
             return None;
         }
-        let item = item.to_le_bytes();
-        return search(range, mode, |i| data[i * 8..i * 8 + 8] == item);
-    }
-    if !value.is_number() {
-        return None;
-    }
-    let wanted = value.to_f64();
-    if wanted.is_nan() {
-        // Only `includes` finds NaN
-        if mode == FIND_FIRST || mode == FIND_LAST {
+        item.to_le_bytes()
+    } else {
+        if !value.is_number() {
             return None;
         }
-        return search(range, mode, |i| number_at(data, i * size, kind).is_nan());
+        let wanted = value.to_f64();
+        if wanted.is_nan() {
+            if mode == FIND_FIRST || mode == FIND_LAST {
+                return None;
+            }
+            return range.into_iter().find(|&i| number_at(data, i * size, kind).is_nan());
+        }
+        if wanted == 0.0 && matches!(kind, TypedArrayKind::Float16 | TypedArrayKind::Float32 | TypedArrayKind::Float64) {
+            let is_zero = |&i: &usize| number_at(data, i * size, kind) == 0.0;
+            return if mode == FIND_LAST { range.rev().find(is_zero) } else { range.into_iter().find(is_zero) };
+        }
+        let item = encode(value, kind, heap);
+        if number_at(&item, 0, kind) != wanted {
+            return None;
+        }
+        item
+    };
+    fn search<const N: usize>(bytes: &[u8], item: &[u8; 8], mode: i32) -> Option<usize> {
+        let chunks = bytes.as_chunks::<N>().0;
+        let key: &[u8; N] = item[..N].try_into().unwrap();
+        if mode == FIND_LAST { chunks.iter().rposition(|v| v == key) } else { chunks.iter().position(|v| v == key) }
     }
-    search(range, mode, |i| number_at(data, i * size, kind) == wanted)
+    let bytes = &data[range.start * size..range.end * size];
+    let offset = match size {
+        1 => search::<1>(bytes, &item, mode),
+        2 => search::<2>(bytes, &item, mode),
+        4 => search::<4>(bytes, &item, mode),
+        8 => search::<8>(bytes, &item, mode),
+        _ => unreachable!(),
+    };
+    offset.map(|i| range.start + i)
 }
 
 fn join(array: GcRef, separator: StrRef, heap: &Heap, strings: &StringPool) -> Option<JsString> {
@@ -254,39 +295,30 @@ fn join(array: GcRef, separator: StrRef, heap: &Heap, strings: &StringPool) -> O
     }
     let size = kind.elem_size();
     let data = &b.data[start..start + len * size];
-    let text = |i: usize| -> String {
-        match kind {
-            TypedArrayKind::BigInt64 | TypedArrayKind::BigUint64 => {
-                let mut bytes = [0; 8];
-                bytes.copy_from_slice(&data[i * 8..i * 8 + 8]);
-                if kind == TypedArrayKind::BigInt64 { i64::from_le_bytes(bytes).to_string() } else { u64::from_le_bytes(bytes).to_string() }
-            }
-            TypedArrayKind::Float16 | TypedArrayKind::Float32 | TypedArrayKind::Float64 => js_number_to_string(number_at(data, i * size, kind)),
-            _ => (number_at(data, i * size, kind) as i64).to_string(),
+    let mut out = JsString::Latin1(Vec::with_capacity(len));
+    for i in 0..len {
+        if i > 0 {
+            out.push_string(separator);
         }
-    };
-    Some(match separator {
-        JsString::Latin1(separator) => {
-            let mut out: Vec<u8> = Vec::new();
-            for i in 0..len {
-                if i > 0 {
-                    out.extend_from_slice(separator);
-                }
-                out.extend_from_slice(text(i).as_bytes());
+        if is_big(kind) {
+            let bytes = data[i * 8..i * 8 + 8].try_into().unwrap();
+            let text = if kind == TypedArrayKind::BigInt64 {
+                i64::from_le_bytes(bytes).to_string()
+            } else {
+                u64::from_le_bytes(bytes).to_string()
+            };
+            out.push_latin1(text.as_bytes());
+        } else {
+            let n = number_at(data, i * size, kind);
+            let int = n as i32;
+            if int as f64 == n {
+                out.push_latin1(crate::value::decimal_i32(int, &mut [0; 11]));
+            } else {
+                out.push_latin1(js_number_to_string(n).as_bytes());
             }
-            JsString::Latin1(out)
         }
-        JsString::Utf16(separator) => {
-            let mut out: Vec<u16> = Vec::new();
-            for i in 0..len {
-                if i > 0 {
-                    out.extend_from_slice(separator);
-                }
-                out.extend(text(i).bytes().map(u16::from));
-            }
-            JsString::from_utf16(&out)
-        }
-    })
+    }
+    Some(out)
 }
 
 // --- JSON.stringify ---
@@ -338,13 +370,7 @@ impl JsonWriter<'_> {
             if value.is_bigint() || value.is_empty() {
                 return None;
             }
-            if value.is_int32() {
-                self.out.extend(value.as_i32_unchecked().to_string().bytes().map(u16::from));
-                return Some(true);
-            }
-            let Some(text) = json_stringify_val(value, self.strings) else { return Some(false) };
-            self.out.extend_from_slice(&text);
-            return Some(true);
+            return Some(json_primitive(value, self.strings, &mut self.out));
         };
         // An object that contains itself ends in the JS version, which throws. Shared objects can grow without bound.
         if self.open.len() >= MAX_NESTING / 4

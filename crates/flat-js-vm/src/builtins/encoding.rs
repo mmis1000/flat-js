@@ -31,6 +31,34 @@ fn utf8(s: &JsString) -> Vec<u8> {
     }
 }
 
+/// Encode complete code points directly into the caller's view. The two counts
+/// are in UTF-16 code units and bytes respectively.
+fn encode_into(text: &JsString, dst: &mut [u8]) -> (usize, usize) {
+    fn write(chars: impl Iterator<Item = char>, dst: &mut [u8]) -> (usize, usize) {
+        let (mut read, mut written) = (0, 0);
+        for ch in chars {
+            if ch.len_utf8() > dst.len() - written {
+                break;
+            }
+            written += ch.encode_utf8(&mut dst[written..]).len();
+            read += ch.len_utf16();
+        }
+        (read, written)
+    }
+    match text {
+        JsString::Latin1(b) => {
+            let prefix = &b[..b.len().min(dst.len())];
+            if prefix.is_ascii() {
+                dst[..prefix.len()].copy_from_slice(prefix);
+                (prefix.len(), prefix.len())
+            } else {
+                write(prefix.iter().copied().map(char::from), dst)
+            }
+        }
+        JsString::Utf16(u) => write(char::decode_utf16(u.iter().copied()).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)), dst),
+    }
+}
+
 /// The bytes of a typed array, `DataView` or `ArrayBuffer`
 pub(crate) fn bytes_of(v: JsValue, heap: &Heap) -> Option<&[u8]> {
     let (buffer, view) = match heap.get(v.as_obj()?) {
@@ -46,18 +74,26 @@ pub(crate) fn bytes_of(v: JsValue, heap: &Heap) -> Option<&[u8]> {
     }
 }
 
+fn latin1_result(bytes: &[u8], strings: &mut StringPool) -> JsValue {
+    if bytes.len() > MAX_STRING_LEN { JsValue::UNDEFINED } else { JsValue::from_str(strings.intern_latin1(bytes)) }
+}
+
 fn text_result(text: JsString, strings: &mut StringPool) -> JsValue {
     if text.len() > MAX_STRING_LEN { JsValue::UNDEFINED } else { JsValue::from_str(strings.intern_js(text)) }
 }
 
 /// Decode UTF-8, with U+FFFD for what is not valid. Returns the length of a character at the end that is not complete.
 fn decode_utf8(mut bytes: &[u8], fatal: bool, stream: bool) -> Option<(JsString, usize)> {
-    if bytes.is_ascii() {
-        return Some((JsString::Latin1(bytes.to_vec()), 0));
-    }
     let mut units: Vec<u16> = Vec::with_capacity(bytes.len());
     let mut rest = 0;
-    while let Err(error) = core::str::from_utf8(bytes) {
+    loop {
+        let error = match core::str::from_utf8(bytes) {
+            Ok(text) => {
+                units.extend(text.encode_utf16());
+                break;
+            }
+            Err(error) => error,
+        };
         let (valid, tail) = bytes.split_at(error.valid_up_to());
         units.extend(core::str::from_utf8(valid).unwrap_or_default().encode_utf16());
         bytes = match error.error_len() {
@@ -75,51 +111,74 @@ fn decode_utf8(mut bytes: &[u8], fatal: bool, stream: bool) -> Option<(JsString,
             units.push(0xFFFD);
         }
     }
-    units.extend(core::str::from_utf8(bytes).unwrap_or_default().encode_utf16());
-    Some((JsString::from_utf16(&units), rest))
+    Some((JsString::Utf16(units), rest))
 }
+
+const BASE64_DIGITS: [u8; 256] = {
+    let mut digits = [u8::MAX; 256];
+    let mut i = 0;
+    while i < BASE64.len() {
+        digits[BASE64[i] as usize] = i as u8;
+        i += 1;
+    }
+    digits
+};
 
 fn from_base64(text: &JsString) -> Option<Vec<u8>> {
     let JsString::Latin1(text) = text else { return None };
-    let mut digits: Vec<u8> = text.iter().copied().filter(|c| !matches!(c, b' ' | b'\t' | b'\n' | 0x0C | b'\r')).collect();
+    let filtered;
+    let mut digits = if text.iter().any(u8::is_ascii_whitespace) {
+        filtered = text.iter().copied().filter(|c| !c.is_ascii_whitespace()).collect::<Vec<_>>();
+        filtered.as_slice()
+    } else {
+        text.as_slice()
+    };
     if digits.len() % 4 == 0 {
-        for _ in 0..2 {
-            if digits.last() == Some(&b'=') {
-                digits.pop();
-            }
-        }
+        digits = digits.strip_suffix(b"==").or_else(|| digits.strip_suffix(b"=")).unwrap_or(digits);
     }
-    if digits.len() % 4 == 1 {
+    let (blocks, tail) = digits.as_chunks::<4>();
+    if tail.len() == 1 {
         return None;
     }
-    let mut out = Vec::with_capacity(digits.len() / 4 * 3 + 2);
-    let (mut bits, mut count) = (0u32, 0);
-    for c in digits {
-        let digit = match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            _ => return None,
-        };
-        bits = bits << 6 | digit as u32;
-        count += 6;
-        if count >= 8 {
-            count -= 8;
-            out.push((bits >> count) as u8);
+    let mut out = Vec::with_capacity(blocks.len() * 3 + tail.len().saturating_sub(1));
+    let digit = |c: u8| BASE64_DIGITS[c as usize];
+    for &[a, b, c, d] in blocks {
+        let (a, b, c, d) = (digit(a), digit(b), digit(c), digit(d));
+        if a | b | c | d > 63 {
+            return None;
+        }
+        out.extend_from_slice(&[a << 2 | b >> 4, b << 4 | c >> 2, c << 6 | d]);
+    }
+    if !tail.is_empty() {
+        let (a, b) = (digit(tail[0]), digit(tail[1]));
+        let c = tail.get(2).copied().map_or(0, digit);
+        if a | b | c > 63 {
+            return None;
+        }
+        out.push(a << 2 | b >> 4);
+        if tail.len() == 3 {
+            out.push(b << 4 | c >> 2);
         }
     }
     Some(out)
 }
 
 fn to_base64(bytes: &[u8]) -> Vec<u8> {
+    let encode = |a: u8, b: u8, c: u8| [
+        BASE64[(a >> 2) as usize],
+        BASE64[((a & 3) << 4 | b >> 4) as usize],
+        BASE64[((b & 15) << 2 | c >> 6) as usize],
+        BASE64[(c & 63) as usize],
+    ];
+    let (blocks, tail) = bytes.as_chunks::<3>();
     let mut out = Vec::with_capacity(bytes.len().div_ceil(3) * 4);
-    for part in bytes.chunks(3) {
-        let bits = (part[0] as u32) << 16 | (*part.get(1).unwrap_or(&0) as u32) << 8 | *part.get(2).unwrap_or(&0) as u32;
-        for i in 0..4 {
-            out.push(if i <= part.len() { BASE64[(bits >> (18 - 6 * i) & 63) as usize] } else { b'=' });
-        }
+    for &[a, b, c] in blocks {
+        out.extend_from_slice(&encode(a, b, c));
+    }
+    if !tail.is_empty() {
+        let mut end = encode(tail[0], tail.get(1).copied().unwrap_or(0), 0);
+        end[tail.len() + 1..].fill(b'=');
+        out.extend_from_slice(&end);
     }
     out
 }
@@ -145,39 +204,33 @@ pub(super) fn call_encoding(
         }
         // encodeInto(text, target): [units read, bytes written]
         (B_TEXT_ENCODE_INTO, Some(s)) => {
-            let room = bytes_of(arg(1), heap).map_or(0, |b| b.len());
-            let (mut read, mut out) = (0, Vec::new());
-            // A code unit takes at least a byte
-            let units = match strings.get(s) {
-                JsString::Latin1(b) => b.iter().take(room).map(|&b| b as u16).collect(),
-                JsString::Utf16(u) => u[..u.len().min(room + 1)].to_vec(),
-            };
-            for c in char::decode_utf16(units.iter().copied()) {
-                let c = c.unwrap_or('\u{FFFD}');
-                if out.len() + c.len_utf8() > room {
-                    break;
-                }
-                out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
-                read += c.len_utf16();
-            }
-            scan(out.len());
+            let mut counts = (0, 0);
             if let Some(HeapObj::TypedArray(ta)) = arg(1).as_obj().map(|r| heap.get(r)) {
-                let (buffer, at) = (ta.buffer, ta.byte_offset);
-                if let HeapObj::ArrayBuffer(ab) = heap.get_mut(buffer) {
-                    ab.data[at..at + out.len()].copy_from_slice(&out);
+                if let Some(len) = ta.effective_length(heap) {
+                    let (buffer, at) = (ta.buffer, ta.byte_offset);
+                    if let HeapObj::ArrayBuffer(ab) = heap.get_mut(buffer) {
+                        counts = encode_into(strings.get(s), &mut ab.data[at..at + len]);
+                    }
                 }
             }
-            let pair = vec![JsValue::from_i32(read as i32), JsValue::from_i32(out.len() as i32)];
+            let (read, written) = counts;
+            scan(written);
+            let pair = vec![JsValue::from_i32(read as i32), JsValue::from_i32(written as i32)];
             JsValue::from_obj(heap.alloc(HeapObj::Array(JsArray::from_vec(pair, None))))
         }
         // decode(bytes, fatal, stream): [text, length of an incomplete character at the end], or null for an error
         (B_TEXT_DECODE, None) => {
             let bytes = bytes_of(arg(0), heap).unwrap_or_default();
             scan(bytes.len());
-            let Some((text, rest)) = decode_utf8(bytes, arg(1) == JsValue::TRUE, arg(2) == JsValue::TRUE) else {
-                return Ok(JsValue::NULL);
+            let (value, rest) = if bytes.is_ascii() {
+                (latin1_result(bytes, strings), 0)
+            } else {
+                let Some((text, rest)) = decode_utf8(bytes, arg(1) == JsValue::TRUE, arg(2) == JsValue::TRUE) else {
+                    return Ok(JsValue::NULL);
+                };
+                (text_result(text, strings), rest)
             };
-            let pair = vec![text_result(text, strings), JsValue::from_i32(rest as i32)];
+            let pair = vec![value, JsValue::from_i32(rest as i32)];
             JsValue::from_obj(heap.alloc(HeapObj::Array(JsArray::from_vec(pair, None))))
         }
         // Both return null for text that is not valid
@@ -209,7 +262,7 @@ pub(super) fn call_encoding(
         (B_BYTES_TO_TEXT, _) => {
             let bytes = bytes_of(arg(0), heap).unwrap_or_default();
             scan(bytes.len());
-            text_result(JsString::Latin1(bytes.to_vec()), strings)
+            latin1_result(bytes, strings)
         }
         // received(index): a `Uint8Array` that came with the last message of the host. It can be taken once.
         (B_BYTES_RECEIVED, _) => {
