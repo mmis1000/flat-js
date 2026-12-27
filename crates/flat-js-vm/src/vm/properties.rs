@@ -898,10 +898,17 @@ impl Vm {
         match desc.kind {
             PropKind::Data { value, .. } => PropGet::Value(value),
             PropKind::Accessor { get, .. } => match get {
+                // Sloppy functions do not tell who called them
+                Some(g) if self.is_hidden_caller(g, receiver) => PropGet::Value(JsValue::UNDEFINED),
                 Some(g) => PropGet::Getter(g, receiver),
                 None => PropGet::Value(JsValue::UNDEFINED),
             },
         }
+    }
+
+    /// Whether `accessor` is the one of `Function.prototype.caller` or `arguments`, and `function` a sloppy function
+    fn is_hidden_caller(&self, accessor: GcRef, function: JsValue) -> bool {
+        self.is_native(JsValue::from_obj(accessor), crate::builtins::B_THROW_TYPE_ERROR) && function.as_obj().is_some_and(|r| self.is_legacy_function(r))
     }
 
     pub(super) fn set_property_or_env(
@@ -1263,6 +1270,7 @@ impl Vm {
             }
         }
         match self.lookup_proto_prop(Some(start), k).map(|d| d.kind) {
+            Some(PropKind::Accessor { set: Some(setter), .. }) if self.is_hidden_caller(setter, receiver) => Ok(Some(PropSet::Done)),
             Some(PropKind::Accessor { set: Some(setter), .. }) => Ok(Some(PropSet::Setter(setter, receiver, val))),
             Some(PropKind::Accessor { set: None, .. }) => self.set_fails("Cannot set property which has only a getter").map(Some),
             Some(PropKind::Data { writable: false, .. }) => self.set_fails("Cannot assign to read only property").map(Some),

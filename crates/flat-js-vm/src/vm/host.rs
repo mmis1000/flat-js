@@ -70,13 +70,7 @@ impl Vm {
             let (_, resolve) = self.heap.wait_resolvers.remove(at);
             let value = JsValue::from_str(self.strings.intern_str(if timed_out { "timed-out" } else { "ok" }));
             let target_promise = self.alloc_promise(0, JsValue::UNDEFINED);
-            let script = self.active_script();
-            self.microtasks.push_back(Microtask {
-                reaction: PromiseReaction::Then { target_promise, on_fulfilled: resolve.as_obj(), on_rejected: None },
-                is_rejected: false,
-                value,
-                script,
-            });
+            self.queue_job(PromiseReaction::Then { target_promise, on_fulfilled: resolve.as_obj(), on_rejected: None }, false, value);
         }
         if self.microtasks.is_empty() {
             self.queue_finalizer();
@@ -90,13 +84,7 @@ impl Vm {
     pub(super) fn queue_finalizer(&mut self) {
         let Some((callback, held)) = self.heap.next_finalized() else { return };
         let target_promise = self.alloc_promise(0, JsValue::UNDEFINED);
-        let script = self.active_script();
-        self.microtasks.push_back(Microtask {
-            reaction: PromiseReaction::Then { target_promise, on_fulfilled: callback.as_obj(), on_rejected: None },
-            is_rejected: false,
-            value: held,
-            script,
-        });
+        self.queue_job(PromiseReaction::Then { target_promise, on_fulfilled: callback.as_obj(), on_rejected: None }, false, held);
     }
 
     /// Resume after `StepResult::HostCall` by throwing a JS error value.

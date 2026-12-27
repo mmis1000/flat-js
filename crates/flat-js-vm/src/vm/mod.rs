@@ -162,6 +162,8 @@ pub(crate) struct Microtask {
     value: JsValue,
     /// The program that is active while no function runs in the job
     script: usize,
+    /// The realm of the function that the job calls
+    realm_id: u16,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -407,6 +409,8 @@ const AWAIT_RETURN: u8 = 5;
 const AWAIT_RETURN_TO_DELEGATE: u8 = 6;
 /// The result of `return()` of a delegate that has no `throw`
 const AWAIT_DELEGATE_CLOSE: u8 = 7;
+/// The result of a method of `await using`. This is in the `try` frame, not in the generator.
+const AWAIT_DISPOSAL: u8 = 8;
 
 /// What `[arrayStep]` in the JS built-ins gives for each item
 const ARRAY_STEP_VALUES: i32 = 0;
@@ -727,6 +731,7 @@ pub(crate) struct PromiseResolveCtorCont {
     pub awaited: JsValue,
     pub saved_sp: usize,
     pub next_pc: usize,
+    pub awaiting: u8,
     pub caller: Caller,
 }
 

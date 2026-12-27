@@ -40,7 +40,7 @@ impl Vm {
                 self.restore_dispose_resource_caller(&dc);
                 if dc.is_async {
                     let await_val = if dc.is_fallback { JsValue::UNDEFINED } else { ret_val };
-                    let _ = self.suspend_for_disposal_await(await_val, dc.op_pc);
+                    let _ = self.await_disposal(await_val, dc.op_pc);
                 }
             }
             NativeContinuation::UpdateOp(uc) => {
@@ -144,17 +144,7 @@ impl Vm {
                 self.sp = stg.saved_sp;
                 if let Some(then_fn) = ret_val.as_obj() {
                     if self.is_callable_ref(then_fn) {
-                        let script = self.active_script();
-                        self.microtasks.push_back(Microtask {
-                            reaction: PromiseReaction::ResolveThenable {
-                                target_promise: stg.promise_ref,
-                                thenable: stg.thenable,
-                                then_fn,
-                            },
-                            is_rejected: false,
-                            value: JsValue::UNDEFINED,
-                            script,
-                        });
+                        self.queue_job(PromiseReaction::ResolveThenable { target_promise: stg.promise_ref, thenable: stg.thenable, then_fn }, false, JsValue::UNDEFINED);
                         return;
                     }
                 }

@@ -127,6 +127,8 @@ impl Vm {
                         saved_eval_result: JsValue::UNDEFINED,
                         disposables_id: 0,
                         awaiting_disposal: false,
+                        needs_await: false,
+                        has_awaited: false,
                     });
                 }
                 op::THROW_REFERENCE_ERROR => {
@@ -205,6 +207,21 @@ impl Vm {
                     } else {
                         None
                     };
+                    let must_await = self.try_frames.last().is_some_and(|tf| tf.needs_await && !tf.has_awaited);
+                    if must_await && !matches!(next_res, Some((_, _, true, _))) {
+                        if let (Some(resource), Some((_, list))) = (next_res, self.disposables.iter_mut().find(|(i, _)| *i == disp_id)) {
+                            list.push(resource);
+                        }
+                        if let Some(tf) = self.try_frames.last_mut() {
+                            tf.needs_await = false;
+                        }
+                        sync_to_self!();
+                        if let Some(result) = self.begin_await(JsValue::UNDEFINED, op_pc, AWAIT_DISPOSAL) {
+                            return result;
+                        }
+                        sync_from_self!();
+                        continue;
+                    }
                     if let Some((val, method_opt, is_async, is_fallback)) = next_res {
                         if let Some(m_ref) = method_opt {
                             pc = op_pc;
@@ -232,8 +249,8 @@ impl Vm {
                                     self.sp = slot;
                                     if is_async {
                                         let await_val = if is_fallback { JsValue::UNDEFINED } else { ret_v };
-                                        if let Some(done_v) = self.suspend_for_disposal_await(await_val, op_pc) {
-                                            return StepResult::Done(done_v);
+                                        if let Some(result) = self.await_disposal(await_val, op_pc) {
+                                            return result;
                                         }
                                     }
                                     sync_from_self!();
@@ -244,8 +261,8 @@ impl Vm {
                                     self.sp = slot;
                                     if is_async && is_fallback {
                                         let rej_p = self.alloc_promise(PROMISE_REJECTED, err);
-                                        if let Some(done_v) = self.suspend_for_disposal_await(JsValue::from_obj(rej_p), op_pc) {
-                                            return StepResult::Done(done_v);
+                                        if let Some(result) = self.await_disposal(JsValue::from_obj(rej_p), op_pc) {
+                                            return result;
                                         }
                                     } else {
                                         self.record_disposal_error(err);
@@ -253,20 +270,18 @@ impl Vm {
                                     sync_from_self!();
                                 }
                             }
-                        } else if is_async {
-                            pc = op_pc;
-                            sync_to_self!();
-                            if let Some(done_v) = self.suspend_for_disposal_await(JsValue::UNDEFINED, op_pc) {
-                                return StepResult::Done(done_v);
-                            }
-                            sync_from_self!();
                         } else {
+                            if let Some(tf) = self.try_frames.last_mut() {
+                                tf.needs_await = true;
+                            }
                             pc = op_pc;
                         }
                     } else if disp_id != 0 {
                         self.disposables.retain(|(i, _)| *i != disp_id);
                         if let Some(tf) = self.try_frames.last_mut() {
                             tf.disposables_id = 0;
+                            tf.needs_await = false;
+                            tf.has_awaited = false;
                         }
                     }
                 }

@@ -33,12 +33,13 @@ impl Vm {
             if tf.resolve_kind == ResolveKind::Throw {
                 let prev = tf.value;
                 let mut sup = JsObject::new(Some(self.realm.suppressed_error_proto));
+                sup.is_error = true;
                 let ke = PropKey::Str(self.strings.intern_str("error"));
                 let ks = PropKey::Str(self.strings.intern_str("suppressed"));
                 let km = PropKey::Str(self.wk.message);
                 let msg = JsValue::from_str(self.strings.intern_str("An error was suppressed during disposal."));
-                prop_list_define(&mut sup.props, ke, PropDesc::data(err));
-                prop_list_define(&mut sup.props, ks, PropDesc::data(prev));
+                prop_list_define(&mut sup.props, ke, PropDesc::method(err, false));
+                prop_list_define(&mut sup.props, ks, PropDesc::method(prev, false));
                 prop_list_define(&mut sup.props, km, PropDesc::method(msg, false));
                 tf.value = JsValue::from_obj(self.heap.alloc(HeapObj::Object(sup)));
             } else {
@@ -48,84 +49,12 @@ impl Vm {
         }
     }
 
-    pub(super) fn suspend_for_disposal_await(&mut self, awaited: JsValue, op_pc: usize) -> Option<JsValue> {
-        let (awaited_p, value) = match awaited.as_obj() {
-            Some(r) if matches!(self.heap.get(r), HeapObj::Promise(_)) => (r, None),
-            _ => self.promise_to_await(awaited),
-        };
-        let done = self.suspend_until_disposed(awaited_p, op_pc);
-        self.resolve_after_leaving(awaited_p, value);
-        if self.pc == usize::MAX { done.or(Some(self.last_result)) } else { None }
-    }
-
-    fn suspend_until_disposed(&mut self, awaited_p: GcRef, op_pc: usize) -> Option<JsValue> {
+    /// `Await(value)` of a disposal, after which `DisposeResources` runs again
+    pub(super) fn await_disposal(&mut self, value: JsValue, op_pc: usize) -> Option<StepResult> {
         if let Some(tf) = self.try_frames.last_mut() {
-            tf.awaiting_disposal = true;
+            tf.has_awaited = true;
         }
-        if let Some(gc) = self.gen_callers.pop() {
-            let saved_stack = self.stack[gc.gen_sp_base..self.sp].to_vec();
-            let saved_try_frames: Vec<TryFrame> = self.try_frames.drain(gc.gen_try_base..).map(|mut tf| {
-                tf.saved_sp = tf.saved_sp.saturating_sub(gc.gen_sp_base);
-                tf
-            }).collect();
-            let async_p = match self.heap.get_mut(gc.gen_ref) {
-                HeapObj::Generator(g) => {
-                    g.state = GEN_SUSPENDED_YIELD;
-                    g.prog_id = self.prog_id;
-                    g.pc = op_pc;
-                    g.scope = self.scope;
-                    g.strict = self.strict;
-                    g.saved_stack = saved_stack;
-                    g.saved_try_frames = saved_try_frames;
-                    g.async_promise.unwrap_or(awaited_p)
-                }
-                _ => awaited_p,
-            };
-            self.attach_promise_reaction(awaited_p, PromiseReaction::ResumeAsync { gen_ref: gc.gen_ref });
-            self.restore_caller(gc.caller);
-            self.pc = gc.caller_pc;
-            if let Some(cidx) = gc.cont_idx {
-                self.resume_native_continuation(cidx, JsValue::from_obj(async_p));
-                return None;
-            }
-            if self.pc == usize::MAX {
-                return Some(JsValue::UNDEFINED);
-            }
-            self.sp = gc.ret_dst;
-            self.ensure_stack(self.sp + 1);
-            self.stack[self.sp] = JsValue::from_obj(async_p);
-            self.sp += 1;
-            None
-        } else {
-            let saved_stack = self.stack[0..self.sp].to_vec();
-            let saved_try_frames: Vec<TryFrame> = self.try_frames.drain(..).collect();
-            let tla_p = self.alloc_promise(PROMISE_PENDING, JsValue::UNDEFINED);
-            let gen_ref = self.heap.alloc(HeapObj::Generator(JsGenerator {
-                state: GEN_SUSPENDED_YIELD,
-                prog_id: self.prog_id,
-                pc: op_pc,
-                scope: self.scope,
-                this_val: self.this_val,
-                callee: self.callee,
-                strict: self.strict,
-                saved_args: Vec::new(),
-                saved_stack,
-                saved_try_frames,
-                pending_resume_kind: GEN_RESUME_NEXT,
-                pending_resume_val: JsValue::UNDEFINED,
-                async_promise: Some(tla_p),
-                async_queue: Vec::new(),
-                delegate: None,
-                delegate_next: None,
-                is_async_gen: false,
-                awaiting: AWAIT_NONE,
-                proto: Some(self.realm.generator_proto),
-            }));
-            self.attach_promise_reaction(awaited_p, PromiseReaction::ResumeAsync { gen_ref });
-            self.last_result = JsValue::from_obj(tla_p);
-            self.pc = usize::MAX;
-            Some(self.last_result)
-        }
+        self.begin_await(value, op_pc, AWAIT_DISPOSAL)
     }
 
     pub(super) fn finish_disposable_method(&mut self, dm: DisposableMethodCont, method: JsValue) {

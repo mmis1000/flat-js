@@ -36,14 +36,24 @@ impl Vm {
             self.settle_promise(promise, false, value);
         } else {
             // Nothing can be called on the way to the host
-            let script = self.active_script();
-            self.microtasks.push_back(Microtask {
-                reaction: PromiseReaction::Then { target_promise: promise, on_fulfilled: None, on_rejected: None },
-                is_rejected: false,
-                value,
-                script,
-            });
+            self.queue_job(PromiseReaction::Then { target_promise: promise, on_fulfilled: None, on_rejected: None }, false, value);
         }
+    }
+
+    pub(super) fn new_job(&self, reaction: PromiseReaction, is_rejected: bool, value: JsValue) -> Microtask {
+        let function = match reaction {
+            PromiseReaction::Then { on_fulfilled, on_rejected, .. } => if is_rejected { on_rejected } else { on_fulfilled },
+            PromiseReaction::ResolveThenable { then_fn, .. } => Some(then_fn),
+            _ => None,
+        };
+        // The proxy that is called may be revoked before the job runs
+        let realm_id = function.filter(|&f| !self.is_revoked_function(f)).map_or(self.cur_realm_id, |f| self.function_realm_id(f));
+        Microtask { reaction, is_rejected, value, script: self.active_script(), realm_id }
+    }
+
+    pub(super) fn queue_job(&mut self, reaction: PromiseReaction, is_rejected: bool, value: JsValue) {
+        let job = self.new_job(reaction, is_rejected, value);
+        self.microtasks.push_back(job);
     }
 
     pub(super) fn settle_promise(&mut self, promise_ref: GcRef, is_reject: bool, value: JsValue) {
@@ -61,17 +71,7 @@ impl Vm {
                     Ok(PropGet::Value(then_val)) => {
                         if let Some(then_fn) = then_val.as_obj() {
                             if self.is_callable_ref(then_fn) {
-                                let script = self.active_script();
-                                self.microtasks.push_back(Microtask {
-                                    reaction: PromiseReaction::ResolveThenable {
-                                        target_promise: promise_ref,
-                                        thenable: vr,
-                                        then_fn,
-                                    },
-                                    is_rejected: false,
-                                    value: JsValue::UNDEFINED,
-                                    script,
-                                });
+                                self.queue_job(PromiseReaction::ResolveThenable { target_promise: promise_ref, thenable: vr, then_fn }, false, JsValue::UNDEFINED);
                                 return;
                             }
                         }
@@ -100,17 +100,7 @@ impl Vm {
                                 self.sp = saved_sp;
                                 if let Some(then_fn) = then_val.as_obj() {
                                     if self.is_callable_ref(then_fn) {
-                                        let script = self.active_script();
-                                        self.microtasks.push_back(Microtask {
-                                            reaction: PromiseReaction::ResolveThenable {
-                                                target_promise: promise_ref,
-                                                thenable: vr,
-                                                then_fn,
-                                            },
-                                            is_rejected: false,
-                                            value: JsValue::UNDEFINED,
-                                            script,
-                                        });
+                                        self.queue_job(PromiseReaction::ResolveThenable { target_promise: promise_ref, thenable: vr, then_fn }, false, JsValue::UNDEFINED);
                                         return;
                                     }
                                 }
@@ -151,17 +141,7 @@ impl Vm {
                                 self.sp = saved_sp;
                                 if let Some(then_fn) = then_val.as_obj() {
                                     if self.is_callable_ref(then_fn) {
-                                        let script = self.active_script();
-                                        self.microtasks.push_back(Microtask {
-                                            reaction: PromiseReaction::ResolveThenable {
-                                                target_promise: promise_ref,
-                                                thenable: vr,
-                                                then_fn,
-                                            },
-                                            is_rejected: false,
-                                            value: JsValue::UNDEFINED,
-                                            script,
-                                        });
+                                        self.queue_job(PromiseReaction::ResolveThenable { target_promise: promise_ref, thenable: vr, then_fn }, false, JsValue::UNDEFINED);
                                         return;
                                     }
                                 }
@@ -201,13 +181,7 @@ impl Vm {
             self.note_rejection(promise_ref);
         }
         for reaction in reactions {
-            let script = self.active_script();
-            self.microtasks.push_back(Microtask {
-                reaction,
-                is_rejected: is_reject,
-                value,
-                script,
-            });
+            self.queue_job(reaction, is_reject, value);
         }
     }
 
@@ -258,13 +232,7 @@ impl Vm {
             _ => None,
         };
         if let Some((is_rejected, value)) = settled {
-            let script = self.active_script();
-            self.microtasks.push_back(Microtask {
-                reaction,
-                is_rejected,
-                value,
-                script,
-            });
+            self.queue_job(reaction, is_rejected, value);
         }
     }
 
@@ -316,7 +284,18 @@ impl Vm {
                 self.stack[ex_arg_start + 1] = JsValue::from_obj(rej_fn);
                 self.sp = ex_arg_start + 2;
                 let before_frames = self.frames.len();
-                match self.invoke_callable(executor, JsValue::UNDEFINED, ex_arg_start, 2, ex_arg_start, INVOKE_APPLY, false) {
+                // The frame of anything but an ordinary function has other things to do when it is left
+                let is_ordinary = matches!(executor.as_obj().map(|r| self.heap.get(r)), Some(HeapObj::Fn(f)) if f.fn_type < fn_type::GENERATOR_DECLARATION);
+                let hook = if is_ordinary { None } else { self.root_hook("[runExecutor]") };
+                let (function, argc) = match hook {
+                    Some(hook) => {
+                        self.stack[ex_arg_start + 2] = executor;
+                        self.sp += 1;
+                        (JsValue::from_obj(hook), 3)
+                    }
+                    None => (executor, 2),
+                };
+                match self.invoke_callable(function, JsValue::UNDEFINED, ex_arg_start, argc, ex_arg_start, INVOKE_APPLY, false) {
                     CallOutcome::EnteredFrame => {
                         if let Some(f) = self.frames.get_mut(before_frames) {
                             f.restore_sp = ret_dst + 1;
@@ -418,7 +397,16 @@ impl Vm {
     }
 
     /// Drain all queued Promise / async-await microtasks up to `fuel` instructions.
-    pub fn drain_microtasks(&mut self, mut fuel: u32) -> StepResult {
+    pub fn drain_microtasks(&mut self, fuel: u32) -> StepResult {
+        let result = self.run_microtasks(fuel);
+        if !self.active_microtask_running {
+            // Jobs run in the realm of their function, and what is idle is in the first one
+            self.switch_realm(0);
+        }
+        result
+    }
+
+    fn run_microtasks(&mut self, mut fuel: u32) -> StepResult {
         self.fuel_left = fuel;
         if self.active_microtask_running {
             match self.step(fuel) {
@@ -448,6 +436,7 @@ impl Vm {
         }
         while let Some(mt) = self.next_microtask() {
             self.job_script = mt.script;
+            self.switch_realm(mt.realm_id);
             match mt.reaction {
                 PromiseReaction::Then { target_promise, on_fulfilled, on_rejected } => {
                     let handler = if mt.is_rejected { on_rejected } else { on_fulfilled };
@@ -637,28 +626,23 @@ impl Vm {
                         _ => None,
                     };
                     let Some((gstate, (rk, av, step_p))) = next_req else { continue; };
-                    if gstate == GEN_COMPLETED {
-                        if rk == GEN_RESUME_THROW {
-                            self.settle_promise(step_p, true, av);
-                        } else {
-                            let v = if rk == GEN_RESUME_RETURN { av } else { JsValue::UNDEFINED };
-                            let res = self.make_iter_result(v, true);
-                            self.settle_promise(step_p, false, res);
-                        }
-                        self.enqueue_async_gen_drain_if_needed(gen_ref);
-                        continue;
-                    }
-                    if gstate == GEN_SUSPENDED_START && (rk == GEN_RESUME_THROW || rk == GEN_RESUME_RETURN) {
+                    if gstate == GEN_COMPLETED || (gstate == GEN_SUSPENDED_START && rk != GEN_RESUME_NEXT) {
                         if let HeapObj::Generator(g) = self.heap.get_mut(gen_ref) {
                             g.state = GEN_COMPLETED;
                         }
-                        if rk == GEN_RESUME_THROW {
-                            self.settle_promise(step_p, true, av);
-                        } else {
-                            let res = self.make_iter_result(av, true);
-                            self.settle_promise(step_p, false, res);
+                        if rk == GEN_RESUME_RETURN {
+                            let (hook, request) = self.async_gen_return_request(gen_ref, av, step_p);
+                            let target_promise = self.alloc_promise(PROMISE_PENDING, JsValue::UNDEFINED);
+                            let job = self.new_job(PromiseReaction::Then { target_promise, on_fulfilled: hook, on_rejected: None }, false, request);
+                            self.microtasks.push_front(job);
+                            continue;
                         }
                         self.enqueue_async_gen_drain_if_needed(gen_ref);
+                        let is_throw = rk == GEN_RESUME_THROW;
+                        let value = if is_throw { av } else { self.make_iter_result(JsValue::UNDEFINED, true) };
+                        if let Some(res) = self.settle_from_microtask(step_p, is_throw, value, fuel) {
+                            return res;
+                        }
                         continue;
                     }
                     if let HeapObj::Generator(g) = self.heap.get_mut(gen_ref) {
@@ -711,20 +695,5 @@ impl Vm {
             self.fuel_left = fuel;
         }
         StepResult::Done(self.last_result)
-    }
-
-    pub(super) fn resume_promise_resolve_ctor(&mut self, prc: PromiseResolveCtorCont, ctor_val: JsValue) {
-        self.restore_caller(prc.caller);
-        self.pc = prc.next_pc;
-        self.sp = prc.saved_sp;
-        let (awaited_p, value) = if ctor_val == JsValue::from_obj(self.realm.promise_ctor) {
-            (prc.awaited.as_obj().unwrap(), None)
-        } else {
-            self.promise_to_await(prc.awaited)
-        };
-        if let Some(done_val) = self.finish_await_on_promise(awaited_p, value) {
-            self.last_result = done_val;
-            self.pc = usize::MAX;
-        }
     }
 }

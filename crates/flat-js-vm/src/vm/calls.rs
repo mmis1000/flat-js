@@ -978,7 +978,7 @@ impl Vm {
         p.props.as_ref().map_or(true, |l| l.is_empty())
             && p.proto == Some(self.realm.promise_proto)
             && value.as_obj().map_or(false, |c| {
-                native(c) == B_PROMISE_CTOR
+                c == self.realm.promise_ctor
                     && matches!(own(c, PropKey::Sym(crate::heap::SYM_SPECIES)), Some(PropKind::Accessor { get: Some(g), .. })
                         if native(g) == crate::builtins::B_ITER_SELF)
             })

@@ -174,6 +174,8 @@ pub const B_ASYNC_GEN_NEXT: u16 = 474;
 pub const B_ASYNC_GEN_RETURN: u16 = 475;
 pub const B_ASYNC_GEN_THROW: u16 = 476;
 pub const B_VM_CALL: u16 = 477;
+/// `drainAsyncGenerator(generator)`: a `return()` that it handled is done, so go on with what is queued
+pub const B_VM_DRAIN_ASYNC_GEN: u16 = 504;
 pub const B_DATE_TO_DATE_STRING: u16 = 471;
 pub const B_DATE_TO_TIME_STRING: u16 = 472;
 pub const B_DATE_NOW: u16 = 204;

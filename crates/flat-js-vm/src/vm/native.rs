@@ -501,8 +501,7 @@ impl Vm {
                         B_GEN_RETURN | B_ASYNC_GEN_RETURN => GEN_RESUME_RETURN,
                         _ => GEN_RESUME_NEXT,
                     };
-                    let gen = this_val.as_obj().filter(|&r| matches!(self.heap.get(r), HeapObj::Generator(g) if g.is_async_gen == is_async));
-                    let Some(gen) = gen else {
+                    if !this_val.as_obj().is_some_and(|r| matches!(self.heap.get(r), HeapObj::Generator(g) if g.is_async_gen == is_async)) {
                         let err = make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Generator method called on incompatible receiver");
                         if !is_async {
                             return CallOutcome::Throw(err);
@@ -513,35 +512,25 @@ impl Vm {
                         self.stack[self.sp] = JsValue::from_obj(p);
                         self.sp += 1;
                         return CallOutcome::Returned;
-                    };
-                    if let (B_ASYNC_GEN_RETURN, Some(p)) = (id, arg_val.as_obj()) {
-                        // Reading `constructor` of a promise can run code or fail. The hook does it and calls back.
-                        let waiting = matches!(self.heap.get(gen), HeapObj::Generator(g)
-                            if g.async_promise.is_none() && g.state == GEN_SUSPENDED_YIELD && g.delegate.is_none());
-                        if waiting && matches!(self.heap.get(p), HeapObj::Promise(_)) && !self.is_plain_promise(p) {
-                            if let Some(hook) = self.root_hook("[returnToYield]") {
-                                if arg_count < 2 || self.stack[arg_start + 1] != JsValue::from_obj(hook) {
-                                    return self.invoke_callable(JsValue::from_obj(hook), this_val, arg_start, 1, ret_dst, INVOKE_APPLY, false);
-                                }
-                            }
-                        }
-                    }
-                    if is_async && kind == GEN_RESUME_RETURN && arg_val.is_obj() {
-                        if let HeapObj::Generator(g) = self.heap.get_mut(gen) {
-                            if g.async_promise.is_none() && matches!(g.state, GEN_SUSPENDED_START | GEN_COMPLETED) {
-                                g.state = GEN_COMPLETED;
-                                // There is nothing to run, but the value is still awaited
-                                if let Some(hook) = self.root_hook("[awaitReturn]") {
-                                    return self.invoke_callable(JsValue::from_obj(hook), JsValue::UNDEFINED, arg_start, 1, ret_dst, INVOKE_APPLY, false);
-                                }
-                            }
-                        }
                     }
                     return self.resume_generator(this_val, kind, arg_val, ret_dst, true);
                 }
 
                 // Handle Function.prototype.call / apply non-reentrantly
                 // `__vm__.call(fn, thisArg, ...args)`
+                if id == crate::builtins::B_VM_DRAIN_ASYNC_GEN {
+                    if let Some(gen_ref) = (arg_count > 0).then(|| self.stack[arg_start]).and_then(|v| v.as_obj()) {
+                        if let HeapObj::Generator(g) = self.heap.get_mut(gen_ref) {
+                            g.async_promise = None;
+                        }
+                        self.enqueue_async_gen_drain_if_needed(gen_ref);
+                    }
+                    self.sp = ret_dst;
+                    self.ensure_stack(self.sp + 1);
+                    self.stack[self.sp] = JsValue::UNDEFINED;
+                    self.sp += 1;
+                    return CallOutcome::Returned;
+                }
                 if id == B_VM_CALL {
                     let arg = |i: usize| if i < arg_count { self.stack[arg_start + i] } else { JsValue::UNDEFINED };
                     let skip = arg_count.min(2);
@@ -714,14 +703,6 @@ impl Vm {
                     return CallOutcome::EnteredFrame;
                 }
 
-                // Sloppy functions do not tell who called them
-                if id == crate::builtins::B_THROW_TYPE_ERROR && this_val.as_obj().map_or(false, |r| self.is_legacy_function(r)) {
-                    self.sp = ret_dst;
-                    self.ensure_stack(self.sp + 1);
-                    self.stack[self.sp] = JsValue::UNDEFINED;
-                    self.sp += 1;
-                    return CallOutcome::Returned;
-                }
 
                 // Handle B_FN_PROTO_TO_STRING lazily via static per-program source span table
                 if id == B_FN_PROTO_TO_STRING {

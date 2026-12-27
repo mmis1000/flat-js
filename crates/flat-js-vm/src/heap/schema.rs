@@ -46,7 +46,7 @@ portable_struct! {
     JsIterator { kind, index, done, proto }
     TryFrame {
         saved_scope, saved_sp, state, resolve_kind, value, exit_addr, catch_addr, finally_addr, catch_var, break_addr, break_depth,
-        saved_eval_result, disposables_id, awaiting_disposal,
+        saved_eval_result, disposables_id, awaiting_disposal, needs_await, has_awaited,
     }
     JsGenerator {
         state, prog_id: Running, pc, scope, this_val, callee, strict, saved_args, saved_stack, saved_try_frames, pending_resume_kind,

@@ -51,18 +51,6 @@ def(PromiseCtor, "resolve", function resolve(x) {
 });
 
 const promiseResolveFn = PromiseCtor.resolve;
-// AsyncGenerator.prototype.return at a `yield`, with a promise whose `constructor` may be anything
-const { return: asyncGenReturn, throw: asyncGenThrow } = Object.getPrototypeOf((async function* () {}).prototype);
-__vm__.defineRootHook("[returnToYield]", function returnToYield(value) {
-    let p;
-    try {
-        p = rApply(promiseResolveFn, PromiseCtor, [value]);
-    } catch (e) {
-        return rApply(asyncGenThrow, this, [e]);
-    }
-    return rApply(asyncGenReturn, this, [p, returnToYield]);
-});
-
 def(PromiseCtor, "withResolvers", function withResolvers() {
     const cap = newPromiseCapability(this);
     return { promise: cap.promise, resolve: cap.resolve, reject: cap.reject };
@@ -83,9 +71,28 @@ function settleWith(resolve, reject, value, onFulfilled, onError) {
         reject(e);
     });
 }
-__vm__.defineRootHook("[awaitReturn]", (value) => new PromiseCtor((resolve, reject) => {
-    settleWith(resolve, reject, value, (v) => ({ value: v, done: true }));
-}));
+// AsyncGeneratorAwaitReturn
+const { drainAsyncGenerator } = __vm__;
+__vm__.defineRootHook("[asyncGenReturn]", (request) => {
+    const generator = request[0], resolve = request[1], reject = request[2];
+    const finish = (settle, value) => {
+        settle(value);
+        drainAsyncGenerator(generator);
+    };
+    let p;
+    try {
+        p = rApply(promiseResolveFn, PromiseCtor, [request[4]]);
+    } catch (e) {
+        finish(reject, e);
+        return request[3];
+    }
+    vmThen(p, (value) => finish(resolve, { value, done: true }), (e) => finish(reject, e));
+    return request[3];
+});
+// Calls an executor of `new Promise` that is no ordinary function
+__vm__.defineRootHook("[runExecutor]", (resolve, reject, executor) => {
+    executor(resolve, reject);
+});
 // %AsyncFromSyncIteratorPrototype%
 function asyncFromSync(rec) {
     const { iter } = rec;
@@ -227,7 +234,7 @@ def(PromiseCtor, "all", function all(iterable) {
                 alreadyCalled = true;
                 defineProperty(values, curIdx, { __proto__: null, value: x, writable: true, enumerable: true, configurable: true });
                 remaining--;
-                if (remaining === 0) rApply(cap.resolve, undefined, [values]);
+                if (remaining === 0) return rApply(cap.resolve, undefined, [values]);
             };
             __vm__.setMeta(onFulfilled, "", 1, false);
             nextPromise.then(onFulfilled, cap.reject); // observable
@@ -280,14 +287,14 @@ def(PromiseCtor, "allSettled", function allSettled(iterable) {
                 alreadyCalled = true;
                 defineProperty(values, curIdx, { __proto__: null, value: { status: "fulfilled", value: x }, writable: true, enumerable: true, configurable: true });
                 remaining--;
-                if (remaining === 0) rApply(cap.resolve, undefined, [values]);
+                if (remaining === 0) return rApply(cap.resolve, undefined, [values]);
             };
             const onRejected = (r) => {
                 if (alreadyCalled) return;
                 alreadyCalled = true;
                 defineProperty(values, curIdx, { __proto__: null, value: { status: "rejected", reason: r }, writable: true, enumerable: true, configurable: true });
                 remaining--;
-                if (remaining === 0) rApply(cap.resolve, undefined, [values]);
+                if (remaining === 0) return rApply(cap.resolve, undefined, [values]);
             };
             __vm__.setMeta(onFulfilled, "", 1, false);
             __vm__.setMeta(onRejected, "", 1, false);
@@ -323,7 +330,7 @@ def(PromiseCtor, "any", function any(iterable) {
                 alreadyCalled = true;
                 defineProperty(errors, curIdx, { __proto__: null, value: r, writable: true, enumerable: true, configurable: true });
                 remaining--;
-                if (remaining === 0) rApply(cap.reject, undefined, [allRejected(errors)]);
+                if (remaining === 0) return rApply(cap.reject, undefined, [allRejected(errors)]);
             };
             __vm__.setMeta(onRejected, "", 1, false);
             nextPromise.then(cap.resolve, onRejected); // observable
@@ -375,7 +382,7 @@ def(PromiseCtor, "allKeyed", function allKeyed(promises) {
                 alreadyCalled = true;
                 result[key] = v;
                 remaining--;
-                if (remaining === 0) rApply(cap.resolve, undefined, [result]);
+                if (remaining === 0) return rApply(cap.resolve, undefined, [result]);
             };
             __vm__.setMeta(onFulfilled, "", 1, false);
             nextP.then(onFulfilled, cap.reject); // observable
@@ -424,14 +431,14 @@ def(PromiseCtor, "allSettledKeyed", function allSettledKeyed(promises) {
                 alreadyCalled = true;
                 result[key] = { status: "fulfilled", value: v };
                 remaining--;
-                if (remaining === 0) rApply(cap.resolve, undefined, [result]);
+                if (remaining === 0) return rApply(cap.resolve, undefined, [result]);
             };
             const onRejected = function (r) {
                 if (alreadyCalled) return;
                 alreadyCalled = true;
                 result[key] = { status: "rejected", reason: r };
                 remaining--;
-                if (remaining === 0) rApply(cap.resolve, undefined, [result]);
+                if (remaining === 0) return rApply(cap.resolve, undefined, [result]);
             };
             __vm__.setMeta(onFulfilled, "", 1, false);
             __vm__.setMeta(onRejected, "", 1, false);

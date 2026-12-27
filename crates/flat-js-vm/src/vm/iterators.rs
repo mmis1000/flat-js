@@ -342,7 +342,7 @@ impl Vm {
                     g.delegate_next = None;
                 }
                 if is_ag {
-                    let _ = self.suspend_async_gen_await_return(ys.resume_val, ys.op_pc);
+                    let _ = self.begin_await(ys.resume_val, ys.op_pc, AWAIT_RETURN);
                     return;
                 }
                 self.pc = ys.next_pc;

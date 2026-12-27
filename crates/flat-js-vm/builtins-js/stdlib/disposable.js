@@ -29,10 +29,12 @@ if (typeof DisposableStack === "function") {
         const st = getDsState(this, "use");
         if (st.disposed) throw new ReferenceErrorCtor("DisposableStack has already been disposed");
         if (value === null || value === undefined) return value;
+        // Reading the method can move the resources to another stack
+        const { stack } = st;
         if (!isObj(value)) throw new TypeErrorCtor("DisposableStack.prototype.use requires an object or null/undefined");
         const method = value[symDispose];
         if (!isCallable(method)) throw new TypeErrorCtor("Object is not disposable");
-        vmCall(arrPush, st.stack, { value: value, method: method });
+        vmCall(arrPush, stack, { value: value, method: method });
         return value;
     }, 1);
 
@@ -137,6 +139,7 @@ if (typeof AsyncDisposableStack === "function") {
         if (!isObj(value)) {
             throw new TypeErrorCtor("AsyncDisposableStack.prototype.use requires an object or null/undefined");
         }
+        const { stack } = st;
         let method = value[symAsyncDispose];
         let isSync = false;
         if (method === undefined || method === null) {
@@ -146,7 +149,7 @@ if (typeof AsyncDisposableStack === "function") {
         if (!isCallable(method)) {
             throw new TypeErrorCtor("Object is not async disposable");
         }
-        vmCall(arrPush, st.stack, { value: value, method: method, isSync: isSync });
+        vmCall(arrPush, stack, { value: value, method: method, isSync: isSync });
         return value;
     }, 1);
 
@@ -228,10 +231,15 @@ if (typeof AsyncDisposableStack === "function") {
                 const item = items[i];
                 let res;
                 try {
-                    res = vmCall(item.method, item.value);
-                    if (item.isSync) res = undefined;
-                    res = vmCall(resolvePromise, PromiseCtor, res);
+                    try {
+                        res = vmCall(item.method, item.value);
+                        if (item.isSync) res = undefined;
+                    } catch (e) {
+                        if (!item.isSync) throw e;
+                        res = new PromiseCtor((_, reject) => reject(e));
+                    }
                     hasAwaited = true;
+                    res = vmCall(resolvePromise, PromiseCtor, res);
                 } catch (e) {
                     recordErr(e);
                     step(i - 1);

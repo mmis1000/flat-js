@@ -170,7 +170,7 @@ impl Vm {
                                 self.restore_dispose_resource_caller(&dc);
                                 if dc.is_async && dc.is_fallback {
                                     let rej_p = self.alloc_promise(PROMISE_REJECTED, value);
-                                    let _ = self.suspend_for_disposal_await(JsValue::from_obj(rej_p), dc.op_pc);
+                                    let _ = self.await_disposal(JsValue::from_obj(rej_p), dc.op_pc);
                                 } else {
                                     self.record_disposal_error(value);
                                 }
@@ -232,6 +232,10 @@ impl Vm {
                                 self.restore_caller(prc.caller);
                                 self.pc = prc.next_pc;
                                 self.sp = prc.saved_sp;
+                                if matches!(prc.awaiting, AWAIT_DISPOSAL | AWAIT_RETURN_TO_DELEGATE) {
+                                    self.fail_await(value, prc.next_pc, prc.awaiting);
+                                    return true;
+                                }
                             }
                             NativeContinuation::SettleThenGetter(stg) => {
                                 self.restore_caller(stg.caller);

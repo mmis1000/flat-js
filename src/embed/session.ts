@@ -173,6 +173,8 @@ const TURN_MS = 10
 
 /** The timer for the first promise of `Atomics.waitAsync` that times out. The guest numbers its own timers from 0. */
 const WAIT_TIMER = -1
+/** `setTimeout` takes a signed 32 bit integer */
+const LONGEST_TIMEOUT = 2 ** 31 - 1
 
 const nextTurn = () => new Promise<void>(resolve => { setTimeout(resolve, 0) })
 
@@ -1019,7 +1021,14 @@ export class Session {
     #watchWaits(vm: VmExports) {
         const deadline = vm.vm_wait_deadline(VM)
         this.#stopTimer(WAIT_TIMER)
-        if (deadline >= 0 && deadline < Infinity) this.#startTimer(WAIT_TIMER, Math.max(0, deadline - (this.#options.now ?? Date.now)()))
+        if (deadline < 0 || deadline === Infinity) return
+        const left = Math.max(0, deadline - (this.#options.now ?? Date.now)())
+        if (left <= LONGEST_TIMEOUT) {
+            this.#startTimer(WAIT_TIMER, left)
+        } else {
+            // Look again when the host can count the rest
+            this.#timers.set(WAIT_TIMER, { handle: setTimeout(() => this.#guard(vm => this.#watchWaits(vm)), LONGEST_TIMEOUT), due: Date.now() + left })
+        }
     }
 
     #finishError(error: GuestError) {

@@ -34,7 +34,7 @@ portable_struct! {
     ClassInitFrame { receiver, items, index, skip_finalize, ret_dst, restore_sp, push_receiver, caller_pc, caller }
     DecoratedElement { name, kind, is_static, fn_ref, decorators }
     DecorationState { class_decorators, pending, elements, metadata, result_ctor }
-    Microtask { reaction, is_rejected, value, script: Running }
+    Microtask { reaction, is_rejected, value, script: Running, realm_id }
     GenCallerFrame { gen_ref, gen_sp_base, gen_frame_base, gen_try_base, ret_dst, caller_pc, caller, stop_at_pc, cont_idx }
     VmModuleRecord {
         module_env, module_scope, namespace, deferred_namespace, meta, prog_id: Running, body_offset, status, eval_error, has_tla, eager_deps,
@@ -59,7 +59,7 @@ portable_struct! {
     CreateClassProtoCont { ctor_val, super_ref, name_val, op_pc, next_pc, ret_dst, caller }
     CallAfterGetCont { receiver, ret_dst, method, cache_wrapper, next_pc, caller }
     SettleThenGetterCont { promise_ref, thenable, saved_sp, caller_pc, caller }
-    PromiseResolveCtorCont { awaited, saved_sp, next_pc, caller }
+    PromiseResolveCtorCont { awaited, saved_sp, next_pc, awaiting, caller }
     CallFrame {
         kind, prog_id: Running, pc, scope, arg_base, arg_count, ret_dst, restore_sp, is_top_level, is_eval, saved_eval_result, this_val, callee,
         invoke_type, strict, try_base, realm_id,

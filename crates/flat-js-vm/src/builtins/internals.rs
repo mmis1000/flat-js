@@ -421,6 +421,7 @@ pub fn make_stdlib_internals(
     def_method(heap, strings, function_proto, obj, "parseOffset", B_VM_PARSE_OFFSET, 2);
     def_method(heap, strings, function_proto, obj, "taInfo", B_VM_TA_INFO, 2);
     def_method(heap, strings, function_proto, obj, "call", B_VM_CALL, 2);
+    def_method(heap, strings, function_proto, obj, "drainAsyncGenerator", B_VM_DRAIN_ASYNC_GEN, 1);
     def_method(heap, strings, function_proto, obj, "proxyInfo", B_VM_PROXY_INFO, 1);
     def_method(heap, strings, function_proto, obj, "isError", B_VM_IS_ERROR, 1);
     def_method(heap, strings, function_proto, obj, "isModuleNs", B_VM_IS_MODULE_NS, 1);

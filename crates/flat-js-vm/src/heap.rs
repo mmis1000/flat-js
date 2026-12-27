@@ -1615,6 +1615,9 @@ pub struct TryFrame {
     pub saved_eval_result: JsValue,
     pub disposables_id: u32,
     pub awaiting_disposal: bool,
+    /// Whether there was an `await using` without a method, so that the disposal has to await something
+    pub needs_await: bool,
+    pub has_awaited: bool,
 }
 
 pub const PROMISE_PENDING: u8 = 0;
