@@ -193,6 +193,15 @@ impl Vm {
                     };
                     let this_for_call = self.call_receiver(target);
                     sync_to_self!();
+                    if let Some(outcome) = self.try_tail_call(callee, this_for_call, arg_start, count) {
+                        match outcome {
+                            CallOutcome::EnteredFrame | CallOutcome::Returned => sync_from_self!(),
+                            CallOutcome::HostCall(id) => return StepResult::HostCall(id),
+                            CallOutcome::CompileRequest => return StepResult::CompileRequest,
+                            CallOutcome::Throw(err) => { sync_from_self!(); handle_throw!(err); }
+                        }
+                        continue;
+                    }
                     match self.invoke_callable(callee, this_for_call, arg_start, count, ret_dst, INVOKE_APPLY, op == op::CALL_AS_EVAL) {
                         CallOutcome::EnteredFrame | CallOutcome::Returned => sync_from_self!(),
                         CallOutcome::HostCall(id) => return StepResult::HostCall(id),
@@ -229,6 +238,15 @@ impl Vm {
                     let ret_dst = arg_start - 3;
                     let this_for_call = self.call_receiver(target);
                     sync_to_self!();
+                    if let Some(outcome) = self.try_tail_call(callee, this_for_call, arg_start, count) {
+                        match outcome {
+                            CallOutcome::EnteredFrame | CallOutcome::Returned => sync_from_self!(),
+                            CallOutcome::HostCall(id) => return StepResult::HostCall(id),
+                            CallOutcome::CompileRequest => return StepResult::CompileRequest,
+                            CallOutcome::Throw(err) => { sync_from_self!(); handle_throw!(err); }
+                        }
+                        continue;
+                    }
                     match self.invoke_callable(callee, this_for_call, arg_start, count, ret_dst, INVOKE_APPLY, op == op::CALL_AS_EVAL_RESOLVED) {
                         CallOutcome::EnteredFrame | CallOutcome::Returned => sync_from_self!(),
                         CallOutcome::HostCall(id) => return StepResult::HostCall(id),

@@ -290,7 +290,10 @@ impl Vm {
                     self.pc = pc;
                     self.sp = sp - 1;
                     self.scope = scope;
-                    if self.try_enter_plain_function(self.stack[arg_start - 1], this_val, arg_start, count, arg_start - 3) {
+                    let callee = self.stack[arg_start - 1];
+                    if self.try_replace_function(callee, this_val, arg_start, count)
+                        || self.try_enter_plain_function(callee, this_val, arg_start, count, arg_start - 3)
+                    {
                         sync_from_self!();
                         continue;
                     }

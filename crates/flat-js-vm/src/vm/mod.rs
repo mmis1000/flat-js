@@ -26,6 +26,7 @@ mod setup;
 mod step;
 mod unwind;
 mod update_ops;
+mod tail_calls;
 
 use self::scopes::InWith;
 use std::collections::VecDeque;
