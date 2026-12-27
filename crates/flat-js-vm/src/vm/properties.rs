@@ -650,29 +650,9 @@ impl Vm {
                         if env_parent.is_none() {
                             // Bound Object Environment Record from ResolveScope/ResolveScopeGetValue:
                             // ES262 9.1.1.2.6 GetBindingValue(N, S)
-                            if let HeapObj::Proxy(px) = self.heap.get(wo) {
-                                if px.handler.is_none() {
-                                    return Err(make_error_obj(
-                                        &mut self.heap,
-                                        &mut self.strings,
-                                        &self.wk,
-                                        self.realm.type_error_proto,
-                                        "TypeError",
-                                        "Cannot perform 'has' on a proxy that has been revoked",
-                                    ));
-                                }
-                                let hook_name = self.strings.intern_str("[proxyHas]");
-                                if let Some((er_h, slot_h)) = self.heap.env_resolve_opt(self.root_env, hook_name) {
-                                    if let Some(has_hook) = self.heap.get_env(er_h).get_slot(slot_h).as_obj() {
-                                        return Ok(PropGet::WithUnscopables {
-                                            wo,
-                                            name,
-                                            env_parent: None,
-                                            getter: has_hook,
-                                            recv: JsValue::UNDEFINED,
-                                            stage: WithStage::HasBeforeGet,
-                                        });
-                                    }
+                            if self.has_exotic_lookup(wo) {
+                                if let Some(getter) = self.root_hook("[proxyHas]") {
+                                    return Ok(PropGet::WithUnscopables { wo, name, env_parent: None, getter, stage: WithStage::HasBeforeGet });
                                 }
                             }
                             if let Some(d) = self.lookup_proto_prop(Some(wo), PropKey::Str(name)) {
@@ -691,81 +671,29 @@ impl Vm {
                             }
                             return Ok(PropGet::Value(JsValue::UNDEFINED));
                         }
-                        if let HeapObj::Proxy(px) = self.heap.get(wo) {
-                            if px.handler.is_none() {
-                                return Err(make_error_obj(
-                                    &mut self.heap,
-                                    &mut self.strings,
-                                    &self.wk,
-                                    self.realm.type_error_proto,
-                                    "TypeError",
-                                    "Cannot perform 'has' on a proxy that has been revoked",
-                                ));
-                            }
-                            let hook_name = self.strings.intern_str("[proxyHas]");
-                            if let Some((er_h, slot_h)) = self.heap.env_resolve_opt(self.root_env, hook_name) {
-                                if let Some(has_hook) = self.heap.get_env(er_h).get_slot(slot_h).as_obj() {
-                                    return Ok(PropGet::WithUnscopables {
-                                        wo,
-                                        name,
-                                        env_parent,
-                                        getter: has_hook,
-                                        recv: JsValue::UNDEFINED,
-                                        stage: WithStage::HasBinding,
-                                    });
+                        match self.with_object_has(wo, name) {
+                            InWith::Yes => {
+                                if let Some(d) = self.lookup_proto_prop(Some(wo), PropKey::Str(name)) {
+                                    return Ok(self.desc_to_prop_get(d, JsValue::from_obj(wo)));
                                 }
                             }
-                        }
-                        if let Some(d) = self.lookup_proto_prop(Some(wo), PropKey::Str(name)) {
-                            if let Some(ud) = self.lookup_proto_prop(Some(wo), PropKey::Sym(SYM_UNSCOPABLES)) {
-                                match ud.kind {
-                                    PropKind::Accessor { get: Some(getter), .. } => {
-                                        return Ok(PropGet::WithUnscopables {
-                                            wo,
-                                            name,
-                                            env_parent,
-                                            getter,
-                                            recv: JsValue::from_obj(wo),
-                                            stage: WithStage::Unscopables,
-                                        });
-                                    }
-                                    PropKind::Data { value, .. } => {
-                                        if let Some(ur) = value.as_obj() {
-                                            if let Some(nd) = self.lookup_proto_prop(Some(ur), PropKey::Str(name)) {
-                                                match nd.kind {
-                                                    PropKind::Accessor { get: Some(g2), .. } => {
-                                                        return Ok(PropGet::WithUnscopables {
-                                                            wo,
-                                                            name,
-                                                            env_parent,
-                                                            getter: g2,
-                                                            recv: value,
-                                                            stage: WithStage::UnscopablesValue,
-                                                        });
-                                                    }
-                                                    PropKind::Data { value: nv, .. } => {
-                                                        if self.is_truthy(nv) {
-                                                            cur = env_parent;
-                                                            continue;
-                                                        }
-                                                    }
-                                                    _ => {}
-                                                }
-                                            }
-                                        }
-                                    }
-                                    _ => {}
-                                }
+                            InWith::No => {}
+                            InWith::Ask(getter) => {
+                                return Ok(PropGet::WithUnscopables { wo, name, env_parent, getter, stage: WithStage::HasBinding });
                             }
-                            return Ok(self.desc_to_prop_get(d, JsValue::from_obj(wo)));
                         }
-                        cur = env.parent;
+                        cur = env_parent;
                         continue;
                     }
                     if let Some(slot) = env.resolve_index(name) {
                         if er == self.root_env && (env.get_flag(slot) & SLOT_VAR) != 0 {
                             // Unify global `var` bindings with `globalThis` (Section 12 #3)
                             break;
+                        }
+                        if (env.get_flag(slot) & SLOT_TDZ) != 0 && self.is_private_name(name) {
+                            // The heritage of a class does not see the private names of the class
+                            cur = env.parent;
+                            continue;
                         }
                         if (env.get_flag(slot) & SLOT_TDZ) != 0 {
                             let nstr = self.strings.get(name).to_rust_string();
@@ -811,6 +739,12 @@ impl Vm {
                         }
                     }
                     cur = env.parent;
+                }
+                if self.has_exotic_proto(self.realm.global_obj) {
+                    if let Some(getter) = self.root_hook("[proxyHas]") {
+                        let wo = self.realm.global_obj;
+                        return Ok(PropGet::WithUnscopables { wo, name, env_parent: None, getter, stage: WithStage::HasBinding });
+                    }
                 }
                 // Check globalThis object properties as fallback
                 if let Some(d) = self.lookup_proto_prop(Some(self.realm.global_obj), PropKey::Str(name)) {
@@ -1066,22 +1000,9 @@ impl Vm {
                         if env_parent.is_none() {
                             // Bound Object Environment Record from ResolveScope/ResolveScopeGetValue:
                             // ES262 9.1.1.2.5 SetMutableBinding(N, V, S)
-                            if let HeapObj::Proxy(px) = self.heap.get(wo) {
-                                if px.handler.is_none() {
-                                    return Err(make_error_obj(
-                                        &mut self.heap,
-                                        &mut self.strings,
-                                        &self.wk,
-                                        self.realm.type_error_proto,
-                                        "TypeError",
-                                        "Cannot perform 'has' on a proxy that has been revoked",
-                                    ));
-                                }
-                                let hook_name = self.strings.intern_str("[proxyHas]");
-                                if let Some((er_h, slot_h)) = self.heap.env_resolve_opt(self.root_env, hook_name) {
-                                    if let Some(has_hook) = self.heap.get_env(er_h).get_slot(slot_h).as_obj() {
-                                        return Ok(PropSet::WithProxyHas { wo, name, has_hook, val });
-                                    }
+                            if self.has_exotic_lookup(wo) {
+                                if let Some(has_hook) = self.root_hook("[proxyHas]") {
+                                    return Ok(PropSet::WithProxyHas { wo, name, has_hook, val });
                                 }
                             }
                             if self.strict && self.lookup_proto_prop(Some(wo), PropKey::Str(name)).is_none() {
@@ -1102,9 +1023,8 @@ impl Vm {
                                 false,
                             );
                         }
-                        if self.lookup_proto_prop(Some(wo), PropKey::Str(name)).is_some()
-                            && !self.is_unscopable(wo, name)
-                        {
+                        // A name is resolved before it is assigned to, so there is nothing to ask here
+                        if matches!(self.with_object_has(wo, name), InWith::Yes) {
                             return self.set_property_or_env(
                                 JsValue::from_obj(wo),
                                 key,
@@ -1187,9 +1107,18 @@ impl Vm {
                         env.set_slot(slot, val);
                         return Ok(PropSet::Done);
                     }
-                    cur = self.heap.get_env(er).parent;
+                    let strict = self.strict;
+                    let env = self.heap.get_env_mut(er);
+                    if er == r && env.has_deleted() && !strict {
+                        // The variable was found here, and then deleted while the value was computed
+                        env.push_binding(name, val, SLOT_DELETABLE);
+                        return Ok(PropSet::Done);
+                    }
+                    cur = env.parent;
                 }
-                if self.lookup_proto_prop(Some(self.realm.global_obj), PropKey::Str(name)).is_some() {
+                if self.lookup_proto_prop(Some(self.realm.global_obj), PropKey::Str(name)).is_some()
+                    || self.has_exotic_proto(self.realm.global_obj)
+                {
                     return self.set_property_or_env(
                         JsValue::from_obj(self.realm.global_obj),
                         key,

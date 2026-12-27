@@ -59,7 +59,7 @@ portable_struct! {
     JsAutoAccessorFn { storage, is_setter, proto }
     JsSuperRef { receiver, proto }
     SlotExt { non_extensible, props, class }
-    ClassExt { static_inits, instance_inits, site: Site }
+    ClassExt { static_inits, instance_inits, is_derived, site: Site }
 }
 
 portable_fields! {

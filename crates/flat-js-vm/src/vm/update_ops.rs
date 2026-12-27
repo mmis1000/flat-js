@@ -79,7 +79,7 @@ impl Vm {
                     }
                 }
             }
-            Ok(PropGet::WithUnscopables { wo, name, env_parent, getter, recv, stage }) => {
+            Ok(PropGet::WithUnscopables { wo, name, env_parent, getter, stage }) => {
                 let update_op = Some(match (uc.is_post, uc.is_inc) {
                     (true, false) => op::POST_FIX_MINUS_MINUS,
                     (true, true) => op::POST_FIX_PLUS_PLUS,
@@ -100,19 +100,13 @@ impl Vm {
                     caller: uc.caller,
                 };
                 let arg_start = uc.ret_dst;
-                let argc = if matches!(stage, WithStage::HasBinding | WithStage::HasBeforeGet) {
-                    self.ensure_stack(arg_start + 3);
-                    self.stack[arg_start] = JsValue::from_obj(wo);
-                    self.stack[arg_start + 1] = JsValue::from_str(name);
-                    self.sp = arg_start + 2;
-                    2
-                } else {
-                    self.sp = arg_start;
-                    0
-                };
+                self.ensure_stack(arg_start + 3);
+                self.stack[arg_start] = JsValue::from_obj(wo);
+                self.stack[arg_start + 1] = JsValue::from_str(name);
+                self.sp = arg_start + 2;
                 let saved_flen = self.frames.len();
                 let saved_glen = self.gen_callers.len();
-                match self.invoke_callable(JsValue::from_obj(getter), recv, arg_start, argc, uc.ret_dst, INVOKE_APPLY, false) {
+                match self.invoke_callable(JsValue::from_obj(getter), JsValue::UNDEFINED, arg_start, 2, uc.ret_dst, INVOKE_APPLY, false) {
                     CallOutcome::EnteredFrame => {
                         let cidx = self.continuations.len();
                         self.continuations.push(NativeContinuation::WithUnscopables(wu));
@@ -195,8 +189,8 @@ impl Vm {
         if uc.is_static {
             let env_ref = uc.target.as_obj().unwrap();
             let idx = uc.key.to_i32_fast() as usize;
-            let is_frozen = uc.checked && (self.heap.get_env(env_ref).get_flag(idx) & SLOT_FROZEN) != 0;
-            if is_frozen {
+            let flags = if uc.checked { self.heap.get_env(env_ref).get_flag(idx) } else { 0 };
+            if flags & SLOT_FROZEN != 0 || (flags & SLOT_FN_NAME != 0 && self.strict) {
                 let err = make_error_obj(
                     &mut self.heap,
                     &mut self.strings,
@@ -207,7 +201,9 @@ impl Vm {
                 );
                 return CoerceOutcome::Throw(err);
             }
-            self.heap.get_env_mut(env_ref).set_slot(idx, next);
+            if flags & SLOT_FN_NAME == 0 {
+                self.heap.get_env_mut(env_ref).set_slot(idx, next);
+            }
             self.ensure_stack(uc.ret_dst + 1);
             self.stack[uc.ret_dst] = uc.result_val;
             self.sp = uc.ret_dst + 1;

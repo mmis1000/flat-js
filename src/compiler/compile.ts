@@ -182,6 +182,7 @@ export function compile(src: string, {
         const generated = generateSegment(item, scopes, parentMap, functions, evalTaintedFunctions, {
             anonymousDefault: item === sourceNode ? anonymousDefault : undefined,
             withPos: range,
+            insideEval: runtimeEval,
             withEval: (item.kind === ts.SyntaxKind.SourceFile) && evalMode,
             withRuntimeEval: (item.kind === ts.SyntaxKind.SourceFile) && runtimeEval,
             withStrict,

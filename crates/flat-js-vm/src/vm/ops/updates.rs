@@ -256,7 +256,8 @@ impl Vm {
                     let env_ref = if depth == 0 { scope } else { self.heap.env_outer(scope, depth) };
                     let checked = matches!(op, op::B_PLUS_EQUAL_STATIC | op::B_MINUS_EQUAL_STATIC | op::B_SLASH_EQUAL_STATIC | op::B_ASTERISK_EQUAL_STATIC | op::B_GREATER_THAN_GREATER_THAN_GREATER_THAN_EQUAL_STATIC);
                     let env = self.heap.get_env_mut(env_ref);
-                    if checked && (env.get_flag(idx) & SLOT_FROZEN) != 0 {
+                    let flags = if checked { env.get_flag(idx) } else { 0 };
+                    if flags & SLOT_FROZEN != 0 || (flags & SLOT_FN_NAME != 0 && self.strict) {
                         let err = make_error_obj(
                             &mut self.heap,
                             &mut self.strings,
@@ -267,7 +268,9 @@ impl Vm {
                         );
                         handle_throw!(err);
                     }
-                    env.set_slot(idx, res);
+                    if flags & SLOT_FN_NAME == 0 {
+                        env.set_slot(idx, res);
+                    }
                     self.stack[sp] = res;
                     sp += 1;
                 }

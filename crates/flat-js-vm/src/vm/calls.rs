@@ -1411,7 +1411,7 @@ impl Vm {
             if fn_type == fn_type::DERIVED_CONSTRUCTOR {
                 env.push_binding(super_key, super_val, 0);
             }
-            if let Some(sh) = super_home_val {
+            if let Some(sh) = super_home_val.filter(|_| !inherit_eval_this) {
                 env.push_binding(super_home_key, JsValue::from_obj(sh), 0);
             }
             if fn_type == fn_type::DERIVED_CONSTRUCTOR {

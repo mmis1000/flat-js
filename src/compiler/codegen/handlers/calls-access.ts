@@ -59,20 +59,6 @@ function unwrapParenthesizedExpression(node: ts.Expression): ts.Expression {
     return node
 }
 
-function needsResolveScope(node: ts.Node, ctx: CodegenContext): boolean {
-    let current: ts.Node | undefined = node
-
-    while (current) {
-        const parent: ts.Node | undefined = ctx.parentMap.get(current)?.node
-        if (parent != null && ts.isWithStatement(parent) && parent.statement === current) {
-            return true
-        }
-        current = parent
-    }
-
-    return false
-}
-
 function appendArrayElements(
     res: Segment,
     elements: readonly ArrayLikeElement[],
@@ -124,6 +110,8 @@ function generateArgumentArray(args: readonly ts.Expression[], flag: number, ctx
 
 type OptionalChainState = {
     exit: Op<OpCode>[]
+    /** The result if the chain ends early */
+    missing: Segment
     shortCircuits: Op<OpCode>[][]
 }
 
@@ -131,7 +119,7 @@ function appendOptionalNullishJump(ops: Segment, state: OptionalChainState, clea
     const shortCircuit = [
         op(OpCode.Nop, 0),
         ...new Array(cleanupCount).fill(0).map(() => op(OpCode.Pop)),
-        op(OpCode.UndefinedLiteral),
+        ...state.missing.map(({ op: code, length, preData }) => op(code as OpCode.Literal, length, preData)),
         op(OpCode.NodeOffset, 2, [state.exit[0]]),
         op(OpCode.Jump),
     ]
@@ -145,28 +133,32 @@ function appendOptionalNullishJump(ops: Segment, state: OptionalChainState, clea
     )
 }
 
-function generateOptionalChainValue(node: ts.Expression, flag: number, ctx: CodegenContext, state: OptionalChainState): Segment {
-    const rawNode = ctx.extractQuote(node)
-
-    if (ts.isPropertyAccessExpression(rawNode) || ts.isElementAccessExpression(rawNode)) {
-        return [
-            ...generateOptionalChainLeft(rawNode, flag, ctx, state),
-            op(OpCode.Get),
-        ]
-    }
-
-    if (ts.isCallExpression(rawNode)) {
-        return generateOptionalChainCall(rawNode, flag, ctx, state)
-    }
-
-    return ctx.generate(rawNode, flag)
+function inOptionalChain(missing: Segment, generate: (state: OptionalChainState) => Segment): Segment {
+    const state: OptionalChainState = { exit: [op(OpCode.Nop, 0)], missing, shortCircuits: [] }
+    return [
+        ...generate(state),
+        op(OpCode.NodeOffset, 2, [state.exit[0]]),
+        op(OpCode.Jump),
+        ...state.shortCircuits.flat(),
+        ...state.exit,
+    ]
 }
 
-function generateOptionalBaseValue(node: ts.Expression, flag: number, ctx: CodegenContext, state: OptionalChainState): Segment {
-    const rawNode = ctx.extractQuote(node)
-    return ts.isOptionalChain(rawNode)
-        ? generateOptionalChainValue(rawNode, flag, ctx, state)
-        : ctx.generate(rawNode, flag)
+// Parentheses end a chain, so none of these looks through them
+
+function generateOptionalChainValue(node: ts.Expression, flag: number, ctx: CodegenContext, state: OptionalChainState): Segment {
+    if (ts.isOptionalChain(node)) {
+        if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
+            return [
+                ...generateOptionalChainLeft(node, flag, ctx, state),
+                op(OpCode.Get),
+            ]
+        }
+        if (ts.isCallExpression(node)) {
+            return generateOptionalChainCall(node, flag, ctx, state)
+        }
+    }
+    return ctx.generate(node, flag)
 }
 
 function generateOptionalChainLeft(
@@ -179,7 +171,7 @@ function generateOptionalChainLeft(
         return ctx.generateLeft(node, flag)
     }
 
-    const ops = generateOptionalBaseValue(node.expression, flag, ctx, state)
+    const ops = generateOptionalChainValue(node.expression, flag, ctx, state)
     if (node.questionDotToken != null) {
         appendOptionalNullishJump(ops, state, 1)
     }
@@ -187,8 +179,6 @@ function generateOptionalChainLeft(
     if (ts.isPropertyAccessExpression(node)) {
         if (ts.isPrivateIdentifier(node.name)) ops.push(...ctx.generate(node.name, flag))
         else ops.push(op(OpCode.Literal, 2, [node.name.text]))
-    } else if (node.argumentExpression == null) {
-        ops.push(op(OpCode.UndefinedLiteral))
     } else {
         ops.push(...ctx.generate(node.argumentExpression, flag))
     }
@@ -196,216 +186,104 @@ function generateOptionalChainLeft(
     return ops
 }
 
-function generateOptionalCallArguments(node: ts.CallExpression, flag: number, ctx: CodegenContext): Segment {
-    if (node.arguments.some((arg) => ts.isSpreadElement(arg))) {
+function generateCallArguments(args: readonly ts.Expression[], flag: number, ctx: CodegenContext): Segment {
+    if (args.some((arg) => ts.isSpreadElement(arg))) {
         return [
-            ...generateArgumentArray(node.arguments, flag, ctx),
+            ...generateArgumentArray(args, flag, ctx),
             op(OpCode.ExpandArgumentArray),
         ]
     }
 
     return [
-        ...node.arguments.map((arg) => ctx.generate(arg, flag)).flat(),
-        op(OpCode.Literal, 2, [node.arguments.length]),
+        ...args.map((arg) => ctx.generate(arg, flag)).flat(),
+        op(OpCode.Literal, 2, [args.length]),
     ]
+}
+
+/** Puts the function on the stack, for `isResolved` above the object and key where it was found. */
+function generateCallee(node: ts.Expression, flag: number, ctx: CodegenContext, state?: OptionalChainState): { ops: Segment, isResolved: boolean } {
+    const self = ctx.extractQuote(node) as ts.Expression
+
+    if (ts.isPropertyAccessExpression(self) || ts.isElementAccessExpression(self)) {
+        const generate = (inner: OptionalChainState) => [
+            ...generateOptionalChainLeft(self, flag, ctx, inner),
+            op(OpCode.GetKeepCtx),
+        ]
+        const ops = !ts.isOptionalChain(self)
+            ? [...ctx.generateLeft(self, flag), op(OpCode.GetKeepCtx)]
+            : state && self === node
+                ? generate(state)
+                : inOptionalChain([op(OpCode.UndefinedLiteral), op(OpCode.UndefinedLiteral), op(OpCode.UndefinedLiteral)], generate)
+        return { ops, isResolved: true }
+    }
+
+    if (ts.isIdentifier(self)) {
+        const access = self.text !== 'eval' && ctx.tryResolveStaticAccess(self, self.text)
+        if (!access) {
+            return {
+                ops: [...ctx.generateLeft(self, flag), op(ctx.mayHaveWithObject(self) ? OpCode.ResolveScopeGetValue : OpCode.GetKeepCtx)],
+                isResolved: true,
+            }
+        }
+    }
+
+    return { ops: state ? generateOptionalChainValue(node, flag, ctx, state) : ctx.generate(node, flag), isResolved: false }
 }
 
 function generateOptionalChainCall(node: ts.CallExpression, flag: number, ctx: CodegenContext, state: OptionalChainState): Segment {
-    const self = ctx.extractQuote(node.expression)
-
-    if (ts.isPropertyAccessExpression(self) || ts.isElementAccessExpression(self)) {
-        const ops: Segment = [
-            ...generateOptionalChainLeft(self, flag, ctx, state),
-            op(OpCode.GetKeepCtx),
-        ]
-        if (node.questionDotToken != null) {
-            appendOptionalNullishJump(ops, state, 3)
-        }
-        ops.push(
-            ...generateOptionalCallArguments(node, flag, ctx),
-            op(OpCode.CallResolved),
-        )
-        return ops
-    }
-
-    if (!ts.isExpression(self)) {
-        throw new Error('not supported optional call target')
-    }
-
-    const ops = generateOptionalBaseValue(self, flag, ctx, state)
+    const { ops, isResolved } = generateCallee(node.expression, flag, ctx, state)
     if (node.questionDotToken != null) {
-        appendOptionalNullishJump(ops, state, 1)
+        appendOptionalNullishJump(ops, state, isResolved ? 3 : 1)
     }
-    ops.push(
-        ...generateOptionalCallArguments(node, flag, ctx),
-        op(OpCode.CallValue),
-    )
-    return ops
-}
-
-function generateOptionalChain(node: ts.Expression, flag: number, ctx: CodegenContext): Segment | undefined {
-    const rawNode = ctx.extractQuote(node)
-    if (!ts.isOptionalChain(rawNode)) {
-        return undefined
-    }
-
-    const state: OptionalChainState = {
-        exit: [op(OpCode.Nop, 0)],
-        shortCircuits: [],
-    }
-
     return [
-        ...generateOptionalChainValue(rawNode, flag, ctx, state),
-        op(OpCode.NodeOffset, 2, [state.exit[0]]),
-        op(OpCode.Jump),
-        ...state.shortCircuits.flat(),
-        ...state.exit,
+        ...ops,
+        ...generateCallArguments(node.arguments, flag, ctx),
+        op(isResolved ? OpCode.CallResolved : OpCode.CallValue),
     ]
 }
 
-export function generateDirectCall(
-    self: ts.Node,
-    args: Segment,
-    argCount: number,
-    flag: number,
-    ctx: CodegenContext
-): Segment {
-    if (self.kind === ts.SyntaxKind.SuperKeyword) {
-        const res: Segment = []
-
-        res.push(op(OpCode.GetRecord))
-        res.push(op(OpCode.Literal, 2, [SpecialVariable.This]))
-
-        res.push(op(OpCode.GetRecord))
-        res.push(op(OpCode.Literal, 2, [SpecialVariable.NewTarget]))
-        res.push(op(OpCode.Get))
-
-        res.push(op(OpCode.GetRecord))
-        res.push(op(OpCode.Literal, 2, [SpecialVariable.Super]))
-        res.push(op(OpCode.Get))
-
-        res.push(...args)
-        res.push(op(OpCode.Literal, 2, [argCount]))
-
-        res.push(op(OpCode.SuperCall))
-
-        res.push(op(OpCode.SetInitialized))
-
-        return res
-    }
-
-    if (ts.isElementAccessExpression(self) || ts.isPropertyAccessExpression(self) || ts.isIdentifier(self)) {
-        if (ts.isIdentifier(self) && self.text !== 'eval') {
-            const staticAccess = ctx.tryResolveStaticAccess(self, self.text)
-            if (staticAccess) {
-                return [
-                    ...ctx.generateStaticAccessOps(staticAccess),
-                    op(ctx.isStaticAccessUnchecked(staticAccess) ? OpCode.GetStaticUnchecked : OpCode.GetStatic),
-                    ...args,
-                    op(OpCode.Literal, 2, [argCount]),
-                    op(OpCode.CallValue)
-                ]
-            }
-        }
-
-        const leftOps = ctx.generateLeft(self, flag)
-        const isEval = ts.isIdentifier(self) && self.text === 'eval'
-        const needsResolvedCall = ts.isIdentifier(self) && needsResolveScope(self, ctx)
-
-        return [
-            ...leftOps,
-            ...(needsResolvedCall ? [op(OpCode.ResolveScopeGetValue)] : [op(OpCode.GetKeepCtx)]),
-            ...args,
-            op(OpCode.Literal, 2, [argCount]),
-            isEval
-                ? op(OpCode.CallAsEvalResolved)
-                : op(OpCode.CallResolved)
-        ]
-    }
-
-    const leftValue = ctx.generate(self, flag)
+function generateSuperCall(args: Segment): Segment {
     return [
-        ...leftValue,
+        op(OpCode.GetRecord),
+        op(OpCode.Literal, 2, [SpecialVariable.This]),
+
+        op(OpCode.GetRecord),
+        op(OpCode.Literal, 2, [SpecialVariable.NewTarget]),
+        op(OpCode.Get),
+
+        op(OpCode.GetRecord),
+        op(OpCode.Literal, 2, [SpecialVariable.Super]),
+        op(OpCode.Get),
+
         ...args,
-        op(OpCode.Literal, 2, [argCount]),
-        op(OpCode.CallValue)
+        op(OpCode.SuperCall),
+
+        op(OpCode.SetInitialized),
     ]
+}
+
+/** `args` ends with the number of arguments. */
+export function generateCall(callee: ts.Expression, args: Segment, flag: number, ctx: CodegenContext): Segment {
+    const { ops, isResolved } = generateCallee(callee, flag, ctx)
+    return [...ops, ...args, op(isResolved ? OpCode.CallResolved : OpCode.CallValue)]
 }
 
 export function generateCallsAndAccess(node: ts.Node, flag: number, ctx: CodegenContext): Segment | undefined {
-    if (ts.isExpression(node)) {
-        const optionalChain = generateOptionalChain(node, flag, ctx)
-        if (optionalChain != null) {
-            return optionalChain
-        }
+    if (ts.isOptionalChain(node)) {
+        return inOptionalChain([op(OpCode.UndefinedLiteral)], state => generateOptionalChainValue(node, flag, ctx, state))
     }
 
     if (ts.isCallExpression(node)) {
-        const self = ctx.extractQuote(node.expression)
-        const hasSpread = node.arguments.some((arg) => ts.isSpreadElement(arg))
-
-        if (hasSpread) {
-            if (self.kind === ts.SyntaxKind.SuperKeyword) {
-                return [
-                    op(OpCode.GetRecord),
-                    op(OpCode.Literal, 2, [SpecialVariable.This]),
-
-                    op(OpCode.GetRecord),
-                    op(OpCode.Literal, 2, [SpecialVariable.NewTarget]),
-                    op(OpCode.Get),
-
-                    op(OpCode.GetRecord),
-                    op(OpCode.Literal, 2, [SpecialVariable.Super]),
-                    op(OpCode.Get),
-
-                    ...generateArgumentArray(node.arguments, flag, ctx),
-                    op(OpCode.ExpandArgumentArray),
-                    op(OpCode.SuperCall),
-
-                    op(OpCode.SetInitialized),
-                ]
-            }
-
-            if (ts.isIdentifier(self) && self.text !== 'eval') {
-                const staticAccess = ctx.tryResolveStaticAccess(self, self.text)
-                if (staticAccess) {
-                    return [
-                        ...ctx.generateStaticAccessOps(staticAccess),
-                        op(ctx.isStaticAccessUnchecked(staticAccess) ? OpCode.GetStaticUnchecked : OpCode.GetStatic),
-                        ...generateArgumentArray(node.arguments, flag, ctx),
-                        op(OpCode.ExpandArgumentArray),
-                        op(OpCode.CallValue)
-                    ]
-                }
-            }
-
-            if (ts.isElementAccessExpression(self) || ts.isPropertyAccessExpression(self) || ts.isIdentifier(self)) {
-                const leftOps = ctx.generateLeft(self, flag)
-                const isEval = ts.isIdentifier(self) && self.text === 'eval'
-                const needsResolvedCall = ts.isIdentifier(self) && needsResolveScope(self, ctx)
-
-                return [
-                    ...leftOps,
-                    ...(needsResolvedCall ? [op(OpCode.ResolveScopeGetValue)] : [op(OpCode.GetKeepCtx)]),
-                    ...generateArgumentArray(node.arguments, flag, ctx),
-                    op(OpCode.ExpandArgumentArray),
-                    isEval
-                        ? op(OpCode.CallAsEvalResolved)
-                        : op(OpCode.CallResolved)
-                ]
-            }
-
-            const leftValue = ctx.generate(self, flag)
-            return [
-                ...leftValue,
-                ...generateArgumentArray(node.arguments, flag, ctx),
-                op(OpCode.ExpandArgumentArray),
-                op(OpCode.CallValue)
-            ]
+        const args = generateCallArguments(node.arguments, flag, ctx)
+        if (node.expression.kind === ts.SyntaxKind.SuperKeyword) {
+            return generateSuperCall(args)
         }
-
-        const args = node.arguments.map((arg) => ctx.generate(arg, flag)).flat()
-        return generateDirectCall(self, args, node.arguments.length, flag, ctx)
+        const call = generateCall(node.expression, args, flag, ctx)
+        const self = ctx.extractQuote(node.expression)
+        if (ts.isIdentifier(self) && self.text === 'eval') {
+            call[call.length - 1] = op(OpCode.CallAsEvalResolved)
+        }
+        return call
     }
 
     if (ts.isNewExpression(node)) {
@@ -534,6 +412,12 @@ export function generateCallsAndAccess(node: ts.Node, flag: number, ctx: Codegen
 
     if (ts.isDeleteExpression(node)) {
         const unwrapped = ctx.extractQuote(node.expression)
+        if (ts.isOptionalChain(unwrapped) && !ts.isCallExpression(unwrapped) && !ts.isNonNullExpression(unwrapped)) {
+            return inOptionalChain([op(OpCode.Literal, 2, [true])], state => [
+                ...generateOptionalChainLeft(unwrapped, flag, ctx, state),
+                op(OpCode.Delete),
+            ])
+        }
         if (
             ts.isPropertyAccessExpression(unwrapped)
             || ts.isElementAccessExpression(unwrapped)

@@ -831,6 +831,11 @@ impl JsEnv {
         }
     }
 
+    /// Whether `delete` removed a variable of an eval
+    pub fn has_deleted(&self) -> bool {
+        self.names().contains(&StrRef(u32::MAX))
+    }
+
     pub fn delete_slot(&mut self, idx: usize) {
         if idx >= self.len {
             return;
@@ -2123,6 +2128,8 @@ pub(crate) struct ClassExt {
     pub static_inits: Vec<ClassInitItem>,
     /// What each new object gets
     pub instance_inits: Vec<ClassInitItem>,
+    /// Whether a class without a constructor in its source has `extends`
+    pub is_derived: bool,
     /// Program and position of a class without a constructor in its source
     pub site: Option<(usize, usize)>,
 }

@@ -38,6 +38,68 @@ impl Vm {
         })))
     }
 
+    /// Finish GetIterator for the iterator at `slot`: replace it by its record, and read `next`.
+    pub(super) fn open_iterator(&mut self, slot: usize) -> CallOutcome {
+        self.sp = slot + 1;
+        let iter = self.stack[slot];
+        if !iter.is_obj() {
+            return CallOutcome::Throw(self.type_error("Result of the Symbol.iterator method is not an object"));
+        }
+        let record = self.wrap_iterator(iter);
+        self.stack[slot] = record;
+        match record.as_obj().map(|r| self.heap.get(r)) {
+            Some(HeapObj::Iterator(JsIterator { kind: JsIterKind::Custom(_, next), .. })) if next.is_empty() => {}
+            _ => return CallOutcome::Returned,
+        }
+        let (function, this_val, argc) = match self.get_property_or_env(iter, JsValue::from_str(self.wk.next)) {
+            Ok(PropGet::Value(next)) => {
+                self.set_iterator_next(record, next);
+                return CallOutcome::Returned;
+            }
+            Ok(PropGet::Getter(getter, recv)) => (getter, recv, 0),
+            Ok(PropGet::ProxyTrap { trap, handler, target, key, receiver, .. }) => {
+                self.ensure_stack(slot + 5);
+                self.stack[slot + 1] = JsValue::from_obj(target);
+                self.stack[slot + 2] = key;
+                self.stack[slot + 3] = receiver;
+                self.sp = slot + 4;
+                (trap, JsValue::from_obj(handler), 3)
+            }
+            Ok(PropGet::WithUnscopables { .. }) => unreachable!(),
+            Err(err) => return CallOutcome::Throw(err),
+        };
+        let cag = CallAfterGetCont {
+            receiver: record,
+            ret_dst: slot,
+            method: IterMethod::OnlyNext,
+            cache_wrapper: record.as_obj(),
+            next_pc: self.pc,
+            caller: self.save_caller(),
+        };
+        let (saved_flen, saved_glen) = (self.frames.len(), self.gen_callers.len());
+        self.ensure_stack(slot + 2);
+        let outcome = self.invoke_callable(JsValue::from_obj(function), this_val, slot + 1, argc, slot + 1, INVOKE_APPLY, false);
+        match outcome {
+            CallOutcome::EnteredFrame => {
+                let cidx = self.continuations.len();
+                self.continuations.push(NativeContinuation::CallAfterGet(cag));
+                self.attach_continuation(saved_flen, saved_glen, cidx);
+            }
+            CallOutcome::Returned => {
+                let next = self.stack[slot + 1];
+                self.resume_call_after_get(cag, next);
+            }
+            _ => {}
+        }
+        outcome
+    }
+
+    pub(super) fn set_iterator_next(&mut self, record: JsValue, next: JsValue) {
+        if let Some(HeapObj::Iterator(JsIterator { kind: JsIterKind::Custom(_, cached), .. })) = record.as_obj().map(|r| self.heap.get_mut(r)) {
+            *cached = next;
+        }
+    }
+
     /// Whether iterating the array `r` is certain to give its elements and to run no code of the program.
     pub(super) fn is_plain_iterable(&self, r: GcRef) -> bool {
         let HeapObj::Array(a) = self.heap.get(r) else { return false };

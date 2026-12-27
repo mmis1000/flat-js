@@ -2,20 +2,71 @@
 
 use super::*;
 
+/// Whether the object of a `with` statement supplies a name. `Ask` has the function that finds out.
+pub(super) enum InWith {
+    Yes,
+    No,
+    Ask(GcRef),
+}
+
 impl Vm {
-    pub(super) fn is_unscopable(&self, wo: GcRef, name: StrRef) -> bool {
-        if let Some(ud) = self.lookup_proto_prop(Some(wo), PropKey::Sym(SYM_UNSCOPABLES)) {
-            if let PropKind::Data { value, .. } = ud.kind {
-                if let Some(ur) = value.as_obj() {
-                    if let Some(bd) = self.lookup_proto_prop(Some(ur), PropKey::Str(name)) {
-                        if let PropKind::Data { value: bv, .. } = bd.kind {
-                            return self.is_truthy(bv);
+    pub(super) fn type_error(&mut self, message: &str) -> JsValue {
+        make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", message)
+    }
+
+    pub(super) fn syntax_error(&mut self, message: &str) -> JsValue {
+        make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.syntax_error_proto, "SyntaxError", message)
+    }
+
+    /// Names like `[this]` are from the compiler. No object of a `with` statement has them.
+    pub(super) fn is_internal_name(&self, name: StrRef) -> bool {
+        self.strings.get(name).code_unit_at(0) == Some(b'[' as u16)
+    }
+
+    pub(super) fn is_private_name(&self, name: StrRef) -> bool {
+        self.is_internal_name(name) && self.strings.get(name).code_unit_at(1) == Some(b'#' as u16)
+    }
+
+    /// Whether only a call can tell what `obj` or its prototypes have, or `lookup_proto_prop` does not see all of it
+    pub(super) fn has_exotic_lookup(&self, obj: GcRef) -> bool {
+        self.is_exotic(obj)
+            || match self.heap.get(obj) {
+                HeapObj::Array(_) => true,
+                HeapObj::Object(o) => o.primitive.is_some_and(|p| p.is_str()),
+                _ => false,
+            }
+            || self.has_exotic_proto(obj)
+    }
+
+    /// HasBinding of an object environment: whether `wo`, the object of a `with` statement, supplies `name`
+    pub(super) fn with_object_has(&mut self, wo: GcRef, name: StrRef) -> InWith {
+        if self.is_internal_name(name) {
+            return InWith::No;
+        }
+        let key = PropKey::Str(name);
+        let found = |has| if has { InWith::Yes } else { InWith::No };
+        let mut plain = found(self.lookup_proto_prop(Some(wo), key).is_some());
+        let mut asks = self.has_exotic_lookup(wo);
+        if !asks && matches!(plain, InWith::Yes) {
+            match self.lookup_proto_prop(Some(wo), PropKey::Sym(SYM_UNSCOPABLES)).map(|d| d.kind) {
+                Some(PropKind::Accessor { get, .. }) => asks = get.is_some(),
+                Some(PropKind::Data { value, .. }) => {
+                    if let Some(list) = value.as_obj() {
+                        match self.lookup_proto_prop(Some(list), key).map(|d| d.kind) {
+                            _ if self.has_exotic_lookup(list) => asks = true,
+                            Some(PropKind::Accessor { get, .. }) => asks = get.is_some(),
+                            Some(PropKind::Data { value, .. }) => plain = found(!self.is_truthy(value)),
+                            None => {}
                         }
                     }
                 }
+                None => {}
             }
         }
-        false
+        match self.root_hook("[withHas]") {
+            Some(hook) if asks => InWith::Ask(hook),
+            _ => plain,
+        }
     }
 
     /// Whether the search for `name` from `scope` on gets to the object of a `with` statement
@@ -32,6 +83,16 @@ impl Vm {
             cur = env.parent;
         }
         false
+    }
+
+    /// Whether the variables in this scope are parameters of a `catch`. Those of a pattern have a scope of their own,
+    /// within the one that has the thrown value under a name of the compiler.
+    fn is_catch_scope(&self, env: &JsEnv) -> bool {
+        env.env_kind == ENV_CATCH
+            || env.parent.is_some_and(|p| {
+                let parent = self.heap.get_env(p);
+                parent.env_kind == ENV_CATCH && parent.names().first().is_some_and(|&n| self.is_internal_name(n))
+            })
     }
 
     /// The variable environment that `var` declarations in `scope` belong to.
@@ -55,7 +116,7 @@ impl Vm {
                 break;
             }
             let e = self.heap.get_env(er);
-            if e.with_obj.is_none() && e.env_kind != ENV_CATCH && e.resolve_index(name).is_some() {
+            if e.with_obj.is_none() && !self.is_catch_scope(e) && e.resolve_index(name).is_some() {
                 return true;
             }
             walk = e.parent;
@@ -145,6 +206,29 @@ impl Vm {
         JsValue::from_obj(var_env)
     }
 
+    /// CanDeclareGlobalFunction and CanDeclareGlobalVar for the scratch names, functions first
+    fn check_global_vars(&mut self, is_extensible: bool) -> Result<(), JsValue> {
+        for functions in [true, false] {
+            for i in 0..self.name_scratch.len() {
+                let flag = self.flag_scratch[i];
+                if flag & SLOT_VAR == 0 || (flag & SLOT_FUNC_DECL != 0) != functions {
+                    continue;
+                }
+                let name = PropKey::Str(self.name_scratch[i]);
+                let message = match self.heap.own_props(self.realm.global_obj).and_then(|p| prop_list_get(p, name)) {
+                    None if !is_extensible && functions => "Cannot declare global function on non-extensible global object",
+                    None if !is_extensible => "Cannot declare global variable on non-extensible global object",
+                    Some(d) if functions && !d.configurable && !(d.enumerable && matches!(d.kind, PropKind::Data { writable: true, .. })) => {
+                        "Cannot redeclare non-configurable global function"
+                    }
+                    _ => continue,
+                };
+                return Err(self.type_error(message));
+            }
+        }
+        Ok(())
+    }
+
     /// ES262 16.1.7 GlobalDeclarationInstantiation for the names in `name_scratch`/`flag_scratch`.
     #[inline(never)]
     pub(super) fn instantiate_global_declarations(&mut self) -> Result<GcRef, JsValue> {
@@ -155,83 +239,28 @@ impl Vm {
             HeapObj::Object(o) => o.extensible,
             _ => true,
         };
-        let mut gdi_err: Option<JsValue> = None;
+        let conflict = "Identifier has already been declared";
         for i in 0..self.name_scratch.len() {
             let name = self.name_scratch[i];
-            let fl = self.flag_scratch[i];
-            if (fl & SLOT_LEXICAL) != 0 {
-                if crate::limits::scanned(&self.global_lex_names).contains(&name) || crate::limits::scanned(&self.global_var_names).contains(&name) {
-                    gdi_err = Some(make_error_obj(
-                        &mut self.heap, &mut self.strings, &self.wk,
-                        self.realm.syntax_error_proto, "SyntaxError",
-                        "Identifier has already been declared",
-                    ));
-                    break;
+            let is_lexical = self.flag_scratch[i] & SLOT_LEXICAL != 0;
+            if (is_lexical || self.flag_scratch[i] & SLOT_VAR != 0) && crate::limits::scanned(&self.global_lex_names).contains(&name) {
+                return Err(self.syntax_error(conflict));
+            }
+            if is_lexical {
+                if crate::limits::scanned(&self.global_var_names).contains(&name) {
+                    return Err(self.syntax_error(conflict));
                 }
-                let non_cfg = self.heap.own_props(self.realm.global_obj)
-                    .and_then(|p| prop_list_get(p, PropKey::Str(name)))
-                    .map_or(false, |d| !d.configurable);
-                if non_cfg {
-                    gdi_err = Some(make_error_obj(
-                        &mut self.heap, &mut self.strings, &self.wk,
-                        self.realm.syntax_error_proto, "SyntaxError",
-                        "Cannot declare lexical binding for non-configurable global property",
-                    ));
-                    break;
-                }
-            } else if (fl & SLOT_VAR) != 0 {
-                if crate::limits::scanned(&self.global_lex_names).contains(&name) {
-                    gdi_err = Some(make_error_obj(
-                        &mut self.heap, &mut self.strings, &self.wk,
-                        self.realm.syntax_error_proto, "SyntaxError",
-                        "Identifier has already been declared",
-                    ));
-                    break;
-                }
-                let existing = self.heap.own_props(self.realm.global_obj)
-                    .and_then(|p| prop_list_get(p, PropKey::Str(name)))
-                    .copied();
-                if (fl & SLOT_FUNC_DECL) != 0 {
-                    match existing {
-                        None => {
-                            if !global_extensible {
-                                gdi_err = Some(make_error_obj(
-                                    &mut self.heap, &mut self.strings, &self.wk,
-                                    self.realm.type_error_proto, "TypeError",
-                                    "Cannot declare global function on non-extensible global object",
-                                ));
-                                break;
-                            }
-                        }
-                        Some(d) if !d.configurable => {
-                            let bad = match d.kind {
-                                PropKind::Accessor { .. } => true,
-                                PropKind::Data { writable, .. } => !writable || !d.enumerable,
-                            };
-                            if bad {
-                                gdi_err = Some(make_error_obj(
-                                    &mut self.heap, &mut self.strings, &self.wk,
-                                    self.realm.type_error_proto, "TypeError",
-                                    "Cannot redeclare non-configurable global function",
-                                ));
-                                break;
-                            }
-                        }
-                        _ => {}
-                    }
-                } else if existing.is_none() && !global_extensible {
-                    gdi_err = Some(make_error_obj(
-                        &mut self.heap, &mut self.strings, &self.wk,
-                        self.realm.type_error_proto, "TypeError",
-                        "Cannot declare global variable on non-extensible global object",
-                    ));
-                    break;
+                let own = self.heap.own_props(self.realm.global_obj).and_then(|p| prop_list_get(p, PropKey::Str(name)));
+                if own.is_some_and(|d| !d.configurable) {
+                    return Err(self.syntax_error("Cannot declare lexical binding for non-configurable global property"));
                 }
             }
         }
-        if let Some(err) = gdi_err {
-            return Err(err);
-        }
+        self.check_global_vars(global_extensible)?;
+        // Functions come first, and each kind in the order of the source. The list has the reverse order.
+        let mut entries: Vec<(StrRef, u8)> = self.name_scratch.iter().copied().zip(self.flag_scratch.iter().copied()).rev().collect();
+        entries.sort_by_key(|&(_, flag)| flag & SLOT_FUNC_DECL == 0);
+        (self.name_scratch, self.flag_scratch) = entries.into_iter().unzip();
         // Commit validated global bindings directly into `root_env` and `global_obj`
         for i in 0..self.name_scratch.len() {
             let name = self.name_scratch[i];
@@ -288,6 +317,18 @@ impl Vm {
         Ok(self.root_env)
     }
 
+    /// `delete` of a property of the global object, which may also be a variable
+    pub(super) fn delete_global(&mut self, name: StrRef) -> bool {
+        let ok = self.heap.own_props_mut(self.realm.global_obj).map_or(true, |props| prop_list_delete(props, PropKey::Str(name)));
+        if ok {
+            let env = self.heap.get_env_mut(self.root_env);
+            if let Some(slot) = env.resolve_index(name).filter(|&slot| env.get_flag(slot) & SLOT_VAR != 0) {
+                env.delete_slot(slot);
+            }
+        }
+        ok
+    }
+
     /// Whether `var name` finds an accessor property of the global object. It needs no binding then.
     pub(super) fn has_global_accessor(&self, name: StrRef) -> bool {
         self.heap
@@ -305,75 +346,18 @@ impl Vm {
             HeapObj::Object(o) => o.extensible,
             _ => true,
         };
-        let mut edi_err: Option<JsValue> = None;
         for i in 0..self.name_scratch.len() {
             let name = self.name_scratch[i];
-            let fl = self.flag_scratch[i];
-            if (fl & SLOT_VAR) == 0 {
-                continue;
-            }
             // Step 5.d: check what is bound between the eval and var_env, and var_env's lexical declarations
-            if self.blocks_var(scope, var_env, name) {
-                edi_err = Some(make_error_obj(
-                    &mut self.heap, &mut self.strings, &self.wk,
-                    self.realm.syntax_error_proto, "SyntaxError",
-                    "Identifier has already been declared",
-                ));
-                break;
-            }
-            // Global eval: check global lexical conflicts & CanDeclareGlobalVar/Function
-            if var_env == self.root_env {
-                if crate::limits::scanned(&self.global_lex_names).contains(&name) {
-                    edi_err = Some(make_error_obj(
-                        &mut self.heap, &mut self.strings, &self.wk,
-                        self.realm.syntax_error_proto, "SyntaxError",
-                        "Identifier has already been declared",
-                    ));
-                    break;
-                }
-                let existing = self.heap.own_props(self.realm.global_obj)
-                    .and_then(|p| prop_list_get(p, PropKey::Str(name)))
-                    .copied();
-                if (fl & SLOT_FUNC_DECL) != 0 {
-                    match existing {
-                        None => {
-                            if !global_extensible {
-                                edi_err = Some(make_error_obj(
-                                    &mut self.heap, &mut self.strings, &self.wk,
-                                    self.realm.type_error_proto, "TypeError",
-                                    "Cannot declare global function on non-extensible global object",
-                                ));
-                                break;
-                            }
-                        }
-                        Some(d) if !d.configurable => {
-                            let bad = match d.kind {
-                                PropKind::Accessor { .. } => true,
-                                PropKind::Data { writable, .. } => !writable || !d.enumerable,
-                            };
-                            if bad {
-                                edi_err = Some(make_error_obj(
-                                    &mut self.heap, &mut self.strings, &self.wk,
-                                    self.realm.type_error_proto, "TypeError",
-                                    "Cannot redeclare non-configurable global function",
-                                ));
-                                break;
-                            }
-                        }
-                        _ => {}
-                    }
-                } else if existing.is_none() && !global_extensible {
-                    edi_err = Some(make_error_obj(
-                        &mut self.heap, &mut self.strings, &self.wk,
-                        self.realm.type_error_proto, "TypeError",
-                        "Cannot declare global variable on non-extensible global object",
-                    ));
-                    break;
-                }
+            if self.flag_scratch[i] & SLOT_VAR != 0
+                && (self.blocks_var(scope, var_env, name)
+                    || (var_env == self.root_env && crate::limits::scanned(&self.global_lex_names).contains(&name)))
+            {
+                return Err(self.syntax_error("Identifier has already been declared"));
             }
         }
-        if let Some(err) = edi_err {
-            return Err(err);
+        if var_env == self.root_env {
+            self.check_global_vars(global_extensible)?;
         }
         // Hoist validated var/function declarations into `var_env` (and `global_obj`)
         for i in 0..self.name_scratch.len() {

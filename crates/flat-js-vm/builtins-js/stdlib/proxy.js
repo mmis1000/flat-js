@@ -717,6 +717,12 @@
     }
 
     __vm__.defineRootHook("[proxyHas]", reflHas);
+    // Whether `with (object)` supplies a variable
+    __vm__.defineRootHook("[withHas]", (object, name) => {
+        if (!reflHas(object, name)) return false;
+        const hidden = object[symUnscopables];
+        return !isObj(hidden) || !hidden[name];
+    });
     __vm__.defineRootHook("[proxySet]", proxySetStrict);
     __vm__.defineRootHook("[superSetSloppy]", reflSet);
     __vm__.defineRootHook("[superSetStrict]", (O, P, V, receiver) => {

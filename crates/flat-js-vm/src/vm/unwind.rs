@@ -441,7 +441,6 @@ impl Vm {
         let effective = match caller.kind {
             FrameType::OverrideReturn(v) => v,
             FrameType::TypeofResult => JsValue::from_str(self.typeof_val(effective)),
-            FrameType::WrapCustomIter => self.wrap_iterator(effective),
             _ => effective,
         };
         let mut derived_init_after: Option<GcRef> = None;
@@ -528,6 +527,15 @@ impl Vm {
             if effective.is_obj() {
                 self.this_val = effective;
             }
+        }
+        if caller.kind == FrameType::WrapCustomIter {
+            if let CallOutcome::Throw(err) = self.open_iterator(caller.ret_dst) {
+                if !self.throw_value(err) {
+                    self.last_error = err;
+                    return Some(JsValue::UNDEFINED);
+                }
+            }
+            return None;
         }
         if let Some(ctor) = derived_init_after {
             if let Some(obj) = effective.as_obj() {

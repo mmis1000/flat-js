@@ -126,7 +126,7 @@ export function generateBasics(node: ts.Node, flag: number, ctx: CodegenContext)
         return ops
     }
 
-    if (ts.isIdentifier(node) && node.text === 'undefined') {
+    if (ts.isIdentifier(node) && node.text === 'undefined' && ctx.isGlobalUndefined(node)) {
         return [op(OpCode.UndefinedLiteral)]
     }
 
@@ -146,6 +146,7 @@ export function generateBasics(node: ts.Node, flag: number, ctx: CodegenContext)
                     ctx,
                     {
                         freezeConst: !!(node.flags & (ts.NodeFlags.Const | ts.NodeFlags.Using)),
+                        isVar: !(node.flags & ts.NodeFlags.BlockScoped),
                     }
                 ))
                 continue
@@ -170,7 +171,7 @@ export function generateBasics(node: ts.Node, flag: number, ctx: CodegenContext)
                     ops.push(...ctx.generateLeft(declaration.name, flag))
                     ops.push(op(OpCode.ResolveScope))
                     ops.push(...initializer)
-                    ops.push(op(OpCode.SetInitialized))
+                    ops.push(op(node.flags & ts.NodeFlags.BlockScoped ? OpCode.SetInitialized : OpCode.Set))
                 }
                 ops.push(op(OpCode.Pop))
 

@@ -297,15 +297,12 @@ impl Vm {
                                 _ => None,
                             })
                     };
-                    if is_static && !is_private && self.to_property_key(name) == PropKey::Str(self.wk.prototype) {
-                        let err = make_error_obj(
-                            &mut self.heap,
-                            &mut self.strings,
-                            &self.wk,
-                            self.realm.type_error_proto,
-                            "TypeError",
-                            "Classes may not have a static property named 'prototype'",
-                        );
+                    if is_static
+                        && !is_private
+                        && op == op::DEFINE_AUTO_ACCESSOR
+                        && self.to_property_key(name) == PropKey::Str(self.wk.prototype)
+                    {
+                        let err = self.type_error("Classes may not have a static property named 'prototype'");
                         handle_throw!(err);
                     }
                     if let HeapObj::Fn(f) = self.heap.get_mut(init_ref) {

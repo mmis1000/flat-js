@@ -116,10 +116,9 @@ export function compileModule(source: string, debug: { range?: boolean } = {}): 
                     exports.set('default', decl.id.name)
                     break
                 }
-                let local = '__flatDefault'
-                while (source.includes(local)) local += '_'
-                exports.set('default', local)
-                anonymousDefault = local
+                // No identifier can have this name
+                anonymousDefault = '*default*'
+                exports.set('default', anonymousDefault)
                 break
             }
         }

@@ -356,7 +356,10 @@ impl Vm {
                         .map(|(er, slot)| self.heap.get_env(er).get_slot(slot))
                         .unwrap_or(JsValue::UNDEFINED);
                     let mut inits = Vec::new();
-                    let ctor = self.effective_constructor(super_fn.as_obj().unwrap(), &mut inits);
+                    let ctor = match self.effective_constructor(super_fn.as_obj().unwrap(), &mut inits) {
+                        Ok(ctor) => ctor,
+                        Err(err) => handle_throw!(err),
+                    };
                     inits.extend(self.heap
                         .env_resolve_opt(scope, self.wk.special_derived_ctor)
                         .and_then(|(er, slot)| self.heap.get_env(er).get_slot(slot).as_obj()));

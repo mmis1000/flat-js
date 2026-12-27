@@ -161,7 +161,10 @@ impl Heap {
             }
             f.props(props);
             if let Some(class) = class {
-                let ClassExt { static_inits, instance_inits, site } = class;
+                let ClassExt { static_inits, instance_inits, is_derived, site } = class;
+                if *is_derived {
+                    f.raw("derived", &[1]);
+                }
                 if let Some((program, position)) = site {
                     f.raw("site", &[*program as u64, *position as u64]);
                 }

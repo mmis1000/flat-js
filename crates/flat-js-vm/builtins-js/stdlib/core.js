@@ -124,6 +124,7 @@ const isConstructor = __vm__.isConstructor;
 const isObj = __vm__.isObj;
 const isCallable = __vm__.isCallable;
 const symToPrimitive = Symbol.toPrimitive;
+const symUnscopables = Symbol.unscopables;
 // Proxy-aware versions of the Object functions, filled in once they are defined
 const full = { __proto__: null, defineProperty, keys: Object.keys, proxyInfo: __vm__.proxyInfo };
 function toPrim(v, hint) {

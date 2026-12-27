@@ -14,13 +14,13 @@ portable_enum! {
     }
     SpreadStage { 0 Iterator, 1 Next, 2 Done, 3 Value, 4 IteratorMethod, 5 NextMethod }
     DisposableStage { 0 Async, 1 Sync }
-    WithStage { 0 Unscopables, 1 UnscopablesValue, 2 HasBinding, 3 HasBeforeGet, 4 HasBeforeSet }
+    WithStage { 0 HasBinding, 1 HasBeforeGet, 2 HasBeforeSet }
     WithUse { 0 Get, 1 ResolveScope, 2 ResolveScopeGetValue, 3 Set, 4 Typeof }
     ReflectSetStage { 0 GetOwnProperty, 1 DefineOwnProperty }
     IterCloseStage { 0 GetReturn, 1 CallReturn }
     Hint { 0 Default, 1 Number, 2 String }
     UpdateStage { 0 Get, 1 Set, 2 ProxySet }
-    IterMethod { 0 Iterator, 1 Next }
+    IterMethod { 0 Iterator, 1 Next, 2 OnlyNext }
     NativeContinuation {
         0 ArrayCallback(it), 1 ClassInit(it), 2 YieldStarNext(it), 3 ArraySpread(it), 4 ApplyDecorators(it), 5 InstanceOfCheck(it),
         6 WithUnscopables(it), 7 ReflectSet(it), 8 IterClose(it), 9 ToPrimitive(it), 10 ProxyCallTrap(it), 11 CreateClassProto(it),

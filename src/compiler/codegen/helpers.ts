@@ -81,24 +81,11 @@ export function getNodeSourceSpan(node: ts.Node, sf: ts.SourceFile): [number, nu
                 if (firstKept) {
                     start = firstKept.getStart(sf)
                 } else if (lastSkipped) {
-                    const endOfSkipped = lastSkipped.getEnd()
                     const text = sf.text
-                    let i = endOfSkipped
-                    while (i < node.getEnd()) {
-                        const ch = text.charCodeAt(i)
-                        if (ch === 32 || ch === 9 || ch === 10 || ch === 13 || ch === 11 || ch === 12 || ch === 0xFEFF) {
-                            i++
-                        } else if (ch === 47 && text.charCodeAt(i + 1) === 47) {
-                            i += 2
-                            while (i < node.getEnd() && text.charCodeAt(i) !== 10 && text.charCodeAt(i) !== 13) i++
-                        } else if (ch === 47 && text.charCodeAt(i + 1) === 42) {
-                            i += 2
-                            while (i + 1 < node.getEnd() && !(text.charCodeAt(i) === 42 && text.charCodeAt(i + 1) === 47)) i++
-                            i += 2
-                        } else {
-                            break
-                        }
-                    }
+                    let i = lastSkipped.getEnd()
+                    const space = /(?:\s|\/\/.*|\/\*[^]*?\*\/)*/y
+                    space.lastIndex = i
+                    i += space.exec(text)![0].length
                     start = i
                 }
             }

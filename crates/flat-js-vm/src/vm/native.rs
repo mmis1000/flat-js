@@ -138,7 +138,10 @@ impl Vm {
                     }
                     let nt_ref = eff_new_target.as_obj().unwrap_or(cr);
                     let mut passed = Vec::new();
-                    let ctor = self.effective_constructor(cr, &mut passed);
+                    let ctor = match self.effective_constructor(cr, &mut passed) {
+                        Ok(ctor) => ctor,
+                        Err(err) => return CallOutcome::Throw(err),
+                    };
                     let inits = self.with_field_inits(passed);
                     if let Some(ctor) = ctor {
                         let before_frames = self.frames.len();

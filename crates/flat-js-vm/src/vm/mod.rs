@@ -27,6 +27,7 @@ mod step;
 mod unwind;
 mod update_ops;
 
+use self::scopes::InWith;
 use std::collections::VecDeque;
 
 use crate::bigint::JsBigInt;
@@ -521,11 +522,7 @@ pub(crate) struct ApplyDecoratorsCont {
 /// What the lookup of a name in a `with` object waits for
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum WithStage {
-    /// The getter of `[Symbol.unscopables]`
-    Unscopables,
-    /// The getter of the name in the unscopables object
-    UnscopablesValue,
-    /// The trap `has`, to find out whether the object has the name
+    /// Whether the object has the name, and does not hide it
     HasBinding,
     /// The trap `has`, asked once more before reading
     HasBeforeGet,
@@ -684,6 +681,8 @@ pub(crate) enum IterMethod {
     Iterator,
     /// `next`
     Next,
+    /// `next`, to keep it without a call
+    OnlyNext,
 }
 
 #[derive(Clone, Debug)]
@@ -1157,7 +1156,6 @@ enum PropGet {
         name: StrRef,
         env_parent: Option<GcRef>,
         getter: GcRef,
-        recv: JsValue,
         stage: WithStage,
     },
 }

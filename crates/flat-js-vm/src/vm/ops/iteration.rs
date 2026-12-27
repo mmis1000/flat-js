@@ -72,6 +72,7 @@ impl Vm {
                             let mut str_keys: Vec<StrRef> = Vec::new();
                             match self.heap.get(cur) {
                                 HeapObj::Array(arr) => {
+                                    seen.insert(self.wk.length);
                                     let present: Vec<u32> = arr.present().map(|(i, _)| i as u32).collect();
                                     for i in present {
                                         let ks = self.strings.intern_str(&i.to_string());
@@ -92,6 +93,7 @@ impl Vm {
                                 HeapObj::Object(o) => {
                                     if let Some(pv) = o.primitive {
                                         if pv.is_str() {
+                                            seen.insert(self.wk.length);
                                             let slen = self.strings.get(pv.as_str_unchecked()).len();
                                             for i in 0..slen {
                                                 let ks = self.strings.intern_str(&i.to_string());
@@ -251,7 +253,10 @@ impl Vm {
                             sync_from_self!();
                         }
                         CallOutcome::Returned => {
-                            self.stack[slot] = self.wrap_iterator(self.stack[slot]);
+                            if let CallOutcome::Throw(err) = self.open_iterator(slot) {
+                                sync_from_self!();
+                                handle_throw!(err);
+                            }
                             sync_from_self!();
                         }
                         CallOutcome::HostCall(id) => return StepResult::HostCall(id),

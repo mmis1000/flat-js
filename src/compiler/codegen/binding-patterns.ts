@@ -9,6 +9,8 @@ import type { Op, Segment, StaticAccess } from './types'
 
 type BindingInitOptions = {
     freezeConst?: boolean
+    /** A `var` is declared before its pattern is evaluated, which then assigns to it */
+    isVar?: boolean
     initializer?: ts.Expression
 }
 
@@ -208,7 +210,7 @@ const generateBindingLeafInitialization = (
         ...(resolvedTargetTemp ? getTempValue(resolvedTargetTemp) : [op(OpCode.GetRecord)]),
         op(OpCode.Literal, 2, [target.text]),
         ...getTempValue(sourceTemp),
-        op(OpCode.SetInitialized),
+        op(options.isVar ? OpCode.Set : OpCode.SetInitialized),
         op(OpCode.Pop),
         ...(options.freezeConst
             ? markInternals([
@@ -659,11 +661,13 @@ const prepareAssignmentTarget = (
     const rawTarget = ctx.extractQuote(target)
 
     if (ts.isIdentifier(rawTarget)) {
+        // A target in parentheses names no function
+        const nameHint = target === rawTarget ? rawTarget.text : undefined
         const staticAccess = ctx.tryResolveStaticAccess(rawTarget, rawTarget.text)
         if (staticAccess) {
             return {
                 capture: [],
-                nameHint: rawTarget.text,
+                nameHint,
                 apply(sourceTemp) {
                     return applyPreparedStaticAssignmentTarget(staticAccess, sourceTemp, ctx)
                 },
@@ -678,7 +682,7 @@ const prepareAssignmentTarget = (
                 op(OpCode.ResolveScope),
                 op(OpCode.Pop),
             ]),
-            nameHint: rawTarget.text,
+            nameHint,
             apply(sourceTemp) {
                 return [
                     ...getTempValue(refTemp),
@@ -691,35 +695,14 @@ const prepareAssignmentTarget = (
         }
     }
 
-    if (ts.isPropertyAccessExpression(rawTarget)) {
+    if (ts.isPropertyAccessExpression(rawTarget) || ts.isElementAccessExpression(rawTarget)) {
         const baseTemp = temps.allocate('assign.base')
         const nameTemp = temps.allocate('assign.name')
         return {
             capture: [
-                ...setTempValue(baseTemp, shiftStaticDepths(ctx.generate(rawTarget.expression, flag), 1)),
-                ...setTempValue(nameTemp, ts.isPrivateIdentifier(rawTarget.name)
-                    ? ctx.generate(rawTarget.name, flag)
-                    : [op(OpCode.Literal, 2, [rawTarget.name.text])]),
-            ],
-            apply(sourceTemp) {
-                return [
-                    ...getTempValue(baseTemp),
-                    ...getTempValue(nameTemp),
-                    ...getTempValue(sourceTemp),
-                    op(OpCode.Set),
-                    op(OpCode.Pop),
-                ]
-            },
-        }
-    }
-
-    if (ts.isElementAccessExpression(rawTarget) && rawTarget.argumentExpression != null) {
-        const baseTemp = temps.allocate('assign.base')
-        const nameTemp = temps.allocate('assign.name')
-        return {
-            capture: [
-                ...setTempValue(baseTemp, shiftStaticDepths(ctx.generate(rawTarget.expression, flag), 1)),
-                ...setTempValue(nameTemp, shiftStaticDepths(ctx.generate(rawTarget.argumentExpression, flag), 1)),
+                ...shiftStaticDepths(ctx.generateLeft(rawTarget, flag), 1),
+                ...setTempValue(nameTemp, []),
+                ...setTempValue(baseTemp, []),
             ],
             apply(sourceTemp) {
                 return [
@@ -752,7 +735,7 @@ function generateAssignmentPatternIntoTemp(
         || ts.isElementAccessExpression(rawPattern)
         || rawPattern.kind === ts.SyntaxKind.ThisKeyword
     ) {
-        const preparedTarget = prepareAssignmentTarget(rawPattern as ts.Expression, flag, ctx, temps)
+        const preparedTarget = prepareAssignmentTarget(pattern, flag, ctx, temps)
         const valueTemp = options.initializer ? temps.allocate('assign.value') : sourceTemp
         const ops: Segment = []
 
@@ -767,7 +750,7 @@ function generateAssignmentPatternIntoTemp(
                 options.initializer,
                 flag,
                 ctx,
-                preparedTarget?.nameHint ?? (ts.isIdentifier(rawPattern) ? rawPattern.text : undefined)
+                preparedTarget?.nameHint
             ))
         }
 

@@ -24,6 +24,8 @@ export type SegmentOptions = {
     withEval?: boolean
     withRuntimeEval?: boolean
     withStrict?: boolean
+    /** Whether this is an eval, or a function in one */
+    insideEval?: boolean
     preserveRuntimeBindingNames?: boolean
     /** Functions in blocks that also set a variable of the function or script around them. */
     hoistedBlockFunctions?: Set<ts.FunctionDeclaration>

@@ -250,7 +250,7 @@ impl Vm {
                                 wo: r,
                                 name,
                                 env_parent: None,
-                                stage: WithStage::Unscopables,
+                                stage: WithStage::HasBinding,
                                 lookup_for: WithUse::ResolveScope,
                                 update_op: None,
                                 set_val: JsValue::UNDEFINED,
@@ -364,7 +364,9 @@ impl Vm {
                                     }
                                     if let Some(slot) = self.heap.get_env(er).resolve_index(name) {
                                         let flags = self.heap.get_env(er).get_flag(slot);
-                                        if (flags & SLOT_DELETABLE) != 0 {
+                                        if er == self.root_env && (flags & SLOT_VAR) != 0 {
+                                            ok = self.delete_global(name);
+                                        } else if (flags & SLOT_DELETABLE) != 0 {
                                             self.heap.get_env_mut(er).delete_slot(slot);
                                             ok = true;
                                         } else if er == self.realm.root_env
@@ -425,7 +427,9 @@ impl Vm {
                                 if let Some(mns_ok) = mns_del {
                                     ok = mns_ok;
                                 } else {
-                                    if let Some(props) = self.heap.own_props_mut(r) {
+                                    if let (true, PropKey::Str(name)) = (r == self.realm.global_obj, k) {
+                                        ok = self.delete_global(name);
+                                    } else if let Some(props) = self.heap.own_props_mut(r) {
                                         ok = prop_list_delete(props, k);
                                     }
                                     if ok {

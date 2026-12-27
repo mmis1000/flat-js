@@ -233,10 +233,12 @@ impl Vm {
         if resolve(self.wk.special_new_target).is_some_and(|(env, _)| env != self.root_env) {
             flags |= eval_flag::NEW_TARGET;
         }
-        if resolve(self.wk.special_super_home).is_some() {
-            flags |= eval_flag::SUPER_PROPERTY;
+        // An ordinary function in a method has its own `this`, an arrow function does not
+        if let (Some((this_env, _)), Some((home_env, _))) = (resolve(self.wk.special_this), resolve(self.wk.special_super_home)) {
+            if this_env == home_env {
+                flags |= eval_flag::SUPER_PROPERTY;
+            }
         }
-        // An ordinary function in the constructor has its own `this`, an arrow function does not
         if let (Some((this_env, _)), Some((ctor_env, _))) = (resolve(self.wk.special_this), resolve(self.wk.special_derived_ctor)) {
             if this_env == ctor_env {
                 flags |= eval_flag::SUPER_CALL;
@@ -252,7 +254,16 @@ impl Vm {
 
     pub(crate) fn has_private_name(&mut self, scope: GcRef, name: &str) -> bool {
         let key = self.strings.intern_str(&format!("[{name}]"));
-        self.heap.env_resolve_opt(scope, key).is_some()
+        // Indirect eval and the `Function` constructor compile code for the global scope
+        if self.pending_compile.as_ref().is_some_and(|p| !p.direct) {
+            return false;
+        }
+        let mut found = self.heap.env_resolve_opt(scope, key);
+        // The heritage of a class does not see the private names of the class
+        while let Some((env, _)) = found.filter(|&(env, slot)| self.heap.get_env(env).get_flag(slot) & SLOT_TDZ != 0) {
+            found = self.heap.get_env(env).parent.and_then(|parent| self.heap.env_resolve_opt(parent, key));
+        }
+        found.is_some()
     }
 
     pub fn compile_finish(&mut self, end: usize) -> Result<(), VmError> {

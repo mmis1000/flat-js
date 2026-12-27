@@ -26,10 +26,12 @@ export type Scopes = Map<ts.Node, Map<string, VariableDeclaration>>
 export type ScopeChild = Map<ts.Node, Set<ts.Node>>
 export type Functions = Set<VariableRoot>
 
-function setScopeVariable(scope: Map<string, VariableDeclaration>, name: string, declaration: VariableDeclaration) {
+function setScopeVariable(scopes: Scopes, owner: ts.Node, name: string, declaration: VariableDeclaration) {
+    const scope = scopes.get(owner)!
     const existing = scope.get(name)
     if (
-        existing?.type === VariableType.Parameter
+        // `owner` itself is the name of a function expression, which a variable hides
+        (existing?.type === VariableType.Parameter || (existing?.type === VariableType.Function && existing.node !== owner))
         && declaration.type === VariableType.Var
     ) {
         return
@@ -369,7 +371,7 @@ export function resolveScopes(node: ts.Node, parentMap: ParentMap, functions: Fu
             return
         }
         if (ts.isExportAssignment(current) && !current.isExportEquals && anonymousDefault) {
-            setScopeVariable(scopes.get(node)!, anonymousDefault, {
+            setScopeVariable(scopes, node, anonymousDefault, {
                 type: VariableType.Const
             })
         }
@@ -388,7 +390,7 @@ export function resolveScopes(node: ts.Node, parentMap: ParentMap, functions: Fu
             }
 
             for (const variable of variables) {
-                setScopeVariable(scopes.get(block)!, variable.text, {
+                setScopeVariable(scopes, block, variable.text, {
                     type: current.flags & (ts.NodeFlags.Const | ts.NodeFlags.Using) ? VariableType.Const :
                         current.flags & ts.NodeFlags.Let ? VariableType.Let :
                             VariableType.Var
@@ -451,6 +453,8 @@ export function resolveScopes(node: ts.Node, parentMap: ParentMap, functions: Fu
                 if (targetScope === undefined) {
                     throw new Error('unresolvable variable')
                 }
+                // The last function with a name decides about its place in the order
+                scopes.get(targetScope)!.delete(fnName)
                 scopes.get(targetScope)!.set(fnName, {
                     type: VariableType.Function,
                     node: current,
@@ -478,12 +482,8 @@ export function resolveScopes(node: ts.Node, parentMap: ParentMap, functions: Fu
         if (ts.isFunctionLike(current)) {
             for (const parameter of current.parameters) {
                 const variables = extractVariable(parameter.name)
-                const scope = scopes.get(current)
-                if (scope === undefined) {
-                    throw new Error('unresolvable variable')
-                }
                 for (const variable of variables) {
-                    setScopeVariable(scope, variable.text, {
+                    setScopeVariable(scopes, current, variable.text, {
                         type: VariableType.Parameter
                     })
                 }
@@ -508,6 +508,10 @@ export function resolveScopes(node: ts.Node, parentMap: ParentMap, functions: Fu
             continue
         }
         hoisted.add(declaration)
+        // An arrow function sets the `arguments` of the function around it
+        if (name === 'arguments' && ts.isArrowFunction(ts.isBlock(target) ? target.parent : target)) {
+            continue
+        }
         const scope = scopes.get(target)!
         const existing = scope.get(name)
         if (existing === undefined || (existing.type === VariableType.Function && existing.node === target)) {

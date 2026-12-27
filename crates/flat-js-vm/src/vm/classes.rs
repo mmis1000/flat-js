@@ -185,18 +185,22 @@ impl Vm {
         Some(self.heap.alloc(HeapObj::Array(JsArray::from_vec(list, None))))
     }
 
-    /// Classes without a constructor only pass their arguments on. Follows them from `ctor` upwards, puts them into
-    /// `passed`, the topmost first, and returns the constructor that makes the object, if there is one.
-    pub(super) fn effective_constructor(&self, ctor: GcRef, passed: &mut Vec<GcRef>) -> Option<GcRef> {
-        let mut cur = Some(ctor);
-        while let Some(c) = cur {
-            if !matches!(self.heap.get(c), HeapObj::NativeFn(nf) if nf.id == B_DEFAULT_CLASS_CTOR) {
-                break;
+    /// Derived classes without a constructor only pass their arguments on. Follows them from `ctor` upwards, puts them
+    /// into `passed`, the topmost first, and returns the constructor that makes the object. That is None for a base
+    /// class without a constructor, which only gets an object of its own.
+    pub(super) fn effective_constructor(&mut self, ctor: GcRef, passed: &mut Vec<GcRef>) -> Result<Option<GcRef>, JsValue> {
+        let mut cur = ctor;
+        while matches!(self.heap.get(cur), HeapObj::NativeFn(nf) if nf.id == B_DEFAULT_CLASS_CTOR) {
+            passed.insert(0, cur);
+            if !self.heap.class_ext(cur).is_some_and(|c| c.is_derived) {
+                return Ok(None);
             }
-            passed.insert(0, c);
-            cur = self.heap.proto_of(c).filter(|&p| !self.realms.iter().any(|r| r.function_proto == p));
+            match self.heap.proto_of(cur) {
+                Some(parent) if self.is_constructor_ref(parent) => cur = parent,
+                _ => return Err(self.type_error("Super constructor is not a constructor")),
+            }
         }
-        cur
+        Ok(Some(cur))
     }
 
     /// The object that `new` makes for a class without a superclass
@@ -565,7 +569,9 @@ impl Vm {
                 fallback: None,
                 fb_mode: 0,
             }));
-            self.heap.class_ext_mut(cr).site = Some((self.prog_id, op_pc));
+            let class = self.heap.class_ext_mut(cr);
+            class.site = Some((self.prog_id, op_pc));
+            class.is_derived = ctor_val.is_null();
             cr
         };
         self.heap.set_proto(class_ref, ctor_parent);

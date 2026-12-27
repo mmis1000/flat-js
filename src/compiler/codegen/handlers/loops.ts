@@ -232,10 +232,6 @@ export function generateLoops(node: ts.Node, flag: number, ctx: CodegenContext):
             ts.isVariableDeclarationList(node.initializer)
                 ? (node.initializer.flags & (ts.NodeFlags.Const | ts.NodeFlags.Using))
                 : 0
-        const variableNames =
-            ts.isVariableDeclarationList(node.initializer)
-                ? extractVariable(node.initializer.declarations[0].name).map((name) => name.text)
-                : []
         const declarationName =
             ts.isVariableDeclarationList(node.initializer)
                 ? node.initializer.declarations[0].name
@@ -265,13 +261,13 @@ export function generateLoops(node: ts.Node, flag: number, ctx: CodegenContext):
                     entryValue,
                     flag,
                     ctx,
-                    { freezeConst: !!variableIsConst }
+                    { freezeConst: !!variableIsConst, isVar: !hasVariable }
                 )
             }
 
             if (declarationName && ts.isIdentifier(declarationName)) {
                 return ctx.generateIdentifierWrite(declarationName, entryValue, flag, {
-                    mode: 'initialize',
+                    mode: hasVariable ? 'initialize' : 'assign',
                     freezeConst: !!variableIsConst,
                 })
             }
@@ -353,7 +349,6 @@ export function generateLoops(node: ts.Node, flag: number, ctx: CodegenContext):
         const continueOrLeave = [
             ...generateLoopScopeCopy(node, [
                 { name: SpecialVariable.LoopIterator, flags: SetFlag.DeTDZ },
-                ...(hasVariable ? variableNames.map((name) => ({ name, flags: SetFlag.DeTDZ })) : []),
             ], ctx),
             op(OpCode.NodeOffset, 2, [headOf(condition)]),
             op(OpCode.Jump)
@@ -384,10 +379,6 @@ export function generateLoops(node: ts.Node, flag: number, ctx: CodegenContext):
             ts.isVariableDeclarationList(node.initializer)
                 ? !!(node.initializer.flags & (ts.NodeFlags.Const | ts.NodeFlags.Using))
                 : false
-        const variableNames =
-            ts.isVariableDeclarationList(node.initializer)
-                ? extractVariable(node.initializer.declarations[0].name).map((name) => name.text)
-                : []
         const declarationName =
             ts.isVariableDeclarationList(node.initializer)
                 ? node.initializer.declarations[0].name
@@ -417,13 +408,13 @@ export function generateLoops(node: ts.Node, flag: number, ctx: CodegenContext):
                     entryValue,
                     flag,
                     ctx,
-                    { freezeConst: variableIsConst }
+                    { freezeConst: variableIsConst, isVar: !hasVariable }
                 )
             }
 
             if (declarationName && ts.isIdentifier(declarationName)) {
                 return ctx.generateIdentifierWrite(declarationName, entryValue, flag, {
-                    mode: 'initialize',
+                    mode: hasVariable ? 'initialize' : 'assign',
                     freezeConst: variableIsConst,
                 })
             }
@@ -510,7 +501,6 @@ export function generateLoops(node: ts.Node, flag: number, ctx: CodegenContext):
         const continueOrLeave = [
             ...generateLoopScopeCopy(node, [
                 { name: SpecialVariable.LoopIterator, flags: SetFlag.DeTDZ },
-                ...(hasVariable ? variableNames.map((name) => ({ name, flags: SetFlag.DeTDZ })) : []),
             ], ctx),
             op(OpCode.NodeOffset, 2, [headOf(condition)]),
             op(OpCode.Jump)

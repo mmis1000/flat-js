@@ -168,7 +168,7 @@ impl Vm {
                                 wo: r,
                                 name,
                                 env_parent: None,
-                                stage: WithStage::Unscopables,
+                                stage: WithStage::HasBinding,
                                 lookup_for: if op == op::RESOLVE_SCOPE { WithUse::ResolveScope } else { WithUse::ResolveScopeGetValue },
                                 update_op: None,
                                 set_val: JsValue::UNDEFINED,
@@ -237,7 +237,7 @@ impl Vm {
                                     CallOutcome::Throw(err) => handle_throw!(err),
                                 }
                             }
-                            Ok(PropGet::WithUnscopables { wo, name, env_parent, getter, recv, stage }) => {
+                            Ok(PropGet::WithUnscopables { wo, name, env_parent, getter, stage }) => {
                                 let ret_dst = sp;
                                 let wu = WithUnscopablesCont {
                                     wo,
@@ -253,19 +253,14 @@ impl Vm {
                                     caller: Caller { scope, ..self.save_caller() },
                                 };
                                 let arg_start = sp;
-                                let argc = if matches!(stage, WithStage::HasBinding | WithStage::HasBeforeGet) {
-                                    self.ensure_stack(arg_start + 3);
-                                    self.stack[arg_start] = JsValue::from_obj(wo);
-                                    self.stack[arg_start + 1] = JsValue::from_str(name);
-                                    sp = arg_start + 2;
-                                    2
-                                } else {
-                                    0
-                                };
+                                self.ensure_stack(arg_start + 3);
+                                self.stack[arg_start] = JsValue::from_obj(wo);
+                                self.stack[arg_start + 1] = JsValue::from_str(name);
+                                sp = arg_start + 2;
                                 sync_to_self!();
                                 let saved_flen = self.frames.len();
                                 let saved_glen = self.gen_callers.len();
-                                match self.invoke_callable(JsValue::from_obj(getter), recv, arg_start, argc, ret_dst, INVOKE_APPLY, false) {
+                                match self.invoke_callable(JsValue::from_obj(getter), JsValue::UNDEFINED, arg_start, 2, ret_dst, INVOKE_APPLY, false) {
                                     CallOutcome::EnteredFrame => {
                                         let cidx = self.continuations.len();
                                         self.continuations.push(NativeContinuation::WithUnscopables(wu));

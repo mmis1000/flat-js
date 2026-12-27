@@ -37,7 +37,20 @@ export type CodegenContext = {
     tryResolveStaticAccess(node: ts.Node, name: string): StaticAccess | null
     isStaticAccessUnchecked(access: StaticAccess): boolean
     getVariableRuntimeName(scopeNode: ts.Node, name: string): string
+    /** Whether the name `undefined` can only be the global one here */
+    isGlobalUndefined(node: ts.Identifier): boolean
+    /** Whether a call of a variable may get the object of a `with` statement as `this` */
+    mayHaveWithObject(node: ts.Node): boolean
     allocateInternalName(prefix?: string): string
+}
+
+/** Whether a module declares `undefined` with an import, which is not in the list of variables */
+function importsUndefined(node: ts.SourceFile) {
+    return node.statements.some(({ importClause }: ts.Statement & { importClause?: ts.ImportClause }) => {
+        const named = importClause?.namedBindings
+        const names = [importClause?.name, ...(named && ts.isNamedImports(named) ? named.elements.map(({ name }) => name) : [named?.name])]
+        return names.some(name => name?.text === 'undefined')
+    })
 }
 
 export function createCodegenContext(
@@ -46,7 +59,7 @@ export function createCodegenContext(
     parentMap: ParentMap,
     functions: Functions,
     evalTaintedFunctions: Set<VariableRoot>,
-    { anonymousDefault, withPos = false, withEval = false, withStrict = false, preserveRuntimeBindingNames = false, hoistedBlockFunctions = new Set() }: SegmentOptions = {}
+    { anonymousDefault, withPos = false, withEval = false, withStrict = false, insideEval = false, preserveRuntimeBindingNames = false, hoistedBlockFunctions = new Set() }: SegmentOptions = {}
 ): CodegenContext {
     const functionDeclarations: ts.FunctionDeclaration[] = []
     const nextOps = new Map<ts.Node, Op>()
@@ -354,6 +367,21 @@ export function createCodegenContext(
         ]
     }
 
+    function mayHaveWithObject(node: ts.Node) {
+        for (let current: ts.Node | undefined = node; current; current = parentMap.get(current)?.node) {
+            const parent: ts.Node | undefined = parentMap.get(current)?.node
+            if (parent && ts.isWithStatement(parent) && parent.statement === current) return true
+        }
+        // The eval itself may be in one
+        return insideEval
+    }
+
+    let bindsUndefined: boolean | undefined
+    function isGlobalUndefined(node: ts.Identifier) {
+        bindsUndefined ??= [...scopes].some(([scopeNode, names]) => names.has('undefined') || (ts.isSourceFile(scopeNode) && importsUndefined(scopeNode)))
+        return !bindsUndefined && !evalTaintedFunctions.has(root) && !mayHaveWithObject(node)
+    }
+
     function generateIdentifierGet(node: ts.Identifier): Segment {
         const access = tryResolveStaticAccess(node, node.text)
         if (access) {
@@ -518,6 +546,8 @@ export function createCodegenContext(
         generateStaticAccessOps,
         generateIdentifierGet,
         generateIdentifierWrite,
+        isGlobalUndefined,
+        mayHaveWithObject,
         tryResolveStaticAccess,
         isStaticAccessUnchecked,
         getVariableRuntimeName,

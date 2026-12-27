@@ -86,13 +86,14 @@ export function generateSegment(
     parentMap: ParentMap,
     functions: Functions,
     evalTaintedFunctions: Set<VariableRoot>,
-    { anonymousDefault, withPos = false, withEval = false, withRuntimeEval = false, withStrict = false, preserveRuntimeBindingNames = false, hoistedBlockFunctions }: SegmentOptions = {}
+    { anonymousDefault, withPos = false, withEval = false, withRuntimeEval = false, withStrict = false, insideEval = false, preserveRuntimeBindingNames = false, hoistedBlockFunctions }: SegmentOptions = {}
 ): Segment {
     const ctx = createCodegenContext(node, scopes, parentMap, functions, evalTaintedFunctions, {
         anonymousDefault,
         withPos,
         withEval,
         withStrict,
+        insideEval,
         preserveRuntimeBindingNames,
         hoistedBlockFunctions
     })
@@ -220,7 +221,10 @@ export function generateSegment(
             ? 'default'
             : declaration.name?.text
         return [
-            op(OpCode.GetRecord),
+            // An eval may be inside of a scope that has the name too
+            ...(ts.isSourceFile(node) && withRuntimeEval && !strictRoot
+                ? [op(OpCode.Literal, 2, [bindingName]), op(OpCode.ResolveFunctionVar)]
+                : [op(OpCode.GetRecord)]),
             op(OpCode.Literal, 2, [bindingName]),
             op(OpCode.Literal, 2, [runtimeName]),
             op(OpCode.Literal, 2, [getExpectedArgumentCount(declaration)]),

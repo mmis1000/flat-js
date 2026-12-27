@@ -4,7 +4,7 @@ import { OpCode } from '../../shared'
 import { op } from '../helpers'
 import type { CodegenContext } from '../context'
 import type { Segment } from '../types'
-import { generateDirectCall } from './calls-access'
+import { generateCall } from './calls-access'
 
 function pushTemplatePart(ops: Segment, value: string | undefined) {
     if (value === undefined) {
@@ -113,6 +113,8 @@ export function generateAsyncTemplate(node: ts.Node, flag: number, ctx: CodegenC
             args.push(...ctx.generate(substitution, flag))
         }
 
-        return generateDirectCall(node.tag, args, substitutions.length + 1, flag, ctx)
+        args.push(op(OpCode.Literal, 2, [substitutions.length + 1]))
+
+        return generateCall(node.tag, args, flag, ctx)
     }
 }
