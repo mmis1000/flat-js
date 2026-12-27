@@ -8,7 +8,7 @@ type PolyfillSpec = { src: string; proto: () => any }
 
 const POLYFILLS: PolyfillSpec[] = [
     {
-        src: `function vmArrayForEach(callback: any, thisArg: any) {
+        src: `function vmArrayForEach(callback, thisArg) {
   const O = Object(this)
   const len = O.length >>> 0
   let k = 0
@@ -23,7 +23,7 @@ vmArrayForEach`,
         proto: () => Array.prototype.forEach,
     },
     {
-        src: `function vmArrayMap(callback: any, thisArg: any) {
+        src: `function vmArrayMap(callback, thisArg) {
   const O = Object(this)
   const len = O.length >>> 0
   const A = new Array(len)
@@ -40,10 +40,10 @@ vmArrayMap`,
         proto: () => Array.prototype.map,
     },
     {
-        src: `function vmArrayFilter(callback: any, thisArg: any) {
+        src: `function vmArrayFilter(callback, thisArg) {
   const O = Object(this)
   const len = O.length >>> 0
-  const res: any[] = []
+  const res = []
   let k = 0
   while (k < len) {
     if (k in O) {
@@ -60,7 +60,7 @@ vmArrayFilter`,
         proto: () => Array.prototype.filter,
     },
     {
-        src: `function vmArrayFind(callback: any, thisArg: any) {
+        src: `function vmArrayFind(callback, thisArg) {
   const O = Object(this)
   const len = O.length >>> 0
   let k = 0
@@ -79,7 +79,7 @@ vmArrayFind`,
         proto: () => Array.prototype.find,
     },
     {
-        src: `function vmArrayFindIndex(callback: any, thisArg: any) {
+        src: `function vmArrayFindIndex(callback, thisArg) {
   const O = Object(this)
   const len = O.length >>> 0
   let k = 0
@@ -97,7 +97,7 @@ vmArrayFindIndex`,
         proto: () => Array.prototype.findIndex,
     },
     {
-        src: `function vmArraySome(callback: any, thisArg: any) {
+        src: `function vmArraySome(callback, thisArg) {
   const O = Object(this)
   const len = O.length >>> 0
   let k = 0
@@ -115,7 +115,7 @@ vmArraySome`,
         proto: () => Array.prototype.some,
     },
     {
-        src: `function vmArrayEvery(callback: any, thisArg: any) {
+        src: `function vmArrayEvery(callback, thisArg) {
   const O = Object(this)
   const len = O.length >>> 0
   let k = 0
@@ -133,11 +133,11 @@ vmArrayEvery`,
         proto: () => Array.prototype.every,
     },
     {
-        src: `function vmArrayReduce(callback: any) {
+        src: `function vmArrayReduce(callback) {
   const O = Object(this)
   const len = O.length >>> 0
   let k = 0
-  let value: any
+  let value
   const initProvided = arguments.length > 1
   if (initProvided) {
     value = arguments[1]
@@ -163,11 +163,11 @@ vmArrayReduce`,
         proto: () => Array.prototype.reduce,
     },
     {
-        src: `function vmArrayReduceRight(callback: any) {
+        src: `function vmArrayReduceRight(callback) {
   const O = Object(this)
   const len = O.length >>> 0
   let k = len - 1
-  let value: any
+  let value
   const initProvided = arguments.length > 1
   if (initProvided) {
     value = arguments[1]
@@ -193,10 +193,10 @@ vmArrayReduceRight`,
         proto: () => Array.prototype.reduceRight,
     },
     {
-        src: `function vmArrayFlatMap(callback: any, thisArg: any) {
+        src: `function vmArrayFlatMap(callback, thisArg) {
   const O = Object(this)
   const len = O.length >>> 0
-  const A: any[] = []
+  const A = []
   let k = 0
   while (k < len) {
     if (k in O) {
