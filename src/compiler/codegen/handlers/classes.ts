@@ -151,7 +151,8 @@ export function generateClassValue(
             op(OpCode.DefineFunction)
         )
     } else {
-        res.push(op(OpCode.UndefinedLiteral))
+        // Tells a class that extends `undefined`, which is an error, from one that extends nothing
+        res.push(op(hasSuper ? OpCode.NullLiteral : OpCode.UndefinedLiteral))
     }
 
     if (hasSuper) {

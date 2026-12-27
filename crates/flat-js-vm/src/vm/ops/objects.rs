@@ -117,6 +117,15 @@ impl Vm {
                     }
                     sp -= 1;
                     let left = self.stack[sp - 1];
+                    if let Some(idx) = self.typed_array_key(left) {
+                        // A typed array that this inherits from has the last word about an index
+                        let k = self.to_property_key(left);
+                        if let Some(ta) = self.inherited_typed_array(rr, k) {
+                            let has = idx.is_some_and(|i| i < self.typed_array_len(ta));
+                            self.stack[sp - 1] = JsValue::from_bool(has);
+                            continue;
+                        }
+                    }
                     let proxy_in_target = if matches!(self.heap.get(rr), HeapObj::Proxy(_)) {
                         Some(rr)
                     } else {
@@ -233,10 +242,45 @@ impl Vm {
                             CoerceOutcome::Throw(err) => { sync_from_self!(); handle_throw!(err); }
                         }
                     }
+                    if let (true, Some(r)) = (is_env, target_peek.as_obj()) {
+                        let name = self.to_str_key(self.stack[sp - 1]);
+                        if self.meets_with_object(r, name) {
+                            // Find the object like any other use of the name does. Then this instruction runs again.
+                            let wu = WithUnscopablesCont {
+                                wo: r,
+                                name,
+                                env_parent: None,
+                                stage: WithStage::Unscopables,
+                                lookup_for: WithUse::ResolveScope,
+                                update_op: None,
+                                set_val: JsValue::UNDEFINED,
+                                set_result_val: JsValue::UNDEFINED,
+                                ret_dst: sp - 2,
+                                next_pc: op_pc,
+                                caller: Caller { scope, ..self.save_caller() },
+                            };
+                            pc = op_pc;
+                            sync_to_self!();
+                            self.continue_resolve_scope(Some(r), wu);
+                            sync_from_self!();
+                            if !self.last_error.is_undefined() {
+                                let err = self.last_error;
+                                self.last_error = JsValue::UNDEFINED;
+                                return StepResult::Thrown(err);
+                            }
+                            continue;
+                        }
+                    }
                     sp -= 2;
-                    let target = self.stack[sp];
+                    let mut target = self.stack[sp];
                     let key = self.stack[sp + 1];
                     let mut ok = true;
+                    if let Some(found) = target.as_obj().and_then(|r| match self.heap.get(r) {
+                        HeapObj::Env(e) if e.parent.is_none() => e.with_obj,
+                        _ => None,
+                    }) {
+                        target = JsValue::from_obj(found);
+                    }
                     if let Some(mut r) = target.as_obj() {
                         if matches!(self.heap.get(r), HeapObj::SuperRef(_)) {
                             let err = make_error_obj(
@@ -311,18 +355,6 @@ impl Vm {
                                 let mut cur = Some(r);
                                 let mut resolved = false;
                                 while let Some(er) = cur {
-                                    let env_with = self.heap.get_env(er).with_obj;
-                                    if let Some(wo) = env_with {
-                                        if self.lookup_proto_prop(Some(wo), PropKey::Str(name)).is_some()
-                                            && !self.is_unscopable(wo, name)
-                                        {
-                                            if let Some(props) = self.heap.own_props_mut(wo) {
-                                                ok = prop_list_delete(props, PropKey::Str(name));
-                                            }
-                                            resolved = true;
-                                            break;
-                                        }
-                                    }
                                     if let Some(ind) = &self.heap.get_env(er).indirect {
                                         if ind.iter().any(|(ln, _, _)| *ln == name) {
                                             ok = false;

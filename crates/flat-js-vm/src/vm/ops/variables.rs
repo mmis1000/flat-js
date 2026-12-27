@@ -31,7 +31,7 @@ impl Vm {
                     let obj_ref = if let Some(r) = val.as_obj() {
                         r
                     } else {
-                        self.heap.alloc(HeapObj::Object(JsObject::new_boxed(Some(self.realm.object_proto), val)))
+                        self.box_primitive(val)
                     };
                     scope = self.heap.alloc(HeapObj::Env(JsEnv::new_with_obj(Some(scope), obj_ref)));
                 }

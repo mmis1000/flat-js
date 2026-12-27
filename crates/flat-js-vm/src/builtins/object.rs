@@ -1008,13 +1008,11 @@ pub(super) fn call_object(
                 }
                 // Cycle check
                 let mut walk = new_proto;
-                let mut steps = 0;
                 while let Some(w) = walk {
-                    if w == r || steps > 256 {
+                    if w == r {
                         return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cyclic __proto__ value"));
                     }
                     walk = heap.proto_of(w);
-                    steps += 1;
                 }
                 heap.set_proto(r, new_proto);
             }
@@ -1150,12 +1148,9 @@ pub(super) fn call_object(
         B_OBJECT_PROTO_IS_PROTO_OF => {
             let Some(this_r) = this_val.as_obj() else { return Ok(JsValue::FALSE); };
             let Some(mut cur) = arg(0).as_obj() else { return Ok(JsValue::FALSE); };
-            let mut depth = 0;
             while let Some(p) = heap.proto_of(cur) {
                 if p == this_r { return Ok(JsValue::TRUE); }
                 cur = p;
-                depth += 1;
-                if depth > 256 { break; }
             }
             Ok(JsValue::FALSE)
         }

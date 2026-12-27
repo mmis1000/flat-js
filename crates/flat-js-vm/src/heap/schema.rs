@@ -26,7 +26,7 @@ portable_enum! {
     TryState { 0 Try, 1 Catch, 2 Finally }
     ResolveKind { 0 Normal, 1 Throw, 2 Return, 3 Break }
     TypedArrayKind {
-        0 Int8, 1 Uint8, 2 Uint8Clamped, 3 Int16, 4 Uint16, 5 Int32, 6 Uint32, 7 Float32, 8 Float64, 9 BigInt64, 10 BigUint64,
+        0 Int8, 1 Uint8, 2 Uint8Clamped, 3 Int16, 4 Uint16, 5 Int32, 6 Uint32, 7 Float32, 8 Float64, 9 BigInt64, 10 BigUint64, 11 Float16,
     }
 }
 

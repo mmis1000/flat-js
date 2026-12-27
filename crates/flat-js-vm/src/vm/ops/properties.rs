@@ -228,48 +228,21 @@ impl Vm {
                     let val = self.stack[sp + 2];
                     if let Some(r) = target.as_obj() {
                         if matches!(self.heap.get(r), HeapObj::Proxy(_)) {
-                            let k_obj = self.strings.intern_str("Object");
-                            let k_def = self.strings.intern_str("defineProperty");
-                            let obj_ctor_ref = self
-                                .lookup_proto_prop(Some(self.realm.global_obj), PropKey::Str(k_obj))
-                                .and_then(|d| match d.kind { PropKind::Data { value, .. } => value.as_obj(), _ => None });
-                            if let Some(oc) = obj_ctor_ref {
-                                if let Some(PropDesc { kind: PropKind::Data { value: def_fn, .. }, .. }) =
-                                    self.lookup_proto_prop(Some(oc), PropKey::Str(k_def))
-                                {
-                                    let mut desc_obj = JsObject::new(Some(self.realm.object_proto));
-                                    let kw = self.strings.intern_str("writable");
-                                    let ke = self.strings.intern_str("enumerable");
-                                    let kc = self.strings.intern_str("configurable");
-                                    prop_list_define(&mut desc_obj.props, PropKey::Str(self.wk.value), PropDesc::data(val));
-                                    prop_list_define(&mut desc_obj.props, PropKey::Str(kw), PropDesc::data(JsValue::TRUE));
-                                    prop_list_define(&mut desc_obj.props, PropKey::Str(ke), PropDesc::data(JsValue::TRUE));
-                                    prop_list_define(&mut desc_obj.props, PropKey::Str(kc), PropDesc::data(JsValue::TRUE));
-                                    let desc_ref = self.heap.alloc(HeapObj::Object(desc_obj));
-                                    let ret_dst = sp;
-                                    let arg_start = sp;
-                                    self.ensure_stack(arg_start + 4);
-                                    self.stack[arg_start] = target;
-                                    self.stack[arg_start + 1] = key;
-                                    self.stack[arg_start + 2] = JsValue::from_obj(desc_ref);
-                                    sp = arg_start + 3;
-                                    sync_to_self!();
-                                    match self.invoke_callable(
-                                        def_fn,
-                                        JsValue::from_obj(oc),
-                                        arg_start,
-                                        3,
-                                        ret_dst,
-                                        INVOKE_APPLY,
-                                        false,
-                                    ) {
-                                        CallOutcome::EnteredFrame | CallOutcome::Returned => sync_from_self!(),
-                                        CallOutcome::HostCall(id) => return StepResult::HostCall(id),
-                                        CallOutcome::CompileRequest => return StepResult::CompileRequest,
-                                        CallOutcome::Throw(err) => handle_throw!(err),
-                                    }
-                                    continue;
+                            if let Some(hook) = self.root_hook("[defineField]") {
+                                let arg_start = sp;
+                                self.ensure_stack(arg_start + 4);
+                                self.stack[arg_start] = target;
+                                self.stack[arg_start + 1] = key;
+                                self.stack[arg_start + 2] = val;
+                                sp = arg_start + 3;
+                                sync_to_self!();
+                                match self.invoke_callable(JsValue::from_obj(hook), JsValue::UNDEFINED, arg_start, 3, arg_start, INVOKE_APPLY, false) {
+                                    CallOutcome::EnteredFrame | CallOutcome::Returned => sync_from_self!(),
+                                    CallOutcome::HostCall(id) => return StepResult::HostCall(id),
+                                    CallOutcome::CompileRequest => return StepResult::CompileRequest,
+                                    CallOutcome::Throw(err) => handle_throw!(err),
                                 }
+                                continue;
                             }
                         }
                         match self.heap.get(r) {
@@ -298,11 +271,6 @@ impl Vm {
                             }
                             _ => {
                                 let k = self.to_property_key(key);
-                                if let Some(fr) = val.as_obj() {
-                                    if matches!(self.heap.get(fr), HeapObj::NativeFn(nf) if nf.id == B_DEFAULT_CLASS_CTOR) {
-                                        self.set_function_name_for_key(fr, k, "");
-                                    }
-                                }
                                 self.heap.define_own_prop(r, k, PropDesc::data(val));
                             }
                         }

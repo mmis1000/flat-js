@@ -776,9 +776,8 @@
         if (!reflDefineProperty(this, "length", { __proto__: null, value })) throw new TypeErrorCtor("Cannot assign to read only property 'length'");
     });
     __vm__.defineRootHook("[setLengthSloppy]", function (value) { reflDefineProperty(this, "length", { __proto__: null, value }); });
-    __vm__.defineRootHook("[defineField]", function (obj, key, val) {
-        defineProperty(obj, key, { __proto__: null, value: val, writable: true, enumerable: true, configurable: true });
-    });
+    __vm__.defineRootHook("[defineField]", (obj, key, value) =>
+        objDefineProperty(obj, key, { __proto__: null, value, writable: true, enumerable: true, configurable: true }));
 
     const origFreeze = Object.freeze;
     const origSeal = Object.seal;

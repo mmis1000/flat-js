@@ -212,7 +212,7 @@
                 createData(f, i, j >= 0 && j < given.length ? given[j] : invalid ? (i === 2 ? 1 : 0) : rApply(getters[i], old, []));
             }
             // Date.UTC reads the years 0 to 99 as 1900 to 1999
-            const y = f[0];
+            const y = f[0] - (f[0] % 1);
             const shift = y > -1 && y < 100;
             if (shift) createData(f, 0, y + 400);
             const res = rApply(toTime, undefined, f);

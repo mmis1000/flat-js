@@ -1,7 +1,7 @@
 //! `String`
 
 use super::*;
-use crate::heap::MAX_STRING_LEN;
+use crate::heap::{JsString, MAX_STRING_LEN};
 
 /// `String`
 pub(super) fn call_string(
@@ -59,11 +59,7 @@ pub(super) fn call_string(
             if args.is_empty() {
                 Ok(JsValue::from_str(wk.empty))
             } else if arg(0).is_sym() {
-                let s = match symbols.description(arg(0).as_sym_unchecked()) {
-                    Some(sr) => format!("Symbol({})", strings.get(sr).to_rust_string()),
-                    None => "Symbol()".to_string(),
-                };
-                Ok(JsValue::from_str(strings.intern_str(&s)))
+                Ok(symbol_text(symbols.description(arg(0).as_sym_unchecked()), strings))
             } else {
                 Ok(JsValue::from_str(value_to_string(arg(0), heap, strings, wk)))
             }
@@ -177,13 +173,11 @@ pub(super) fn call_string(
         }
         B_STRING_TO_LOWER => {
             let sr = value_to_string(this_val, heap, strings, wk);
-            let s = strings.get(sr).to_rust_string().to_lowercase();
-            Ok(JsValue::from_str(strings.intern_str(&s)))
+            Ok(JsValue::from_str(map_text(sr, strings, |s| s.to_lowercase())))
         }
         B_STRING_TO_UPPER => {
             let sr = value_to_string(this_val, heap, strings, wk);
-            let s = strings.get(sr).to_rust_string().to_uppercase();
-            Ok(JsValue::from_str(strings.intern_str(&s)))
+            Ok(JsValue::from_str(map_text(sr, strings, |s| s.to_uppercase())))
         }
         B_STRING_REPEAT => {
             if this_val.is_sym() {
@@ -195,16 +189,19 @@ pub(super) fn call_string(
             if count < 0.0 || !count.is_finite() {
                 return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Invalid count value"));
             }
-            let base = strings.get(sr).to_rust_string();
-            if base.is_empty() || count == 0.0 {
+            let base = strings.get(sr);
+            if base.len() == 0 || count == 0.0 {
                 return Ok(JsValue::from_str(wk.empty));
             }
             let size = count * base.len() as f64;
             if size > 32.0 * 1024.0 * 1024.0 || !crate::limits::has_memory(size as usize * 2) {
                 return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Invalid string length"));
             }
-            let s = base.repeat(count as usize);
-            Ok(JsValue::from_str(strings.intern_str(&s)))
+            let text = match base {
+                JsString::Latin1(b) => JsString::Latin1(b.repeat(count as usize)),
+                JsString::Utf16(u) => JsString::Utf16(u.repeat(count as usize)),
+            };
+            Ok(JsValue::from_str(strings.intern_js(text)))
         }
         B_STRING_FROM_CODE_POINT => {
             let mut units: Vec<u16> = Vec::with_capacity(args.len());
@@ -307,28 +304,33 @@ pub(super) fn call_string(
             if !crate::limits::has_memory(strings.len_of(sr).saturating_mul(4)) {
                 return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Invalid string length"));
             }
-            let s = strings.get(sr).to_rust_string();
-            let collect = |chars: &mut dyn Iterator<Item = char>| {
+            if !matches!(form_str.as_str(), "NFC" | "NFD" | "NFKC" | "NFKD") {
+                return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "The normalization form should be one of NFC, NFD, NFKC, NFKD."));
+            }
+            let mut is_too_long = false;
+            let norm = map_text(sr, strings, |s| {
                 let mut out = String::with_capacity(s.len() + 16);
-                for c in chars {
-                    if !crate::limits::has_room(&mut out) {
-                        return None;
+                let mut collect = |chars: &mut dyn Iterator<Item = char>| {
+                    for c in chars {
+                        if is_too_long || !crate::limits::has_room(&mut out) {
+                            is_too_long = true;
+                            return;
+                        }
+                        out.push(c);
                     }
-                    out.push(c);
+                };
+                match form_str.as_str() {
+                    "NFC" => collect(&mut s.nfc()),
+                    "NFD" => collect(&mut s.nfd()),
+                    "NFKC" => collect(&mut s.nfkc()),
+                    _ => collect(&mut s.nfkd()),
                 }
-                Some(out)
-            };
-            let norm = match form_str.as_str() {
-                "NFC" => collect(&mut s.nfc()),
-                "NFD" => collect(&mut s.nfd()),
-                "NFKC" => collect(&mut s.nfkc()),
-                "NFKD" => collect(&mut s.nfkd()),
-                _ => return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "The normalization form should be one of NFC, NFD, NFKC, NFKD.")),
-            };
-            let Some(norm) = norm else {
+                out
+            });
+            if is_too_long {
                 return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Invalid string length"));
-            };
-            Ok(JsValue::from_str(strings.intern_str(&norm)))
+            }
+            Ok(JsValue::from_str(norm))
         }
         B_STRING_PAD_START | B_STRING_PAD_END => {
             if this_val.is_sym() {
@@ -340,7 +342,7 @@ pub(super) fn call_string(
             let target_len = if target_f.is_nan() || target_f <= 0.0 {
                 0usize
             } else {
-                target_f.trunc().min(1_000_000.0) as usize
+                target_f.trunc() as usize
             };
             if target_len <= s_units.len() {
                 return Ok(JsValue::from_str(sr));
@@ -356,6 +358,9 @@ pub(super) fn call_string(
             };
             if fill_units.is_empty() {
                 return Ok(JsValue::from_str(sr));
+            }
+            if target_len > MAX_STRING_LEN || !crate::limits::has_memory(target_len.saturating_mul(4)) {
+                return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Invalid string length"));
             }
             let pad_needed = target_len - s_units.len();
             let mut pad: Vec<u16> = Vec::with_capacity(pad_needed);
@@ -398,6 +403,36 @@ pub(super) fn call_string(
         }
         _ => unreachable!(),
     }
+}
+
+/// Changes a text with a function for strings that have no surrogate without its other half. Those stay as they are.
+fn map_text(text: StrRef, strings: &mut StringPool, mut change: impl FnMut(&str) -> String) -> StrRef {
+    let JsString::Utf16(units) = strings.get(text) else {
+        let changed = change(&strings.get(text).to_rust_string());
+        return strings.intern_str(&changed);
+    };
+    let mut out = Vec::with_capacity(units.len());
+    let mut part = String::new();
+    for c in char::decode_utf16(units.iter().copied()) {
+        match c {
+            Ok(c) => part.push(c),
+            Err(e) => {
+                out.extend(change(&part).encode_utf16());
+                part.clear();
+                out.push(e.unpaired_surrogate());
+            }
+        }
+    }
+    out.extend(change(&part).encode_utf16());
+    strings.intern_utf16(&out)
+}
+
+/// What `String` makes of a symbol
+pub(super) fn symbol_text(description: Option<StrRef>, strings: &mut StringPool) -> JsValue {
+    JsValue::from_str(match description {
+        Some(d) => strings.enclose("Symbol(", d, ")"),
+        None => strings.intern_str("Symbol()"),
+    })
 }
 
 /// First position at or after `from` where `needle` occurs in `hay`, in code units.

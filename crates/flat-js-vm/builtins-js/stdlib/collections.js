@@ -139,7 +139,8 @@ defFallback(setProto, "difference", function difference(other) {
     const rec = getSetRecord(other);
     const out = copySet(O);
     if (sizeOf(O) <= rec.size) {
-        eachInSet(O, function (v) {
+        // `has` may change this set, but not the copy
+        eachInSet(out, function (v) {
             if (rApply(rec.has, rec.set, [v])) rApply(setDelete, out, [v]);
         });
     } else {

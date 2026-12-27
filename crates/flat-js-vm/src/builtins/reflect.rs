@@ -41,13 +41,11 @@ pub(super) fn call_reflect(
                 return Ok(JsValue::FALSE);
             }
             let mut walk = new_proto;
-            let mut steps = 0;
             while let Some(w) = walk {
-                if w == tr || steps > 256 {
+                if w == tr {
                     return Ok(JsValue::FALSE);
                 }
                 walk = heap.proto_of(w);
-                steps += 1;
             }
             heap.set_proto(tr, new_proto);
             Ok(JsValue::TRUE)

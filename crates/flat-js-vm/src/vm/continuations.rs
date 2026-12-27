@@ -277,7 +277,7 @@ impl Vm {
                         is_post: wu.update_op.is_some_and(op::is_postfix),
                         checked: false,
                         stage: UpdateStage::Get,
-                        target: JsValue::from_obj(wu.wo),
+                        target: JsValue::from_obj(self.heap.alloc(HeapObj::Env(JsEnv::new_with_obj(None, wu.wo)))),
                         key: JsValue::from_str(wu.name),
                         result_val: JsValue::UNDEFINED,
                         ret_dst: wu.ret_dst,
@@ -310,7 +310,7 @@ impl Vm {
                     next_pc: wu.next_pc,
                     caller: wu.caller,
                 };
-                match self.start_dynamic_update_op(uc) {
+                match self.start_with_update_op(uc, wu.wo) {
                     CoerceOutcome::Throw(err) => {
                         if !self.throw_value(err) { self.last_error = err; }
                     }
@@ -576,7 +576,8 @@ impl Vm {
                 next_pc: wu.next_pc,
                 caller: wu.caller,
             };
-            match self.start_dynamic_update_op(uc) {
+            let outcome = if is_unscopable { self.start_dynamic_update_op(uc) } else { self.start_with_update_op(uc, wu.wo) };
+            match outcome {
                 CoerceOutcome::Throw(err) => {
                     if !self.throw_value(err) { self.last_error = err; }
                 }

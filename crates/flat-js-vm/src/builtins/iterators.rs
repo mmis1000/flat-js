@@ -162,7 +162,7 @@ pub fn advance_builtin_iterator(
                         let pk = PropKey::Str(k);
                         let k_idx = strings.get(k).array_index();
                         let mut exists = false;
-                        for _ in 0..64 {
+                        loop {
                             match heap.get(tr) {
                                 HeapObj::Array(arr) => {
                                     if let Some(ai) = k_idx {

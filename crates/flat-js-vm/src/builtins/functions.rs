@@ -30,7 +30,7 @@ pub(super) fn call_function(
                     HeapObj::Proxy(_) => {
                         let mut cur = r;
                         let mut callable = false;
-                        for _ in 0..64 {
+                        loop {
                             match heap.get(cur) {
                                 HeapObj::Proxy(px) => cur = px.target,
                                 HeapObj::Fn(_) | HeapObj::NativeFn(_) | HeapObj::BoundFn(_) | HeapObj::PromiseResolver(_) | HeapObj::AutoAccessorFn(_) => {
@@ -69,14 +69,11 @@ pub(super) fn call_function(
             };
             let bound_len = (target_len - bound_args.len() as i64).max(0) as i32;
             let target_name = match heap.get(tr) {
-                HeapObj::Fn(f) => strings.get(f.name).to_rust_string(),
-                HeapObj::NativeFn(nf) => strings.get(nf.name).to_rust_string(),
-                _ => lookup_data_prop_chain(heap, tr, PropKey::Str(wk.name))
-                    .and_then(|v| v.as_str())
-                    .map(|sr| strings.get(sr).to_rust_string())
-                    .unwrap_or_default(),
+                HeapObj::Fn(f) => f.name,
+                HeapObj::NativeFn(nf) => nf.name,
+                _ => lookup_data_prop_chain(heap, tr, PropKey::Str(wk.name)).and_then(|v| v.as_str()).unwrap_or(wk.empty),
             };
-            let bound_name = strings.intern_str(&format!("bound {target_name}"));
+            let bound_name = strings.enclose("bound ", target_name, "");
             let mut bprops = PropList::with_capacity(2);
             prop_list_define(&mut bprops, PropKey::Str(wk.length), PropDesc::readonly(JsValue::from_i32(bound_len), false, true));
             prop_list_define(&mut bprops, PropKey::Str(wk.name), PropDesc::readonly(JsValue::from_str(bound_name), false, true));
@@ -185,12 +182,8 @@ pub(super) fn call_function(
                 return Ok(JsValue::FALSE);
             };
             // Unwrap BoundFn chain
-            for _ in 0..64 {
-                if let HeapObj::BoundFn(bf) = heap.get(target_ref) {
-                    target_ref = bf.target;
-                } else {
-                    break;
-                }
+            while let HeapObj::BoundFn(bf) = heap.get(target_ref) {
+                target_ref = bf.target;
             }
             let is_callable = matches!(
                 heap.get(target_ref),
@@ -207,10 +200,7 @@ pub(super) fn call_function(
             let Some(proto_ref) = proto_val.as_obj() else {
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Function has non-object prototype in instanceof check"));
             };
-            for _ in 0..256 {
-                let Some(next) = heap.proto_of(cur_obj) else {
-                    return Ok(JsValue::FALSE);
-                };
+            while let Some(next) = heap.proto_of(cur_obj) {
                 if next == proto_ref {
                     return Ok(JsValue::TRUE);
                 }

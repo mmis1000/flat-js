@@ -46,12 +46,7 @@ impl Vm {
 
     pub(super) fn lookup_proto_prop(&self, start: Option<GcRef>, key: PropKey) -> Option<PropDesc> {
         let mut cur = start;
-        let mut guard = 0;
         while let Some(r) = cur {
-            if guard > 64 {
-                break;
-            }
-            guard += 1;
             if let Some(props) = self.heap.own_props(r) {
                 if let Some(d) = prop_list_get(props, key) {
                     if let HeapObj::Object(o) = self.heap.get(r) {
@@ -71,7 +66,7 @@ impl Vm {
                     return Some(*d);
                 }
             }
-            if guard > 1 {
+            if cur != start {
                 if let Some(d) = self.exotic_own_prop(r, key) {
                     return Some(d);
                 }
@@ -87,12 +82,7 @@ impl Vm {
         key: PropKey,
     ) -> Result<Option<PropDesc>, JsValue> {
         let mut cur = start;
-        let mut guard = 0;
         while let Some(r) = cur {
-            if guard > 64 {
-                break;
-            }
-            guard += 1;
             if let PropKey::Str(ksr) = key {
                 if let HeapObj::Object(o) = self.heap.get(r) {
                     if let Some(mns) = &o.module_ns {
@@ -139,7 +129,7 @@ impl Vm {
                     return Ok(Some(*d));
                 }
             }
-            if guard > 1 {
+            if cur != start {
                 if let Some(d) = self.exotic_own_prop(r, key) {
                     return Ok(Some(d));
                 }
@@ -149,10 +139,25 @@ impl Vm {
         Ok(None)
     }
 
+    /// ToObject for a value that is not an object, null or undefined
+    pub(super) fn box_primitive(&mut self, value: JsValue) -> GcRef {
+        let proto = if value.is_str() {
+            self.realm.string_proto
+        } else if value.is_number() {
+            self.realm.number_proto
+        } else if value.is_bool() {
+            self.realm.boolean_proto
+        } else if value.is_sym() {
+            self.realm.symbol_proto
+        } else {
+            self.realm.bigint_proto
+        };
+        self.heap.alloc(HeapObj::Object(JsObject::new_boxed(Some(proto), value)))
+    }
+
     pub(super) fn has_exotic_proto(&self, start: GcRef) -> bool {
         let mut cur = self.heap.proto_of(start);
-        for _ in 0..64 {
-            let Some(r) = cur else { return false };
+        while let Some(r) = cur {
             if self.is_exotic(r) {
                 return true;
             }
@@ -185,8 +190,7 @@ impl Vm {
         };
         let len = |r: GcRef| self.heap.own_props(r).map_or(0, |p| p.len());
         let mut cur = proto;
-        for _ in 0..64 {
-            let Some(r) = cur else { return false };
+        while let Some(r) = cur {
             match self.heap.get(r) {
                 HeapObj::Array(a) if a.len() == 0 => {}
                 HeapObj::Object(o) if o.primitive.is_none() && o.module_ns.is_none() => {}
@@ -210,13 +214,12 @@ impl Vm {
                 return true;
             }
         }
-        true
+        false
     }
 
     pub(super) fn find_inherited(&self, start: GcRef, key: PropKey, is_match: impl Fn(&HeapObj) -> bool) -> Option<GcRef> {
         let mut cur = self.heap.proto_of(start);
-        for _ in 0..64 {
-            let Some(r) = cur else { break; };
+        while let Some(r) = cur {
             if is_match(self.heap.get(r)) {
                 return Some(r);
             }
@@ -368,17 +371,12 @@ impl Vm {
     pub(super) fn inherited_typed_array(&self, r: GcRef, k: PropKey) -> Option<GcRef> {
         // There rarely is one, and searching property lists is the slow part
         let mut ta = self.heap.proto_of(r)?;
-        let mut depth = 1;
         while !matches!(self.heap.get(ta), HeapObj::TypedArray(_)) {
             ta = self.heap.proto_of(ta)?;
-            depth += 1;
-            if depth > 64 {
-                return None;
-            }
         }
         let mut cur = r;
         while cur != ta {
-            if self.heap.own_props(cur).map_or(false, |p| prop_list_get(p, k).is_some()) {
+            if self.heap.own_props(cur).map_or(false, |p| prop_list_get(p, k).is_some()) || self.exotic_own_prop(cur, k).is_some() {
                 return None;
             }
             cur = self.heap.proto_of(cur)?;
@@ -433,6 +431,10 @@ impl Vm {
             TypedArrayKind::Uint32 => {
                 let bytes: [u8; 4] = data[off..off + 4].try_into().unwrap();
                 JsValue::from_number(u32::from_le_bytes(bytes) as f64)
+            }
+            TypedArrayKind::Float16 => {
+                let bytes: [u8; 2] = data[off..off + 2].try_into().unwrap();
+                JsValue::from_f64(f16_bits_to_f64(u16::from_le_bytes(bytes)))
             }
             TypedArrayKind::Float32 => {
                 let bytes: [u8; 4] = data[off..off + 4].try_into().unwrap();
@@ -493,6 +495,7 @@ impl Vm {
                 TypedArrayKind::Uint16 => ab.data[off..off + 2].copy_from_slice(&(to_int32_f64(f) as u16).to_le_bytes()),
                 TypedArrayKind::Int32 => ab.data[off..off + 4].copy_from_slice(&to_int32_f64(f).to_le_bytes()),
                 TypedArrayKind::Uint32 => ab.data[off..off + 4].copy_from_slice(&to_uint32_f64(f).to_le_bytes()),
+                TypedArrayKind::Float16 => write_ta_elem_f64(&mut ab.data, off, kind, f),
                 TypedArrayKind::Float32 => ab.data[off..off + 4].copy_from_slice(&(f as f32).to_le_bytes()),
                 TypedArrayKind::Float64 => ab.data[off..off + 8].copy_from_slice(&f.to_le_bytes()),
                 TypedArrayKind::BigInt64 => {
@@ -839,8 +842,14 @@ impl Vm {
                         return Ok(PropGet::Value(v));
                     }
                     let k = self.to_property_key(key);
+                    if let Some(ta) = self.inherited_typed_array(r, k) {
+                        return Ok(PropGet::Value(self.read_typed_array(ta, idx)));
+                    }
                     if let Some(d) = self.lookup_proto_prop(Some(r), k) {
                         return Ok(self.desc_to_prop_get(d, target));
+                    }
+                    if let Some(pr) = self.find_proto_proxy(r, k) {
+                        return self.get_through_proxy(pr, key, target, next_proxy);
                     }
                     return Ok(PropGet::Value(JsValue::UNDEFINED));
                 }

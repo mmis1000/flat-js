@@ -160,6 +160,7 @@ pub const B_UINT32_ARRAY_CTOR: u16 = 154;
 pub const B_FLOAT32_ARRAY_CTOR: u16 = 159;
 pub const B_FLOAT64_ARRAY_CTOR: u16 = 155;
 pub const B_BIGINT64_ARRAY_CTOR: u16 = 191;
+pub const B_FLOAT16_ARRAY_CTOR: u16 = 502;
 pub const B_BIGUINT64_ARRAY_CTOR: u16 = 192;
 pub const B_PROMISE_CTOR: u16 = 193;
 pub const B_PROMISE_THEN: u16 = 196;

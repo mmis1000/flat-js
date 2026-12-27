@@ -113,6 +113,27 @@ def(arrProto, "findLastIndex", function findLastIndex(predicate) {
 def(ArrayCtor, "fromAsync", function fromAsync(asyncItems, mapfn, thisArg) {
     return fromAsyncImpl(this, asyncItems, mapfn, thisArg);
 }, 1);
+// `next` and `return` of the async iterator that wraps a sync one
+async function syncStep(rec) {
+    const step = rApply(rec.next, rec.iter, []);
+    if (!isObj(step)) throw new TypeErrorCtor("Iterator result is not an object");
+    const done = !!step.done;
+    const value = step.value;
+    try {
+        return { value: await value, done };
+    } catch (e) {
+        if (!done) closeQuietly(rec.iter);
+        throw e;
+    }
+}
+async function syncReturn(rec) {
+    const ret = rec.iter.return;
+    if (ret === undefined || ret === null) return { value: undefined, done: true };
+    const last = rApply(ret, rec.iter, []);
+    if (!isObj(last)) throw new TypeErrorCtor("Iterator result is not an object");
+    const done = !!last.done;
+    return { value: await last.value, done };
+}
 async function fromAsyncImpl(C, asyncItems, mapfn, thisArg) {
     const mapping = mapfn !== undefined;
     if (mapping && !isCallable(mapfn)) throw new TypeErrorCtor("mapfn is not a function");
@@ -121,33 +142,26 @@ async function fromAsyncImpl(C, asyncItems, mapfn, thisArg) {
     const method = isAsync ? asyncMethod : asyncItems[symIterator];
     if (method !== undefined && method !== null) {
         if (!isCallable(method)) throw new TypeErrorCtor("Object is not iterable");
-        const A = isConstructor(C) ? new C() : [];
         const rec = openIterator(asyncItems, method);
+        const A = isConstructor(C) ? new C() : [];
         for (let k = 0; ; k++) {
-            let step = rApply(rec.next, rec.iter, []);
-            if (isAsync) step = await step;
+            const step = await (isAsync ? rApply(rec.next, rec.iter, []) : syncStep(rec));
             if (!isObj(step)) throw new TypeErrorCtor("Iterator result is not an object");
             if (step.done) {
-                // The sync iterator is wrapped in an async one, which waits for this value too
-                if (!isAsync) await step.value;
                 A.length = k;
                 return A;
             }
             let value = step.value;
             try {
-                if (!isAsync) value = await value;
                 if (mapping) value = await vmCall(mapfn, thisArg, value, k);
                 createData(A, k, value);
             } catch (e) {
                 try {
-                    const ret = rec.iter.return;
-                    if (ret !== undefined && ret !== null) {
-                        const last = rApply(ret, rec.iter, []);
-                        if (isAsync) await last;
-                        else if (isObj(last)) {
-                            last.done;
-                            await last.value;
-                        }
+                    if (isAsync) {
+                        const ret = rec.iter.return;
+                        if (ret !== undefined && ret !== null) await rApply(ret, rec.iter, []);
+                    } else {
+                        await syncReturn(rec);
                     }
                 } catch (_) {}
                 throw e;

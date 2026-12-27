@@ -201,7 +201,10 @@ export const handleClassOpcode = (command: OpCode, ctx: RuntimeOpcodeContext): v
             const name = ctx[OpcodeContextField.popCurrentFrameStack]<PropertyKey | undefined>()
             const superClass = ctx[OpcodeContextField.popCurrentFrameStack]<any>()
             const ctorFn = ctx[OpcodeContextField.popCurrentFrameStack]<any>()
+            // A class that extends `undefined` has a derived constructor, or `null` in place of a constructor
             const hasHeritage = superClass !== undefined
+                || ctorFn === null
+                || functionDescriptors.get(ctorFn)?.[Fields.type] === FunctionTypes.DerivedConstructor
             const vmGlobal = ctx[OpcodeContextField.currentFrame][Fields.globalThis]
             const className = formatFunctionName(
                 name === undefined
@@ -210,7 +213,7 @@ export const handleClassOpcode = (command: OpCode, ctx: RuntimeOpcodeContext): v
             )
 
             let classFn: any
-            if (ctorFn === undefined) {
+            if (ctorFn === undefined || ctorFn === null) {
                 if (hasHeritage) {
                     classFn = function (this: any, ...args: any[]) {
                         if (!new.target) {

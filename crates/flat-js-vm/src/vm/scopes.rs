@@ -18,6 +18,22 @@ impl Vm {
         false
     }
 
+    /// Whether the search for `name` from `scope` on gets to the object of a `with` statement
+    pub(super) fn meets_with_object(&self, scope: GcRef, name: StrRef) -> bool {
+        let mut cur = Some(scope);
+        while let Some(er) = cur {
+            let env = self.heap.get_env(er);
+            if env.with_obj.is_some() {
+                return env.parent.is_some();
+            }
+            if env.resolve_index(name).is_some() || env.indirect.as_ref().is_some_and(|ind| ind.iter().any(|(ln, _, _)| *ln == name)) {
+                return false;
+            }
+            cur = env.parent;
+        }
+        false
+    }
+
     /// The variable environment that `var` declarations in `scope` belong to.
     pub(super) fn variable_env(&self, scope: GcRef) -> GcRef {
         let mut cur = Some(scope);

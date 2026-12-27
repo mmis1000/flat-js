@@ -132,7 +132,7 @@ pub struct Realm {
     pub array_buffer_proto: GcRef,
     pub sab_proto: GcRef,
     pub typed_array_proto: GcRef,
-    pub typed_array_protos: [GcRef; 11],
+    pub typed_array_protos: [GcRef; 12],
     pub data_view_proto: GcRef,
     pub weakref_proto: GcRef,
     pub iterator_proto: GcRef,
@@ -264,6 +264,7 @@ pub fn is_native_constructor(id: u16) -> bool {
             | B_FLOAT64_ARRAY_CTOR
             | B_BIGINT64_ARRAY_CTOR
             | B_BIGUINT64_ARRAY_CTOR
+            | B_FLOAT16_ARRAY_CTOR
             | B_PROMISE_CTOR
             | B_PROXY_CTOR
             | B_DEFAULT_CLASS_CTOR
@@ -1053,13 +1054,14 @@ pub fn init_realm(
     let f64_ctor = make_native_fn(heap, strings, typed_array_ctor, B_FLOAT64_ARRAY_CTOR, "Float64Array", 3);
     let bi64_ctor = make_native_fn(heap, strings, typed_array_ctor, B_BIGINT64_ARRAY_CTOR, "BigInt64Array", 3);
     let bu64_ctor = make_native_fn(heap, strings, typed_array_ctor, B_BIGUINT64_ARRAY_CTOR, "BigUint64Array", 3);
+    let f16_ctor = make_native_fn(heap, strings, typed_array_ctor, B_FLOAT16_ARRAY_CTOR, "Float16Array", 3);
     let k_bpe = strings.intern_str("BYTES_PER_ELEMENT");
-    let mut typed_array_protos = [typed_array_proto; 11];
+    let mut typed_array_protos = [typed_array_proto; 12];
     for (idx, (c, bpe)) in [
         (i8_ctor, 1), (u8_ctor, 1), (u8c_ctor, 1),
         (i16_ctor, 2), (u16_ctor, 2),
         (i32_ctor, 4), (u32_ctor, 4), (f32_ctor, 4),
-        (f64_ctor, 8), (bi64_ctor, 8), (bu64_ctor, 8),
+        (f64_ctor, 8), (bi64_ctor, 8), (bu64_ctor, 8), (f16_ctor, 2),
     ].into_iter().enumerate() {
         let sub_proto = heap.alloc(HeapObj::Object(JsObject::new(Some(typed_array_proto))));
         typed_array_protos[idx] = sub_proto;
@@ -1069,7 +1071,7 @@ pub fn init_realm(
     }
 
     // Symbol.species accessors (`get [Symbol.species]() { return this }`)
-    for c in [map_ctor, set_ctor, array_ctor, promise_ctor, regexp_ctor, ab_ctor, typed_array_ctor] {
+    for c in [map_ctor, set_ctor, array_ctor, promise_ctor, regexp_ctor, ab_ctor, sab_ctor, typed_array_ctor] {
         let getter = make_native_fn(heap, strings, function_proto, B_ITER_SELF, "get [Symbol.species]", 0);
         heap.define_own_prop(
             c,
@@ -1150,6 +1152,7 @@ pub fn init_realm(
         ("Int16Array", JsValue::from_obj(i16_ctor)),
         ("Uint16Array", JsValue::from_obj(u16_ctor)),
         ("Float32Array", JsValue::from_obj(f32_ctor)),
+        ("Float16Array", JsValue::from_obj(f16_ctor)),
         ("BigInt64Array", JsValue::from_obj(bi64_ctor)),
         ("BigUint64Array", JsValue::from_obj(bu64_ctor)),
         ("EvalError", JsValue::from_obj(eval_error_ctor)),
@@ -1246,18 +1249,13 @@ pub(super) fn format_function_name(
 ) -> StrRef {
     let base = if key.is_sym() {
         match symbols.description(key.as_sym_unchecked()) {
-            Some(desc_sr) => format!("[{}]", strings.get(desc_sr).to_rust_string()),
-            None => String::new(),
+            Some(desc_sr) => strings.enclose("[", desc_sr, "]"),
+            None => wk.empty,
         }
     } else {
-        let sr = value_to_string(key, heap, strings, wk);
-        strings.get(sr).to_rust_string()
+        value_to_string(key, heap, strings, wk)
     };
-    if prefix.is_empty() {
-        strings.intern_str(&base)
-    } else {
-        strings.intern_str(&format!("{}{}", prefix, base))
-    }
+    if prefix.is_empty() { base } else { strings.enclose(prefix, base, "") }
 }
 
 pub(super) fn apply_builtin_fn_meta(

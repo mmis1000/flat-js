@@ -25,9 +25,17 @@ impl Vm {
                     sp -= 3;
                     let ctor_val = self.stack[sp];
                     let super_val = self.stack[sp + 1];
-                    let name_val = self.stack[sp + 2];
+                    // A class without a name gets the one below the operands
+                    let name_val = match self.stack[sp + 2] {
+                        v if v.is_undefined() && sp > 0 => self.stack[sp - 1],
+                        v => v,
+                    };
 
-                    let has_heritage = !super_val.is_undefined();
+                    // `undefined` also stands for a class without `extends`. One with it has a derived constructor,
+                    // or `null` in place of a constructor.
+                    let is_derived = ctor_val.is_null()
+                        || ctor_val.as_obj().is_some_and(|r| matches!(self.heap.get(r), HeapObj::Fn(f) if f.fn_type == fn_type::DERIVED_CONSTRUCTOR));
+                    let has_heritage = is_derived || !super_val.is_undefined();
                     let mut proto_parent = Some(self.realm.object_proto);
                     let mut ctor_parent = Some(self.realm.function_proto);
 
@@ -258,7 +266,7 @@ impl Vm {
                         }
                     }
                     sp -= 4;
-                    let name = self.stack[sp];
+                    let mut name = self.stack[sp];
                     let is_private = self.is_truthy(self.stack[sp + 1]);
                     let init_fn = self.stack[sp + 2];
                     let is_static = self.is_truthy(self.stack[sp + 3]);
@@ -273,6 +281,12 @@ impl Vm {
                     } else {
                         None
                     };
+                    if is_private {
+                        // The variable of a private name is called `[#name]`, but a function gets the name `#name`
+                        let variable = self.to_str_key(name);
+                        let text = self.strings.get(variable).to_rust_string();
+                        name = JsValue::from_str(self.strings.intern_str(text.trim_start_matches('[').trim_end_matches(']')));
+                    }
                     // Set homeObject on initializer
                     let home = if is_static {
                         Some(ctor_ref)

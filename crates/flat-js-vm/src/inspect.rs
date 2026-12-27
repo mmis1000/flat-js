@@ -1,7 +1,7 @@
 //! Text for a value as the console of a browser shows it. It reads the objects directly, so no code of the program runs:
 //! no getter, no `toJSON` and no trap of a proxy.
 
-use crate::builtins::{date_to_iso, lookup_data_prop_chain};
+use crate::builtins::{date_to_iso, f16_bits_to_f64, lookup_data_prop_chain};
 use crate::heap::{
     HeapObj, JsArray, JsObject, JsTypedArray, PropKey, PropKind, TypedArrayKind, CLS_ARGUMENTS, CLS_DATE, CLS_RECORD, CLS_WEAKREF,
     SYM_TO_STRING_TAG,
@@ -102,6 +102,7 @@ fn typed_element(bytes: &[u8], kind: TypedArrayKind) -> String {
         TypedArrayKind::Uint16 => read!(u16).to_string(),
         TypedArrayKind::Int32 => read!(i32).to_string(),
         TypedArrayKind::Uint32 => read!(u32).to_string(),
+        TypedArrayKind::Float16 => number(f16_bits_to_f64(read!(u16))),
         TypedArrayKind::Float32 => number(read!(f32) as f64),
         TypedArrayKind::Float64 => number(read!(f64)),
         TypedArrayKind::BigInt64 => format!("{}n", read!(i64)),
@@ -137,8 +138,7 @@ impl Inspector<'_> {
     fn class_name(&self, r: GcRef) -> String {
         let heap = &self.vm.heap;
         let mut proto = heap.proto_of(r);
-        for _ in 0..64 {
-            let Some(current) = proto else { break };
+        while let Some(current) = proto {
             let own = heap.own_props(current).and_then(|props| props.get(PropKey::Str(self.vm.wk.constructor)));
             if let Some(PropKind::Data { value, .. }) = own.map(|desc| desc.kind) {
                 let name = value.as_obj().and_then(|constructor| match heap.get(constructor) {

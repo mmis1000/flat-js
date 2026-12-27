@@ -373,8 +373,10 @@ pub(super) fn call_internal(
         }
         B_VM_MOVE_ARRAY_ITERATOR => {
             if let Some(HeapObj::Iterator(it)) = arg(0).as_obj().map(|r| heap.get_mut(r)) {
-                it.index = value_to_f64(arg(1), strings) as usize;
-                it.done = false;
+                // A negative index ends the iterator
+                let index = value_to_f64(arg(1), strings);
+                it.done = index < 0.0;
+                it.index = index as usize;
             }
             Ok(JsValue::UNDEFINED)
         }

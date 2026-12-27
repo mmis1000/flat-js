@@ -69,7 +69,7 @@ impl Vm {
     #[inline]
     pub(super) fn fast_get_chain(&self, start: GcRef, key: PropKey) -> Option<JsValue> {
         let mut cur = start;
-        for _ in 0..64 {
+        loop {
             let (props, proto) = match self.heap.get(cur) {
                 HeapObj::Object(o) if o.mapped_args.is_none() && o.module_ns.is_none() && o.primitive.is_none() => {
                     (Some(&o.props), o.proto)
@@ -89,7 +89,6 @@ impl Vm {
             }
             cur = proto?;
         }
-        None
     }
 
     /// `target[key]` when it needs no call, conversion or error; must agree with

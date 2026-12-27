@@ -286,7 +286,8 @@ pub(super) fn call_typed_array_constructor(
         | B_FLOAT32_ARRAY_CTOR
         | B_FLOAT64_ARRAY_CTOR
         | B_BIGINT64_ARRAY_CTOR
-        | B_BIGUINT64_ARRAY_CTOR => {
+        | B_BIGUINT64_ARRAY_CTOR
+        | B_FLOAT16_ARRAY_CTOR => {
             let kind = match id {
                 B_INT8_ARRAY_CTOR => TypedArrayKind::Int8,
                 B_UINT8_ARRAY_CTOR => TypedArrayKind::Uint8,
@@ -298,6 +299,7 @@ pub(super) fn call_typed_array_constructor(
                 B_FLOAT32_ARRAY_CTOR => TypedArrayKind::Float32,
                 B_FLOAT64_ARRAY_CTOR => TypedArrayKind::Float64,
                 B_BIGINT64_ARRAY_CTOR => TypedArrayKind::BigInt64,
+                B_FLOAT16_ARRAY_CTOR => TypedArrayKind::Float16,
                 _ => TypedArrayKind::BigUint64,
             };
             let esize = kind.elem_size();
@@ -337,20 +339,9 @@ pub(super) fn call_typed_array_constructor(
                                 _ => None,
                             });
                             let f = value_to_f64(v, strings);
-                            match kind {
-                                TypedArrayKind::Int8 => data[off] = to_int32_f64(f) as i8 as u8,
-                                TypedArrayKind::Uint8 => data[off] = to_int32_f64(f) as u8,
-                                TypedArrayKind::Uint8Clamped => {
-                                    data[off] = if f.is_nan() || f <= 0.0 { 0 } else if f >= 255.0 { 255 } else { f.round_ties_even() as u8 };
-                                }
-                                TypedArrayKind::Int16 => data[off..off + 2].copy_from_slice(&(to_int32_f64(f) as i16).to_le_bytes()),
-                                TypedArrayKind::Uint16 => data[off..off + 2].copy_from_slice(&(to_int32_f64(f) as u16).to_le_bytes()),
-                                TypedArrayKind::Int32 => data[off..off + 4].copy_from_slice(&to_int32_f64(f).to_le_bytes()),
-                                TypedArrayKind::Uint32 => data[off..off + 4].copy_from_slice(&to_uint32_f64(f).to_le_bytes()),
-                                TypedArrayKind::Float32 => data[off..off + 4].copy_from_slice(&(f as f32).to_le_bytes()),
-                                TypedArrayKind::Float64 => data[off..off + 8].copy_from_slice(&f.to_le_bytes()),
-                                TypedArrayKind::BigInt64 => data[off..off + 8].copy_from_slice(&bi_i64.unwrap_or(f as i64).to_le_bytes()),
-                                TypedArrayKind::BigUint64 => data[off..off + 8].copy_from_slice(&bi_i64.map_or(f as u64, |x| x as u64).to_le_bytes()),
+                            match bi_i64 {
+                                Some(big) => data[off..off + 8].copy_from_slice(&big.to_le_bytes()),
+                                None => write_ta_elem_f64(&mut data, off, kind, f),
                             }
                         }
                         let buf = heap.alloc(HeapObj::ArrayBuffer(JsArrayBuffer {
@@ -392,34 +383,7 @@ pub(super) fn call_typed_array_constructor(
                         for i in 0..if same_bytes { 0 } else { slen } {
                             let soff = sbo + i * sesize;
                             if soff + sesize > sdata.len() { break; }
-                            let f: f64 = match skind {
-                                TypedArrayKind::Int8 => (sdata[soff] as i8) as f64,
-                                TypedArrayKind::Uint8 | TypedArrayKind::Uint8Clamped => sdata[soff] as f64,
-                                TypedArrayKind::Int16 => i16::from_le_bytes([sdata[soff], sdata[soff + 1]]) as f64,
-                                TypedArrayKind::Uint16 => u16::from_le_bytes([sdata[soff], sdata[soff + 1]]) as f64,
-                                TypedArrayKind::Int32 => i32::from_le_bytes(sdata[soff..soff + 4].try_into().unwrap()) as f64,
-                                TypedArrayKind::Uint32 => u32::from_le_bytes(sdata[soff..soff + 4].try_into().unwrap()) as f64,
-                                TypedArrayKind::Float32 => f32::from_le_bytes(sdata[soff..soff + 4].try_into().unwrap()) as f64,
-                                TypedArrayKind::Float64 => f64::from_le_bytes(sdata[soff..soff + 8].try_into().unwrap()),
-                                TypedArrayKind::BigInt64 => i64::from_le_bytes(sdata[soff..soff + 8].try_into().unwrap()) as f64,
-                                TypedArrayKind::BigUint64 => u64::from_le_bytes(sdata[soff..soff + 8].try_into().unwrap()) as f64,
-                            };
-                            let off = i * esize;
-                            match kind {
-                                TypedArrayKind::Int8 => data[off] = to_int32_f64(f) as i8 as u8,
-                                TypedArrayKind::Uint8 => data[off] = to_int32_f64(f) as u8,
-                                TypedArrayKind::Uint8Clamped => {
-                                    data[off] = if f.is_nan() || f <= 0.0 { 0 } else if f >= 255.0 { 255 } else { f.round_ties_even() as u8 };
-                                }
-                                TypedArrayKind::Int16 => data[off..off + 2].copy_from_slice(&(to_int32_f64(f) as i16).to_le_bytes()),
-                                TypedArrayKind::Uint16 => data[off..off + 2].copy_from_slice(&(to_int32_f64(f) as u16).to_le_bytes()),
-                                TypedArrayKind::Int32 => data[off..off + 4].copy_from_slice(&to_int32_f64(f).to_le_bytes()),
-                                TypedArrayKind::Uint32 => data[off..off + 4].copy_from_slice(&to_uint32_f64(f).to_le_bytes()),
-                                TypedArrayKind::Float32 => data[off..off + 4].copy_from_slice(&(f as f32).to_le_bytes()),
-                                TypedArrayKind::Float64 => data[off..off + 8].copy_from_slice(&f.to_le_bytes()),
-                                TypedArrayKind::BigInt64 => data[off..off + 8].copy_from_slice(&(f as i64).to_le_bytes()),
-                                TypedArrayKind::BigUint64 => data[off..off + 8].copy_from_slice(&(f as u64).to_le_bytes()),
-                            }
+                            write_ta_elem_f64(&mut data, i * esize, kind, number_at(&sdata, soff, skind));
                         }
                         let buf = heap.alloc(HeapObj::ArrayBuffer(JsArrayBuffer {
                             data: Bytes::Own(data),
@@ -656,6 +620,7 @@ pub(super) fn call_typed_array(
                         TypedArrayKind::Uint16 => "Uint16Array",
                         TypedArrayKind::Int32 => "Int32Array",
                         TypedArrayKind::Uint32 => "Uint32Array",
+                        TypedArrayKind::Float16 => "Float16Array",
                         TypedArrayKind::Float32 => "Float32Array",
                         TypedArrayKind::Float64 => "Float64Array",
                         TypedArrayKind::BigInt64 => "BigInt64Array",
@@ -670,7 +635,7 @@ pub(super) fn call_typed_array(
     }
 }
 
-pub(super) fn write_ta_elem_f64(data: &mut [u8], off: usize, kind: TypedArrayKind, f: f64) {
+pub(crate) fn write_ta_elem_f64(data: &mut [u8], off: usize, kind: TypedArrayKind, f: f64) {
     match kind {
         TypedArrayKind::Int8 => data[off] = to_int32_f64(f) as i8 as u8,
         TypedArrayKind::Uint8 => data[off] = to_int32_f64(f) as u8,
@@ -681,6 +646,7 @@ pub(super) fn write_ta_elem_f64(data: &mut [u8], off: usize, kind: TypedArrayKin
         TypedArrayKind::Uint16 => data[off..off + 2].copy_from_slice(&(to_int32_f64(f) as u16).to_le_bytes()),
         TypedArrayKind::Int32 => data[off..off + 4].copy_from_slice(&to_int32_f64(f).to_le_bytes()),
         TypedArrayKind::Uint32 => data[off..off + 4].copy_from_slice(&(to_int32_f64(f) as u32).to_le_bytes()),
+        TypedArrayKind::Float16 => data[off..off + 2].copy_from_slice(&f64_to_f16_bits(f).to_le_bytes()),
         TypedArrayKind::Float32 => data[off..off + 4].copy_from_slice(&(f as f32).to_le_bytes()),
         TypedArrayKind::Float64 => data[off..off + 8].copy_from_slice(&f.to_le_bytes()),
         TypedArrayKind::BigInt64 => data[off..off + 8].copy_from_slice(&(f as i64).to_le_bytes()),
@@ -710,7 +676,7 @@ pub(super) fn f64_to_f16_f64(x: f64) -> f64 {
     if x < 0.0 { -res } else { res }
 }
 
-pub(super) fn f16_bits_to_f64(bits: u16) -> f64 {
+pub(crate) fn f16_bits_to_f64(bits: u16) -> f64 {
     let sign = if (bits & 0x8000) != 0 { -1.0_f64 } else { 1.0_f64 };
     let exp = ((bits >> 10) & 0x1f) as i32;
     let frac = (bits & 0x03ff) as u32;

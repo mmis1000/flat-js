@@ -121,11 +121,7 @@ pub(super) fn call_primitive(
             let Some(sid) = sym_id else {
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Symbol.prototype.toString requires a symbol"));
             };
-            let s = match symbols.description(sid) {
-                Some(sr) => format!("Symbol({})", strings.get(sr).to_rust_string()),
-                None => "Symbol()".to_string(),
-            };
-            Ok(JsValue::from_str(strings.intern_str(&s)))
+            Ok(symbol_text(symbols.description(sid), strings))
         }
         B_BIGINT_CTOR => {
             let v = arg(0);

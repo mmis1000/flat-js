@@ -123,7 +123,7 @@ fn encode(value: JsValue, kind: TypedArrayKind, heap: &Heap) -> [u8; 8] {
     item
 }
 
-fn number_at(data: &[u8], at: usize, kind: TypedArrayKind) -> f64 {
+pub(super) fn number_at(data: &[u8], at: usize, kind: TypedArrayKind) -> f64 {
     macro_rules! read {
         ($t:ty) => {{
             let mut bytes = [0; size_of::<$t>()];
@@ -138,6 +138,7 @@ fn number_at(data: &[u8], at: usize, kind: TypedArrayKind) -> f64 {
         TypedArrayKind::Uint16 => read!(u16),
         TypedArrayKind::Int32 => read!(i32),
         TypedArrayKind::Uint32 => read!(u32),
+        TypedArrayKind::Float16 => f16_bits_to_f64(read!(u16) as u16),
         TypedArrayKind::Float32 => read!(f32),
         TypedArrayKind::Float64 => read!(f64),
         TypedArrayKind::BigInt64 => read!(i64),
@@ -244,7 +245,7 @@ fn join(array: GcRef, separator: StrRef, heap: &Heap, strings: &StringPool) -> O
                 bytes.copy_from_slice(&data[i * 8..i * 8 + 8]);
                 if kind == TypedArrayKind::BigInt64 { i64::from_le_bytes(bytes).to_string() } else { u64::from_le_bytes(bytes).to_string() }
             }
-            TypedArrayKind::Float32 | TypedArrayKind::Float64 => js_number_to_string(number_at(data, i * size, kind)),
+            TypedArrayKind::Float16 | TypedArrayKind::Float32 | TypedArrayKind::Float64 => js_number_to_string(number_at(data, i * size, kind)),
             _ => (number_at(data, i * size, kind) as i64).to_string(),
         }
     };
@@ -442,11 +443,7 @@ impl JsonWriter<'_> {
             return true;
         }
         let mut next = proto;
-        for _ in 0..64 {
-            let Some(r) = next else {
-                self.clean_protos.push(first);
-                return true;
-            };
+        while let Some(r) = next {
             match self.heap.get(r) {
                 HeapObj::Object(o) if o.module_ns.is_none() => {}
                 HeapObj::Array(_) if r == self.array_proto => {}
@@ -457,6 +454,7 @@ impl JsonWriter<'_> {
             }
             next = self.heap.proto_of(r);
         }
-        false
+        self.clean_protos.push(first);
+        true
     }
 }

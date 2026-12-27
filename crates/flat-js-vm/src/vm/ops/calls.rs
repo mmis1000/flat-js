@@ -67,10 +67,7 @@ impl Vm {
                     } else if name_val.is_sym() {
                         let sid = name_val.as_sym_unchecked();
                         match self.symbols.description(sid) {
-                            Some(dsr) => {
-                                let d = self.strings.get(dsr).to_rust_string();
-                                self.strings.intern_str(&format!("[{d}]"))
-                            }
+                            Some(dsr) => self.strings.enclose("[", dsr, "]"),
                             None => self.wk.empty,
                         }
                     } else if !name_val.is_undefined() && !name_val.is_null() {

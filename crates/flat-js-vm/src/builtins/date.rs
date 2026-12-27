@@ -303,6 +303,11 @@ fn parse_text_date(s: &str) -> Option<(f64, bool)> {
     Some((days_from_civil(year, month, day) as f64 * 86_400_000.0 + secs as f64 * 1000.0, offset.is_none()))
 }
 
+/// Unlike `parse`, this takes no sign.
+fn digits(text: &str) -> Result<i64, ()> {
+    if text.bytes().all(|b| b.is_ascii_digit()) { text.parse().map_err(|_| ()) } else { Err(()) }
+}
+
 /// Returns the time, and whether it has no offset.
 fn parse_iso_date(s: &str) -> (f64, bool) {
     const INVALID: (f64, bool) = (f64::NAN, false);
@@ -312,7 +317,7 @@ fn parse_iso_date(s: &str) -> (f64, bool) {
     let sign = if bytes[0] == b'+' { pos = 1; 1i64 } else if bytes[0] == b'-' { pos = 1; -1i64 } else { 1i64 };
     let y_digits = if pos == 1 { 6 } else { 4 };
     if bytes.len() < pos + y_digits { return INVALID; }
-    let Ok(y_abs) = s[pos..pos + y_digits].parse::<i64>() else { return INVALID; };
+    let Ok(y_abs) = digits(&s[pos..pos + y_digits]) else { return INVALID; };
     if sign < 0 && y_abs == 0 { return INVALID; }
     let year = sign * y_abs;
     pos += y_digits;
@@ -327,14 +332,14 @@ fn parse_iso_date(s: &str) -> (f64, bool) {
     if pos < bytes.len() && bytes[pos] == b'-' {
         pos += 1;
         if pos + 2 > bytes.len() { return INVALID; }
-        let Ok(m) = s[pos..pos + 2].parse::<i64>() else { return INVALID; };
+        let Ok(m) = digits(&s[pos..pos + 2]) else { return INVALID; };
         if !(1..=12).contains(&m) { return INVALID; }
         month = m;
         pos += 2;
         if pos < bytes.len() && bytes[pos] == b'-' {
             pos += 1;
             if pos + 2 > bytes.len() { return INVALID; }
-            let Ok(d) = s[pos..pos + 2].parse::<i64>() else { return INVALID; };
+            let Ok(d) = digits(&s[pos..pos + 2]) else { return INVALID; };
             if !(1..=31).contains(&d) { return INVALID; }
             day = d;
             pos += 2;
@@ -344,14 +349,14 @@ fn parse_iso_date(s: &str) -> (f64, bool) {
         pos += 1;
         is_local = true;
         if pos + 5 > bytes.len() || bytes[pos + 2] != b':' { return INVALID; }
-        let Ok(h) = s[pos..pos + 2].parse::<i64>() else { return INVALID; };
-        let Ok(mi) = s[pos + 3..pos + 5].parse::<i64>() else { return INVALID; };
+        let Ok(h) = digits(&s[pos..pos + 2]) else { return INVALID; };
+        let Ok(mi) = digits(&s[pos + 3..pos + 5]) else { return INVALID; };
         if h > 24 || mi > 59 { return INVALID; }
         hour = h; min = mi; pos += 5;
         if pos < bytes.len() && bytes[pos] == b':' {
             pos += 1;
             if pos + 2 > bytes.len() { return INVALID; }
-            let Ok(sc) = s[pos..pos + 2].parse::<i64>() else { return INVALID; };
+            let Ok(sc) = digits(&s[pos..pos + 2]) else { return INVALID; };
             if sc > 59 { return INVALID; }
             sec = sc; pos += 2;
             if pos < bytes.len() && bytes[pos] == b'.' {
@@ -376,8 +381,9 @@ fn parse_iso_date(s: &str) -> (f64, bool) {
                 let tz_sign = if bytes[pos] == b'-' { -1i64 } else { 1i64 };
                 pos += 1;
                 if pos + 5 <= bytes.len() && bytes[pos + 2] == b':' {
-                    let Ok(th) = s[pos..pos + 2].parse::<i64>() else { return INVALID; };
-                    let Ok(tm) = s[pos + 3..pos + 5].parse::<i64>() else { return INVALID; };
+                    let Ok(th) = digits(&s[pos..pos + 2]) else { return INVALID; };
+                    let Ok(tm) = digits(&s[pos + 3..pos + 5]) else { return INVALID; };
+                    if th > 23 || tm > 59 { return INVALID; }
                     tz_offset_min = tz_sign * (th * 60 + tm);
                     pos += 5;
                 }

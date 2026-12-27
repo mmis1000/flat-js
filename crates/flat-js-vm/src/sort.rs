@@ -2,7 +2,7 @@
 
 use core::cmp::Ordering;
 
-use crate::builtins::{value_to_string, WellKnownStrings};
+use crate::builtins::{f16_bits_to_f64, value_to_string, WellKnownStrings};
 use crate::heap::{Heap, HeapObj, JsString, StringPool, TypedArrayKind};
 use crate::limits::{self, Exceeded};
 use crate::value::{js_number_to_string, GcRef, JsValue, StrRef};
@@ -49,6 +49,10 @@ pub fn typed_array(heap: &mut Heap, array: GcRef) {
         TypedArrayKind::Uint16 => sort!(u16, Ord::cmp),
         TypedArrayKind::Int32 => sort!(i32, Ord::cmp),
         TypedArrayKind::Uint32 => sort!(u32, Ord::cmp),
+        TypedArrayKind::Float16 => sort!(u16, |&a, &b| {
+            let (a, b) = (f16_bits_to_f64(a), f16_bits_to_f64(b));
+            a.is_nan().cmp(&b.is_nan()).then_with(|| a.total_cmp(&b))
+        }),
         TypedArrayKind::Float32 => sort!(f32, |a, b| a.is_nan().cmp(&b.is_nan()).then_with(|| a.total_cmp(b))),
         TypedArrayKind::Float64 => sort!(f64, |a, b| a.is_nan().cmp(&b.is_nan()).then_with(|| a.total_cmp(b))),
         TypedArrayKind::BigInt64 => sort!(i64, Ord::cmp),

@@ -25,16 +25,17 @@ def(PromiseCtor, "try", function tryFn(callbackfn) {
     if (!isObj(this)) {
         throw new TypeErrorCtor("Promise.try requires a constructor receiver");
     }
-    const cap = newPromiseCapability(this);
     const args = [];
     for (let i = 1; i < arguments.length; i++) vmCall(arrPush, args, arguments[i]);
+    let val;
     try {
-        const val = rApply(callbackfn, undefined, args);
-        rApply(cap.resolve, undefined, [val]);
+        val = rApply(callbackfn, undefined, args);
     } catch (e) {
+        const cap = newPromiseCapability(this);
         rApply(cap.reject, undefined, [e]);
+        return cap.promise;
     }
-    return cap.promise;
+    return rApply(promiseResolveFn, this, [val]);
 });
 
 def(PromiseCtor, "resolve", function resolve(x) {

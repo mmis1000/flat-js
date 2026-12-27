@@ -49,17 +49,16 @@ impl Vm {
     }
 
     pub(super) fn suspend_for_disposal_await(&mut self, awaited: JsValue, op_pc: usize) -> Option<JsValue> {
-        let awaited_p = if let Some(r) = awaited.as_obj() {
-            if matches!(self.heap.get(r), HeapObj::Promise(_)) {
-                r
-            } else {
-                let p = self.alloc_promise(PROMISE_PENDING, JsValue::UNDEFINED);
-                self.resolve_while_leaving(p, awaited);
-                p
-            }
-        } else {
-            self.alloc_promise(PROMISE_FULFILLED, awaited)
+        let (awaited_p, value) = match awaited.as_obj() {
+            Some(r) if matches!(self.heap.get(r), HeapObj::Promise(_)) => (r, None),
+            _ => self.promise_to_await(awaited),
         };
+        let done = self.suspend_until_disposed(awaited_p, op_pc);
+        self.resolve_after_leaving(awaited_p, value);
+        if self.pc == usize::MAX { done.or(Some(self.last_result)) } else { None }
+    }
+
+    fn suspend_until_disposed(&mut self, awaited_p: GcRef, op_pc: usize) -> Option<JsValue> {
         if let Some(tf) = self.try_frames.last_mut() {
             tf.awaiting_disposal = true;
         }
@@ -123,7 +122,9 @@ impl Vm {
                 proto: Some(self.realm.generator_proto),
             }));
             self.attach_promise_reaction(awaited_p, PromiseReaction::ResumeAsync { gen_ref });
-            Some(JsValue::from_obj(tla_p))
+            self.last_result = JsValue::from_obj(tla_p);
+            self.pc = usize::MAX;
+            Some(self.last_result)
         }
     }
 

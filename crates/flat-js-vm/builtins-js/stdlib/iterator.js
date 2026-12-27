@@ -411,6 +411,130 @@ if (iterProto) {
         }, function () { closeIter(iter); });
     }, 1);
 
+    const MAX_SAFE_INTEGER = 9007199254740991;
+    const MAX_PART = 4294967295;
+    // The size of the arrays that `chunks` and `windows` make
+    function checkPartSize(iter, size) {
+        let error;
+        if (typeof size !== "number" || size % 1 !== 0) error = new TypeErrorCtor("The size must be an integer");
+        else if (size < 1 || size > MAX_PART) error = new RangeErrorCtor("The size must be from 1 to " + MAX_PART);
+        else return;
+        closeQuietly(iter);
+        throw error;
+    }
+    function copyFrom(list, start) {
+        const out = [];
+        for (let i = start; i < list.length; i++) createData(out, i - start, list[i]);
+        return out;
+    }
+    // The iterator is at its end, but `part` is still to be given out
+    function lastPart(st, part) {
+        st.onReturn = null;
+        st.step = () => {
+            st.done = true;
+            return finished();
+        };
+        return { value: part, done: false };
+    }
+
+    def(iterProto, "chunks", function chunks(chunkSize) {
+        if (!isObj(this)) throw new TypeErrorCtor("Iterator.prototype.chunks requires an object receiver");
+        const iter = this;
+        checkPartSize(iter, chunkSize);
+        const next = iter.next;
+        return makeIterHelper((st) => {
+            const part = [];
+            while (part.length < chunkSize) {
+                const step = step1(next, iter);
+                if (step.done) {
+                    if (part.length !== 0) return lastPart(st, part);
+                    st.done = true;
+                    return finished();
+                }
+                createData(part, part.length, step.value);
+            }
+            return { value: part, done: false };
+        }, () => closeIter(iter));
+    }, 1);
+
+    def(iterProto, "windows", function windows(windowSize, undersized) {
+        if (!isObj(this)) throw new TypeErrorCtor("Iterator.prototype.windows requires an object receiver");
+        const iter = this;
+        checkPartSize(iter, windowSize);
+        if (undersized !== undefined && undersized !== "only-full" && undersized !== "allow-partial") {
+            closeQuietly(iter);
+            throw new TypeErrorCtor("undersized must be 'only-full' or 'allow-partial'");
+        }
+        const next = iter.next;
+        let last = [];
+        return makeIterHelper((st) => {
+            while (true) {
+                const step = step1(next, iter);
+                if (step.done) {
+                    if (undersized === "allow-partial" && last.length !== 0 && last.length < windowSize) return lastPart(st, last);
+                    st.done = true;
+                    return finished();
+                }
+                const value = step.value;
+                if (last.length === windowSize) last = copyFrom(last, 1);
+                createData(last, last.length, value);
+                if (last.length === windowSize) return { value: copyFrom(last, 0), done: false };
+            }
+        }, () => closeIter(iter));
+    }, 1);
+
+    def(iterProto, "includes", function includes(searchElement, skippedElements) {
+        if (!isObj(this)) throw new TypeErrorCtor("Iterator.prototype.includes requires an object receiver");
+        const toSkip = skippedElements === undefined ? 0 : skippedElements;
+        let error;
+        if (typeof toSkip !== "number" || (toSkip % 1 !== 0 && toSkip !== Infinity && toSkip !== -Infinity)) {
+            error = new TypeErrorCtor("skippedElements must be an integer or infinite");
+        } else if (toSkip < 0 || (toSkip > MAX_SAFE_INTEGER && toSkip !== Infinity)) {
+            error = new RangeErrorCtor("skippedElements is out of range");
+        }
+        if (error !== undefined) {
+            closeQuietly(this);
+            throw error;
+        }
+        const next = this.next;
+        let skipped = 0;
+        while (true) {
+            const step = step1(next, this);
+            if (step.done) return false;
+            const v = step.value;
+            if (skipped < toSkip) {
+                skipped++;
+            } else if (v === searchElement || (v !== v && searchElement !== searchElement)) {
+                closeIter(this);
+                return true;
+            }
+        }
+    }, 1);
+
+    def(iterProto, "join", function join(separator) {
+        if (!isObj(this)) throw new TypeErrorCtor("Iterator.prototype.join requires an object receiver");
+        const textOf = (value) => {
+            try {
+                return toStr(value);
+            } catch (e) {
+                closeQuietly(this);
+                throw e;
+            }
+        };
+        const between = separator === undefined ? "," : textOf(separator);
+        const next = this.next;
+        let out = "";
+        let isFirst = true;
+        while (true) {
+            const step = step1(next, this);
+            if (step.done) return out;
+            const v = step.value;
+            if (isFirst) isFirst = false;
+            else out += between;
+            if (v !== undefined && v !== null) out += textOf(v);
+        }
+    }, 1);
+
     def(iterProto, "flatMap", function flatMap(mapper) {
         if (!isObj(this)) throw new TypeErrorCtor("Iterator.prototype.flatMap requires an object receiver");
         const iter = this;

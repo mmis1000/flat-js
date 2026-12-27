@@ -16,7 +16,7 @@ use crate::heap::{
     SYM_SPECIES, SYM_SPLIT, SYM_TO_PRIMITIVE, SYM_TO_STRING_TAG, SYM_UNSCOPABLES,
 };
 use crate::value::{
-    js_number_to_string, js_pow, js_string_to_number, shortest_exponential, to_int32_f64, to_uint32_f64, GcRef, JsValue, StrRef,
+    js_number_to_string, js_pow, js_string_to_number, shortest_exponential, to_int32_f64, GcRef, JsValue, StrRef,
 };
 
 mod array;
@@ -63,6 +63,7 @@ use regexp::*;
 use string::*;
 pub(crate) use string::find_units;
 use typed_array::*;
+pub(crate) use typed_array::{f16_bits_to_f64, write_ta_elem_f64};
 
 /// Runs a native function that needs no calls back into the VM.
 pub fn call_leaf_builtin(
@@ -195,7 +196,7 @@ pub fn call_leaf_builtin(
         }
         B_INT8_ARRAY_CTOR | B_UINT8_ARRAY_CTOR | B_UINT8_CLAMPED_ARRAY_CTOR | B_INT16_ARRAY_CTOR
         | B_UINT16_ARRAY_CTOR | B_INT32_ARRAY_CTOR | B_UINT32_ARRAY_CTOR | B_FLOAT32_ARRAY_CTOR
-        | B_FLOAT64_ARRAY_CTOR | B_BIGINT64_ARRAY_CTOR | B_BIGUINT64_ARRAY_CTOR | B_TYPED_ARRAY_BASE_CTOR => {
+        | B_FLOAT64_ARRAY_CTOR | B_BIGINT64_ARRAY_CTOR | B_BIGUINT64_ARRAY_CTOR | B_FLOAT16_ARRAY_CTOR | B_TYPED_ARRAY_BASE_CTOR => {
             call_typed_array_constructor(id, this_val, args, heap, strings, symbols, wk, realm)
         }
         B_TA_LENGTH_GET | B_TA_BYTE_LENGTH_GET | B_TA_BYTE_OFFSET_GET | B_TA_BUFFER_GET | B_VM_TA_INFO

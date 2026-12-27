@@ -76,12 +76,11 @@ impl Vm {
                         scope = gc.caller.scope;
                         pc = gc.caller_pc;
                         let ret_val = JsValue::from_obj(async_p);
+                        let value = need_settle.then_some(yielded_val);
                         if let Some(cidx) = gc.cont_idx {
                             sync_to_self!();
-                            if need_settle {
-                                self.resolve_while_leaving(awaited_p, yielded_val);
-                            }
                             self.resume_native_continuation(cidx, ret_val);
+                            self.resolve_after_leaving(awaited_p, value);
                             sync_from_self!();
                             continue;
                         }
@@ -89,11 +88,9 @@ impl Vm {
                         self.ensure_stack(sp + 1);
                         self.stack[sp] = ret_val;
                         sp += 1;
-                        if need_settle {
-                            sync_to_self!();
-                            self.resolve_while_leaving(awaited_p, yielded_val);
-                            sync_from_self!();
-                        }
+                        sync_to_self!();
+                        self.resolve_after_leaving(awaited_p, value);
+                        sync_from_self!();
                         if pc == usize::MAX {
                             sync_to_self!();
                             return StepResult::Done(ret_val);
@@ -187,18 +184,16 @@ impl Vm {
                 op::AWAIT => {
                     sp -= 1;
                     let awaited = self.stack[sp];
-                    let awaited_p = if let Some(r) = awaited.as_obj() {
+                    let (awaited_p, value) = if let Some(r) = awaited.as_obj() {
                         if matches!(self.heap.get(r), HeapObj::Promise(_)) {
                             // ES262 27.2.4.7.1 PromiseResolve(%Promise%, x): check x.constructor
                             let ctor_key = JsValue::from_str(self.wk.constructor);
                             match self.get_property_or_env(awaited, ctor_key) {
                                 Ok(PropGet::Value(cv)) => {
                                     if cv == JsValue::from_obj(self.realm.promise_ctor) {
-                                        r
+                                        (r, None)
                                     } else {
-                                        let p = self.alloc_promise(PROMISE_PENDING, JsValue::UNDEFINED);
-                                        self.resolve_while_leaving(p, awaited);
-                                        p
+                                        self.promise_to_await(awaited)
                                     }
                                 }
                                 Ok(PropGet::Getter(getter, recv)) => {
@@ -274,22 +269,16 @@ impl Vm {
                                     }
                                 }
                                 Err(err) => handle_throw!(err),
-                                _ => {
-                                    let p = self.alloc_promise(PROMISE_PENDING, JsValue::UNDEFINED);
-                                    self.resolve_while_leaving(p, awaited);
-                                    p
-                                }
+                                _ => self.promise_to_await(awaited),
                             }
                         } else {
-                            let p = self.alloc_promise(PROMISE_PENDING, JsValue::UNDEFINED);
-                            self.resolve_while_leaving(p, awaited);
-                            p
+                            self.promise_to_await(awaited)
                         }
                     } else {
-                        self.alloc_promise(PROMISE_FULFILLED, awaited)
+                        self.promise_to_await(awaited)
                     };
                     sync_to_self!();
-                    if let Some(done_val) = self.finish_await_on_promise(awaited_p) {
+                    if let Some(done_val) = self.finish_await_on_promise(awaited_p, value) {
                         return StepResult::Done(done_val);
                     }
                     sync_from_self!();

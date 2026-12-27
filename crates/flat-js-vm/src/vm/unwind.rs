@@ -363,18 +363,17 @@ impl Vm {
                     } else {
                         effective
                     };
-                    self.resolve_while_leaving(ap, settle_val);
-                    self.enqueue_async_gen_drain_if_needed(gc.gen_ref);
                     self.sp = gc.ret_dst;
                     self.ensure_stack(self.sp + 1);
                     self.stack[self.sp] = JsValue::from_obj(ap);
                     self.sp += 1;
                     if gc.caller_pc == usize::MAX {
-                        // Resumed from microtask drain — finish microtask!
                         self.last_result = JsValue::from_obj(ap);
-                        return Some(JsValue::from_obj(ap));
                     }
-                    return None;
+                    self.resolve_after_leaving(ap, Some(settle_val));
+                    self.enqueue_async_gen_drain_if_needed(gc.gen_ref);
+                    // Resumed from microtask drain — finish microtask!
+                    return (self.pc == usize::MAX).then_some(self.last_result);
                 }
                 if gc.caller_pc == usize::MAX {
                     return Some(JsValue::UNDEFINED);

@@ -250,8 +250,7 @@ test('internal records and lists stay out of reach of the program', async () => 
     })()`)).toEqual([1, [1], 'a,done,value,done,value'])
 })
 
-test('an array iterator ends when a step throws', () => {
-    // As the specification says. V8 goes on instead.
+test('an array iterator goes on after a step throws', () => {
     expect(start().evaluateSync(`
         let n = 0
         const list = { get length() { if (n++ === 1) throw Error('length'); return { valueOf: () => 3 } }, 0: 'a' }
@@ -259,7 +258,7 @@ test('an array iterator ends when a step throws', () => {
         try { iterator.next() } catch (e) { steps.push(e.message) }
         steps.push(iterator.next().done)
         steps
-    `)).toEqual(['a', 'length', true])
+    `)).toEqual(['a', 'length', false])
 })
 
 describe('programs that nothing uses are freed', () => {

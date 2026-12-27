@@ -9,10 +9,7 @@ pub(super) fn can_be_held_weakly(v: JsValue, symbols: &SymbolTable) -> bool {
 
 pub(crate) fn lookup_data_prop_chain(heap: &Heap, start: GcRef, key: PropKey) -> Option<JsValue> {
     let mut cur = Some(start);
-    let mut guard = 0;
     while let Some(r) = cur {
-        if guard > 32 { break; }
-        guard += 1;
         if let Some(props) = heap.own_props(r) {
             if let Some(d) = prop_list_get(props, key) {
                 if let PropKind::Data { value, .. } = d.kind {

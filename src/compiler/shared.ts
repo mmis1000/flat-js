@@ -950,7 +950,8 @@ export const enum OpCode {
      * Creates a class constructor function and wires its prototype chain.
      * Stack (bottom to top): ctorFn, superClass, className
      * Result: classFn
-     * Notes: `ctorFn` may be `undefined`, in which case a default constructor is synthesized.
+     * Notes: Without a constructor, `ctorFn` is `undefined`, or `null` if the class has an `extends`. A default constructor is
+     * synthesized then.
      */
     CreateClass,
     /**

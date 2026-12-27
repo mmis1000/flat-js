@@ -490,6 +490,14 @@ impl StringPool {
         }
     }
 
+    /// Puts something before and after `text`, and keeps a surrogate without its other half.
+    pub fn enclose(&mut self, before: &str, text: StrRef, after: &str) -> StrRef {
+        let mut units: Vec<u16> = before.encode_utf16().collect();
+        units.extend(self.get(text).to_utf16());
+        units.extend(after.encode_utf16());
+        self.intern_utf16(&units)
+    }
+
     /// Code units `start..end` of `s`.
     pub fn slice(&mut self, s: StrRef, start: usize, end: usize) -> StrRef {
         let part = match self.get(s) {
@@ -1447,13 +1455,14 @@ pub enum TypedArrayKind {
     Float64 = 8,
     BigInt64 = 9,
     BigUint64 = 10,
+    Float16 = 11,
 }
 
 impl TypedArrayKind {
     pub fn elem_size(self) -> usize {
         match self {
             Self::Int8 | Self::Uint8 | Self::Uint8Clamped => 1,
-            Self::Int16 | Self::Uint16 => 2,
+            Self::Int16 | Self::Uint16 | Self::Float16 => 2,
             Self::Int32 | Self::Uint32 | Self::Float32 => 4,
             Self::Float64 | Self::BigInt64 | Self::BigUint64 => 8,
         }

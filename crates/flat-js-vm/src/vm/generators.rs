@@ -240,7 +240,14 @@ impl Vm {
         if self.pc == usize::MAX { Some(ret_val) } else { None }
     }
 
-    pub(super) fn finish_await_on_promise(&mut self, awaited_p: GcRef) -> Option<JsValue> {
+    /// Suspends until `awaited_p` is settled, and resolves it with `value` if there is one.
+    pub(super) fn finish_await_on_promise(&mut self, awaited_p: GcRef, value: Option<JsValue>) -> Option<JsValue> {
+        let done = self.suspend_until_settled(awaited_p);
+        self.resolve_after_leaving(awaited_p, value);
+        if self.pc == usize::MAX { done.or(Some(self.last_result)) } else { None }
+    }
+
+    fn suspend_until_settled(&mut self, awaited_p: GcRef) -> Option<JsValue> {
         if let Some(gc) = self.gen_callers.pop() {
             let saved_stack = self.stack[gc.gen_sp_base..self.sp].to_vec();
             let saved_try_frames: Vec<TryFrame> = self.try_frames.drain(gc.gen_try_base..).map(|mut tf| {

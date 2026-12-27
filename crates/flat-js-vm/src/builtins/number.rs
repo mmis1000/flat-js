@@ -382,21 +382,11 @@ pub(super) fn call_number(
             if !(2..=36).contains(&radix) {
                 return Ok(JsValue::NAN);
             }
-            let r = radix as u32;
-            let mut acc = 0.0f64;
-            let mut any = false;
-            for ch in t.chars() {
-                if let Some(d) = ch.to_digit(r) {
-                    acc = acc * (r as f64) + (d as f64);
-                    any = true;
-                } else {
-                    break;
-                }
-            }
-            if !any {
+            let end = t.find(|c: char| !c.is_digit(radix as u32)).unwrap_or(t.len());
+            if end == 0 {
                 Ok(JsValue::NAN)
             } else {
-                Ok(JsValue::from_number(sign * acc))
+                Ok(JsValue::from_number(sign * digits_to_f64(&t[..end], radix as u32)))
             }
         }
         // --- Number & Boolean ---
@@ -518,39 +508,63 @@ pub(super) fn call_number(
             if !n.is_finite() || n == 0.0 || radix == 10 {
                 return Ok(JsValue::from_str(strings.intern_str(&js_number_to_string(n))));
             }
-            const DIGITS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
-            let neg = n < 0.0;
-            let abs = n.abs();
-            let mut int_part = abs.trunc();
-            let mut frac = abs - int_part;
-            let mut buf = Vec::new();
-            if int_part == 0.0 {
-                buf.push(b'0');
-            } else {
-                while int_part >= 1.0 {
-                    let rem = (int_part % (radix as f64)) as usize;
-                    buf.push(DIGITS[rem]);
-                    int_part = (int_part / (radix as f64)).floor();
-                }
-                if neg { buf.push(b'-'); }
-                buf.reverse();
-            }
-            if neg && buf[0] != b'-' { buf.insert(0, b'-'); }
-            if frac > 0.0 {
-                buf.push(b'.');
-                for _ in 0..20 {
-                    if frac == 0.0 { break; }
-                    frac *= radix as f64;
-                    let d = frac.floor() as usize;
-                    buf.push(DIGITS[d.min(35)]);
-                    frac -= d as f64;
-                }
-            }
-            let s = String::from_utf8(buf).unwrap();
+            let sign = if n < 0.0 { "-" } else { "" };
+            let s = format!("{sign}{}", to_radix_string(n.abs(), radix));
             Ok(JsValue::from_str(strings.intern_str(&s)))
         }
         _ => unreachable!(),
     }
+}
+
+/// The number that is nearest to an integer with these digits
+fn digits_to_f64(digits: &str, radix: u32) -> f64 {
+    if radix == 10 {
+        return digits.parse().unwrap_or(f64::NAN);
+    }
+    // More bits than a double has. All that follows them only matters if it is not zero.
+    const ENOUGH: u128 = 1 << 100;
+    let (mut value, mut dropped) = (0u128, 0i32);
+    for digit in digits.chars().filter_map(|c| c.to_digit(radix)) {
+        if value < ENOUGH {
+            value = value * radix as u128 + digit as u128;
+        } else {
+            value |= (digit != 0) as u128;
+            dropped = dropped.saturating_add(1);
+        }
+    }
+    value as f64 * (radix as f64).powi(dropped)
+}
+
+/// A positive finite number in another radix, with as many fraction digits as it takes to tell it from the next number
+fn to_radix_string(n: f64, radix: u32) -> String {
+    let base = radix as f64;
+    let mut whole = n.trunc();
+    let mut fraction = n - whole;
+    // Half the distance to the next number
+    let mut delta = (0.5 * (f64::from_bits(n.to_bits() + 1) - n)).max(f64::from_bits(1));
+    let mut decimals = Vec::new();
+    while fraction >= delta {
+        fraction *= base;
+        delta *= base;
+        let d = fraction.trunc();
+        fraction -= d;
+        decimals.push(d);
+        if (fraction > 0.5 || fraction == 0.5 && d % 2.0 == 1.0) && fraction + delta > 1.0 {
+            // Round up, which may carry into the whole part
+            while decimals.pop_if(|last| *last + 1.0 == base).is_some() {}
+            match decimals.last_mut() {
+                Some(last) => *last += 1.0,
+                None => whole += 1.0,
+            }
+            break;
+        }
+    }
+    let mut out = JsBigInt::from_finite_integer_f64(whole).to_radix_string(radix);
+    if !decimals.is_empty() {
+        out.push('.');
+        out.extend(decimals.into_iter().map(|d| char::from_digit(d as u32, radix).unwrap_or('0')));
+    }
+    out
 }
 
 pub(super) fn this_number_value(

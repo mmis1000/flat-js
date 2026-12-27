@@ -36,22 +36,28 @@ if (taProto && taProto !== Object.prototype) {
     const arrayIterProto = Object.getPrototypeOf([].values());
     const arrayIterNext = arrayIterProto.next;
     const { moveArrayIterator, peek } = __vm__;
-    // A step of an array iterator that reads a getter or a proxy. The VM ended the iterator, in case this throws.
+    // A step of an array iterator that reads a getter or a proxy, which may throw or use the iterator itself.
     // The kinds of the Rust constants ARRAY_STEP_*
     const STEP_KEYS = 1, STEP_ENTRIES = 2;
     __vm__.defineRootHook("[arrayStep]", (iter, O, index, kind) => {
-        if (index >= toLength(O.length)) return { value: undefined, done: true };
-        const value = kind === STEP_KEYS ? index : O[index];
+        if (index >= toLength(O.length)) {
+            moveArrayIterator(iter, -1);
+            return { value: undefined, done: true };
+        }
         moveArrayIterator(iter, index + 1);
+        const value = kind === STEP_KEYS ? index : O[index];
         return { value: kind === STEP_ENTRIES ? [index, value] : value, done: false };
     });
     function valuesOf(obj, method) {
         const list = rawList();
         let n = 0;
         if (method === arrayValues && isArrayFn(obj) && peek(arrayIterProto, "next") === arrayIterNext) {
-            // The same as `n < toLength(obj.length)`: a proxy may have a length like 2.5
-            for (; n + 1 <= obj.length; n++) list[n] = obj[n];
-            return list;
+            for (;; n++) {
+                const len = obj.length;
+                // The same as `n < toLength(len)`: a proxy may have a length like 2.5, or one that is not a number
+                if (!(n + 1 <= (typeof len === "number" ? len : toLength(len)))) return list;
+                list[n] = obj[n];
+            }
         }
         const rec = openIterator(obj, method);
         for (let v = stepValue(rec); v !== DONE; v = stepValue(rec)) list[n++] = v;
@@ -418,11 +424,11 @@ if (taProto && taProto !== Object.prototype) {
             return out;
         }, 1);
 
-        // Wrap all 11 concrete TypedArray constructors so `new TA(arrayLike)` & `new TA(iterable)` work!
+        // Wrap all concrete TypedArray constructors so `new TA(arrayLike)` & `new TA(iterable)` work!
         const taNames = [
             "Int8Array", "Uint8Array", "Uint8ClampedArray",
             "Int16Array", "Uint16Array", "Int32Array", "Uint32Array",
-            "Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array",
+            "Float16Array", "Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array",
         ];
         const getterOf = (proto, name) => objectGetOwnPropertyDescriptor(proto, name).get;
         const abDetached = getterOf(ArrayBuffer.prototype, "detached");

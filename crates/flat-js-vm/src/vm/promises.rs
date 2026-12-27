@@ -18,24 +18,29 @@ impl Vm {
         promise
     }
 
-    /// Resolves `promise` while the running frame is being suspended or left. Reading `value.then` through
-    /// a getter or a proxy would need a frame of its own there, so that is left to a microtask.
-    pub(super) fn resolve_while_leaving(&mut self, promise: GcRef, value: JsValue) {
-        let then_needs_js = value.is_obj() && {
-            let k_then = self.strings.intern_str("then");
-            matches!(
-                self.get_property_or_env(value, JsValue::from_str(k_then)),
-                Ok(PropGet::Getter(..) | PropGet::ProxyTrap { .. })
-            )
-        };
-        if then_needs_js {
+    /// The promise that `await value` waits for, if reading `value.constructor` is not needed or was done. The second value is
+    /// what to resolve it with, by `resolve_after_leaving`.
+    pub(super) fn promise_to_await(&mut self, value: JsValue) -> (GcRef, Option<JsValue>) {
+        if value.is_obj() {
+            (self.alloc_promise(PROMISE_PENDING, JsValue::UNDEFINED), Some(value))
+        } else {
+            (self.alloc_promise(PROMISE_FULFILLED, value), None)
+        }
+    }
+
+    /// Resolves `promise` after the frame that did so was suspended or left. If `value.then` is a getter, it is called as if
+    /// by the code that runs next, so what comes after this must not depend on the stack or the position.
+    pub(super) fn resolve_after_leaving(&mut self, promise: GcRef, value: Option<JsValue>) {
+        let Some(value) = value else { return };
+        if self.last_error.is_undefined() {
+            self.settle_promise(promise, false, value);
+        } else {
+            // Nothing can be called on the way to the host
             self.microtasks.push_back(Microtask {
                 reaction: PromiseReaction::Then { target_promise: promise, on_fulfilled: None, on_rejected: None },
                 is_rejected: false,
                 value,
             });
-        } else {
-            self.settle_promise(promise, false, value);
         }
     }
 
@@ -685,14 +690,12 @@ impl Vm {
         self.restore_caller(prc.caller);
         self.pc = prc.next_pc;
         self.sp = prc.saved_sp;
-        let awaited_p = if ctor_val == JsValue::from_obj(self.realm.promise_ctor) {
-            prc.awaited.as_obj().unwrap()
+        let (awaited_p, value) = if ctor_val == JsValue::from_obj(self.realm.promise_ctor) {
+            (prc.awaited.as_obj().unwrap(), None)
         } else {
-            let p = self.alloc_promise(PROMISE_PENDING, JsValue::UNDEFINED);
-            self.resolve_while_leaving(p, prc.awaited);
-            p
+            self.promise_to_await(prc.awaited)
         };
-        if let Some(done_val) = self.finish_await_on_promise(awaited_p) {
+        if let Some(done_val) = self.finish_await_on_promise(awaited_p, value) {
             self.last_result = done_val;
             self.pc = usize::MAX;
         }

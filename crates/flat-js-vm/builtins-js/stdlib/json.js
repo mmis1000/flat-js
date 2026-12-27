@@ -66,7 +66,7 @@ def(JSON, "stringify", function stringify(value, replacer, space) {
     }
     const replacerFn = isCallable(replacer) ? replacer : null;
     let propList = null;
-    if (isArrayFn(replacer)) {
+    if (replacerFn === null && isArrayFn(replacer)) {
         propList = [];
         const len = toLength(replacer.length);
         for (let i = 0; i < len; i++) {

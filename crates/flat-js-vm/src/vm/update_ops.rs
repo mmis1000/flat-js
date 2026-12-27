@@ -9,8 +9,20 @@ impl Vm {
         self.sp = uc.ret_dst;
     }
 
-    pub(super) fn start_dynamic_update_op(&mut self, mut uc: UpdateOpCont) -> CoerceOutcome {
-        match self.get_property_or_env(uc.target, uc.key) {
+    pub(super) fn start_dynamic_update_op(&mut self, uc: UpdateOpCont) -> CoerceOutcome {
+        let target = uc.target;
+        self.update_after_reading(uc, target)
+    }
+
+    /// An update of a name that is a property of `wo`, the object of a `with` statement
+    pub(super) fn start_with_update_op(&mut self, mut uc: UpdateOpCont, wo: GcRef) -> CoerceOutcome {
+        // The write looks once more whether the object still has the property, which it does for such an environment
+        uc.target = JsValue::from_obj(self.heap.alloc(HeapObj::Env(JsEnv::new_with_obj(None, wo))));
+        self.update_after_reading(uc, JsValue::from_obj(wo))
+    }
+
+    fn update_after_reading(&mut self, mut uc: UpdateOpCont, source: JsValue) -> CoerceOutcome {
+        match self.get_property_or_env(source, uc.key) {
             Ok(PropGet::Value(v)) => self.drive_update_op_with_old(uc, v),
             Ok(PropGet::Getter(getter, recv)) => {
                 uc.stage = UpdateStage::Get;

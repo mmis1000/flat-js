@@ -616,7 +616,7 @@ impl Vm {
                 }
             },
             _ => match self.get_property_or_env(JsValue::from_obj(ar), JsValue::from_str(self.wk.length))? {
-                PropGet::Value(v) if !v.is_obj() && !v.is_sym() => {
+                PropGet::Value(v) if !v.is_obj() && !v.is_sym() && !v.is_bigint() => {
                     let f = value_to_f64(v, &self.strings);
                     if f > 0.0 { f as usize } else { 0 }
                 }
@@ -652,10 +652,6 @@ impl Vm {
     /// of `next` may attach a continuation to the frame that this enters.
     pub(super) fn call_array_step(&mut self, ir: GcRef, ret_dst: usize) -> CallOutcome {
         let Some((ar, idx, kind)) = self.array_iter_state(ir) else { return CallOutcome::Throw(JsValue::UNDEFINED) };
-        // It stays done if the step throws
-        if let HeapObj::Iterator(it) = self.heap.get_mut(ir) {
-            it.done = true;
-        }
         let hook = self.root_hook("[arrayStep]").map_or(JsValue::UNDEFINED, JsValue::from_obj);
         let slot = self.sp;
         self.ensure_stack(slot + 6);

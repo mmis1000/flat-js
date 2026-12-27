@@ -504,8 +504,7 @@ fn has_room(this_val: JsValue, args: &[JsValue], heap: &Heap) -> bool {
 pub(super) fn no_inherited_indices(heap: &Heap, strings: &StringPool, start: Option<GcRef>) -> bool {
     use crate::heap::JsString;
     let mut cur = start;
-    for _ in 0..64 {
-        let Some(r) = cur else { return true };
+    while let Some(r) = cur {
         let (props, proto) = match heap.get(r) {
             HeapObj::Object(o) if o.primitive.is_none() => (Some(&o.props), o.proto),
             // Array.prototype
@@ -524,7 +523,7 @@ pub(super) fn no_inherited_indices(heap: &Heap, strings: &StringPool, start: Opt
         }
         cur = proto;
     }
-    false
+    true
 }
 
 pub(super) fn resolve_slice_index(idx: i64, len: usize) -> usize {

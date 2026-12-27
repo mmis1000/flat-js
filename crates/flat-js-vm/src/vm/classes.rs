@@ -215,7 +215,7 @@ impl Vm {
             return proto;
         }
         let mut cur = new_target;
-        for _ in 0..16 {
+        loop {
             let realm_id = match self.heap.get(cur) {
                 HeapObj::Fn(f) => f.realm_id,
                 HeapObj::NativeFn(nf) => nf.realm_id,
@@ -238,42 +238,8 @@ impl Vm {
     }
 
     pub(super) fn finalize_class_init_item(&mut self, receiver: GcRef, item: &ClassInitItem, val: JsValue) -> Result<(), JsValue> {
-        if let ClassInitItem::Field { name, storage, .. } = item {
+        if let ClassInitItem::Field { storage, .. } = item {
             if let Some(brand_ref) = *storage {
-                if let Some(fn_ref) = val.as_obj() {
-                    let stripped = match self.heap.get(fn_ref) {
-                        HeapObj::Fn(f) => {
-                            let s = self.strings.get(f.name).to_rust_string();
-                            if s.starts_with("[#") && s.ends_with(']') {
-                                Some(s[1..s.len() - 1].to_string())
-                            } else {
-                                None
-                            }
-                        }
-                        HeapObj::NativeFn(nf) if nf.id == B_DEFAULT_CLASS_CTOR => {
-                            let s = self.strings.get(nf.name).to_rust_string();
-                            if s.starts_with("[#") && s.ends_with(']') {
-                                Some(s[1..s.len() - 1].to_string())
-                            } else {
-                                None
-                            }
-                        }
-                        _ => None,
-                    };
-                    if let Some(clean_name) = stripped {
-                        let name_sr = self.strings.intern_str(&clean_name);
-                        match self.heap.get_mut(fn_ref) {
-                            HeapObj::Fn(f) => f.name = name_sr,
-                            HeapObj::NativeFn(nf) => nf.name = name_sr,
-                            _ => {}
-                        }
-                        self.heap.define_own_str_prop(
-                            fn_ref,
-                            self.wk.name,
-                            PropDesc::readonly(JsValue::from_str(name_sr), false, true),
-                        );
-                    }
-                }
                 if !self.takes_private_members(receiver) {
                     return Err(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Cannot add private member to a non-extensible object"));
                 }
@@ -283,63 +249,44 @@ impl Vm {
                     }
                     pb.entries.set(receiver.0, val);
                 }
-            } else {
-                let k = self.to_property_key(*name);
-                // ES262 CreateDataPropertyOrThrow: reject non-extensible objects when property does not exist
-                let non_ext_new = match self.heap.get(receiver) {
-                    HeapObj::Object(o) => !o.extensible && prop_list_get(&o.props, k).is_none(),
-                    HeapObj::Array(a) => !a.extensible && a.props.as_deref().map_or(true, |p| prop_list_get(p, k).is_none()),
-                    _ => false,
-                };
-                if non_ext_new {
-                    return Err(make_error_obj(
-                        &mut self.heap, &mut self.strings, &self.wk,
-                        self.realm.type_error_proto, "TypeError",
-                        "Cannot define property on non-extensible object",
-                    ));
-                }
-                self.heap.define_own_prop(receiver, k, PropDesc::data(val));
             }
         }
         Ok(())
     }
 
-    pub(super) fn define_proxy_class_field(&mut self, mut cif: ClassInitFrame, name: JsValue, val: JsValue) -> CallOutcome {
-        let k_obj = self.strings.intern_str("Object");
-        let k_def = self.strings.intern_str("defineProperty");
-        let obj_ctor_ref = self
-            .lookup_proto_prop(Some(self.realm.global_obj), PropKey::Str(k_obj))
-            .and_then(|d| match d.kind { PropKind::Data { value, .. } => value.as_obj(), _ => None });
-        let def_fn = obj_ctor_ref.and_then(|oc| {
-            self.lookup_proto_prop(Some(oc), PropKey::Str(k_def))
-                .and_then(|d| match d.kind { PropKind::Data { value, .. } => Some((oc, value)), _ => None })
-        });
-        let Some((oc, hook_fn)) = def_fn else {
-            cif.index += 1;
-            return self.drive_class_init_frame(cif);
+    /// CreateDataProperty for the usual case, a new property of an ordinary object that can get more. False if this did
+    /// nothing, because the object or the property needs more care.
+    pub(super) fn create_simple_data_prop(&mut self, r: GcRef, key: PropKey, val: JsValue) -> bool {
+        let is_plain = match self.heap.get(r) {
+            HeapObj::Object(o) => o.module_ns.is_none() && o.primitive.is_none() && r != self.realm.global_obj,
+            HeapObj::Array(_) => {
+                key != PropKey::Str(self.wk.length) && !matches!(key, PropKey::Str(s) if self.strings.get(s).array_index().is_some())
+            }
+            HeapObj::Proxy(_) | HeapObj::TypedArray(_) | HeapObj::Env(_) => false,
+            _ => r != self.realm.throw_type_error,
         };
-        let mut desc_obj = JsObject::new(Some(self.realm.object_proto));
-        let kw = self.strings.intern_str("writable");
-        let ke = self.strings.intern_str("enumerable");
-        let kc = self.strings.intern_str("configurable");
-        prop_list_define(&mut desc_obj.props, PropKey::Str(self.wk.value), PropDesc::data(val));
-        prop_list_define(&mut desc_obj.props, PropKey::Str(kw), PropDesc::data(JsValue::TRUE));
-        prop_list_define(&mut desc_obj.props, PropKey::Str(ke), PropDesc::data(JsValue::TRUE));
-        prop_list_define(&mut desc_obj.props, PropKey::Str(kc), PropDesc::data(JsValue::TRUE));
-        let desc_ref = self.heap.alloc(HeapObj::Object(desc_obj));
-        let receiver = cif.receiver;
+        if !is_plain || !self.heap.is_extensible(r) || self.heap.own_props(r).is_some_and(|p| prop_list_get(p, key).is_some()) {
+            return false;
+        }
+        self.heap.define_own_prop(r, key, PropDesc::data(val));
+        true
+    }
+
+    /// Define a field in the way of `Object.defineProperty`, with the function that the built-ins keep for it
+    pub(super) fn define_class_field(&mut self, mut cif: ClassInitFrame, name: JsValue, val: JsValue) -> CallOutcome {
+        let Some(hook) = self.root_hook("[defineField]") else { return CallOutcome::Throw(JsValue::UNDEFINED) };
         let arg_start = self.sp;
         self.ensure_stack(arg_start + 4);
-        self.stack[arg_start] = JsValue::from_obj(receiver);
+        self.stack[arg_start] = JsValue::from_obj(cif.receiver);
         self.stack[arg_start + 1] = name;
-        self.stack[arg_start + 2] = JsValue::from_obj(desc_ref);
+        self.stack[arg_start + 2] = val;
         self.sp = arg_start + 3;
         cif.skip_finalize = true;
         let cont_idx = self.continuations.len();
         self.continuations.push(NativeContinuation::ClassInit(cif));
         let saved_frames_len = self.frames.len();
         self.is_top_level = false;
-        match self.invoke_callable(hook_fn, JsValue::from_obj(oc), arg_start, 3, arg_start, INVOKE_APPLY, false) {
+        match self.invoke_callable(JsValue::from_obj(hook), JsValue::UNDEFINED, arg_start, 3, arg_start, INVOKE_APPLY, false) {
             CallOutcome::EnteredFrame => {
                 if let Some(f) = self.frames.get_mut(saved_frames_len) {
                     f.kind = FrameType::NativeContinuation(cont_idx);
@@ -383,8 +330,9 @@ impl Vm {
         } else {
             let item = cif.items[cif.index].clone();
             if let ClassInitItem::Field { name, storage: None, .. } = item {
-                if matches!(self.heap.get(cif.receiver), HeapObj::Proxy(_)) {
-                    match self.define_proxy_class_field(cif, name, init_ret) {
+                let key = self.to_property_key(name);
+                if !self.create_simple_data_prop(cif.receiver, key, init_ret) {
+                    match self.define_class_field(cif, name, init_ret) {
                         CallOutcome::EnteredFrame | CallOutcome::Returned => {}
                         CallOutcome::Throw(err) => {
                             self.throw_from_class_init(&caller, err);
@@ -486,8 +434,9 @@ impl Vm {
                                 _ => unreachable!(),
                             };
                             if let ClassInitItem::Field { name, storage: None, .. } = item {
-                                if matches!(self.heap.get(cif.receiver), HeapObj::Proxy(_)) {
-                                    return self.define_proxy_class_field(cif, name, val);
+                                let key = self.to_property_key(name);
+                                if !self.create_simple_data_prop(cif.receiver, key, val) {
+                                    return self.define_class_field(cif, name, val);
                                 }
                             }
                             if let Err(err) = self.finalize_class_init_item(cif.receiver, &item, val) {
@@ -567,10 +516,7 @@ impl Vm {
         } else if name_val.is_sym() {
             let sid = name_val.as_sym_unchecked();
             match self.symbols.description(sid) {
-                Some(dsr) => {
-                    let d = self.strings.get(dsr).to_rust_string();
-                    self.strings.intern_str(&format!("[{d}]"))
-                }
+                Some(dsr) => self.strings.enclose("[", dsr, "]"),
                 None => self.wk.empty,
             }
         } else if !name_val.is_undefined() && !name_val.is_null() {

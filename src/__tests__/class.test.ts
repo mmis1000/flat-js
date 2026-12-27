@@ -134,3 +134,12 @@ test('Constructor Return Override', () => {
     expect(result.cInstanceOf).toBe(false); // Should be the plain object, not instance of C
     expect(result.dInstanceOf).toBe(true);  // null should return the instance
 });
+
+test.each([
+    'class X extends missing {}',
+    'class X extends missing { constructor() { super() } }',
+    '(class extends missing {})',
+])('extending undefined is an error: %s', (code) => {
+    const [program] = compiler.compile(`const missing = undefined; ${code}`, { evalMode: true })
+    expect(() => runtime.run(program, 0, globalThis, [{}])).toThrow('Class extends value is not a constructor or null')
+});

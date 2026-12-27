@@ -23,7 +23,11 @@ impl Vm {
             match op {
                 // `for..in`
                 op::GET_PROPERTY_ITERATOR => {
-                    let target = self.stack[sp - 1];
+                    let mut target = self.stack[sp - 1];
+                    if !target.is_obj() && !target.is_nullish() {
+                        target = JsValue::from_obj(self.box_primitive(target));
+                        self.stack[sp - 1] = target;
+                    }
                     let mut link = target.as_obj();
                     while let Some(r) = link {
                         if !matches!(self.heap.get(r), HeapObj::Proxy(_)) {
@@ -46,15 +50,8 @@ impl Vm {
                     let mut keys: Vec<StrRef> = Vec::new();
                     let mut seen = crate::index::Names::default();
                     let mut mns_tdz_err: Option<StrRef> = None;
-                    if target.is_str() {
-                        let slen = self.strings.get(target.as_str_unchecked()).len();
-                        for i in 0..slen {
-                            let ks = self.strings.intern_str(&i.to_string());
-                            seen.insert(ks);
-                            keys.push(ks);
-                        }
-                    } else if let Some(mut cur) = target.as_obj() {
-                        for _ in 0..64 {
+                    if let Some(mut cur) = target.as_obj() {
+                        loop {
                             if let HeapObj::Object(o) = self.heap.get(cur) {
                                 if let Some(mns) = &o.module_ns {
                                     for &(_, tenv, tname) in mns.iter() {

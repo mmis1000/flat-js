@@ -335,7 +335,7 @@ pub(super) fn call_atomics(
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Atomics requires an integer TypedArray"));
             };
             let (buf, kind, bo, len) = (t.buffer, t.kind, t.byte_offset, t.length);
-            if matches!(kind, TypedArrayKind::Float32 | TypedArrayKind::Float64 | TypedArrayKind::Uint8Clamped) {
+            if matches!(kind, TypedArrayKind::Float16 | TypedArrayKind::Float32 | TypedArrayKind::Float64 | TypedArrayKind::Uint8Clamped) {
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Atomics requires an integer TypedArray"));
             }
             if let HeapObj::ArrayBuffer(ab) = heap.get(buf) {

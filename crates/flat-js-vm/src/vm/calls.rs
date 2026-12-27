@@ -1129,17 +1129,13 @@ impl Vm {
             return;
         }
         let base = match key {
-            PropKey::Str(sr) => self.strings.get(sr).to_rust_string(),
+            PropKey::Str(sr) => sr,
             PropKey::Sym(sid) => match self.symbols.description(sid) {
-                Some(dsr) => {
-                    let d = self.strings.get(dsr).to_rust_string();
-                    format!("[{d}]")
-                }
-                None => String::new(),
+                Some(dsr) => self.strings.enclose("[", dsr, "]"),
+                None => self.wk.empty,
             },
         };
-        let full = if prefix.is_empty() { base } else { format!("{prefix}{base}") };
-        let name_sr = self.strings.intern_str(&full);
+        let name_sr = if prefix.is_empty() { base } else { self.strings.enclose(prefix, base, "") };
         match self.heap.get_mut(fn_ref) {
             HeapObj::Fn(f) => f.name = name_sr,
             HeapObj::NativeFn(nf) => nf.name = name_sr,
