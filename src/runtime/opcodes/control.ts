@@ -278,6 +278,9 @@ export const handleControlOpcode = (command: OpCode, ctx: RuntimeOpcodeContext):
             }
         }
             break
+        case OpCode.SetStrict:
+            ctx[OpcodeContextField.currentFrame][Fields.strict] = !!ctx[OpcodeContextField.popCurrentFrameStack]()
+            break
         case OpCode.AfterDebugger:
             break
         case OpCode.Await: {

@@ -234,7 +234,7 @@ impl Vm {
         self.pc = tp.op_pc;
         let saved_flen = self.frames.len();
         let saved_glen = self.gen_callers.len();
-        match self.invoke_callable(callee, this_val, arg_start, args.len(), ret_tmp, INVOKE_APPLY, false) {
+        match self.invoke_framed(callee, this_val, arg_start, args.len(), ret_tmp) {
             CallOutcome::EnteredFrame => {
                 let cidx = self.continuations.len();
                 self.continuations.push(NativeContinuation::ToPrimitive(tp));

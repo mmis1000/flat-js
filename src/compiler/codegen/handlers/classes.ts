@@ -3,7 +3,7 @@ import * as ts from 'typescript'
 
 import { FunctionTypes, OpCode, SpecialVariable } from '../../shared'
 import { generateFunctionDefinitionWithStackName, getExpectedArgumentCount } from './functions'
-import { generateEnterScope, markInternals, op } from '../helpers'
+import { generateEnterScope, generateSetStrict, isStrictRoot, markInternals, op } from '../helpers'
 import type { CodegenContext } from '../context'
 import type { Segment } from '../types'
 
@@ -75,6 +75,13 @@ function generateDecorators(node: ts.Node, flag: number, ctx: CodegenContext): S
     return result
 }
 
+/** Whether an expression does the same in strict and in sloppy code */
+function isSameInSloppyCode(node: ts.Expression): boolean {
+    if (ts.isPropertyAccessExpression(node)) return ts.isIdentifier(node.name) && isSameInSloppyCode(node.expression)
+    return ts.isIdentifier(node) || ts.isStringLiteralLike(node) || ts.isNumericLiteral(node)
+        || node.kind === ts.SyntaxKind.NullKeyword || node.kind === ts.SyntaxKind.ThisKeyword
+}
+
 export function generateClassValue(
     node: ts.ClassDeclaration | ts.ClassExpression,
     flag: number,
@@ -98,7 +105,14 @@ export function generateClassValue(
     const decorated = decoratorsOf(node).length > 0 || node.members.some(m => decoratorsOf(m).length > 0)
     const ctorMember = node.members.find(isRuntimeConstructor)
 
-    const res: Segment = []
+    // All parts of a class are strict code, whatever the code around it is
+    const switchesToStrict = (
+        decorated
+        || (superExpr !== undefined && !isSameInSloppyCode(superExpr))
+        || node.members.some(({ name }) => name && ts.isComputedPropertyName(name) && !isSameInSloppyCode(name.expression))
+    ) && !isStrictRoot(ctx.parentMap.get(node)!.node, ctx.parentMap, ctx.withStrict)
+
+    const res: Segment = switchesToStrict ? generateSetStrict(true) : []
 
     if (hasClassScope) {
         res.push(...generateEnterScope(node, ctx.scopes, ctx.getVariableRuntimeName))
@@ -269,6 +283,7 @@ export function generateClassValue(
     if (hasClassScope) {
         res.push(op(OpCode.LeaveScope))
     }
+    if (switchesToStrict) res.push(...generateSetStrict(false))
 
     return res
 }

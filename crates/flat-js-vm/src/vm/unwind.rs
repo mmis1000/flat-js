@@ -382,6 +382,12 @@ impl Vm {
                     } else {
                         effective
                     };
+                    if let Some(cidx) = gc.cont_idx {
+                        self.resume_native_continuation(cidx, JsValue::from_obj(ap));
+                        self.resolve_after_leaving(ap, Some(settle_val));
+                        self.enqueue_async_gen_drain_if_needed(gc.gen_ref);
+                        return (self.pc == usize::MAX).then_some(self.last_result);
+                    }
                     self.sp = gc.ret_dst;
                     self.ensure_stack(self.sp + 1);
                     self.stack[self.sp] = JsValue::from_obj(ap);

@@ -312,7 +312,7 @@ impl Vm {
                         sync_to_self!();
                         let saved_flen = self.frames.len();
                         let saved_glen = self.gen_callers.len();
-                        match self.invoke_callable(im, iterable, slot, 0, slot, INVOKE_APPLY, false) {
+                        match self.invoke_framed(im, iterable, slot, 0, slot) {
                             CallOutcome::EnteredFrame => {
                                 let cidx = self.continuations.len();
                                 self.continuations.push(NativeContinuation::YieldStarNext(ys));
@@ -527,7 +527,7 @@ impl Vm {
                         sync_to_self!();
                         let saved_flen = self.frames.len();
                         let saved_glen = self.gen_callers.len();
-                        match self.invoke_callable(step_fn, JsValue::from_obj(del_ref), slot, call_argc, slot, INVOKE_APPLY, false) {
+                        match self.invoke_framed(step_fn, JsValue::from_obj(del_ref), slot, call_argc, slot) {
                             CallOutcome::EnteredFrame => {
                                 let cidx = self.continuations.len();
                                 self.continuations.push(NativeContinuation::YieldStarNext(ys));

@@ -727,6 +727,7 @@
     __vm__.defineRootHook("[superSetSloppy]", reflSet);
     __vm__.defineRootHook("[superSetStrict]", (O, P, V, receiver) => {
         if (!reflSet(O, P, V, receiver)) throw new TypeErrorCtor("Cannot assign to a read only property");
+        return true;
     });
     __vm__.defineRootHook("[proxyDelete]", proxyDeleteStrict);
     // `{ a, ...rest } = from`, unless `from` is an ordinary object without getters
@@ -780,12 +781,14 @@
         origSetProto(obj, protoFor(newTarget, Ctor.prototype));
         return obj;
     });
+    __vm__.defineRootHook("[call]", (f, thisArg, args) => rApply(f, thisArg, args));
     // What the callback of a `FinalizationRegistry` returns is not used
     __vm__.defineRootHook("[cleanUp]", (request) => { rApply(request[0], undefined, [request[1]]); });
     __vm__.defineRootHook("[proxyGet]", (O, P, receiver) => reflGet(O, P, receiver));
     __vm__.defineRootHook("[proxySetSloppy]", (O, P, V, receiver) => reflSet(O, P, V, receiver));
     __vm__.defineRootHook("[proxySetStrict]", (O, P, V, receiver) => {
         if (!reflSet(O, P, V, receiver)) throw new TypeErrorCtor("'set' on proxy: trap returned falsish");
+        return true;
     });
     __vm__.defineRootHook("[setLengthStrict]", function (value) {
         if (!reflDefineProperty(this, "length", { __proto__: null, value })) throw new TypeErrorCtor("Cannot assign to read only property 'length'");

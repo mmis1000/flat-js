@@ -1,8 +1,8 @@
 import * as ts from 'typescript'
 
-import { isScopeRoot, type Scopes } from '../analysis'
+import { isScopeRoot, type ParentMap, type Scopes } from '../analysis'
 import { OpCode, SpecialVariable, VariableType } from '../shared'
-import type { Op } from './types'
+import type { Op, Segment } from './types'
 
 export type VariableRuntimeNameResolver = (scopeNode: ts.Node, name: string) => string
 
@@ -148,4 +148,75 @@ export function generateLeaveScope(): Op<OpCode>[] {
     return markInternals([
         op(OpCode.LeaveScope)
     ])
+}
+
+function hasUseStrictDirective(statements: readonly ts.Statement[]): boolean {
+    for (const statement of statements) {
+        if (!ts.isExpressionStatement(statement) || !ts.isStringLiteral(statement.expression)) {
+            return false
+        }
+
+        const raw = statement.expression.getText()
+        if (raw === "'use strict'" || raw === '"use strict"') {
+            return true
+        }
+    }
+
+    return false
+}
+
+export function generateSetStrict(isStrict: boolean): Segment {
+    return [op(OpCode.Literal, 2, [isStrict ? 1 : 0]), op(OpCode.SetStrict)]
+}
+
+/** Whether `node`, or the code that contains it, is strict */
+export function isStrictRoot(node: ts.Node, parentMap: ParentMap, withStrict: boolean): boolean {
+    if (withStrict) {
+        return true
+    }
+
+    let current: ts.Node | undefined = node
+
+    while (current != null) {
+        if (ts.isClassLike(current)) {
+            return true
+        }
+
+        if (ts.isFunctionLike(current) && 'body' in current && current.body != null && ts.isBlock(current.body)) {
+            const functionParent = parentMap.get(current)?.node
+            if (
+                functionParent != null
+                && ts.isClassLike(functionParent)
+                && (
+                    ts.isMethodDeclaration(current)
+                    || ts.isGetAccessorDeclaration(current)
+                    || ts.isSetAccessorDeclaration(current)
+                    || ts.isConstructorDeclaration(current)
+                )
+            ) {
+                return true
+            }
+
+            if (hasUseStrictDirective(current.body.statements)) {
+                return true
+            }
+        }
+
+        if (ts.isSourceFile(current)) {
+            return ts.isExternalModule(current) || hasUseStrictDirective(current.statements)
+        }
+
+        if (ts.isBlock(current)) {
+            const owner = parentMap.get(current)?.node
+            if (owner != null && ts.isFunctionLike(owner)) {
+                if (hasUseStrictDirective(current.statements)) {
+                    return true
+                }
+            }
+        }
+
+        current = parentMap.get(current)?.node
+    }
+
+    return false
 }

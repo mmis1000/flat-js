@@ -31,7 +31,7 @@ impl Vm {
                 self.sp = slot;
                 let saved_flen = self.frames.len();
                 let saved_glen = self.gen_callers.len();
-                match self.invoke_callable(JsValue::from_obj(getter), recv, slot, 0, slot, INVOKE_APPLY, false) {
+                match self.invoke_framed(JsValue::from_obj(getter), recv, slot, 0, slot) {
                     CallOutcome::EnteredFrame => {
                         let cidx = self.continuations.len();
                         self.continuations.push(NativeContinuation::UpdateOp(uc));
@@ -60,7 +60,7 @@ impl Vm {
                 self.sp = slot + 3;
                 let saved_flen = self.frames.len();
                 let saved_glen = self.gen_callers.len();
-                match self.invoke_callable(JsValue::from_obj(trap), JsValue::from_obj(handler), slot, 3, slot, INVOKE_APPLY, false) {
+                match self.invoke_framed(JsValue::from_obj(trap), JsValue::from_obj(handler), slot, 3, slot) {
                     CallOutcome::EnteredFrame => {
                         let cidx = self.continuations.len();
                         self.continuations.push(NativeContinuation::UpdateOp(uc));
@@ -106,7 +106,7 @@ impl Vm {
                 self.sp = arg_start + 2;
                 let saved_flen = self.frames.len();
                 let saved_glen = self.gen_callers.len();
-                match self.invoke_callable(JsValue::from_obj(getter), JsValue::UNDEFINED, arg_start, 2, uc.ret_dst, INVOKE_APPLY, false) {
+                match self.invoke_framed(JsValue::from_obj(getter), JsValue::UNDEFINED, arg_start, 2, uc.ret_dst) {
                     CallOutcome::EnteredFrame => {
                         let cidx = self.continuations.len();
                         self.continuations.push(NativeContinuation::WithUnscopables(wu));
@@ -224,7 +224,7 @@ impl Vm {
                 self.sp = slot + 1;
                 let saved_flen = self.frames.len();
                 let saved_glen = self.gen_callers.len();
-                match self.invoke_callable(JsValue::from_obj(setter), recv, slot, 1, slot, INVOKE_APPLY, false) {
+                match self.invoke_framed(JsValue::from_obj(setter), recv, slot, 1, slot) {
                     CallOutcome::EnteredFrame => {
                         let cidx = self.continuations.len();
                         self.continuations.push(NativeContinuation::UpdateOp(uc));
@@ -257,7 +257,7 @@ impl Vm {
                 self.sp = slot + 4;
                 let saved_flen = self.frames.len();
                 let saved_glen = self.gen_callers.len();
-                match self.invoke_callable(JsValue::from_obj(trap), JsValue::from_obj(handler), slot, 4, slot, INVOKE_APPLY, false) {
+                match self.invoke_framed(JsValue::from_obj(trap), JsValue::from_obj(handler), slot, 4, slot) {
                     CallOutcome::EnteredFrame => {
                         let cidx = self.continuations.len();
                         self.continuations.push(NativeContinuation::UpdateOp(uc));
@@ -312,7 +312,7 @@ impl Vm {
                 self.sp = slot + 2;
                 let saved_flen = self.frames.len();
                 let saved_glen = self.gen_callers.len();
-                match self.invoke_callable(JsValue::from_obj(has_hook), JsValue::UNDEFINED, slot, 2, slot, INVOKE_APPLY, false) {
+                match self.invoke_framed(JsValue::from_obj(has_hook), JsValue::UNDEFINED, slot, 2, slot) {
                     CallOutcome::EnteredFrame => {
                         let cidx = self.continuations.len();
                         self.continuations.push(NativeContinuation::WithUnscopables(wu));

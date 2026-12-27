@@ -36,7 +36,9 @@ impl Vm {
                     let target = self.stack[sp];
                     let key = self.stack[sp + 1];
                     let val = self.stack[sp + 2];
-                    if op == op::SET && target.as_obj().map_or(false, |r| matches!(self.heap.get(r), HeapObj::Proxy(_))) {
+                    // A proxy has private elements of its own
+                    let is_private = key.as_obj().is_some_and(|r| matches!(self.heap.get(r), HeapObj::PrivateBrand(_)));
+                    if op == op::SET && !is_private && target.as_obj().map_or(false, |r| matches!(self.heap.get(r), HeapObj::Proxy(_))) {
                         let hook_name = self.strings.intern_str("[proxySet]");
                         let hook_fn = self
                             .heap
@@ -74,14 +76,12 @@ impl Vm {
                             sp = arg_start + 1;
                             let saved_flen = self.frames.len();
                             sync_to_self!();
-                            match self.invoke_callable(
+                            match self.invoke_framed(
                                 JsValue::from_obj(setter),
                                 recv,
                                 arg_start,
                                 1,
                                 arg_start,
-                                INVOKE_APPLY,
-                                false,
                             ) {
                                 CallOutcome::EnteredFrame => {
                                     if let Some(f) = self.frames.get_mut(saved_flen) {
@@ -111,14 +111,12 @@ impl Vm {
                             sp = arg_start + 4;
                             let saved_flen = self.frames.len();
                             sync_to_self!();
-                            match self.invoke_callable(
+                            match self.invoke_framed(
                                 JsValue::from_obj(trap),
                                 JsValue::from_obj(handler),
                                 arg_start,
                                 4,
                                 arg_start,
-                                INVOKE_APPLY,
-                                false,
                             ) {
                                 CallOutcome::EnteredFrame => {
                                     if let Some(f) = self.frames.get_mut(saved_flen) {
@@ -161,7 +159,7 @@ impl Vm {
                             sync_to_self!();
                             let saved_flen = self.frames.len();
                             let saved_glen = self.gen_callers.len();
-                            match self.invoke_callable(JsValue::from_obj(has_hook), JsValue::UNDEFINED, arg_start, 2, ret_dst, INVOKE_APPLY, false) {
+                            match self.invoke_framed(JsValue::from_obj(has_hook), JsValue::UNDEFINED, arg_start, 2, ret_dst) {
                                 CallOutcome::EnteredFrame => {
                                     let cidx = self.continuations.len();
                                     self.continuations.push(NativeContinuation::WithUnscopables(wu));
@@ -343,14 +341,12 @@ impl Vm {
                             self.stack[ret_dst + 2] = receiver;
                             sp = ret_dst + 3;
                             sync_to_self!();
-                            match self.invoke_callable(
+                            match self.invoke_framed(
                                 JsValue::from_obj(trap),
                                 JsValue::from_obj(handler),
                                 ret_dst,
                                 3,
                                 ret_dst,
-                                INVOKE_APPLY,
-                                false,
                             ) {
                                 CallOutcome::EnteredFrame | CallOutcome::Returned => {
                                     if direct.is_some() {
@@ -386,7 +382,7 @@ impl Vm {
                             sync_to_self!();
                             let saved_flen = self.frames.len();
                             let saved_glen = self.gen_callers.len();
-                            match self.invoke_callable(JsValue::from_obj(getter), JsValue::UNDEFINED, arg_start, 2, ret_dst, INVOKE_APPLY, false) {
+                            match self.invoke_framed(JsValue::from_obj(getter), JsValue::UNDEFINED, arg_start, 2, ret_dst) {
                                 CallOutcome::EnteredFrame => {
                                     let cidx = self.continuations.len();
                                     self.continuations.push(NativeContinuation::WithUnscopables(wu));

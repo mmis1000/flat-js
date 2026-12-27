@@ -87,7 +87,7 @@ impl Vm {
                 self.sp = slot + 2;
                 let saved_flen = self.frames.len();
                 let saved_glen = self.gen_callers.len();
-                match self.invoke_callable(JsValue::from_obj(dec_fn), recv, slot, 2, slot, INVOKE_APPLY, false) {
+                match self.invoke_framed(JsValue::from_obj(dec_fn), recv, slot, 2, slot) {
                     CallOutcome::EnteredFrame => {
                         let cidx = self.continuations.len();
                         self.continuations.push(NativeContinuation::ApplyDecorators(dc));
@@ -124,7 +124,7 @@ impl Vm {
                 self.sp = slot + 2;
                 let saved_flen = self.frames.len();
                 let saved_glen = self.gen_callers.len();
-                match self.invoke_callable(JsValue::from_obj(dec_fn), recv, slot, 2, slot, INVOKE_APPLY, false) {
+                match self.invoke_framed(JsValue::from_obj(dec_fn), recv, slot, 2, slot) {
                     CallOutcome::EnteredFrame => {
                         let cidx = self.continuations.len();
                         self.continuations.push(NativeContinuation::ApplyDecorators(dc));
@@ -290,7 +290,7 @@ impl Vm {
         self.continuations.push(NativeContinuation::ClassInit(cif));
         let saved_frames_len = self.frames.len();
         self.is_top_level = false;
-        match self.invoke_callable(JsValue::from_obj(hook), JsValue::UNDEFINED, arg_start, 3, arg_start, INVOKE_APPLY, false) {
+        match self.invoke_framed(JsValue::from_obj(hook), JsValue::UNDEFINED, arg_start, 3, arg_start) {
             CallOutcome::EnteredFrame => {
                 if let Some(f) = self.frames.get_mut(saved_frames_len) {
                     f.kind = FrameType::NativeContinuation(cont_idx);
@@ -416,14 +416,12 @@ impl Vm {
                     self.continuations.push(NativeContinuation::ClassInit(cif));
                     let saved_frames_len = self.frames.len();
                     self.is_top_level = false;
-                    match self.invoke_callable(
+                    match self.invoke_framed(
                         JsValue::from_obj(initializer),
                         JsValue::from_obj(receiver),
                         arg_start,
                         1,
                         arg_start,
-                        INVOKE_APPLY,
-                        false,
                     ) {
                         CallOutcome::EnteredFrame => {
                             if let Some(f) = self.frames.get_mut(saved_frames_len) {
@@ -463,14 +461,12 @@ impl Vm {
                     self.continuations.push(NativeContinuation::ClassInit(cif));
                     let saved_frames_len = self.frames.len();
                     self.is_top_level = false;
-                    match self.invoke_callable(
+                    match self.invoke_framed(
                         JsValue::from_obj(block_fn),
                         JsValue::from_obj(receiver),
                         arg_start,
                         0,
                         arg_start,
-                        INVOKE_APPLY,
-                        false,
                     ) {
                         CallOutcome::EnteredFrame => {
                             if let Some(f) = self.frames.get_mut(saved_frames_len) {

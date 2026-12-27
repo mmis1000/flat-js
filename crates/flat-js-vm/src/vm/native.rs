@@ -329,7 +329,7 @@ impl Vm {
                                                 self.sp = ret_dst + 2;
                                                 let saved_flen = self.frames.len();
                                                 let saved_glen = self.gen_callers.len();
-                                                return match self.invoke_callable(JsValue::from_obj(trap), JsValue::from_obj(handler), ret_dst, 2, ret_dst, INVOKE_APPLY, false) {
+                                                return match self.invoke_framed(JsValue::from_obj(trap), JsValue::from_obj(handler), ret_dst, 2, ret_dst) {
                                                     CallOutcome::EnteredFrame => {
                                                         let cidx = self.continuations.len();
                                                         self.continuations.push(NativeContinuation::ReflectSet(rs));

@@ -69,7 +69,7 @@ impl Vm {
                             let saved_flen = self.frames.len();
                             let saved_glen = self.gen_callers.len();
                             let next_ic = IterCloseCont { stage: IterCloseStage::CallReturn, ..ic };
-                            match self.invoke_callable(ret_fn, next_ic.iter_val, slot, 0, slot, INVOKE_APPLY, false) {
+                            match self.invoke_framed(ret_fn, next_ic.iter_val, slot, 0, slot) {
                                 CallOutcome::EnteredFrame => {
                                     let cidx = self.continuations.len();
                                     self.continuations.push(NativeContinuation::IterClose(next_ic));
@@ -187,7 +187,7 @@ impl Vm {
                     self.stack[arg_start] = sval;
                     self.sp = arg_start + 1;
                     let saved_flen = self.frames.len();
-                    match self.invoke_callable(JsValue::from_obj(setter), recv, arg_start, 1, arg_start, INVOKE_APPLY, false) {
+                    match self.invoke_framed(JsValue::from_obj(setter), recv, arg_start, 1, arg_start) {
                         CallOutcome::EnteredFrame => {
                             if let Some(f) = self.frames.get_mut(saved_flen) {
                                 if f.kind == FrameType::Normal {
@@ -214,7 +214,7 @@ impl Vm {
                     self.stack[arg_start + 3] = receiver;
                     self.sp = arg_start + 4;
                     let saved_flen = self.frames.len();
-                    match self.invoke_callable(JsValue::from_obj(trap), JsValue::from_obj(handler), arg_start, 4, arg_start, INVOKE_APPLY, false) {
+                    match self.invoke_framed(JsValue::from_obj(trap), JsValue::from_obj(handler), arg_start, 4, arg_start) {
                         CallOutcome::EnteredFrame => {
                             if let Some(f) = self.frames.get_mut(saved_flen) {
                                 if f.kind == FrameType::Normal {
@@ -416,7 +416,7 @@ impl Vm {
     fn call_for_with_value(&mut self, wu: &WithUnscopablesCont, function: GcRef, this_val: JsValue, slot: usize, argc: usize) {
         self.sp = slot + argc;
         let saved_flen = self.frames.len();
-        match self.invoke_callable(JsValue::from_obj(function), this_val, slot, argc, slot, INVOKE_APPLY, false) {
+        match self.invoke_framed(JsValue::from_obj(function), this_val, slot, argc, slot) {
             CallOutcome::EnteredFrame => {
                 if let (WithUse::Typeof, Some(frame)) = (wu.lookup_for, self.frames.get_mut(saved_flen)) {
                     frame.kind = FrameType::TypeofResult;
@@ -475,7 +475,7 @@ impl Vm {
         self.sp = slot + 2;
         let saved_flen = self.frames.len();
         let saved_glen = self.gen_callers.len();
-        match self.invoke_callable(JsValue::from_obj(hook), JsValue::UNDEFINED, slot, 2, slot, INVOKE_APPLY, false) {
+        match self.invoke_framed(JsValue::from_obj(hook), JsValue::UNDEFINED, slot, 2, slot) {
             CallOutcome::EnteredFrame => {
                 let cidx = self.continuations.len();
                 self.continuations.push(NativeContinuation::WithUnscopables(wu));
@@ -632,7 +632,7 @@ impl Vm {
                 self.sp = slot + 3;
                 let saved_flen = self.frames.len();
                 let saved_glen = self.gen_callers.len();
-                match self.invoke_callable(JsValue::from_obj(trap), JsValue::from_obj(handler), slot, 3, slot, INVOKE_APPLY, false) {
+                match self.invoke_framed(JsValue::from_obj(trap), JsValue::from_obj(handler), slot, 3, slot) {
                     CallOutcome::EnteredFrame => {
                         let cidx = self.continuations.len();
                         self.continuations.push(NativeContinuation::ReflectSet(rs));
@@ -696,7 +696,7 @@ impl Vm {
         self.sp = slot + 1;
         let saved_flen = self.frames.len();
         let saved_glen = self.gen_callers.len();
-        match self.invoke_callable(ret, ic.right, slot, 1, slot, INVOKE_APPLY, false) {
+        match self.invoke_framed(ret, ic.right, slot, 1, slot) {
             CallOutcome::EnteredFrame => {
                 let cidx = self.continuations.len();
                 self.continuations.push(NativeContinuation::InstanceOfCheck(ic));
@@ -750,14 +750,12 @@ impl Vm {
             }
             self.sp = stage_base + 3;
             let before_flen = self.frames.len();
-            let outcome = self.invoke_callable(
+            let outcome = self.invoke_framed(
                 JsValue::from_obj(trap_ref),
                 JsValue::from_obj(h),
                 stage_base,
                 3,
                 ret_dst,
-                INVOKE_APPLY,
-                false,
             );
             if invoke_type == INVOKE_CONSTRUCT {
                 match outcome {
@@ -856,7 +854,7 @@ impl Vm {
         }
         let arg_start = self.sp;
         let saved_flen = self.frames.len();
-        match self.invoke_callable(method_val, cag.receiver, arg_start, 0, cag.ret_dst, INVOKE_APPLY, false) {
+        match self.invoke_framed(method_val, cag.receiver, arg_start, 0, cag.ret_dst) {
             CallOutcome::EnteredFrame => {
                 if cag.method == IterMethod::Iterator && self.frames.len() > saved_flen {
                     self.frames[saved_flen].kind = FrameType::WrapCustomIter;

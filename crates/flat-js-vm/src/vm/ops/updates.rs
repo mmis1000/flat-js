@@ -81,14 +81,12 @@ impl Vm {
                             sp = arg_start + 1;
                             let saved_flen = self.frames.len();
                             sync_to_self!();
-                            match self.invoke_callable(
+                            match self.invoke_framed(
                                 JsValue::from_obj(setter),
                                 recv,
                                 arg_start,
                                 1,
                                 arg_start,
-                                INVOKE_APPLY,
-                                false,
                             ) {
                                 CallOutcome::EnteredFrame => {
                                     if let Some(f) = self.frames.get_mut(saved_flen) {
@@ -118,14 +116,12 @@ impl Vm {
                             sp = arg_start + 4;
                             let saved_flen = self.frames.len();
                             sync_to_self!();
-                            match self.invoke_callable(
+                            match self.invoke_framed(
                                 JsValue::from_obj(trap),
                                 JsValue::from_obj(handler),
                                 arg_start,
                                 4,
                                 arg_start,
-                                INVOKE_APPLY,
-                                false,
                             ) {
                                 CallOutcome::EnteredFrame => {
                                     if let Some(f) = self.frames.get_mut(saved_flen) {
@@ -168,7 +164,7 @@ impl Vm {
                             sync_to_self!();
                             let saved_flen = self.frames.len();
                             let saved_glen = self.gen_callers.len();
-                            match self.invoke_callable(JsValue::from_obj(has_hook), JsValue::UNDEFINED, arg_start, 2, ret_dst, INVOKE_APPLY, false) {
+                            match self.invoke_framed(JsValue::from_obj(has_hook), JsValue::UNDEFINED, arg_start, 2, ret_dst) {
                                 CallOutcome::EnteredFrame => {
                                     let cidx = self.continuations.len();
                                     self.continuations.push(NativeContinuation::WithUnscopables(wu));

@@ -62,7 +62,7 @@ impl Vm {
                                     sync_to_self!();
                                     let saved_flen = self.frames.len();
                                     let saved_glen = self.gen_callers.len();
-                                    match self.invoke_callable(JsValue::from_obj(getter), recv, arg_start, 0, arg_start, INVOKE_APPLY, false) {
+                                    match self.invoke_framed(JsValue::from_obj(getter), recv, arg_start, 0, arg_start) {
                                         CallOutcome::EnteredFrame => {
                                             let cidx = self.continuations.len();
                                             self.continuations.push(NativeContinuation::CreateClassProto(cc));
@@ -91,7 +91,7 @@ impl Vm {
                                     sync_to_self!();
                                     let saved_flen = self.frames.len();
                                     let saved_glen = self.gen_callers.len();
-                                    match self.invoke_callable(JsValue::from_obj(trap), JsValue::from_obj(handler), arg_start, 3, arg_start, INVOKE_APPLY, false) {
+                                    match self.invoke_framed(JsValue::from_obj(trap), JsValue::from_obj(handler), arg_start, 3, arg_start) {
                                         CallOutcome::EnteredFrame => {
                                             let cidx = self.continuations.len();
                                             self.continuations.push(NativeContinuation::CreateClassProto(cc));

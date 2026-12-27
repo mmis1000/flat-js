@@ -78,7 +78,7 @@ impl Vm {
         };
         let (saved_flen, saved_glen) = (self.frames.len(), self.gen_callers.len());
         self.ensure_stack(slot + 2);
-        let outcome = self.invoke_callable(JsValue::from_obj(function), this_val, slot + 1, argc, slot + 1, INVOKE_APPLY, false);
+        let outcome = self.invoke_framed(JsValue::from_obj(function), this_val, slot + 1, argc, slot + 1);
         match outcome {
             CallOutcome::EnteredFrame => {
                 let cidx = self.continuations.len();
@@ -161,7 +161,7 @@ impl Vm {
         self.sp = slot + argc;
         let saved_flen = self.frames.len();
         let saved_glen = self.gen_callers.len();
-        match self.invoke_callable(JsValue::from_obj(function), this_val, slot, argc, slot, INVOKE_APPLY, false) {
+        match self.invoke_framed(JsValue::from_obj(function), this_val, slot, argc, slot) {
             CallOutcome::EnteredFrame => {
                 let cidx = self.continuations.len();
                 self.continuations.push(NativeContinuation::YieldStarNext(ys.clone()));
@@ -262,7 +262,7 @@ impl Vm {
             self.ensure_stack(ys.slot + 1);
             let saved_flen = self.frames.len();
             let saved_glen = self.gen_callers.len();
-            match self.invoke_callable(iter_res, iterable, ys.slot, 0, ys.slot, INVOKE_APPLY, false) {
+            match self.invoke_framed(iter_res, iterable, ys.slot, 0, ys.slot) {
                 CallOutcome::EnteredFrame => {
                     let cidx = self.continuations.len();
                     self.continuations.push(NativeContinuation::YieldStarNext(ys));
@@ -362,7 +362,7 @@ impl Vm {
             ys.stage = YS_STAGE_STEP;
             let saved_flen = self.frames.len();
             let saved_glen = self.gen_callers.len();
-            match self.invoke_callable(step_fn, del_val, slot, call_argc, slot, INVOKE_APPLY, false) {
+            match self.invoke_framed(step_fn, del_val, slot, call_argc, slot) {
                 CallOutcome::EnteredFrame => {
                     let cidx = self.continuations.len();
                     self.continuations.push(NativeContinuation::YieldStarNext(ys));
@@ -546,7 +546,7 @@ impl Vm {
         ys.stage = YS_STAGE_CLOSE_CALL_RETURN;
         let saved_flen = self.frames.len();
         let saved_glen = self.gen_callers.len();
-        match self.invoke_callable(ret_fn, del_val, slot, 0, slot, INVOKE_APPLY, false) {
+        match self.invoke_framed(ret_fn, del_val, slot, 0, slot) {
             CallOutcome::EnteredFrame => {
                 let cidx = self.continuations.len();
                 self.continuations.push(NativeContinuation::YieldStarNext(ys));
@@ -580,7 +580,7 @@ impl Vm {
         let saved_flen = self.frames.len();
         let saved_glen = self.gen_callers.len();
         let next_ic = IterCloseCont { stage: IterCloseStage::CallReturn, ..ic };
-        match self.invoke_callable(ret_fn, next_ic.iter_val, slot, 0, slot, INVOKE_APPLY, false) {
+        match self.invoke_framed(ret_fn, next_ic.iter_val, slot, 0, slot) {
             CallOutcome::EnteredFrame => {
                 let cidx = self.continuations.len();
                 self.continuations.push(NativeContinuation::IterClose(next_ic));
@@ -734,7 +734,7 @@ impl Vm {
         self.sp = slot;
         let saved_flen = self.frames.len();
         let saved_glen = self.gen_callers.len();
-        match self.invoke_callable(im, iterable, slot, 0, slot, INVOKE_APPLY, false) {
+        match self.invoke_framed(im, iterable, slot, 0, slot) {
             CallOutcome::EnteredFrame => {
                 let cidx = self.continuations.len();
                 self.continuations.push(NativeContinuation::ArraySpread(sc));
@@ -780,7 +780,7 @@ impl Vm {
         self.sp = slot + argc;
         let saved_flen = self.frames.len();
         let saved_glen = self.gen_callers.len();
-        match self.invoke_callable(JsValue::from_obj(f), this_val, slot, argc, slot, INVOKE_APPLY, false) {
+        match self.invoke_framed(JsValue::from_obj(f), this_val, slot, argc, slot) {
             CallOutcome::EnteredFrame => {
                 sc.stage = stage;
                 let cidx = self.continuations.len();
@@ -865,7 +865,7 @@ impl Vm {
             self.sp = slot;
             let saved_flen = self.frames.len();
             let saved_glen = self.gen_callers.len();
-            match self.invoke_callable(sc.next_fn, sc.iter_obj, slot, 0, slot, INVOKE_APPLY, false) {
+            match self.invoke_framed(sc.next_fn, sc.iter_obj, slot, 0, slot) {
                 CallOutcome::EnteredFrame => {
                     sc.stage = SpreadStage::Next;
                     let cidx = self.continuations.len();

@@ -95,6 +95,36 @@ impl Vm {
         outcome
     }
 
+    /// Call a function so that, if anything is entered, it is one ordinary frame whose `kind` can say what to do with
+    /// the result. Some callees enter something else first, or return a promise early: a built-in function calls those.
+    pub(super) fn invoke_framed(&mut self, callee: JsValue, this_val: JsValue, arg_start: usize, arg_count: usize, ret_dst: usize) -> CallOutcome {
+        use crate::builtins::*;
+        let is_simple = match callee.as_obj().map(|r| self.heap.get(r)) {
+            Some(HeapObj::Fn(f)) => match f.fn_type {
+                fn_type::GENERATOR_DECLARATION | fn_type::GENERATOR_EXPRESSION | fn_type::GENERATOR_METHOD
+                | fn_type::ASYNC_GENERATOR_DECLARATION | fn_type::ASYNC_GENERATOR_EXPRESSION | fn_type::ASYNC_GENERATOR_METHOD => f.body_offset <= f.entry,
+                fn_type::ASYNC_FUNCTION_DECLARATION | fn_type::ASYNC_FUNCTION_EXPRESSION | fn_type::ASYNC_ARROW_FUNCTION | fn_type::ASYNC_METHOD => false,
+                _ => true,
+            },
+            Some(HeapObj::NativeFn(f)) => !matches!(f.id, B_ARRAY_MAP | B_ARRAY_FILTER | B_ARRAY_REDUCE | B_ARRAY_FOR_EACH
+                | B_ARRAY_SOME | B_ARRAY_EVERY | B_ARRAY_FIND | B_ARRAY_FIND_INDEX | B_FN_CALL | B_FN_APPLY | B_REFLECT_APPLY),
+            Some(HeapObj::BoundFn(_) | HeapObj::Proxy(_)) => false,
+            _ => true,
+        };
+        let hook = if is_simple { None } else { self.root_hook("[call]") };
+        let Some(hook) = hook else {
+            return self.invoke_callable(callee, this_val, arg_start, arg_count, ret_dst, INVOKE_APPLY, false);
+        };
+        let args = JsArray::from_vec(self.stack[arg_start..arg_start + arg_count].to_vec(), Some(self.realm.array_proto));
+        let args = JsValue::from_obj(self.heap.alloc(HeapObj::Array(args)));
+        self.ensure_stack(arg_start + 4);
+        self.stack[arg_start] = callee;
+        self.stack[arg_start + 1] = this_val;
+        self.stack[arg_start + 2] = args;
+        self.sp = arg_start + 3;
+        self.invoke_callable(JsValue::from_obj(hook), JsValue::UNDEFINED, arg_start, 3, ret_dst, INVOKE_APPLY, false)
+    }
+
     pub(super) fn dispatch_call(
         &mut self,
         callee_val: JsValue,
@@ -270,7 +300,7 @@ impl Vm {
                         self.ensure_stack(slot + 2);
                         let saved_flen = self.frames.len();
                         let saved_glen = self.gen_callers.len();
-                        match self.invoke_callable(JsValue::from_obj(getter), recv, slot, 0, slot, INVOKE_APPLY, false) {
+                        match self.invoke_framed(JsValue::from_obj(getter), recv, slot, 0, slot) {
                             CallOutcome::EnteredFrame => {
                                 let cidx = self.continuations.len();
                                 self.continuations.push(NativeContinuation::ProxyCallTrap(pc_cont));
@@ -304,7 +334,7 @@ impl Vm {
                         self.sp = slot + 3;
                         let saved_flen = self.frames.len();
                         let saved_glen = self.gen_callers.len();
-                        match self.invoke_callable(JsValue::from_obj(trap), JsValue::from_obj(h2), slot, 3, slot, INVOKE_APPLY, false) {
+                        match self.invoke_framed(JsValue::from_obj(trap), JsValue::from_obj(h2), slot, 3, slot) {
                             CallOutcome::EnteredFrame => {
                                 let cidx = self.continuations.len();
                                 self.continuations.push(NativeContinuation::ProxyCallTrap(pc_cont));

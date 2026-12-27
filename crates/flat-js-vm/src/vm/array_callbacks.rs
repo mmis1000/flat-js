@@ -185,7 +185,7 @@ impl Vm {
         let this_arg = cf.this_arg;
         let saved_flen = self.frames.len();
         let saved_glen = self.gen_callers.len();
-        match self.invoke_callable(callback_val, this_arg, arg_start, arg_count, arg_start, INVOKE_APPLY, false) {
+        match self.invoke_framed(callback_val, this_arg, arg_start, arg_count, arg_start) {
             CallOutcome::EnteredFrame => {
                 let cont_idx = self.continuations.len();
                 self.continuations.push(NativeContinuation::ArrayCallback(cf));

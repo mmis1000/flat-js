@@ -67,7 +67,7 @@ impl Vm {
                     self.sp = slot + argc;
                     let saved_flen = self.frames.len();
                     let saved_glen = self.gen_callers.len();
-                    match self.invoke_callable(JsValue::from_obj(getter), recv, slot, argc, slot, INVOKE_APPLY, false) {
+                    match self.invoke_framed(JsValue::from_obj(getter), recv, slot, argc, slot) {
                         CallOutcome::EnteredFrame => {
                             let cidx = self.continuations.len();
                             self.continuations.push(NativeContinuation::InstanceOfCheck(ic));

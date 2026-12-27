@@ -237,7 +237,7 @@ impl Vm {
                             sync_to_self!();
                             let saved_flen = self.frames.len();
                             let saved_glen = self.gen_callers.len();
-                            match self.invoke_callable(JsValue::from_obj(m_ref), val, slot, 0, slot, INVOKE_APPLY, false) {
+                            match self.invoke_framed(JsValue::from_obj(m_ref), val, slot, 0, slot) {
                                 CallOutcome::EnteredFrame => {
                                     let cidx = self.continuations.len();
                                     self.continuations.push(NativeContinuation::DisposeResource(dc));

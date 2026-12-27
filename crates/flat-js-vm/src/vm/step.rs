@@ -114,6 +114,11 @@ impl Vm {
             // hands the instruction to `step_slow`.
             match op {
                 op::NOP | op::AFTER_DEBUGGER => continue,
+                op::SET_STRICT => {
+                    sp -= 1;
+                    self.strict = self.is_truthy(self.stack[sp]);
+                    continue;
+                }
                 op::LITERAL => {
                     let word = code[pc];
                     let v = if word > 0 {

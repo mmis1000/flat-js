@@ -4,7 +4,7 @@ import * as ts from 'typescript'
 import { extractVariable, findAncient } from '../../analysis'
 import { OpCode, SpecialVariable, StatementFlag, VariableType } from '../../shared'
 import { generateBindingInitialization } from '../binding-patterns'
-import { headOf, op, generateEnterScope, generateLeaveScope } from '../helpers'
+import { headOf, op, generateEnterScope, generateLeaveScope, generateSetStrict } from '../helpers'
 import { generateBlockFunctions } from './functions'
 import type { CodegenContext } from '../context'
 import type { Op, Segment } from '../types'
@@ -166,13 +166,18 @@ export function generateControlFlow(node: ts.Node, flag: number, ctx: CodegenCon
         const catchTempName = catchBinding != null && !ts.isIdentifier(catchBinding)
             ? ctx.allocateInternalName('catch')
             : undefined
+        // An error, or the end of a generator, can leave a class in sloppy code, whose parts are strict
+        const backToSloppy = (...segments: Segment[]) =>
+            segments.some(ops => ops.some(({ op }) => op === OpCode.SetStrict)) ? generateSetStrict(false) : []
         const catchStatement = node.catchClause
             ? catchTempName == null
                 ? [
+                    ...backToSloppy(tryStatements),
                     ...generateEvalResultReset(flag),
                     ...ctx.generate(node.catchClause.block, (flag ^ (flag & StatementFlag.TryCatchFlags)) | StatementFlag.Catch),
                 ]
                 : [
+                    ...backToSloppy(tryStatements),
                     ...generateCatchScope(catchBindingNames),
                     ...generateBindingInitialization(
                         catchBinding!,
@@ -195,6 +200,7 @@ export function generateControlFlow(node: ts.Node, flag: number, ctx: CodegenCon
 
         const finallyStatement = node.finallyBlock
             ? [
+                ...backToSloppy(tryStatements, catchStatement),
                 ...generateEvalResultReset(flag),
                 ...ctx.generate(node.finallyBlock, (flag ^ (flag & StatementFlag.TryCatchFlags)) | StatementFlag.Finally),
             ]

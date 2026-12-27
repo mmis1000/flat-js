@@ -1086,6 +1086,12 @@ export const enum OpCode {
      * Result: no stack result.
      */
     AfterDebugger,
+    /**
+     * Makes the running code strict or sloppy. All parts of a class are strict, also those that the code around it evaluates.
+     * Stack (bottom to top): isStrict
+     * Result: no stack result.
+     */
+    SetStrict,
 }
 
 export const enum ResolveType {

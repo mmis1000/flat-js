@@ -180,7 +180,7 @@ impl Vm {
                             sync_to_self!();
                             let saved_flen = self.frames.len();
                             let saved_glen = self.gen_callers.len();
-                            match self.invoke_callable(JsValue::from_obj(getter), recv, arg_start, 0, arg_start, INVOKE_APPLY, false) {
+                            match self.invoke_framed(JsValue::from_obj(getter), recv, arg_start, 0, arg_start) {
                                 CallOutcome::EnteredFrame => {
                                     let cidx = self.continuations.len();
                                     self.continuations.push(NativeContinuation::CallAfterGet(cag));
@@ -210,7 +210,7 @@ impl Vm {
                             sync_to_self!();
                             let saved_flen = self.frames.len();
                             let saved_glen = self.gen_callers.len();
-                            match self.invoke_callable(JsValue::from_obj(trap), JsValue::from_obj(handler), arg_start, 3, arg_start, INVOKE_APPLY, false) {
+                            match self.invoke_framed(JsValue::from_obj(trap), JsValue::from_obj(handler), arg_start, 3, arg_start) {
                                 CallOutcome::EnteredFrame => {
                                     let cidx = self.continuations.len();
                                     self.continuations.push(NativeContinuation::CallAfterGet(cag));
@@ -245,7 +245,7 @@ impl Vm {
                     }
                     sync_to_self!();
                     let saved_flen = self.frames.len();
-                    match self.invoke_callable(iter_method, iterable, sp, 0, slot, INVOKE_APPLY, false) {
+                    match self.invoke_framed(iter_method, iterable, sp, 0, slot) {
                         CallOutcome::EnteredFrame => {
                             if self.frames.len() > saved_flen {
                                 self.frames[saved_flen].kind = FrameType::WrapCustomIter;
@@ -274,7 +274,7 @@ impl Vm {
                     let Some(hook) = self.root_hook(name) else { return StepResult::Error(VmError::TypeError) };
                     sync_to_self!();
                     let saved_flen = self.frames.len();
-                    match self.invoke_callable(JsValue::from_obj(hook), iterable, sp, 0, sp - 1, INVOKE_APPLY, false) {
+                    match self.invoke_framed(JsValue::from_obj(hook), iterable, sp, 0, sp - 1) {
                         CallOutcome::EnteredFrame | CallOutcome::Returned => {
                             if let Some(frame) = self.frames.get_mut(saved_flen).filter(|_| is_get) {
                                 frame.kind = FrameType::WrapCustomIter;
@@ -343,7 +343,7 @@ impl Vm {
                             sync_to_self!();
                             let saved_flen = self.frames.len();
                             let saved_glen = self.gen_callers.len();
-                            match self.invoke_callable(JsValue::from_obj(getter), recv, arg_start, 0, arg_start, INVOKE_APPLY, false) {
+                            match self.invoke_framed(JsValue::from_obj(getter), recv, arg_start, 0, arg_start) {
                                 CallOutcome::EnteredFrame => {
                                     let cidx = self.continuations.len();
                                     self.continuations.push(NativeContinuation::CallAfterGet(cag));
@@ -373,7 +373,7 @@ impl Vm {
                             sync_to_self!();
                             let saved_flen = self.frames.len();
                             let saved_glen = self.gen_callers.len();
-                            match self.invoke_callable(JsValue::from_obj(trap), JsValue::from_obj(handler), arg_start, 3, arg_start, INVOKE_APPLY, false) {
+                            match self.invoke_framed(JsValue::from_obj(trap), JsValue::from_obj(handler), arg_start, 3, arg_start) {
                                 CallOutcome::EnteredFrame => {
                                     let cidx = self.continuations.len();
                                     self.continuations.push(NativeContinuation::CallAfterGet(cag));
@@ -466,7 +466,7 @@ impl Vm {
                                     sync_to_self!();
                                     let saved_flen = self.frames.len();
                                     let saved_glen = self.gen_callers.len();
-                                    match self.invoke_callable(ret_fn, iter_val, saved_sp, 0, saved_sp, INVOKE_APPLY, false) {
+                                    match self.invoke_framed(ret_fn, iter_val, saved_sp, 0, saved_sp) {
                                         CallOutcome::EnteredFrame => {
                                             let cidx = self.continuations.len();
                                             self.continuations.push(NativeContinuation::IterClose(ic));
@@ -506,7 +506,7 @@ impl Vm {
                             sync_to_self!();
                             let saved_flen = self.frames.len();
                             let saved_glen = self.gen_callers.len();
-                            match self.invoke_callable(JsValue::from_obj(getter), recv, saved_sp, 0, saved_sp, INVOKE_APPLY, false) {
+                            match self.invoke_framed(JsValue::from_obj(getter), recv, saved_sp, 0, saved_sp) {
                                 CallOutcome::EnteredFrame => {
                                     let cidx = self.continuations.len();
                                     self.continuations.push(NativeContinuation::IterClose(ic));
@@ -546,7 +546,7 @@ impl Vm {
                             sync_to_self!();
                             let saved_flen = self.frames.len();
                             let saved_glen = self.gen_callers.len();
-                            match self.invoke_callable(JsValue::from_obj(trap), JsValue::from_obj(handler), saved_sp, 3, saved_sp, INVOKE_APPLY, false) {
+                            match self.invoke_framed(JsValue::from_obj(trap), JsValue::from_obj(handler), saved_sp, 3, saved_sp) {
                                 CallOutcome::EnteredFrame => {
                                     let cidx = self.continuations.len();
                                     self.continuations.push(NativeContinuation::IterClose(ic));

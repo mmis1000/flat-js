@@ -86,7 +86,7 @@ impl Vm {
                 self.sp = slot;
                 let saved_flen = self.frames.len();
                 let saved_glen = self.gen_callers.len();
-                match self.invoke_callable(JsValue::from_obj(getter), recv, slot, 0, slot, INVOKE_APPLY, false) {
+                match self.invoke_framed(JsValue::from_obj(getter), recv, slot, 0, slot) {
                     CallOutcome::EnteredFrame => {
                         let cidx = self.continuations.len();
                         self.continuations.push(NativeContinuation::DisposableMethod(dm));
@@ -112,7 +112,7 @@ impl Vm {
                 self.sp = slot + 3;
                 let saved_flen = self.frames.len();
                 let saved_glen = self.gen_callers.len();
-                match self.invoke_callable(JsValue::from_obj(trap), JsValue::from_obj(handler), slot, 3, slot, INVOKE_APPLY, false) {
+                match self.invoke_framed(JsValue::from_obj(trap), JsValue::from_obj(handler), slot, 3, slot) {
                     CallOutcome::EnteredFrame => {
                         let cidx = self.continuations.len();
                         self.continuations.push(NativeContinuation::DisposableMethod(dm));

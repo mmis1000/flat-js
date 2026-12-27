@@ -88,7 +88,7 @@ impl Vm {
                         self.ensure_stack(saved_sp + 2);
                         let saved_flen = self.frames.len();
                         let saved_glen = self.gen_callers.len();
-                        match self.invoke_callable(JsValue::from_obj(getter), recv, saved_sp, 0, saved_sp, INVOKE_APPLY, false) {
+                        match self.invoke_framed(JsValue::from_obj(getter), recv, saved_sp, 0, saved_sp) {
                             CallOutcome::EnteredFrame => {
                                 let cidx = self.continuations.len();
                                 self.continuations.push(NativeContinuation::SettleThenGetter(stg));
@@ -129,7 +129,7 @@ impl Vm {
                         self.sp = saved_sp + 3;
                         let saved_flen = self.frames.len();
                         let saved_glen = self.gen_callers.len();
-                        match self.invoke_callable(JsValue::from_obj(trap), JsValue::from_obj(handler), saved_sp, 3, saved_sp, INVOKE_APPLY, false) {
+                        match self.invoke_framed(JsValue::from_obj(trap), JsValue::from_obj(handler), saved_sp, 3, saved_sp) {
                             CallOutcome::EnteredFrame => {
                                 let cidx = self.continuations.len();
                                 self.continuations.push(NativeContinuation::SettleThenGetter(stg));
@@ -295,7 +295,7 @@ impl Vm {
                     }
                     None => (executor, 2),
                 };
-                match self.invoke_callable(function, JsValue::UNDEFINED, ex_arg_start, argc, ex_arg_start, INVOKE_APPLY, false) {
+                match self.invoke_framed(function, JsValue::UNDEFINED, ex_arg_start, argc, ex_arg_start) {
                     CallOutcome::EnteredFrame => {
                         if let Some(f) = self.frames.get_mut(before_frames) {
                             f.restore_sp = ret_dst + 1;

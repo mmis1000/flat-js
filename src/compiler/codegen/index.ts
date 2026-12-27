@@ -8,77 +8,11 @@ import { createCodegenContext } from './context'
 import { slotNames } from '../runtime-scopes'
 import { generateClassValue } from './handlers/classes'
 import { generateFunctionDefinitionWithStackName, getExpectedArgumentCount } from './handlers/functions'
-import { generateVariableList, getScopeDebugNames, markInternal, markInternals, op } from './helpers'
+import { generateVariableList, getScopeDebugNames, isStrictRoot, markInternal, markInternals, op } from './helpers'
 import type { Op, Segment, SegmentOptions } from './types'
 
 export type { Op, Segment, SegmentOptions, StaticAccess } from './types'
 export type { CodegenContext } from './context'
-
-function hasUseStrictDirective(statements: readonly ts.Statement[]): boolean {
-    for (const statement of statements) {
-        if (!ts.isExpressionStatement(statement) || !ts.isStringLiteral(statement.expression)) {
-            return false
-        }
-
-        const raw = statement.expression.getText()
-        if (raw === "'use strict'" || raw === '"use strict"') {
-            return true
-        }
-    }
-
-    return false
-}
-
-function isStrictRoot(node: VariableRoot, parentMap: ParentMap, withStrict: boolean): boolean {
-    if (withStrict) {
-        return true
-    }
-
-    let current: ts.Node | undefined = node
-
-    while (current != null) {
-        if (ts.isClassLike(current)) {
-            return true
-        }
-
-        if (ts.isFunctionLike(current) && 'body' in current && current.body != null && ts.isBlock(current.body)) {
-            const functionParent = parentMap.get(current)?.node
-            if (
-                functionParent != null
-                && ts.isClassLike(functionParent)
-                && (
-                    ts.isMethodDeclaration(current)
-                    || ts.isGetAccessorDeclaration(current)
-                    || ts.isSetAccessorDeclaration(current)
-                    || ts.isConstructorDeclaration(current)
-                )
-            ) {
-                return true
-            }
-
-            if (hasUseStrictDirective(current.body.statements)) {
-                return true
-            }
-        }
-
-        if (ts.isSourceFile(current)) {
-            return ts.isExternalModule(current) || hasUseStrictDirective(current.statements)
-        }
-
-        if (ts.isBlock(current)) {
-            const owner = parentMap.get(current)?.node
-            if (owner != null && ts.isFunctionLike(owner)) {
-                if (hasUseStrictDirective(current.statements)) {
-                    return true
-                }
-            }
-        }
-
-        current = parentMap.get(current)?.node
-    }
-
-    return false
-}
 
 export function generateSegment(
     node: VariableRoot,
