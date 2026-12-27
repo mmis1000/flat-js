@@ -36,10 +36,12 @@ impl Vm {
             self.settle_promise(promise, false, value);
         } else {
             // Nothing can be called on the way to the host
+            let script = self.active_script();
             self.microtasks.push_back(Microtask {
                 reaction: PromiseReaction::Then { target_promise: promise, on_fulfilled: None, on_rejected: None },
                 is_rejected: false,
                 value,
+                script,
             });
         }
     }
@@ -59,6 +61,7 @@ impl Vm {
                     Ok(PropGet::Value(then_val)) => {
                         if let Some(then_fn) = then_val.as_obj() {
                             if self.is_callable_ref(then_fn) {
+                                let script = self.active_script();
                                 self.microtasks.push_back(Microtask {
                                     reaction: PromiseReaction::ResolveThenable {
                                         target_promise: promise_ref,
@@ -67,6 +70,7 @@ impl Vm {
                                     },
                                     is_rejected: false,
                                     value: JsValue::UNDEFINED,
+                                    script,
                                 });
                                 return;
                             }
@@ -96,6 +100,7 @@ impl Vm {
                                 self.sp = saved_sp;
                                 if let Some(then_fn) = then_val.as_obj() {
                                     if self.is_callable_ref(then_fn) {
+                                        let script = self.active_script();
                                         self.microtasks.push_back(Microtask {
                                             reaction: PromiseReaction::ResolveThenable {
                                                 target_promise: promise_ref,
@@ -104,6 +109,7 @@ impl Vm {
                                             },
                                             is_rejected: false,
                                             value: JsValue::UNDEFINED,
+                                            script,
                                         });
                                         return;
                                     }
@@ -145,6 +151,7 @@ impl Vm {
                                 self.sp = saved_sp;
                                 if let Some(then_fn) = then_val.as_obj() {
                                     if self.is_callable_ref(then_fn) {
+                                        let script = self.active_script();
                                         self.microtasks.push_back(Microtask {
                                             reaction: PromiseReaction::ResolveThenable {
                                                 target_promise: promise_ref,
@@ -153,6 +160,7 @@ impl Vm {
                                             },
                                             is_rejected: false,
                                             value: JsValue::UNDEFINED,
+                                            script,
                                         });
                                         return;
                                     }
@@ -193,10 +201,12 @@ impl Vm {
             self.note_rejection(promise_ref);
         }
         for reaction in reactions {
+            let script = self.active_script();
             self.microtasks.push_back(Microtask {
                 reaction,
                 is_rejected: is_reject,
                 value,
+                script,
             });
         }
     }
@@ -248,10 +258,12 @@ impl Vm {
             _ => None,
         };
         if let Some((is_rejected, value)) = settled {
+            let script = self.active_script();
             self.microtasks.push_back(Microtask {
                 reaction,
                 is_rejected,
                 value,
+                script,
             });
         }
     }
@@ -430,6 +442,7 @@ impl Vm {
             }
         }
         while let Some(mt) = self.next_microtask() {
+            self.job_script = mt.script;
             match mt.reaction {
                 PromiseReaction::Then { target_promise, on_fulfilled, on_rejected } => {
                     let handler = if mt.is_rejected { on_rejected } else { on_fulfilled };
@@ -551,7 +564,16 @@ impl Vm {
                     self.pc = usize::MAX;
                     match self.resume_generator(JsValue::from_obj(gen_ref), GEN_RESUME_NEXT, mt.value, 0, false) {
                         CallOutcome::EnteredFrame => {
-                            if mt.is_rejected {
+                            // `yield*` passes the rejection of the argument of `return` on to its iterator
+                            let mut is_rejected = mt.is_rejected;
+                            if let (true, HeapObj::Generator(g)) = (is_rejected, self.heap.get_mut(gen_ref)) {
+                                if g.awaiting == AWAIT_RETURN_TO_DELEGATE {
+                                    g.pending_resume_kind = GEN_RESUME_THROW;
+                                    g.pending_resume_val = mt.value;
+                                    is_rejected = false;
+                                }
+                            }
+                            if is_rejected {
                                 self.sp -= 1;
                                 if self.try_frames.last().map_or(false, |tf| tf.awaiting_disposal) {
                                     if let Some(tf) = self.try_frames.last_mut() {

@@ -144,6 +144,7 @@ impl Vm {
                 self.sp = stg.saved_sp;
                 if let Some(then_fn) = ret_val.as_obj() {
                     if self.is_callable_ref(then_fn) {
+                        let script = self.active_script();
                         self.microtasks.push_back(Microtask {
                             reaction: PromiseReaction::ResolveThenable {
                                 target_promise: stg.promise_ref,
@@ -152,6 +153,7 @@ impl Vm {
                             },
                             is_rejected: false,
                             value: JsValue::UNDEFINED,
+                            script,
                         });
                         return;
                     }

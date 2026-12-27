@@ -8,6 +8,21 @@ use crate::vm::{CallOutcome, FrameType, StepResult, Vm, INVOKE_APPLY};
 
 const MAX_STACK_FRAMES: usize = 10;
 
+/// Decodes UTF-8 in which lone surrogates are encoded as well, like `encodeSource` of the embedding API makes it
+pub fn decode_source(bytes: &[u8]) -> Vec<u16> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut start = 0;
+    for i in 0..bytes.len().saturating_sub(2) {
+        if bytes[i] == 0xed && bytes[i + 1] >= 0xa0 {
+            out.extend(String::from_utf8_lossy(&bytes[start..i]).encode_utf16());
+            out.push(0xd000 | (bytes[i + 1] as u16 & 0x3f) << 6 | bytes[i + 2] as u16 & 0x3f);
+            start = i + 3;
+        }
+    }
+    out.extend(String::from_utf8_lossy(&bytes[start..]).encode_utf16());
+    out
+}
+
 impl Vm {
     pub fn set_program_lines(&mut self, prog_id: usize, name: String, lines: Vec<(u32, u32, u32)>) {
         if let Some(p) = prog_id.checked_sub(1).and_then(|i| self.extra_programs.get_mut(i)) {
@@ -16,12 +31,20 @@ impl Vm {
         }
     }
 
-    /// The name of the program that called the running function
-    pub(crate) fn caller_program_name(&self) -> Option<&str> {
-        let prog_id = self.frames.last()?.prog_id;
-        self.extra_programs.get(prog_id.checked_sub(1)?).map(|p| p.name.as_str())
+    /// GetActiveScriptOrModule: the program that runs, apart from built-in functions
+    pub(crate) fn active_script(&self) -> usize {
+        let has_name = |id: &usize| id.checked_sub(1).is_some_and(|i| self.extra_programs.get(i).is_some_and(|p| !p.name.is_empty()));
+        core::iter::once(self.prog_id).chain(self.frames.iter().rev().map(|f| f.prog_id)).find(has_name).unwrap_or(self.job_script)
     }
 
+    /// What `import()` of the program that runs resolves relative to
+    pub(crate) fn active_referrer(&self) -> &str {
+        match self.active_script().checked_sub(1).and_then(|i| self.extra_programs.get(i)) {
+            Some(p) if !p.referrer.is_empty() => &p.referrer,
+            Some(p) => &p.name,
+            None => "",
+        }
+    }
     pub fn install_bridge(&mut self) -> bool {
         let Some(HeapObj::Array(pair)) = self.last_result.as_obj().map(|r| self.heap.get(r)) else { return false };
         let &[dispatcher, import] = pair.elements.as_slice() else { return false };

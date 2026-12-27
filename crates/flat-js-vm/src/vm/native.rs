@@ -574,7 +574,7 @@ impl Vm {
 
                 // Dynamic import / native module graph helpers: B_VM_CALLER_NAME, B_VM_MOD_INFO, B_VM_MOD_SET_STATUS, B_VM_EXEC_MOD_BODY
                 if id == B_VM_CALLER_NAME {
-                    let name = self.caller_program_name().unwrap_or("").to_string();
+                    let name = self.active_referrer().to_string();
                     let name = JsValue::from_str(self.strings.intern_str(&name));
                     self.sp = ret_dst;
                     self.ensure_stack(self.sp + 1);

@@ -271,9 +271,11 @@ impl Vm {
         if end < 8 || end > pending.staging_code.len() {
             return Err(VmError::InvalidProgram);
         }
+        let referrer = self.active_referrer().to_string();
         let code = pending.staging_code;
         let negative_zero = pending.staging_neg_zero;
         let new_prog_id = self.add_program(code, negative_zero);
+        self.extra_programs[new_prog_id - 1].referrer = referrer;
 
         // Push caller frame and enter the newly compiled eval/Function program
         self.frames.push(CallFrame {

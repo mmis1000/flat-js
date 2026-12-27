@@ -2,7 +2,7 @@ import { describeProgram, type Bytecode } from './bytecode'
 import { bytesToText, decode, decodeThrown, encode, GuestError, textToBytes, type Encoded, type Parcel } from './codec'
 import type { Compiler } from './compiler'
 import {
-    checksum, damaged, instantiate, instantiateFrom, loadImage, prepare, Program, readIo, readSource, readText, saveImage, VM, VmStatus, writeMessage, writeText, writeWords,
+    checksum, damaged, encodeSource, instantiate, instantiateFrom, loadImage, prepare, Program, readIo, readSource, readText, saveImage, VM, VmStatus, writeMessage, writeText, writeWords,
     type Prepared, type VmExports,
 } from './image'
 import { facade, ModuleRegistry, type Graph, type ModuleHooks, type ModuleRecord, type ValueModule } from './modules'
@@ -454,7 +454,7 @@ export class Session {
         if (typeof source !== 'string' || type === '') return this.#compileModule(source, url)
         if (source.length > this.#limits.sourceLength) throw new RangeError('The source is too long')
         if (type === 'json') JSON.parse(source) // for its error message
-        return { url, type: type as 'json' | 'text', data: new TextEncoder().encode(source) }
+        return { url, type: type as 'json' | 'text', data: encodeSource(source) }
     }
 
     #attempt<T>(run: () => Promise<T>): Promise<T> {
@@ -504,7 +504,7 @@ export class Session {
      */
     injectHostModule(url: string, functions: Record<string, HostFunctionOptions>): void {
         this.#assertAlive()
-        if (this.#hostModules.has(url) || this.#modulesOf(0).records.has(url)) throw new Error(`There is already a module ${url}`)
+        if (this.#hostModules.has(url) || this.#modulesOf(0).records.has(`:${url}`)) throw new Error(`There is already a module ${url}`)
         this.#hostModules.set(url, new Map(Object.keys(functions).map(name => [name, `${url}/${name}`])))
         for (const [name, { deferred = false }] of Object.entries(functions)) this.#send(['inject', `${url}/${name}`, deferred, name])
     }

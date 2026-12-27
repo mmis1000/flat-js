@@ -71,6 +71,13 @@ export function compileModule(source: string, debug: { range?: boolean } = {}): 
         for (const entry of node.attributes ?? []) attributes[nameOf(entry.key)] = entry.value.value
         const phase = phaseStarts.has(node.start) ? 'source' : (node as { phase?: ModuleRequest['phase'] }).phase ?? 'evaluation'
         const request: ModuleRequest = { specifier: String(node.source!.value), attributes, phase }
+        const keys = Object.keys(attributes)
+        const known = requests.find(other =>
+            other.specifier === request.specifier
+            && other.phase === phase
+            && Object.keys(other.attributes).length === keys.length
+            && keys.every(key => other.attributes[key] === attributes[key]))
+        if (known) return known
         requests.push(request)
         return request
     }

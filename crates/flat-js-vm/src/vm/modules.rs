@@ -43,7 +43,7 @@ impl Vm {
                 new_uint8_array(data.to_vec(), true, &mut self.heap, &self.realm)
             }
             MODULE_VALUE_TEXT | MODULE_VALUE_JSON => {
-                let text = JsValue::from_str(self.strings.intern_str(&String::from_utf8_lossy(data)));
+                let text = JsValue::from_str(self.strings.intern_utf16(&crate::bridge::decode_source(data)));
                 if kind == MODULE_VALUE_TEXT {
                     text
                 } else {

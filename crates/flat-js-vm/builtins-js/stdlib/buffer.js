@@ -240,7 +240,7 @@ if (typeof Atomics === "object" && Atomics !== null) {
     const { atomicsWait, atomicsWaitAsync, atomicsNotify } = __vm__;
     const dateNow = Date.now;
     // Returns "not-equal", "timed-out", or where the caller has to wait
-    const startWait = function (ta, index, value, timeout) {
+    const startWait = function (ta, index, value, timeout, isSync) {
         if (!isValidAtomicTA(ta, true)) {
             throw new TypeErrorCtor("Atomics.wait requires an Int32Array or BigInt64Array");
         }
@@ -249,17 +249,18 @@ if (typeof Atomics === "object" && Atomics !== null) {
         const i = validateAtomic(ta, index, true);
         const v = isBigIntTA(ta) ? toBigInt(value) : value | 0;
         const t = +timeout;
+        if (isSync && !atomicsWait()) throw new TypeErrorCtor("Atomics.wait cannot be called in this context");
         // Reading the clock can stop this agent, so that comes before looking at the value
         const deadline = t > 0 && t < Infinity ? dateNow() + t : Infinity;
         if (ta[i] !== (typeof v === "bigint" ? bigIntAsIntN(64, v) : v)) return "not-equal";
         return t <= 0 ? "timed-out" : { __proto__: null, buffer, at: byteOffsetOf(ta, i), deadline, v };
     };
     def(Atomics, "wait", function wait(typedArray, index, value, timeout) {
-        const res = startWait(typedArray, index, value, timeout);
+        const res = startWait(typedArray, index, value, timeout, true);
         return typeof res === "string" ? res : atomicsWait(res.buffer, res.at, res.deadline, res.v);
     }, 4);
     def(Atomics, "waitAsync", function waitAsync(typedArray, index, value, timeout) {
-        const res = startWait(typedArray, index, value, timeout);
+        const res = startWait(typedArray, index, value, timeout, false);
         if (typeof res === "string") return { async: false, value: res };
         let waits;
         const promise = new PromiseCtor((resolve) => { waits = atomicsWaitAsync(res.buffer, res.at, res.deadline, res.v, resolve); });

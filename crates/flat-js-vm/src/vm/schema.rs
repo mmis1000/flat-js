@@ -34,7 +34,7 @@ portable_struct! {
     ClassInitFrame { receiver, items, index, skip_finalize, ret_dst, restore_sp, push_receiver, caller_pc, caller }
     DecoratedElement { name, kind, is_static, fn_ref, decorators }
     DecorationState { class_decorators, pending, elements, metadata, result_ctor }
-    Microtask { reaction, is_rejected, value }
+    Microtask { reaction, is_rejected, value, script: Running }
     GenCallerFrame { gen_ref, gen_sp_base, gen_frame_base, gen_try_base, ret_dst, caller_pc, caller, stop_at_pc, cont_idx }
     VmModuleRecord {
         module_env, module_scope, namespace, deferred_namespace, meta, prog_id: Running, body_offset, status, eval_error, has_tla, eager_deps,
@@ -73,7 +73,7 @@ portable_fields! {
     saved {
         compile_requests, compile_failed, modules, stop_at_pc, prog_id: Running, is_eval, next_eval_is_script, is_script_eval,
         pending_compile, pending_new_target, pending_instance_proto, new_target, frames, try_frames, continuations, gen_callers, microtasks,
-        active_microtask_target, active_thenable_reject, active_microtask_running, disposables, next_disposables_id, decorations, scope,
+        active_microtask_target, active_thenable_reject, active_microtask_running, job_script: Running, disposables, next_disposables_id, decorations, scope,
         pc, arg_base, arg_count, is_top_level, this_val, callee, invoke_type, strict, try_base, eval_result, temp_roots, private_scope,
         track_errors, rejections, native_depth, pending_host_call, last_result, last_error, uncaught,
         debug_enabled,
@@ -95,12 +95,13 @@ portable_fields! {
 
 impl Portable for CompiledProgram {
     fn save(&self, w: &mut Writer) {
-        let CompiledProgram { code, negative_zero, source_utf16, fn_spans, name, lines, templates, pool: _, pool_refs: _, args_unused: _ } = self;
+        let CompiledProgram { code, negative_zero, source_utf16, fn_spans, name, referrer, lines, templates, pool: _, pool_refs: _, args_unused: _ } = self;
         code.save(w);
         negative_zero.iter().enumerate().filter(|(_, is_set)| **is_set).map(|(i, _)| i as u32).collect::<Vec<_>>().save(w);
         source_utf16.save(w);
         fn_spans.save(w);
         name.save(w);
+        referrer.save(w);
         lines.save(w);
         templates.save(w);
     }
@@ -118,6 +119,7 @@ impl Portable for CompiledProgram {
         program.source_utf16 = Portable::load(r)?;
         program.fn_spans = Portable::load(r)?;
         program.name = Portable::load(r)?;
+        program.referrer = Portable::load(r)?;
         program.lines = Portable::load(r)?;
         program.templates = Portable::load(r)?;
         Ok(program)

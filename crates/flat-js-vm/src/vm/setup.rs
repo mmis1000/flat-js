@@ -62,6 +62,7 @@ impl Vm {
             active_microtask_target: None,
             active_thenable_reject: None,
             active_microtask_running: false,
+            job_script: 0,
             disposables: Vec::new(),
             next_disposables_id: 1,
             decorations: Vec::new(),

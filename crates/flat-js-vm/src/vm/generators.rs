@@ -9,10 +9,12 @@ impl Vm {
             HeapObj::Generator(g) if g.is_async_gen && g.async_promise.is_none() && !g.async_queue.is_empty()
         );
         if has_queued {
+            let script = self.active_script();
             self.microtasks.push_front(Microtask {
                 reaction: PromiseReaction::AsyncGenDrain { gen_ref },
                 is_rejected: false,
                 value: JsValue::UNDEFINED,
+                script,
             });
         }
     }

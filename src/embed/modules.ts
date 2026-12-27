@@ -49,7 +49,8 @@ export interface ModuleHooks {
 
 type Target = { key: string; name: string | null; deferred?: boolean }
 
-const moduleKey = (url: string, type: string) => (type ? `${type}:${url}` : url)
+// The host picks the URLs, and types have no colon, so no two modules share a key
+const moduleKey = (url: string, type: string) => `${type}:${url}`
 
 export class ModuleRegistry {
     readonly #loading = new Map<string, Promise<LoadedModule>>()
@@ -64,11 +65,14 @@ export class ModuleRegistry {
     async load(url: string, type: string, code?: Bytecode): Promise<{ root: string; graph: Graph }> {
         const graph: Graph = new Map()
         const seen = new Set<string>()
+        let hasFailed = false
         const visit = async (url: string, type: string, code?: Bytecode): Promise<void> => {
             const key = moduleKey(url, type)
             if (seen.has(key)) return
             seen.add(key)
             const node = this.records.get(key) ?? await this.#fetch(key, url, type, code)
+            // Nothing more is loaded once one module failed
+            if (hasFailed) return
             graph.set(key, node)
             await Promise.all(node.link.requests.map((request, i) => {
                 // Modules that the VM has came with their dependencies
@@ -76,12 +80,17 @@ export class ModuleRegistry {
                 return visit(this.hooks.resolve(request.specifier, url), request.type)
             }))
         }
-        await visit(url, type, code)
+        try {
+            await visit(url, type, code)
+        } catch (error) {
+            hasFailed = true
+            throw error
+        }
         return { root: moduleKey(url, type), graph }
     }
 
     #urlOf(key: string, type: string): string {
-        return type ? key.slice(type.length + 1) : key
+        return key.slice(type.length + 1)
     }
 
     #fetch(key: string, url: string, type: string, given?: Bytecode): Promise<LoadedModule> {
@@ -108,7 +117,7 @@ export class ModuleRegistry {
         const fresh = [...graph.values()].filter((m): m is LoadedModule => !this.records.has(m.key))
 
         const resolveExport = (key: string, name: string, seen = new Set<string>()): Target | 'ambiguous' | undefined => {
-            const step = `${key}\0${name}`
+            const step = JSON.stringify([key, name])
             if (seen.has(step)) return undefined
             seen.add(step)
             const { link, deps } = node(key)

@@ -216,9 +216,7 @@ pub extern "C" fn vm_set_program_source(handle: u32, prog_id: u32, src_len: u32,
             let scount = span_count as usize;
             let total = slen + scount * 12;
             if total <= slot.io_buf.len() {
-                let src_utf16: Vec<u16> = String::from_utf8_lossy(&slot.io_buf[..slen])
-                    .encode_utf16()
-                    .collect();
+                let src_utf16 = crate::bridge::decode_source(&slot.io_buf[..slen]);
                 let mut spans = Vec::with_capacity(scount);
                 let mut off = slen;
                 for _ in 0..scount {

@@ -621,7 +621,7 @@ impl Vm {
                     self.pending_host_call = Some(PendingHostCall { host_id: HOST_ID_TIME, this_val: JsValue::UNDEFINED, args: Vec::new(), ret_dst });
                     return CallOutcome::HostCall(HOST_ID_TIME);
                 }
-                if id == crate::builtins::B_VM_ATOMICS_WAIT && self.heap.can_block
+                if id == crate::builtins::B_VM_ATOMICS_WAIT && self.heap.can_block && arg_count > 0
                     && crate::builtins::is_wait_value(&self.heap, &self.stack[arg_start..arg_start + arg_count]) {
                     let args = &self.stack[arg_start..arg_start + 3];
                     if let Some(HeapObj::ArrayBuffer(b)) = args[0].as_obj().map(|r| self.heap.get(r)) {

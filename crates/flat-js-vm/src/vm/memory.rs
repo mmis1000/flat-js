@@ -25,6 +25,10 @@ impl Vm {
             t.program(prog_id);
         }
         t.program(self.prog_id);
+        t.program(self.job_script);
+        for job in &self.microtasks {
+            t.program(job.script);
+        }
         self.realm.push_roots(t.refs);
         for r in &self.realms {
             r.push_roots(t.refs);

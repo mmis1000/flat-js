@@ -5,123 +5,201 @@ const vmModInfo = __vm__.modInfo;
 const vmModSetStatus = __vm__.modSetStatus;
 const vmModSetDeferredNs = __vm__.modSetDeferredNs;
 const vmExecModBody = __vm__.execModBody;
-const modEvalPromises = Object.create(null);
-const modCycleRoots = Object.create(null);
+// The Cyclic Module Records of the modules whose evaluation started, by handle
+const modRecords = Object.create(null);
+const MOD_LINKED = 0;
+const MOD_EVALUATING = 1;
+const MOD_EVALUATING_ASYNC = 2;
+const MOD_EVALUATED = 3;
+let modAsyncCount = 0;
 
-// Rejects as soon as one of the promises does
+function moduleRecord(mid) {
+    if (mid in modRecords) return modRecords[mid];
+    // A host can evaluate modules too. Such a module counts as evaluated here.
+    const info = vmModInfo(mid);
+    return {
+        __proto__: null,
+        id: mid,
+        state: info[0] === 0 ? MOD_LINKED : MOD_EVALUATED,
+        failed: info[0] === 3,
+        error: info[5],
+        hasTLA: info[1],
+        deps: info[2],
+        // Position in the depth-first search, and the lowest one that the module gets to
+        index: 0,
+        low: 0,
+        // The module that the search entered first of those in a cycle
+        root: undefined,
+        // [[AsyncEvaluationOrder]]. 0 is for a module that is not or no longer asynchronous.
+        order: 0,
+        pending: 0,
+        parents: [],
+        promise: undefined,
+        resolve: undefined,
+        reject: undefined,
+    };
+}
+function moduleDone(m) {
+    m.order = 0;
+    m.state = MOD_EVALUATED;
+    vmModSetStatus(m.id, 2, undefined);
+}
+function moduleFailed(m, error) {
+    m.order = 0;
+    m.state = MOD_EVALUATED;
+    m.failed = true;
+    m.error = error;
+    vmModSetStatus(m.id, 3, error);
+}
+
 function waitForAll(promises) {
     return new PromiseCtor((resolve, reject) => {
         let remaining = promises.length;
+        if (remaining === 0) resolve(undefined);
         for (let i = 0; i < promises.length; i++) promiseThen(promises[i], () => { if (--remaining === 0) resolve(undefined); }, reject);
     });
 }
-// Does not return promises from handlers: resolving with a promise calls its public `then`
-function execAfter(promises, mid) {
-    return new PromiseCtor((resolve, reject) => {
-        promiseThen(waitForAll(promises), () => {
-            try {
-                const job = vmExecModBody(mid);
-                if (slotOf(job) === "Promise") promiseThen(job, resolve, reject);
-                else resolve(undefined);
-            } catch (e) {
-                reject(e);
-            }
-        }, reject);
-    });
+function executeAsyncModule(m) {
+    promiseThen(vmExecModBody(m.id), () => asyncModuleFulfilled(m), (error) => asyncModuleRejected(m, error));
+}
+// Adds the modules that waited for `m` only to `list`, which is in the order of their evaluation
+function gatherAvailableAncestors(m, list) {
+    for (let i = 0; i < m.parents.length; i++) {
+        const parent = m.parents[i];
+        if (vmCall(arrIndexOf, list, parent) !== -1 || parent.root.failed) continue;
+        if (--parent.pending !== 0) continue;
+        let at = list.length;
+        vmCall(arrPush, list, parent);
+        for (; at > 0 && list[at - 1].order > parent.order; at--) list[at] = list[at - 1];
+        list[at] = parent;
+        if (!parent.hasTLA) gatherAvailableAncestors(parent, list);
+    }
+}
+function asyncModuleFulfilled(m) {
+    if (m.state === MOD_EVALUATED) return;
+    moduleDone(m);
+    if (m.promise !== undefined) (0, m.resolve)(undefined);
+    const list = [];
+    gatherAvailableAncestors(m, list);
+    for (let i = 0; i < list.length; i++) {
+        const ancestor = list[i];
+        if (ancestor.state === MOD_EVALUATED) continue;
+        if (ancestor.hasTLA) {
+            executeAsyncModule(ancestor);
+            continue;
+        }
+        try {
+            vmExecModBody(ancestor.id);
+        } catch (e) {
+            asyncModuleRejected(ancestor, e);
+            continue;
+        }
+        moduleDone(ancestor);
+        if (ancestor.promise !== undefined) (0, ancestor.resolve)(undefined);
+    }
+}
+function asyncModuleRejected(m, error) {
+    if (m.state === MOD_EVALUATED) return;
+    moduleFailed(m, error);
+    if (m.promise !== undefined) (0, m.reject)(error);
+    for (let i = 0; i < m.parents.length; i++) asyncModuleRejected(m.parents[i], error);
 }
 function readyForSyncExecution(mid, seen) {
     if (mid in seen) return true;
     seen[mid] = true;
-    const info = vmModInfo(mid);
-    if (info[0] >= 2) return true; // MOD_EVALUATED, MOD_FAILED
-    if (info[0] === 1 || info[1]) return false;
-    const deps = info[2];
+    const { state, hasTLA, deps } = moduleRecord(mid);
+    if (state === MOD_EVALUATED) return true;
+    if (state !== MOD_LINKED || hasTLA) return false;
     for (let i = 0; i < deps.length; i++) if (!readyForSyncExecution(deps[i], seen)) return false;
     return true;
 }
 // Evaluates a module that was imported with `import defer`, when its namespace is used
 function evaluateDeferred(mid) {
-    const status = vmModInfo(mid)[0];
-    if (status === 2) return;
+    let m = moduleRecord(mid);
+    if (m.state === MOD_EVALUATED && !m.failed) return;
     if (!readyForSyncExecution(mid, objectCreate(null))) {
         throw new TypeErrorCtor("Cannot evaluate a deferred module that is still evaluating or has top-level await");
     }
-    evaluateVmModuleGraph(mid);
+    const ignore = () => {};
+    promiseThen(evaluateModule(mid), ignore, ignore);
+    m = moduleRecord(mid);
+    if (m.failed) throw m.error;
 }
 // Evaluates a module, or what can not be deferred of it, and settles with its namespace
 function importNamespace(kind, mid, resolve, reject) {
-    try {
-        const info = vmModInfo(mid);
-        const waiting = [];
-        if (kind === "defer") {
-            for (let i = 0; i < info[6].length; i++) {
-                const job = evaluateVmModuleGraph(info[6][i]);
-                if (job !== undefined) vmCall(arrPush, waiting, job);
-            }
-        } else {
-            const job = evaluateVmModuleGraph(mid);
-            if (job !== undefined) vmCall(arrPush, waiting, job);
-        }
-        const ns = kind === "defer" ? deferredNs(mid) : info[3];
-        if (waiting.length === 0) resolve(ns);
-        else promiseThen(waitForAll(waiting), () => resolve(ns), reject);
-    } catch (e) {
-        reject(e);
+    const info = vmModInfo(mid);
+    let job;
+    if (kind === "defer") {
+        const jobs = [];
+        for (let i = 0; i < info[6].length; i++) vmCall(arrPush, jobs, evaluateModule(info[6][i]));
+        job = waitForAll(jobs);
+    } else {
+        job = evaluateModule(mid);
     }
+    promiseThen(job, () => resolve(kind === "defer" ? deferredNs(mid) : info[3]), reject);
 }
-function evaluateVmModuleGraph(rootId) {
+// Evaluate() of a Cyclic Module Record
+function evaluateModule(mid) {
+    let m = moduleRecord(mid);
+    if (m.root !== undefined && m.state !== MOD_EVALUATING) m = m.root;
+    if (m.promise !== undefined) return m.promise;
+    m.promise = new PromiseCtor((resolve, reject) => {
+        m.resolve = resolve;
+        m.reject = reject;
+    });
     const stack = [];
-    let nextIndex = 0;
-    const low = objectCreate(null);
-    function visit(mid) {
-        if (mid in modCycleRoots) mid = modCycleRoots[mid];
-        const info = vmModInfo(mid);
-        if (!info) return undefined;
-        const status = info[0];
-        if (status === 3) throw info[5]; // MOD_FAILED
-        if (status === 2) return undefined; // MOD_EVALUATED
-        if (status === 1) return modEvalPromises[mid]; // MOD_EVALUATING
-        vmModSetStatus(mid, 1, undefined);
-        const start = nextIndex++;
-        low[mid] = start;
-        vmCall(arrPush, stack, mid);
-        const deps = info[2];
-        const waiting = [];
-        for (let i = 0; i < deps.length; i++) {
-            const depId = deps[i];
-            const job = visit(depId);
-            if (depId in low && low[depId] < low[mid]) low[mid] = low[depId];
-            if (job !== undefined && vmCall(arrIndexOf, waiting, job) === -1) vmCall(arrPush, waiting, job);
-        }
-        const job = waiting.length > 0 ? execAfter(waiting, mid) : vmExecModBody(mid);
-        if (slotOf(job) === "Promise") {
-            modEvalPromises[mid] = promiseThen(job, function () {
-                vmModSetStatus(mid, 2, undefined);
-            }, function (err) {
-                vmModSetStatus(mid, 3, err);
-                throw err;
-            });
-        } else {
-            vmModSetStatus(mid, 2, undefined);
-        }
-        if (low[mid] === start) {
-            let member;
-            do {
-                member = vmCall(arrPop, stack);
-                delete low[member];
-                modCycleRoots[member] = mid;
-            } while (member !== mid);
-        }
-        return modEvalPromises[mid];
-    }
     try {
-        return visit(rootId);
-    } catch (err) {
-        for (let i = 0; i < stack.length; i++) {
-            vmModSetStatus(stack[i], 3, err);
-        }
-        throw err;
+        innerModuleEvaluation(m, stack, 0);
+        if (m.state === MOD_EVALUATED) (0, m.resolve)(undefined);
+    } catch (e) {
+        for (let i = 0; i < stack.length; i++) moduleFailed(stack[i], e);
+        (0, m.reject)(e);
     }
+    return m.promise;
+}
+function innerModuleEvaluation(m, stack, index) {
+    if (m.failed) throw m.error;
+    if (m.state !== MOD_LINKED) return index;
+    modRecords[m.id] = m;
+    m.state = MOD_EVALUATING;
+    vmModSetStatus(m.id, 1, undefined);
+    m.index = m.low = index++;
+    vmCall(arrPush, stack, m);
+    const deps = m.deps;
+    for (let i = 0; i < deps.length; i++) {
+        let dep = moduleRecord(deps[i]);
+        index = innerModuleEvaluation(dep, stack, index);
+        if (dep.state === MOD_EVALUATING) {
+            m.low = mathMin(m.low, dep.low);
+        } else if (dep.root !== undefined) {
+            dep = dep.root;
+            if (dep.failed) throw dep.error;
+        }
+        if (dep.order !== 0) {
+            m.pending++;
+            vmCall(arrPush, dep.parents, m);
+        }
+    }
+    if (m.pending > 0 || m.hasTLA) {
+        m.order = ++modAsyncCount;
+        if (m.pending === 0) executeAsyncModule(m);
+    } else {
+        vmExecModBody(m.id);
+    }
+    if (m.low === m.index) {
+        let member;
+        do {
+            member = vmCall(arrPop, stack);
+            member.root = m;
+            if (member.order === 0) {
+                moduleDone(member);
+            } else {
+                member.state = MOD_EVALUATING_ASYNC;
+                vmModSetStatus(member.id, 1, undefined);
+            }
+        } while (member !== m);
+    }
+    return index;
 }
 
 // The module loader of the Test262 runner. Only a VM without a host loader looks at it.
@@ -158,6 +236,7 @@ function importModule(kind, referrer, specifier, options, testLoader) {
                 }
                 const keys = reflectOwnKeys(attrs);
                 let valid = true;
+                let unknown = undefined;
                 for (let i = 0; i < keys.length; i++) {
                     const k = keys[i];
                     if (typeof k !== "string") continue;
@@ -166,9 +245,14 @@ function importModule(kind, referrer, specifier, options, testLoader) {
                     const v = attrs[k];
                     if (typeof v !== "string") valid = false;
                     else if (k === "type") attrType = v;
+                    else unknown = k;
                 }
                 if (!valid) {
                     reject(new TypeErrorCtor("Import attribute value must be a string"));
+                    return;
+                }
+                if (unknown !== undefined) {
+                    reject(new TypeErrorCtor("Import attribute '" + unknown + "' is not supported"));
                     return;
                 }
             }

@@ -1,5 +1,5 @@
 import type { VmExports } from './image'
-import { VM, writeIo } from './image'
+import { encodeSource, VM, writeIo } from './image'
 
 export interface ModuleLink {
     /** Imported modules: specifier, `type` attribute, and whether it is `import defer` */
@@ -48,7 +48,7 @@ export function describeProgram(vm: VmExports, program: number, code: Omit<Bytec
     const encoder = new TextEncoder()
     const bytes = (list: number[]) => new Uint8Array(new Uint32Array(list).buffer)
     if (code.spans.length > 0) {
-        const source = encoder.encode(code.source)
+        const source = encodeSource(code.source)
         writeIo(vm, source, bytes(code.spans))
         vm.vm_set_program_source(VM, program, source.length, code.spans.length / 3)
     }

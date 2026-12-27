@@ -3,6 +3,18 @@
 use super::*;
 
 impl Vm {
+    /// A generator that handles an error is no longer in the `yield`, `yield*` or `await` that failed
+    fn leave_failed_yield(&mut self) {
+        let Some(gc) = self.gen_callers.last().filter(|gc| gc.gen_frame_base == self.frames.len()) else { return };
+        if let HeapObj::Generator(g) = self.heap.get_mut(gc.gen_ref) {
+            g.delegate = None;
+            g.delegate_next = None;
+            g.awaiting = AWAIT_NONE;
+            g.pending_resume_kind = GEN_RESUME_NEXT;
+            g.pending_resume_val = JsValue::UNDEFINED;
+        }
+    }
+
     /// Unwind the VM frames to handle a thrown JS exception.
     /// Returns `true` if caught/intercepted by a `TryFrame`, `false` if uncaught.
     pub(crate) fn throw_value(&mut self, value: JsValue) -> bool {
@@ -11,6 +23,9 @@ impl Vm {
         self.pending_instance_proto = None;
         loop {
             // Check if the current function frame has an active TryFrame
+            if self.try_frames.len() > self.try_base {
+                self.leave_failed_yield();
+            }
             while self.try_frames.len() > self.try_base {
                 let tf = self.try_frames.last_mut().unwrap();
                 match tf.state {

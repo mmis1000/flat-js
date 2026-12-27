@@ -222,7 +222,9 @@ pub(super) fn call_atomics(
 ) -> Result<JsValue, JsValue> {
     let arg = |i: usize| args.get(i).copied().unwrap_or(JsValue::UNDEFINED);
     match id {
-        // The VM is alone, or the VM would have stopped it
+        // AgentCanSuspend
+        B_VM_ATOMICS_WAIT if args.is_empty() => Ok(JsValue::from_bool(heap.can_block)),
+        // The value is not the expected one, or the VM would have stopped
         B_VM_ATOMICS_WAIT => Ok(JsValue::from_str(strings.intern_str(if is_wait_value(heap, args) { "timed-out" } else { "not-equal" }))),
         B_VM_ATOMICS_SWAP => {
             let Some(HeapObj::TypedArray(t)) = arg(0).as_obj().map(|r| heap.get(r)) else { return Ok(JsValue::TRUE) };

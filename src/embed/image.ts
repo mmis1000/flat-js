@@ -144,6 +144,22 @@ export function readSource(vm: VmExports, length: number): string {
     return decodeSource(new Uint8Array(vm.memory.buffer, vm.vm_io_buf_ptr(VM), length))
 }
 
+/** UTF-8 in which lone surrogates are encoded as well: `decode_source` in `bridge.rs` */
+export function encodeSource(text: string): Uint8Array {
+    if (!/\p{Surrogate}/u.test(text)) return encoder.encode(text)
+    const parts = text.split(/(\p{Surrogate})/u).map(part => {
+        const unit = part.charCodeAt(0)
+        return /^\p{Surrogate}$/u.test(part) ? Uint8Array.of(0xed, 0x80 | unit >> 6 & 0x3f, 0x80 | unit & 0x3f) : encoder.encode(part)
+    })
+    const bytes = new Uint8Array(parts.reduce((length, part) => length + part.length, 0))
+    let at = 0
+    for (const part of parts) {
+        bytes.set(part, at)
+        at += part.length
+    }
+    return bytes
+}
+
 /** Decodes UTF-8 in which lone surrogates are encoded as well. */
 export function decodeSource(bytes: Uint8Array): string {
     const text = decoder.decode(bytes)

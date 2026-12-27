@@ -63,6 +63,8 @@ export const compiler = {
         const indexOf = new Map(compiled.requests.map((request, i) => [request, i]))
         const requests = compiled.requests.map(({ specifier, attributes, phase }) => {
             if (phase === 'source') throw new SyntaxError('Source phase imports are not supported')
+            const unknown = Object.keys(attributes).find(key => key !== 'type')
+            if (unknown !== undefined) throw new SyntaxError(`Import attribute '${unknown}' is not supported`)
             return { specifier, type: attributes.type ?? '', deferred: phase === 'defer' }
         })
         return {

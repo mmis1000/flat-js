@@ -159,6 +159,8 @@ pub(crate) struct Microtask {
     reaction: PromiseReaction,
     is_rejected: bool,
     value: JsValue,
+    /// The program that is active while no function runs in the job
+    script: usize,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -219,6 +221,8 @@ pub struct CompiledProgram {
     pub fn_spans: Vec<(usize, u32, u32)>,
     /// Shown in error stacks and given to the host as the referrer of `import()`
     pub(crate) name: String,
+    /// The referrer of the code that called `eval` or `Function`, for a program of these
+    pub(crate) referrer: String,
     /// Ascending (pc, line, column); empty hides the program from error stacks
     pub(crate) lines: Vec<(u32, u32, u32)>,
     /// Strings and GC references held by `pool`, so root collection need not walk every pool word.
@@ -240,6 +244,7 @@ impl CompiledProgram {
             source_utf16: Vec::new(),
             fn_spans: Vec::new(),
             name: String::new(),
+            referrer: String::new(),
             lines: Vec::new(),
             pool_refs: Vec::new(),
             args_unused: Vec::new(),
@@ -910,6 +915,8 @@ pub struct Vm {
     /// The reject function for a thenable job that was interrupted
     pub(crate) active_thenable_reject: Option<GcRef>,
     pub(crate) active_microtask_running: bool,
+    /// `script` of the job that runs or ran last
+    pub(crate) job_script: usize,
     disposables: Vec<(u32, Vec<(JsValue, Option<GcRef>, bool, bool)>)>,
     next_disposables_id: u32,
     decorations: Vec<(GcRef, DecorationState)>,
