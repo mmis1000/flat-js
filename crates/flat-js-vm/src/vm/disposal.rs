@@ -129,10 +129,7 @@ impl Vm {
     }
 
     pub(super) fn finish_disposable_method(&mut self, dm: DisposableMethodCont, method: JsValue) {
-        let is_callable = method.as_obj().map_or(false, |r| {
-            matches!(self.heap.get(r), HeapObj::Fn(_) | HeapObj::NativeFn(_) | HeapObj::BoundFn(_) | HeapObj::AutoAccessorFn(_) | HeapObj::Proxy(_))
-        });
-        if !is_callable {
+        if !method.as_obj().is_some_and(|r| self.is_callable_ref(r)) {
             self.restore_disposable_caller(&dm);
             let err = make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Invalid disposal method");
             if !self.throw_value(err) { self.last_error = err; }

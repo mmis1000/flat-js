@@ -52,7 +52,7 @@ fn realm_roots(number: usize, realm: &Realm) -> Vec<(String, GcRef)> {
         array_buffer_proto sab_proto typed_array_proto data_view_proto weakref_proto iterator_proto array_iterator_proto
         map_iterator_proto set_iterator_proto string_iterator_proto fin_reg_proto disp_stack_proto async_disp_stack_proto
         async_iterator_proto generator_proto async_generator_proto generator_function_proto async_function_proto
-        async_generator_function_proto regexp_proto promise_proto promise_ctor date_proto throw_type_error internals)
+        async_generator_function_proto regexp_proto promise_proto promise_ctor date_proto throw_type_error array_values internals)
 }
 
 /// An object that a search found

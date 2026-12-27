@@ -285,7 +285,7 @@ impl Vm {
                 if !executor.as_obj().map_or(false, |r| self.is_callable_ref(r)) {
                     return CallOutcome::Throw(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", "Promise resolver is not a function"));
                 }
-                let override_proto = self.pending_new_target
+                let new_target = self.pending_new_target
                     .take()
                     .and_then(|v| v.as_obj())
                     .or_else(|| self.new_target.as_obj())
@@ -293,8 +293,13 @@ impl Vm {
                         self.heap
                             .env_resolve_opt(self.scope, self.wk.special_new_target)
                             .and_then(|(er, slot)| self.heap.get_env(er).get_slot(slot).as_obj())
-                    })
-                    .map(|nt| self.proto_from_new_target(nt, self.realm.promise_proto));
+                    });
+                if let Some(nt) = new_target.filter(|&nt| self.own_or_inherited_prototype(nt).is_none()) {
+                    if self.is_revoked_function(nt) {
+                        return CallOutcome::Throw(self.revoked_new_target_error());
+                    }
+                }
+                let override_proto = new_target.map(|nt| self.proto_from_new_target(nt, self.realm.promise_proto));
                 let p = self.alloc_promise(PROMISE_PENDING, JsValue::UNDEFINED);
                 if let Some(op) = override_proto {
                     if let HeapObj::Promise(pr) = self.heap.get_mut(p) {

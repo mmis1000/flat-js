@@ -56,6 +56,7 @@ pub use json::*;
 use loops::*;
 use number::*;
 use object::*;
+pub(crate) use object::fill_string_object;
 use primitives::*;
 pub use realm::*;
 use reflect::*;
@@ -64,6 +65,11 @@ use string::*;
 pub(crate) use string::find_units;
 use typed_array::*;
 pub(crate) use typed_array::{f16_bits_to_f64, write_ta_elem_f64};
+
+fn fill_string_objects(this_val: JsValue, args: &[JsValue], heap: &mut Heap, strings: &mut StringPool, wk: &WellKnownStrings) {
+    fill_string_object(heap, strings, wk, this_val);
+    args.iter().for_each(|&v| fill_string_object(heap, strings, wk, v));
+}
 
 /// Runs a native function that needs no calls back into the VM.
 pub fn call_leaf_builtin(
@@ -78,10 +84,12 @@ pub fn call_leaf_builtin(
 ) -> Result<JsValue, JsValue> {
     match id {
         B_OBJECT_DEFINE_PROP | B_OBJECT_GET_OWN_PROP_DESC | B_OBJECT_DEFINE_PROPS | B_OBJECT_GET_OWN_PROP_DESCS => {
+            fill_string_objects(this_val, args, heap, strings, wk);
             call_define_property(id, this_val, args, heap, strings, symbols, wk, realm)
         }
         B_OBJECT_FREEZE | B_OBJECT_PREVENT_EXT | B_OBJECT_IS_EXTENSIBLE | B_OBJECT_IS_FROZEN
         | B_OBJECT_IS_SEALED | B_OBJECT_SEAL => {
+            fill_string_objects(this_val, args, heap, strings, wk);
             call_integrity(id, this_val, args, heap, strings, symbols, wk, realm)
         }
         B_OBJECT_CTOR | B_OBJECT_PROTO_VALUE_OF | B_OBJECT_KEYS | B_OBJECT_VALUES | B_OBJECT_ENTRIES
@@ -89,6 +97,7 @@ pub fn call_leaf_builtin(
         | B_OBJECT_PROTO_HAS_OWN | B_OBJECT_IS | B_OBJECT_GET_OWN_PROP_NAMES | B_OBJECT_GET_OWN_PROP_SYMS
         | B_OBJECT_FROM_ENTRIES | B_OBJECT_PROTO_IS_PROTO_OF | B_OBJECT_PROTO_PROP_IS_ENUM
         | B_OBJECT_PROTO_TO_STRING => {
+            fill_string_objects(this_val, args, heap, strings, wk);
             call_object(id, this_val, args, heap, strings, symbols, wk, realm)
         }
         B_VM_JSON_TEXT | B_VM_WELL_FORMED | B_VM_REPLACE_TEXT | B_VM_TYPED_ARRAY_COPY | B_VM_TYPED_ARRAY_FILL | B_VM_TYPED_ARRAY_FIND
@@ -100,6 +109,7 @@ pub fn call_leaf_builtin(
         }
         B_REFLECT_GET_PROTO | B_REFLECT_SET_PROTO | B_REFLECT_PREVENT_EXT | B_REFLECT_DEFINE_PROP
         | B_REFLECT_HAS | B_REFLECT_DELETE | B_REFLECT_OWN_KEYS => {
+            fill_string_objects(this_val, args, heap, strings, wk);
             call_reflect(id, this_val, args, heap, strings, symbols, wk, realm)
         }
         B_PRIMITIVE_VALUE_OF | B_STRING_PROTO_TO_STRING | B_NUMBER_VALUE_OF | B_BOOL_VALUE_OF

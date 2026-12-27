@@ -49,12 +49,14 @@ pub struct WellKnownStrings {
     pub set: StrRef,
     pub add: StrRef,
     pub callee: StrRef,
+    pub return_: StrRef,
 }
 
 impl WellKnownStrings {
     pub fn new(strings: &mut StringPool) -> Self {
         Self {
             empty: strings.intern_str(""),
+            return_: strings.intern_str("return"),
             length: strings.intern_str("length"),
             prototype: strings.intern_str("prototype"),
             constructor: strings.intern_str("constructor"),
@@ -154,6 +156,8 @@ pub struct Realm {
     pub promise_ctor: GcRef,
     pub date_proto: GcRef,
     pub throw_type_error: GcRef,
+    /// The first `Array.prototype.values`
+    pub array_values: GcRef,
 }
 
 impl Realm {
@@ -206,6 +210,7 @@ impl Realm {
             self.promise_ctor,
             self.date_proto,
             self.throw_type_error,
+            self.array_values,
         ]);
         out.extend_from_slice(&self.typed_array_protos);
     }
@@ -346,7 +351,9 @@ pub fn init_realm(
     wk: &WellKnownStrings,
     root_env: GcRef,
 ) -> Realm {
-    let object_proto = heap.alloc(HeapObj::Object(JsObject::new(None)));
+    let mut object_proto = JsObject::new(None);
+    object_proto.cls = crate::heap::CLS_OBJECT_PROTO;
+    let object_proto = heap.alloc(HeapObj::Object(object_proto));
     let function_proto = make_native_fn(heap, strings, object_proto, B_FUNCTION_PROTO, "", 0);
     let array_proto = heap.alloc(HeapObj::Array(JsArray::from_vec(Vec::new(), Some(object_proto))));
     heap.define_own_str_prop(
@@ -652,8 +659,9 @@ pub fn init_realm(
     ] {
         def_method(heap, strings, function_proto, array_proto, name, id, len);
     }
-    let arr_iter_fn = make_native_fn(heap, strings, function_proto, B_ARRAY_VALUES, "values", 0);
-    heap.define_own_prop(array_proto, PropKey::Sym(SYM_ITERATOR), PropDesc::method(JsValue::from_obj(arr_iter_fn), false));
+    let values = PropKey::Str(strings.intern_str("values"));
+    let array_values = lookup_data_prop_chain(heap, array_proto, values).and_then(|v| v.as_obj()).expect("defined above");
+    heap.define_own_prop(array_proto, PropKey::Sym(SYM_ITERATOR), PropDesc::method(JsValue::from_obj(array_values), false));
 
     // String.prototype & String
     let string_ctor = make_native_fn(heap, strings, function_proto, B_STRING_CTOR, "String", 1);
@@ -1084,6 +1092,7 @@ pub fn init_realm(
     let throw_type_error = make_native_fn(heap, strings, function_proto, B_THROW_TYPE_ERROR, "", 0);
     heap.define_own_str_prop(throw_type_error, wk.length, PropDesc::readonly(JsValue::from_i32(0), false, false));
     heap.define_own_str_prop(throw_type_error, wk.name, PropDesc::readonly(JsValue::from_str(wk.empty), false, false));
+    heap.prevent_extensions(throw_type_error);
     let k_caller = strings.intern_str("caller");
     let k_arguments = strings.intern_str("arguments");
     let tte_desc = PropDesc {
@@ -1236,6 +1245,7 @@ pub fn init_realm(
         promise_ctor,
         date_proto,
         throw_type_error,
+        array_values,
     }
 }
 

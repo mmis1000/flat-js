@@ -888,6 +888,15 @@ impl Vm {
 }
 
 impl NativeContinuation {
+    pub(super) fn caller_mut(&mut self) -> &mut Caller {
+        macro_rules! caller {
+            ($($name:ident)*) => { match self { $(NativeContinuation::$name(c) => &mut c.caller,)* } };
+        }
+        caller!(ArrayCallback ClassInit YieldStarNext ArraySpread ApplyDecorators InstanceOfCheck WithUnscopables ReflectSet IterClose
+            ToPrimitive DisposeResource ProxyCallTrap CreateClassProto CallAfterGet SettleThenGetter PromiseResolveCtor DisposableMethod
+            UpdateOp)
+    }
+
     /// The function that the native code works for, and where it goes on
     pub(crate) fn caller(&self) -> (&Caller, usize) {
         match self {

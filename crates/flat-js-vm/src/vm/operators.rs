@@ -337,7 +337,9 @@ impl Vm {
             op::B_LESS_THAN_LESS_THAN | op::B_GREATER_THAN_GREATER_THAN => {
                 // `89` = `<<`, `85` = `>>`. Negative shift reverses direction.
                 let is_right = (op == op::B_GREATER_THAN_GREATER_THAN) ^ bb.neg;
-                let shift = if bb.limbs.len() > 1 {
+                let shift = if ab.is_zero() {
+                    0
+                } else if bb.limbs.len() > 1 {
                     if is_right {
                         return Ok(JsValue::from_bigint(self.heap.alloc(HeapObj::BigInt(
                             if ab.neg { JsBigInt::from_i64(-1) } else { JsBigInt::zero() }

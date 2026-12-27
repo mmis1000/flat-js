@@ -66,7 +66,8 @@ impl Vm {
                     return Some(*d);
                 }
             }
-            if cur != start {
+            // The caller looked at the elements of an array that it starts at
+            if cur != start || matches!(self.heap.get(r), HeapObj::Object(o) if o.primitive.is_some()) {
                 if let Some(d) = self.exotic_own_prop(r, key) {
                     return Some(d);
                 }
@@ -129,7 +130,8 @@ impl Vm {
                     return Ok(Some(*d));
                 }
             }
-            if cur != start {
+            // The caller looked at the elements of an array that it starts at
+            if cur != start || matches!(self.heap.get(r), HeapObj::Object(o) if o.primitive.is_some()) {
                 if let Some(d) = self.exotic_own_prop(r, key) {
                     return Ok(Some(d));
                 }
@@ -139,19 +141,27 @@ impl Vm {
         Ok(None)
     }
 
-    /// ToObject for a value that is not an object, null or undefined
-    pub(super) fn box_primitive(&mut self, value: JsValue) -> GcRef {
-        let proto = if value.is_str() {
-            self.realm.string_proto
+    /// The prototype of the wrapper object of a string, number, boolean, symbol or BigInt
+    fn primitive_proto(&self, value: JsValue) -> Option<GcRef> {
+        if value.is_str() {
+            Some(self.realm.string_proto)
         } else if value.is_number() {
-            self.realm.number_proto
+            Some(self.realm.number_proto)
         } else if value.is_bool() {
-            self.realm.boolean_proto
+            Some(self.realm.boolean_proto)
         } else if value.is_sym() {
-            self.realm.symbol_proto
+            Some(self.realm.symbol_proto)
+        } else if value.is_bigint() {
+            Some(self.realm.bigint_proto)
         } else {
-            self.realm.bigint_proto
-        };
+            None
+        }
+    }
+
+    /// ToObject for a value that is not an object, null or undefined. A String object only gets properties for its characters
+    /// when something may change or list them, see `fill_string_object`.
+    pub(super) fn box_primitive(&mut self, value: JsValue) -> GcRef {
+        let proto = self.primitive_proto(value).unwrap_or(self.realm.object_proto);
         self.heap.alloc(HeapObj::Object(JsObject::new_boxed(Some(proto), value)))
     }
 
@@ -272,13 +282,7 @@ impl Vm {
                     proxy_ref = next;
                     continue;
                 }
-                return Ok(match found {
-                    PropGet::Getter(g, _) => PropGet::Getter(g, receiver),
-                    PropGet::ProxyTrap { trap, handler, target, key, direct, .. } => {
-                        PropGet::ProxyTrap { trap, handler, target, key, receiver, direct }
-                    }
-                    other => other,
-                });
+                return Ok(found.with_receiver(receiver));
             }
             let simple_trap = trap.and_then(|t| t.as_obj()).filter(|&t| self.is_callable_ref(t));
             let key = if key.is_sym() { key } else { JsValue::from_str(self.to_str_key(key)) };
@@ -329,6 +333,12 @@ impl Vm {
             Some(trap) => PropSet::ProxyTrap { trap, handler: proxy_ref, target: proxy_ref, key, val, receiver },
             None => PropSet::Done,
         }
+    }
+
+    /// A property key that is no BigInt: those are strings like "1" as keys
+    #[inline]
+    pub(super) fn without_bigint(&mut self, key: JsValue) -> JsValue {
+        if key.is_bigint() { JsValue::from_str(self.to_str_key(key)) } else { key }
     }
 
     pub(super) fn parse_array_index(&self, key: JsValue) -> Option<usize> {
@@ -536,6 +546,7 @@ impl Vm {
 
     /// If the lookup reaches a proxy, a caller that gives `next_proxy` gets the proxy there instead of the value of the property.
     fn get_property_in(&mut self, target: JsValue, key: JsValue, next_proxy: Option<&mut Option<GcRef>>) -> Result<PropGet, JsValue> {
+        let key = self.without_bigint(key);
         if target.is_nullish() {
             let tname = if target.is_null() { "null" } else { "undefined" };
             let kname = if let Some(sr) = key.as_str() {
@@ -588,51 +599,18 @@ impl Vm {
                 if let Some(u) = self.strings.get(sr).code_unit_at(idx) {
                     return Ok(PropGet::Value(JsValue::from_str(self.strings.intern_utf16(&[u]))));
                 }
-                return Ok(PropGet::Value(JsValue::UNDEFINED));
-            }
-            let k = self.to_property_key(key);
-            if k == PropKey::Str(self.wk.length) {
+            } else if key.as_str() == Some(self.wk.length) {
                 return Ok(PropGet::Value(JsValue::from_i32(self.strings.len_of(sr) as i32)));
             }
-            if let Some(d) = self.lookup_proto_prop(Some(self.realm.string_proto), k) {
-                return Ok(self.desc_to_prop_get(d, target));
-            }
-            return Ok(PropGet::Value(JsValue::UNDEFINED));
         }
-        if target.is_number() {
-            let k = self.to_property_key(key);
-            if let Some(d) = self.lookup_proto_prop(Some(self.realm.number_proto), k) {
-                return Ok(self.desc_to_prop_get(d, target));
+        if let Some(proto) = self.primitive_proto(target) {
+            if self.parse_array_index(key).is_none() {
+                let k = self.to_property_key(key);
+                if let Some(d) = self.lookup_proto_prop(Some(proto), k) {
+                    return Ok(self.desc_to_prop_get(d, target));
+                }
             }
-            return Ok(PropGet::Value(JsValue::UNDEFINED));
-        }
-        if target.is_bool() {
-            let k = self.to_property_key(key);
-            if let Some(d) = self.lookup_proto_prop(Some(self.realm.boolean_proto), k) {
-                return Ok(self.desc_to_prop_get(d, target));
-            }
-            return Ok(PropGet::Value(JsValue::UNDEFINED));
-        }
-        if target.is_sym() {
-            let k = self.to_property_key(key);
-            if k == PropKey::Str(self.strings.intern_str("description")) {
-                return Ok(PropGet::Value(
-                    self.symbols
-                        .description(target.as_sym_unchecked())
-                        .map_or(JsValue::UNDEFINED, JsValue::from_str),
-                ));
-            }
-            if let Some(d) = self.lookup_proto_prop(Some(self.realm.symbol_proto), k) {
-                return Ok(self.desc_to_prop_get(d, target));
-            }
-            return Ok(PropGet::Value(JsValue::UNDEFINED));
-        }
-        if target.is_bigint() {
-            let k = self.to_property_key(key);
-            if let Some(d) = self.lookup_proto_prop(Some(self.realm.bigint_proto), k) {
-                return Ok(self.desc_to_prop_get(d, target));
-            }
-            return Ok(PropGet::Value(JsValue::UNDEFINED));
+            return Ok(self.get_property_in(JsValue::from_obj(proto), key, next_proxy)?.with_receiver(target));
         }
         let Some(r) = target.as_obj() else {
             return Ok(PropGet::Value(JsValue::UNDEFINED));
@@ -707,6 +685,13 @@ impl Vm {
                             ));
                         }
                         let slot_val = env.get_slot(slot);
+                        if slot_val.is_empty() && name == self.wk.special_super {
+                            // The parent of the class may have changed since the constructor was entered
+                            let ctor = self.heap.env_resolve_opt(er, self.wk.special_derived_ctor);
+                            let ctor = ctor.and_then(|(env, slot)| self.heap.get_env(env).get_slot(slot).as_obj());
+                            let parent = ctor.and_then(|c| self.heap.proto_of(c));
+                            return Ok(PropGet::Value(parent.map_or(JsValue::NULL, JsValue::from_obj)));
+                        }
                         if slot_val.is_empty() {
                             return Err(make_error_obj(
                                 &mut self.heap,
@@ -816,10 +801,14 @@ impl Vm {
             HeapObj::Map(m) => {
                 let sz = m.len();
                 let k = self.to_property_key(key);
-                if k == PropKey::Str(self.wk.size) {
-                    return Ok(PropGet::Value(JsValue::from_i32(sz as i32)));
-                }
                 if let Some(d) = self.lookup_proto_prop(Some(r), k) {
+                    if k == PropKey::Str(self.wk.size) {
+                        if let PropKind::Accessor { get: Some(g), .. } = d.kind {
+                            if self.is_native(JsValue::from_obj(g), crate::builtins::B_MAP_SIZE_GET) {
+                                return Ok(PropGet::Value(JsValue::from_i32(sz as i32)));
+                            }
+                        }
+                    }
                     return Ok(self.desc_to_prop_get(d, target));
                 }
                 if let Some(pr) = self.find_proto_proxy(r, k) {
@@ -830,10 +819,14 @@ impl Vm {
             HeapObj::Set(s) => {
                 let sz = s.len();
                 let k = self.to_property_key(key);
-                if k == PropKey::Str(self.wk.size) {
-                    return Ok(PropGet::Value(JsValue::from_i32(sz as i32)));
-                }
                 if let Some(d) = self.lookup_proto_prop(Some(r), k) {
+                    if k == PropKey::Str(self.wk.size) {
+                        if let PropKind::Accessor { get: Some(g), .. } = d.kind {
+                            if self.is_native(JsValue::from_obj(g), crate::builtins::B_SET_SIZE_GET) {
+                                return Ok(PropGet::Value(JsValue::from_i32(sz as i32)));
+                            }
+                        }
+                    }
                     return Ok(self.desc_to_prop_get(d, target));
                 }
                 if let Some(pr) = self.find_proto_proxy(r, k) {
@@ -874,20 +867,16 @@ impl Vm {
                         "Cannot read properties of null",
                     ));
                 };
-                let k = self.to_property_key(key);
-                if let Some(d) = self.lookup_proto_prop_checked(Some(proto_ref), k)? {
-                    return Ok(self.desc_to_prop_get(d, receiver));
-                }
-                if matches!(self.heap.get(proto_ref), HeapObj::Proxy(_)) {
-                    return self.get_through_proxy(proto_ref, key, receiver, next_proxy);
-                }
-                if let Some(pr) = self.find_proto_proxy(proto_ref, k) {
-                    return self.get_through_proxy(pr, key, receiver, next_proxy);
-                }
-                Ok(PropGet::Value(JsValue::UNDEFINED))
+                Ok(self.get_property_in(JsValue::from_obj(proto_ref), key, next_proxy)?.with_receiver(receiver))
             }
             HeapObj::Proxy(_) => self.get_through_proxy(r, key, target, next_proxy),
             _ => {
+                if let HeapObj::Object(JsObject { primitive: Some(p), .. }) = self.heap.get(r) {
+                    let unit = p.as_str().zip(self.parse_array_index(key)).and_then(|(s, i)| self.strings.get(s).code_unit_at(i));
+                    if let Some(unit) = unit {
+                        return Ok(PropGet::Value(JsValue::from_str(self.strings.intern_utf16(&[unit]))));
+                    }
+                }
                 let k = self.to_property_key(key);
                 if let Some(idx) = self.typed_array_key(key) {
                     if let Some(ta) = self.inherited_typed_array(r, k) {
@@ -922,6 +911,7 @@ impl Vm {
         val: JsValue,
         init_mode: bool,
     ) -> Result<PropSet, JsValue> {
+        let key = self.without_bigint(key);
         if target.is_empty() {
             let name = self.to_str_key(key);
             let nstr = self.strings.get(name).to_rust_string();
@@ -945,20 +935,16 @@ impl Vm {
             ));
         }
         let Some(r) = target.as_obj() else {
-            let prim_proto = if target.is_number() {
-                Some(self.realm.number_proto)
-            } else if target.is_str() {
-                Some(self.realm.string_proto)
-            } else if target.is_bool() {
-                Some(self.realm.boolean_proto)
-            } else if target.is_sym() {
-                Some(self.realm.symbol_proto)
-            } else if target.is_bigint() {
-                Some(self.realm.bigint_proto)
-            } else {
-                None
-            };
-            let Some(proto) = prim_proto else { return self.set_fails("Cannot create property on primitive") };
+            if let Some(s) = target.as_str() {
+                let is_own = match self.parse_array_index(key) {
+                    Some(i) => i < self.strings.len_of(s),
+                    None => key.as_str() == Some(self.wk.length),
+                };
+                if is_own {
+                    return self.set_fails("Cannot assign to read only property of a string");
+                }
+            }
+            let Some(proto) = self.primitive_proto(target) else { return self.set_fails("Cannot create property on primitive") };
             return self.ordinary_set(proto, key, val, target);
         };
         if let Some(br) = key.as_obj() {
@@ -1138,6 +1124,9 @@ impl Vm {
                     ));
                 }
                 // Sloppy-mode global assignment (only on globalThis)
+                if !self.heap.is_extensible(self.realm.global_obj) {
+                    return Ok(PropSet::Done);
+                }
                 self.heap.define_own_str_prop(self.realm.global_obj, name, PropDesc::data(val));
                 Ok(PropSet::Done)
             }
@@ -1217,6 +1206,7 @@ impl Vm {
             return Ok(result);
         }
         let Some(r) = receiver.as_obj() else { return self.set_fails("Cannot create property on primitive") };
+        crate::builtins::fill_string_object(&mut self.heap, &mut self.strings, &self.wk, receiver);
         let own = self.heap.own_props(r).and_then(|p| prop_list_get(p, k)).map(|d| d.kind);
         match own {
             // Only `super` gets here with one of these
@@ -1319,6 +1309,10 @@ impl Vm {
             if let Some(hook) = self.root_hook(if self.strict { "[setLengthStrict]" } else { "[setLengthSloppy]" }) {
                 return Ok(PropSet::Setter(hook, JsValue::from_obj(r), val));
             }
+        }
+        if val.is_bigint() || val.is_sym() {
+            let message = if val.is_sym() { "Cannot convert a Symbol value to a number" } else { "Cannot convert a BigInt value to a number" };
+            return Err(make_error_obj(&mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError", message));
         }
         let f = value_to_f64(val, &self.strings);
         if !f.is_finite() || f < 0.0 || f > 4294967295.0 || f.trunc() != f {

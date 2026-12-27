@@ -267,7 +267,7 @@ impl Vm {
                 key != PropKey::Str(self.wk.length) && !matches!(key, PropKey::Str(s) if self.strings.get(s).array_index().is_some())
             }
             HeapObj::Proxy(_) | HeapObj::TypedArray(_) | HeapObj::Env(_) => false,
-            _ => r != self.realm.throw_type_error,
+            _ => true,
         };
         if !is_plain || !self.heap.is_extensible(r) || self.heap.own_props(r).is_some_and(|p| prop_list_get(p, key).is_some()) {
             return false;

@@ -265,8 +265,8 @@ pub(super) fn call_atomics(
             Ok(JsValue::from_obj(heap.alloc(HeapObj::Array(JsArray::from_vec(result, Some(realm.array_proto))))))
         }
         B_ATOMICS_IS_LOCK_FREE => {
-            let n = to_int32_f64(value_to_f64(arg(0), strings));
-            Ok(JsValue::from_bool(matches!(n, 1 | 2 | 4 | 8)))
+            let n = value_to_f64(arg(0), strings).trunc();
+            Ok(JsValue::from_bool([1.0, 2.0, 4.0, 8.0].contains(&n)))
         }
         B_ATOMICS_PAUSE => {
             if !args.is_empty() && !arg(0).is_undefined() {

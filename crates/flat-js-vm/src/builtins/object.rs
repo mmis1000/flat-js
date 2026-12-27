@@ -224,9 +224,6 @@ pub(super) fn call_define_property(
                     }
                 }
             } else {
-                if tr == realm.throw_type_error {
-                    return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot define property, object is not extensible"));
-                }
                 let beyond_fixed_len = match heap.get(tr) {
                     HeapObj::Array(a) => {
                         array_idx_opt.map_or(false, |i| i >= a.len()) && !heap.array_len_writable(a, wk.length)
@@ -506,6 +503,57 @@ pub(super) fn call_define_property(
     }
 }
 
+/// The exports of a module namespace in order, with the variable of each unless it is a namespace itself. None for other objects.
+fn namespace_exports(heap: &Heap, strings: &StringPool, r: GcRef) -> Option<Vec<Option<(GcRef, StrRef)>>> {
+    let HeapObj::Object(JsObject { module_ns: Some(bindings), props, .. }) = heap.get(r) else { return None };
+    let mut exports: Vec<_> = props
+        .iter()
+        .filter_map(|(k, _)| match k {
+            PropKey::Str(name) => Some((*name, bindings.iter().find(|b| b.0 == *name).map(|&(_, env, variable)| (env, variable)))),
+            PropKey::Sym(_) => None,
+        })
+        .collect();
+    sort_module_ns_str_keys(&mut exports, strings);
+    Some(exports.into_iter().map(|(_, variable)| variable).collect())
+}
+
+fn check_initialized(
+    exports: &[Option<(GcRef, StrRef)>],
+    heap: &mut Heap,
+    strings: &mut StringPool,
+    wk: &WellKnownStrings,
+    realm: &Realm,
+) -> Result<(), JsValue> {
+    for &(env, variable) in exports.iter().flatten() {
+        let scope = heap.get_env(env);
+        if scope.resolve_index(variable).is_some_and(|slot| (scope.get_flag(slot) & crate::heap::SLOT_TDZ) != 0) {
+            let message = format!("Cannot access '{}' before initialization", strings.get(variable).to_rust_string());
+            return Err(make_error_obj(heap, strings, wk, realm.reference_error_proto, "ReferenceError", &message));
+        }
+    }
+    Ok(())
+}
+
+/// Gives a String object made by `Vm::box_primitive` the properties of its characters and its length, which it needs before
+/// anything lists or changes its properties. Does nothing to other values.
+pub(crate) fn fill_string_object(heap: &mut Heap, strings: &mut StringPool, wk: &WellKnownStrings, v: JsValue) {
+    let Some(r) = v.as_obj() else { return };
+    let HeapObj::Object(o) = heap.get(r) else { return };
+    let Some(text) = o.primitive.and_then(|p| p.as_str()) else { return };
+    let length = PropKey::Str(wk.length);
+    if prop_list_get(&o.props, length).is_some() {
+        return;
+    }
+    let units = strings.get(text).to_utf16();
+    crate::limits::copied(units.len());
+    for (i, &u) in units.iter().enumerate() {
+        let key = PropKey::Str(strings.intern_str(&i.to_string()));
+        let unit = JsValue::from_str(strings.intern_utf16(&[u]));
+        heap.define_own_prop(r, key, PropDesc::readonly(unit, true, false));
+    }
+    heap.define_own_prop(r, length, PropDesc::readonly(JsValue::from_number(units.len() as f64), false, false));
+}
+
 /// `Object.freeze`, `seal` and `preventExtensions`
 pub(super) fn call_integrity(
     id: u16,
@@ -522,21 +570,26 @@ pub(super) fn call_integrity(
         B_OBJECT_FREEZE => {
             let target = arg(0);
             if let Some(r) = target.as_obj() {
-                if let HeapObj::Object(o) = heap.get(r) {
-                    if let Some(mns) = &o.module_ns {
-                        let mut entries: Vec<(StrRef, (GcRef, StrRef))> = mns.iter().map(|&(en, te, tn)| (en, (te, tn))).collect();
-                        sort_module_ns_str_keys(&mut entries, strings);
-                        for (_, (tenv, tname)) in entries {
-                            let te = heap.get_env(tenv);
-                            if let Some(slot) = te.resolve_index(tname) {
-                                if (te.get_flag(slot) & crate::heap::SLOT_TDZ) != 0 {
-                                    let nstr = strings.get(tname).to_rust_string();
-                                    return Err(make_error_obj(heap, strings, wk, realm.reference_error_proto, "ReferenceError", &format!("Cannot access '{nstr}' before initialization")));
-                                }
+                if let Some(exports) = namespace_exports(heap, strings, r) {
+                    if let Some(&first) = exports.first() {
+                        check_initialized(&[first], heap, strings, wk, realm)?;
+                        return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot freeze module namespace object with exports"));
+                    }
+                    return Ok(target);
+                }
+                // The parameters of a function no longer change frozen `arguments`
+                let mapped = match heap.get_mut(r) {
+                    HeapObj::Object(o) => o.mapped_args.take(),
+                    _ => None,
+                };
+                if let Some(mapped) = mapped {
+                    for &(key, slot) in &mapped.1 {
+                        let live = heap.get_env(mapped.0).get_slot(slot);
+                        if let HeapObj::Object(o) = heap.get_mut(r) {
+                            if let Some(PropDesc { kind: PropKind::Data { value, .. }, .. }) = crate::heap::prop_list_get_mut(&mut o.props, key) {
+                                *value = live;
                             }
-                            return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot freeze module namespace object with exports"));
                         }
-                        return Ok(target);
                     }
                 }
                 match heap.get_mut(r) {
@@ -589,9 +642,6 @@ pub(super) fn call_integrity(
         }
         B_OBJECT_IS_EXTENSIBLE => {
             let ext = arg(0).as_obj().map_or(false, |r| {
-                if r == realm.throw_type_error {
-                    return false;
-                }
                 heap.is_extensible(r)
             });
             Ok(JsValue::from_bool(ext))
@@ -603,28 +653,12 @@ pub(super) fn call_integrity(
         }
         B_OBJECT_IS_FROZEN => {
             if let Some(r) = arg(0).as_obj() {
-                if let HeapObj::Object(o) = heap.get(r) {
-                    if let Some(mns) = &o.module_ns {
-                        let mut entries: Vec<(StrRef, (GcRef, StrRef))> = mns.iter().map(|&(en, te, tn)| (en, (te, tn))).collect();
-                        sort_module_ns_str_keys(&mut entries, strings);
-                        for (_, (tenv, tname)) in entries {
-                            let te = heap.get_env(tenv);
-                            if let Some(slot) = te.resolve_index(tname) {
-                                if (te.get_flag(slot) & crate::heap::SLOT_TDZ) != 0 {
-                                    let nstr = strings.get(tname).to_rust_string();
-                                    return Err(make_error_obj(heap, strings, wk, realm.reference_error_proto, "ReferenceError", &format!("Cannot access '{nstr}' before initialization")));
-                                }
-                            }
-                            return Ok(JsValue::FALSE);
-                        }
-                        return Ok(JsValue::TRUE);
-                    }
+                if let Some(exports) = namespace_exports(heap, strings, r) {
+                    check_initialized(&exports[..exports.len().min(1)], heap, strings, wk, realm)?;
+                    return Ok(JsValue::from_bool(exports.is_empty()));
                 }
             }
             let frozen = arg(0).as_obj().map_or(true, |r| {
-                if r == realm.throw_type_error {
-                    return true;
-                }
                 match heap.get(r) {
                     HeapObj::Object(o) => !o.extensible && o.props.iter().all(|(_, d)| {
                         !d.configurable && match d.kind {
@@ -633,7 +667,7 @@ pub(super) fn call_integrity(
                         }
                     }),
                     HeapObj::Array(a) => {
-                        if a.extensible {
+                        if a.extensible || has_plain_elements(a, strings) {
                             return false;
                         }
                         let len_frozen = a.props.as_deref()
@@ -657,21 +691,9 @@ pub(super) fn call_integrity(
         B_OBJECT_SEAL => {
             let target = arg(0);
             if let Some(r) = target.as_obj() {
-                if let HeapObj::Object(o) = heap.get(r) {
-                    if let Some(mns) = &o.module_ns {
-                        let mut entries: Vec<(StrRef, (GcRef, StrRef))> = mns.iter().map(|&(en, te, tn)| (en, (te, tn))).collect();
-                        sort_module_ns_str_keys(&mut entries, strings);
-                        for (_, (tenv, tname)) in entries {
-                            let te = heap.get_env(tenv);
-                            if let Some(slot) = te.resolve_index(tname) {
-                                if (te.get_flag(slot) & crate::heap::SLOT_TDZ) != 0 {
-                                    let nstr = strings.get(tname).to_rust_string();
-                                    return Err(make_error_obj(heap, strings, wk, realm.reference_error_proto, "ReferenceError", &format!("Cannot access '{nstr}' before initialization")));
-                                }
-                            }
-                        }
-                        return Ok(target);
-                    }
+                if let Some(exports) = namespace_exports(heap, strings, r) {
+                    check_initialized(&exports, heap, strings, wk, realm)?;
+                    return Ok(target);
                 }
                 match heap.get_mut(r) {
                     HeapObj::Object(o) => {
@@ -709,26 +731,14 @@ pub(super) fn call_integrity(
         }
         B_OBJECT_IS_SEALED => {
             if let Some(r) = arg(0).as_obj() {
-                if let HeapObj::Object(o) = heap.get(r) {
-                    if let Some(mns) = &o.module_ns {
-                        let mut entries: Vec<(StrRef, (GcRef, StrRef))> = mns.iter().map(|&(en, te, tn)| (en, (te, tn))).collect();
-                        sort_module_ns_str_keys(&mut entries, strings);
-                        for (_, (tenv, tname)) in entries {
-                            let te = heap.get_env(tenv);
-                            if let Some(slot) = te.resolve_index(tname) {
-                                if (te.get_flag(slot) & crate::heap::SLOT_TDZ) != 0 {
-                                    let nstr = strings.get(tname).to_rust_string();
-                                    return Err(make_error_obj(heap, strings, wk, realm.reference_error_proto, "ReferenceError", &format!("Cannot access '{nstr}' before initialization")));
-                                }
-                            }
-                        }
-                        return Ok(JsValue::TRUE);
-                    }
+                if let Some(exports) = namespace_exports(heap, strings, r) {
+                    check_initialized(&exports, heap, strings, wk, realm)?;
+                    return Ok(JsValue::TRUE);
                 }
             }
             let sealed = arg(0).as_obj().map_or(true, |r| match heap.get(r) {
                 HeapObj::Object(o) => !o.extensible && o.props.iter().all(|(_, d)| !d.configurable),
-                HeapObj::Array(a) => !a.extensible && a.props.as_deref().map_or(true, |p| p.iter().all(|(_, d)| !d.configurable)),
+                HeapObj::Array(a) => !a.extensible && !has_plain_elements(a, strings) && a.props.as_deref().map_or(true, |p| p.iter().all(|(_, d)| !d.configurable)),
                 _ => false,
             });
             Ok(JsValue::from_bool(sealed))
@@ -771,27 +781,9 @@ pub(super) fn call_object(
                 } else {
                     realm.object_proto
                 };
-                let mut obj = JsObject::new_boxed(Some(proto), v);
-                if v.is_str() {
-                    let sr = v.as_str_unchecked();
-                    let units = strings.get(sr).to_utf16();
-                    let len = units.len();
-                    for (i, &u) in units.iter().enumerate() {
-                        let k = PropKey::Str(strings.intern_str(&i.to_string()));
-                        let ch = strings.intern_utf16(&[u]);
-                        prop_list_define(&mut obj.props, k, PropDesc {
-                            kind: PropKind::Data { value: JsValue::from_str(ch), writable: false },
-                            enumerable: true,
-                            configurable: false,
-                        });
-                    }
-                    prop_list_define(&mut obj.props, PropKey::Str(wk.length), PropDesc {
-                        kind: PropKind::Data { value: JsValue::from_number(len as f64), writable: false },
-                        enumerable: false,
-                        configurable: false,
-                    });
-                }
-                Ok(JsValue::from_obj(heap.alloc(HeapObj::Object(obj))))
+                let obj = JsValue::from_obj(heap.alloc(HeapObj::Object(JsObject::new_boxed(Some(proto), v))));
+                fill_string_object(heap, strings, wk, obj);
+                Ok(obj)
             }
         }
         B_OBJECT_PROTO_VALUE_OF => Ok(this_val),
@@ -1007,7 +999,7 @@ pub(super) fn call_object(
                 if cur_proto == new_proto {
                     return Ok(target);
                 }
-                if !heap.is_extensible(r) || r == realm.object_proto {
+                if !heap.is_extensible(r) || heap.is_immutable_proto(r) {
                     return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Object is not extensible"));
                 }
                 // Cycle check
@@ -1055,7 +1047,7 @@ pub(super) fn call_object(
             };
             Ok(JsValue::from_bool(has))
         }
-        B_OBJECT_IS => Ok(JsValue::from_bool(JsValue::same_value(arg(0), arg(1)))),
+        B_OBJECT_IS => Ok(JsValue::from_bool(same_value_heap(arg(0), arg(1), heap))),
         B_OBJECT_GET_OWN_PROP_NAMES => {
             if arg(0).is_nullish() {
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot convert undefined or null to object"));
@@ -1191,6 +1183,12 @@ pub(super) fn call_object(
 
 pub(super) fn sort_module_ns_str_keys<T>(items: &mut Vec<(StrRef, T)>, strings: &StringPool) {
     items.sort_by(|(a, _), (b, _)| strings.get(*a).to_utf16().cmp(&strings.get(*b).to_utf16()));
+}
+
+/// Whether an array has elements that can be changed and deleted
+fn has_plain_elements(a: &JsArray, strings: &StringPool) -> bool {
+    let described = described_indices(a, strings);
+    a.present().any(|(i, _)| !described.contains(&i))
 }
 
 /// Elements of an array that also have an entry in its properties, because they are read-only for example

@@ -37,7 +37,7 @@ pub(super) fn call_reflect(
             if cur_proto == new_proto {
                 return Ok(JsValue::TRUE);
             }
-            if !heap.is_extensible(tr) || tr == realm.object_proto {
+            if !heap.is_extensible(tr) || heap.is_immutable_proto(tr) {
                 return Ok(JsValue::FALSE);
             }
             let mut walk = new_proto;
@@ -230,28 +230,19 @@ pub(super) fn call_reflect(
             } else {
                 PropKey::Str(value_to_string(arg(1), heap, strings, wk))
             };
-            if let HeapObj::Object(o) = heap.get(r) {
-                if let Some(mns) = &o.module_ns {
-                    if let PropKey::Str(ksr) = key {
-                        return Ok(JsValue::from_bool(!mns.iter().any(|(en, _, _)| *en == ksr)));
-                    }
-                }
-            }
             if key == PropKey::Str(wk.length) && matches!(heap.get(r), HeapObj::Array(_)) {
                 return Ok(JsValue::FALSE);
             }
-            if let (PropKey::Str(s), HeapObj::Array(a)) = (key, heap.get_mut(r)) {
-                if let Some(i) = strings.get(s).array_index().filter(|&i| a.get_present(i).is_some()) {
-                    a.clear(i);
-                    return Ok(JsValue::TRUE);
-                }
-            }
-            let ok = heap.own_props_mut(r).map_or(true, |p| prop_list_delete(p, key));
+            let ok = heap.own_props(r).is_none() || heap.own_props_mut(r).map_or(true, |p| prop_list_delete(p, key));
             if ok {
-                if let HeapObj::Object(o) = heap.get_mut(r) {
-                    if let Some(ma) = &mut o.mapped_args {
-                        ma.1.retain(|(k, _)| *k != key);
+                match (key, heap.get_mut(r)) {
+                    (_, HeapObj::Object(JsObject { mapped_args: Some(ma), .. })) => ma.1.retain(|(k, _)| *k != key),
+                    (PropKey::Str(s), HeapObj::Array(a)) => {
+                        if let Some(i) = strings.get(s).array_index().filter(|&i| a.get_present(i).is_some()) {
+                            a.clear(i);
+                        }
                     }
+                    _ => {}
                 }
             }
             Ok(JsValue::from_bool(ok))

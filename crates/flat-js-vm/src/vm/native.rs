@@ -911,26 +911,9 @@ impl Vm {
                                         );
                                         return CallOutcome::Throw(err);
                                     }
-                                    let mut obj = JsObject::new_boxed(Some(self.realm.string_proto), v);
-                                    if v.is_str() {
-                                        let units = self.strings.get(v.as_str_unchecked()).to_utf16();
-                                        let len = units.len();
-                                        for (i, &u) in units.iter().enumerate() {
-                                            let k = PropKey::Str(self.strings.intern_str(&i.to_string()));
-                                            let ch = self.strings.intern_utf16(&[u]);
-                                            prop_list_define(&mut obj.props, k, PropDesc {
-                                                kind: PropKind::Data { value: JsValue::from_str(ch), writable: false },
-                                                enumerable: true,
-                                                configurable: false,
-                                            });
-                                        }
-                                        prop_list_define(&mut obj.props, PropKey::Str(self.wk.length), PropDesc {
-                                            kind: PropKind::Data { value: JsValue::from_number(len as f64), writable: false },
-                                            enumerable: false,
-                                            configurable: false,
-                                        });
-                                    }
-                                    JsValue::from_obj(self.heap.alloc(HeapObj::Object(obj)))
+                                    let obj = JsValue::from_obj(self.box_primitive(v));
+                                    crate::builtins::fill_string_object(&mut self.heap, &mut self.strings, &self.wk, obj);
+                                    obj
                                 }
                                 B_BOOLEAN_CTOR => JsValue::from_obj(self.heap.alloc(HeapObj::Object(
                                     JsObject::new_boxed(Some(self.realm.boolean_proto), v),

@@ -226,16 +226,7 @@ impl Vm {
         let arr_ref = if let Some(r) = this_val.as_obj() {
             r
         } else {
-            let proto = if this_val.is_str() {
-                self.realm.string_proto
-            } else if this_val.is_number() {
-                self.realm.number_proto
-            } else if this_val.is_bool() {
-                self.realm.boolean_proto
-            } else {
-                self.realm.object_proto
-            };
-            self.heap.alloc(HeapObj::Object(JsObject::new_boxed(Some(proto), this_val)))
+            self.box_primitive(this_val)
         };
         let len = self.array_like_len(arr_ref);
         let cb_val = if arg_count >= 1 { self.stack[arg_start] } else { JsValue::UNDEFINED };

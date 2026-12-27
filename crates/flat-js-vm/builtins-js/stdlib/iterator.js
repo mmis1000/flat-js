@@ -16,6 +16,7 @@ if (iterProto) {
         if (!isObj(obj) && !(allowString && typeof obj === "string")) throw new TypeErrorCtor("Value is not an iterator or iterable");
         const method = obj[symIterator];
         if (method === undefined || method === null) {
+            if (!isObj(obj)) throw new TypeErrorCtor("Value is not an iterator");
             return { __proto__: null, iter: obj, next: obj.next };
         }
         return openIterator(obj, method);
@@ -82,12 +83,12 @@ if (iterProto) {
     // recs: iterator records; finish(values) makes the result of one step
     function zipIterators(recs, mode, padding, finish) {
         const open = [];
-        for (let i = 0; i < recs.length; i++) createData(open, i, recs[i].iter);
-        const drop = (iter) => {
+        for (let i = 0; i < recs.length; i++) createData(open, i, recs[i]);
+        const drop = (rec) => {
             let n = 0;
             let found = false;
             for (let i = 0; i < open.length; i++) {
-                if (!found && open[i] === iter) found = true;
+                if (!found && open[i] === rec) found = true;
                 else createData(open, n++, open[i]);
             }
             open.length = n;
@@ -97,18 +98,18 @@ if (iterProto) {
             try {
                 const step = step1(rec.next, rec.iter);
                 if (step.done) {
-                    drop(rec.iter);
+                    drop(rec);
                     return DONE;
                 }
                 return wantValue ? step.value : undefined;
             } catch (e) {
-                drop(rec.iter);
-                closeAllQuietly(open);
+                drop(rec);
+                closeAllQuietly(itersOf(open));
                 throw e;
             }
         };
         const mismatch = () => {
-            closeAllQuietly(open);
+            closeAllQuietly(itersOf(open));
             throw new TypeErrorCtor("Iterators have different lengths");
         };
         return makeIterHelper((st) => {
@@ -126,7 +127,7 @@ if (iterProto) {
                     if (value === DONE) {
                         if (mode === "shortest") {
                             st.done = true;
-                            closeAll(open);
+                            closeAll(itersOf(open));
                             return finished();
                         }
                         if (mode === "strict") {
@@ -148,7 +149,7 @@ if (iterProto) {
                 createData(values, i, value);
             }
             return { value: finish(values), done: false };
-        }, () => closeAll(open));
+        }, () => closeAll(itersOf(open)));
     }
     const itersOf = (recs) => {
         const out = [];
@@ -361,7 +362,7 @@ if (iterProto) {
         const iter = this;
         let intLimit;
         try {
-            const n = NumberCtor(limit);
+            const n = +limit;
             if (n !== n) throw new RangeErrorCtor("limit must not be NaN");
             intLimit = n === Infinity || n === -Infinity ? n : (n - (n % 1));
             if (intLimit < 0) throw new RangeErrorCtor("limit must be a non-negative number");
@@ -389,7 +390,7 @@ if (iterProto) {
         const iter = this;
         let intLimit;
         try {
-            const n = NumberCtor(limit);
+            const n = +limit;
             if (n !== n) throw new RangeErrorCtor("limit must not be NaN");
             intLimit = n === Infinity || n === -Infinity ? n : (n - (n % 1));
             if (intLimit < 0) throw new RangeErrorCtor("limit must be a non-negative number");

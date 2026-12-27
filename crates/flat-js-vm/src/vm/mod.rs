@@ -99,6 +99,7 @@ pub(crate) struct Caller {
     invoke_type: u8,
     strict: bool,
     try_base: usize,
+    pub realm_id: u16,
 }
 
 impl Caller {
@@ -404,6 +405,8 @@ const AWAIT_YIELD: u8 = 4;
 const AWAIT_RETURN: u8 = 5;
 /// The value of `return()`, which then goes to the delegate
 const AWAIT_RETURN_TO_DELEGATE: u8 = 6;
+/// The result of `return()` of a delegate that has no `throw`
+const AWAIT_DELEGATE_CLOSE: u8 = 7;
 
 /// What `[arrayStep]` in the JS built-ins gives for each item
 const ARRAY_STEP_VALUES: i32 = 0;
@@ -419,6 +422,7 @@ const YS_STAGE_GET_VALUE_GETTER: u8 = 6;
 const YS_STAGE_CLOSE_GET_RETURN: u8 = 7;
 const YS_STAGE_CLOSE_CALL_RETURN: u8 = 8;
 const YS_STAGE_AWAITED: u8 = 9;
+const YS_STAGE_GET_CONSTRUCTOR: u8 = 10;
 
 #[derive(Clone, Debug)]
 pub(crate) struct YieldStarCont {
@@ -433,6 +437,13 @@ pub(crate) struct YieldStarCont {
     pub next_pc: usize,
     pub slot: usize,
     pub caller: Caller,
+}
+
+impl YieldStarCont {
+    /// What the generator waits for when it awaits the result of the call at this stage
+    fn awaiting(&self) -> u8 {
+        if self.stage == YS_STAGE_CLOSE_CALL_RETURN { AWAIT_DELEGATE_CLOSE } else { AWAIT_DELEGATE + self.resume_kind }
+    }
 }
 
 /// What an array spread waits for
@@ -1167,6 +1178,17 @@ enum PropGet {
         getter: GcRef,
         stage: WithStage,
     },
+}
+
+impl PropGet {
+    /// The same lookup, for a property that `receiver` inherits
+    fn with_receiver(self, receiver: JsValue) -> Self {
+        match self {
+            PropGet::Getter(getter, _) => PropGet::Getter(getter, receiver),
+            PropGet::ProxyTrap { trap, handler, target, key, direct, .. } => PropGet::ProxyTrap { trap, handler, target, key, receiver, direct },
+            other => other,
+        }
+    }
 }
 
 enum PropSet {

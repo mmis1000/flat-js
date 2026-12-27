@@ -139,6 +139,9 @@ impl Vm {
             stop_at_pc: usize::MAX,
             cont_idx: None,
         });
+        if let Some(function) = gcallee.as_obj() {
+            self.switch_realm(self.function_realm_id(function));
+        }
 
         if let HeapObj::Generator(g) = self.heap.get_mut(gen_ref) {
             g.state = GEN_EXECUTING;

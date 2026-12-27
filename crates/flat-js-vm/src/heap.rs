@@ -1041,6 +1041,8 @@ pub const CLS_FIN_REG: u8 = 3;
 pub const CLS_ARGUMENTS: u8 = 4;
 /// The `primitive` is an object with the internal slots that a built-in written in JS gave this object
 pub const CLS_RECORD: u8 = 5;
+/// The `Object.prototype` of a realm, whose prototype never changes
+pub const CLS_OBJECT_PROTO: u8 = 6;
 
 impl JsObject {
     pub fn new(proto: Option<GcRef>) -> Self {
@@ -2553,6 +2555,10 @@ impl Heap {
             HeapObj::Array(a) => a.extensible,
             _ => !self.slots[r.0 as usize].ext.as_ref().map_or(false, |e| e.non_extensible),
         }
+    }
+
+    pub fn is_immutable_proto(&self, r: GcRef) -> bool {
+        matches!(self.get(r), HeapObj::Object(o) if o.cls == CLS_OBJECT_PROTO)
     }
 
     /// False for a typed array whose length can change, which must stay extensible

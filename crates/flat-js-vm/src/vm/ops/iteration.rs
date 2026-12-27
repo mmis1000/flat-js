@@ -265,12 +265,22 @@ impl Vm {
                     }
                 }
                 op::GET_ASYNC_ITERATOR | op::ASYNC_ITERATOR_RETURN => {
-                    let iterable = self.stack[sp - 1];
-                    let name = if op == op::GET_ASYNC_ITERATOR { "[asyncIteratorOf]" } else { "[asyncIteratorReturn]" };
+                    let mut iterable = self.stack[sp - 1];
+                    let is_get = op == op::GET_ASYNC_ITERATOR;
+                    let name = if is_get { "[asyncIteratorOf]" } else { "[asyncIteratorReturn]" };
+                    if let Some(HeapObj::Iterator(JsIterator { kind: JsIterKind::Custom(iterator, _), .. })) = iterable.as_obj().filter(|_| !is_get).map(|r| self.heap.get(r)) {
+                        iterable = JsValue::from_obj(*iterator);
+                    }
                     let Some(hook) = self.root_hook(name) else { return StepResult::Error(VmError::TypeError) };
                     sync_to_self!();
+                    let saved_flen = self.frames.len();
                     match self.invoke_callable(JsValue::from_obj(hook), iterable, sp, 0, sp - 1, INVOKE_APPLY, false) {
-                        CallOutcome::EnteredFrame | CallOutcome::Returned => sync_from_self!(),
+                        CallOutcome::EnteredFrame | CallOutcome::Returned => {
+                            if let Some(frame) = self.frames.get_mut(saved_flen).filter(|_| is_get) {
+                                frame.kind = FrameType::WrapCustomIter;
+                            }
+                            sync_from_self!()
+                        }
                         CallOutcome::HostCall(id) => return StepResult::HostCall(id),
                         CallOutcome::CompileRequest => return StepResult::CompileRequest,
                         CallOutcome::Throw(err) => handle_throw!(err),
@@ -532,6 +542,7 @@ impl Vm {
                             self.stack[saved_sp] = JsValue::from_obj(target);
                             self.stack[saved_sp + 1] = ret_key;
                             self.stack[saved_sp + 2] = iter_val;
+                            sp = saved_sp + 3;
                             sync_to_self!();
                             let saved_flen = self.frames.len();
                             let saved_glen = self.gen_callers.len();

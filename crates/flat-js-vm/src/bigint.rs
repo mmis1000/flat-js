@@ -401,6 +401,10 @@ impl JsBigInt {
         if exp.is_zero() {
             return Some(Self::from_i64(1));
         }
+        if self.limbs.len() <= 1 && self.limbs.first().map_or(true, |&l| l <= 1) {
+            // 0, 1 and -1 stay small for any exponent
+            return Some(if self.neg && exp.limbs[0] & 1 == 0 { Self::from_i64(1) } else { self.clone() });
+        }
         if exp.limbs.len() > 1 {
             return None; // exponent too large
         }

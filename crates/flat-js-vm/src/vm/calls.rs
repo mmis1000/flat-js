@@ -14,7 +14,6 @@ impl Vm {
         )
     }
 
-    /// Whether a proxy or a typed array is on the prototype chain
     pub(super) fn save_caller(&self) -> Caller {
         Caller {
             prog_id: self.prog_id,
@@ -28,7 +27,33 @@ impl Vm {
             invoke_type: self.invoke_type,
             strict: self.strict,
             try_base: self.try_base,
+            realm_id: self.cur_realm_id,
         }
+    }
+
+    /// What was entered since there were `frames` and `gen_callers` returns to the realm `realm_id`: the native function that
+    /// entered it ran in a realm of its own.
+    fn return_to_realm(&mut self, frames: usize, gen_callers: usize, realm_id: u16) {
+        let generator = self.gen_callers.get_mut(gen_callers).filter(|gc| gc.gen_frame_base == frames);
+        let continuation = if let Some(gc) = generator {
+            gc.caller.realm_id = realm_id;
+            gc.cont_idx
+        } else if let Some(frame) = self.frames.get_mut(frames) {
+            frame.realm_id = realm_id;
+            match frame.kind {
+                FrameType::NativeContinuation(index) => Some(index),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(continuation) = continuation.and_then(|i| self.continuations.get_mut(i)) {
+            continuation.caller_mut().realm_id = realm_id;
+        }
+    }
+
+    fn realm_by_id(&self, realm_id: u16) -> &Realm {
+        if realm_id == self.cur_realm_id { &self.realm } else { self.realms.get(realm_id as usize).unwrap_or(&self.realm) }
     }
 
     pub(super) fn restore_caller(&mut self, caller: Caller) {
@@ -43,6 +68,7 @@ impl Vm {
         self.invoke_type = caller.invoke_type;
         self.strict = caller.strict;
         self.try_base = caller.try_base;
+        self.switch_realm(caller.realm_id);
     }
 
     /// Unified call invocation (JS function, native leaf builtin, callback builtin, or host trampoline).
@@ -361,11 +387,12 @@ impl Vm {
                     ));
                 }
                 if invoke_type != INVOKE_CONSTRUCT && eff_new_target.is_undefined() && matches!(fn_type, 9 | fn_type::DERIVED_CONSTRUCTOR) {
+                    let type_error_proto = self.realm_by_id(realm_id).type_error_proto;
                     return CallOutcome::Throw(make_error_obj(
                         &mut self.heap,
                         &mut self.strings,
                         &self.wk,
-                        self.realm.type_error_proto,
+                        type_error_proto,
                         "TypeError",
                         "Class constructor cannot be invoked without 'new'",
                     ));
@@ -385,7 +412,7 @@ impl Vm {
                         fn_type,
                         fn_type::ASYNC_GENERATOR_DECLARATION | fn_type::ASYNC_GENERATOR_EXPRESSION | fn_type::ASYNC_GENERATOR_METHOD
                     );
-                    let fn_realm = self.realms.get(realm_id as usize).unwrap_or(&self.realm);
+                    let fn_realm = self.realm_by_id(realm_id);
                     let default_gen_proto = if is_async_gen {
                         fn_realm.async_generator_proto
                     } else {
@@ -434,6 +461,7 @@ impl Vm {
                             stop_at_pc: body_offset,
                             cont_idx: None,
                         });
+                        self.switch_realm(realm_id);
                         if let HeapObj::Generator(g) = self.heap.get_mut(gen_ref) {
                             g.state = GEN_EXECUTING;
                         }
@@ -463,7 +491,9 @@ impl Vm {
                 }
                 // Async function: create promise + internal generator frame and execute immediately until first `await`!
                 if matches!(fn_type, fn_type::ASYNC_FUNCTION_DECLARATION | fn_type::ASYNC_FUNCTION_EXPRESSION | fn_type::ASYNC_ARROW_FUNCTION | fn_type::ASYNC_METHOD) {
+                    let caller_realm = self.switch_realm(realm_id);
                     let result_promise = self.alloc_promise(PROMISE_PENDING, JsValue::UNDEFINED);
+                    self.switch_realm(caller_realm);
                     let saved_args = self.stack[arg_start..arg_start + arg_count].to_vec();
                     let gen_ref = self.heap.alloc(HeapObj::Generator(JsGenerator {
                         state: GEN_SUSPENDED_START,
@@ -490,22 +520,6 @@ impl Vm {
                 }
                 let effective_this = if invoke_type == INVOKE_CONSTRUCT {
                     let nt_ref = eff_new_target.as_obj().unwrap_or(cr);
-                    let nt_realm_proto = {
-                        let mut cur = nt_ref;
-                        let mut rid: Option<u16> = None;
-                        for _ in 0..16 {
-                            match self.heap.get(cur) {
-                                HeapObj::Fn(f) => { rid = Some(f.realm_id); break; }
-                                HeapObj::NativeFn(nf) => { rid = Some(nf.realm_id); break; }
-                                HeapObj::BoundFn(bf) => cur = bf.target,
-                                HeapObj::Proxy(px) => cur = px.target,
-                                _ => break,
-                            }
-                        }
-                        rid.and_then(|id| self.realms.get(id as usize))
-                            .map(|r| r.object_proto)
-                            .unwrap_or(self.realm.object_proto)
-                    };
                     let proto_src = self.forwarded_target(nt_ref);
                     let known_proto = self.pending_instance_proto.take();
                     // The constructors of the JS built-ins read it themselves
@@ -523,15 +537,12 @@ impl Vm {
                             return self.invoke_callable(JsValue::from_obj(hook), JsValue::UNDEFINED, ret_dst, 3, ret_dst, INVOKE_APPLY, false);
                         }
                     }
-                    let proto = known_proto
-                        .or_else(|| {
-                            self.lookup_proto_prop(Some(proto_src), PropKey::Str(self.wk.prototype)).and_then(|d| match d.kind {
-                                PropKind::Data { value, .. } => value.as_obj(),
-                                _ => None,
-                            })
-                        })
-                        .or(Some(nt_realm_proto));
-                    JsValue::from_obj(self.heap.alloc(HeapObj::Object(JsObject::new(proto))))
+                    let proto = known_proto.or_else(|| self.own_or_inherited_prototype(proto_src));
+                    if proto.is_none() && !is_builtin && fn_type != fn_type::DERIVED_CONSTRUCTOR && self.is_revoked_function(nt_ref) {
+                        return CallOutcome::Throw(self.revoked_new_target_error());
+                    }
+                    let proto = proto.unwrap_or_else(|| self.realm_by_id(self.function_realm_id(nt_ref)).object_proto);
+                    JsValue::from_obj(self.heap.alloc(HeapObj::Object(JsObject::new(Some(proto)))))
                 } else {
                     this_val
                 };
@@ -630,10 +641,15 @@ impl Vm {
                     self.pending_host_call = Some(PendingHostCall { host_id: HOST_ID_WAIT, this_val: JsValue::UNDEFINED, args: Vec::new(), ret_dst });
                     return CallOutcome::HostCall(HOST_ID_WAIT);
                 }
-                if invoke_type == INVOKE_CONSTRUCT && eff_new_target != callee_val {
+                // `Proxy` does not read the prototype, and the other two always throw
+                if invoke_type == INVOKE_CONSTRUCT && eff_new_target != callee_val && !matches!(id, B_PROXY_CTOR | B_SYMBOL_CTOR | B_BIGINT_CTOR) {
+                    use crate::builtins::*;
+                    // These check their arguments before they read the prototype
+                    let is_strict_first = matches!(id, B_WEAKREF_CTOR | B_FIN_REG_CTOR | B_FUNCTION_CTOR | B_GENERATOR_FUNCTION_CTOR
+                        | B_ASYNC_FUNCTION_CTOR | B_ASYNC_GENERATOR_FUNCTION_CTOR);
                     if let Some(hook) = eff_new_target.as_obj()
                         .filter(|&nt| self.has_exotic_prototype(nt))
-                        .and_then(|_| self.root_hook("[constructExotic]"))
+                        .and_then(|_| self.root_hook(if is_strict_first { "[constructThenRead]" } else { "[constructExotic]" }))
                     {
                         let mut args = JsArray::new(Some(self.realm.array_proto));
                         args.elements.extend_from_slice(&self.stack[arg_start..arg_start + arg_count]);
@@ -647,17 +663,19 @@ impl Vm {
                     }
                 }
                 let prev_realm = self.switch_realm(realm_id);
-                let saved_flen = self.frames.len();
+                let (saved_flen, saved_glen) = (self.frames.len(), self.gen_callers.len());
                 let new_target = eff_new_target
                     .as_obj()
                     .filter(|&nt| invoke_type == INVOKE_CONSTRUCT && nt != cr && !matches!(id, B_DEFAULT_CLASS_CTOR | B_PROXY_CTOR));
                 // `Object` as a superclass ignores its argument
                 let arg_count = if id == crate::builtins::B_OBJECT_CTOR && new_target.is_some() { 0 } else { arg_count };
-                let outcome = self.invoke_native_dispatch(
+                let mut outcome = self.invoke_native_dispatch(
                     id, cr, this_val, arg_start, arg_count, ret_dst, invoke_type, direct_eval, prev_realm, realm_id, eff_new_target,
                 );
                 if let (Some(nt), CallOutcome::Returned) = (new_target, &outcome) {
-                    if let Some(inst) = self.stack[ret_dst].as_obj() {
+                    if self.own_or_inherited_prototype(nt).is_none() && self.is_revoked_function(nt) {
+                        outcome = CallOutcome::Throw(self.revoked_new_target_error());
+                    } else if let Some(inst) = self.stack[ret_dst].as_obj() {
                         if let Some(default) = self.heap.proto_of(inst) {
                             let proto = self.proto_from_new_target(nt, default);
                             self.heap.set_proto(inst, Some(proto));
@@ -668,11 +686,7 @@ impl Vm {
                     CallOutcome::Returned | CallOutcome::Throw(_) => {
                         self.switch_realm(prev_realm);
                     }
-                    CallOutcome::EnteredFrame => {
-                        if self.frames.len() > saved_flen {
-                            self.frames[saved_flen].realm_id = prev_realm;
-                        }
-                    }
+                    CallOutcome::EnteredFrame => self.return_to_realm(saved_flen, saved_glen, prev_realm),
                     CallOutcome::CompileRequest | CallOutcome::HostCall(_) => {}
                 }
                 outcome
@@ -710,7 +724,18 @@ impl Vm {
         let is_array = |v: JsValue| match v.as_obj().map(|r| self.heap.get(r)) {
             Some(HeapObj::Array(a)) => a.sparse.is_none() && !a.elements.iter().any(|v| v.is_empty()),
             Some(HeapObj::Object(o)) if o.cls == CLS_ARGUMENTS => {
-                o.props.iter().all(|(_, d)| matches!(d.kind, PropKind::Data { .. }))
+                let length = match prop_list_get(&o.props, PropKey::Str(self.wk.length)).map(|d| d.kind) {
+                    Some(PropKind::Data { value, .. }) if value.is_int32() => value.as_i32_unchecked().max(0) as usize,
+                    _ => return false,
+                };
+                let mut present = 0;
+                let is_data = o.props.iter().all(|(k, d)| {
+                    if matches!(k, PropKey::Str(s) if self.strings.get(*s).array_index().is_some_and(|i| i < length)) {
+                        present += 1;
+                    }
+                    matches!(d.kind, PropKind::Data { .. })
+                });
+                is_data && present == length
             }
             _ => false,
         };
@@ -773,7 +798,12 @@ impl Vm {
         match id {
             B_SET_UNION | B_SET_INTERSECTION | B_SET_DIFFERENCE | B_SET_SYM_DIFF | B_SET_IS_SUBSET | B_SET_IS_SUPERSET
             | B_SET_IS_DISJOINT => {
+                // These two may stop early and then close the iterator
+                let closes = matches!(id, B_SET_IS_SUPERSET | B_SET_IS_DISJOINT);
+                let return_ = PropKey::Str(self.wk.return_);
+                let iterator = self.realm.set_iterator_proto;
                 return matches!(object(this_val), Some(HeapObj::Set(_)))
+                    && !(closes && (self.lookup_proto_prop(Some(iterator), return_).is_some() || self.find_proto_proxy(iterator, return_).is_some()))
                     && args.first().is_some_and(|&v| is_set(v))
                     && self.has_native_getter(self.realm.set_proto, PropKey::Str(self.wk.size), B_SET_SIZE_GET)
                     && self.has_native(self.realm.set_proto, PropKey::Str(self.wk.has), B_SET_HAS)
@@ -783,7 +813,7 @@ impl Vm {
             B_ARRAY_FROM => {
                 let has_mapper = args.get(1).is_some_and(|v| !v.is_undefined());
                 return !has_mapper
-                    && self.is_native(this_val, B_ARRAY_CTOR)
+                    && matches!(object(this_val), Some(HeapObj::NativeFn(f)) if f.id == B_ARRAY_CTOR && f.realm_id == self.cur_realm_id)
                     && args.first().is_some_and(|&v| match object(v) {
                         Some(HeapObj::Array(a)) => {
                             a.proto == Some(self.realm.array_proto) && is_plain_array(a) && self.has_builtin_array_iteration()
@@ -1052,7 +1082,7 @@ impl Vm {
         matches!(self.heap.get(new_target), HeapObj::Proxy(_))
             || match self.lookup_proto_prop(Some(new_target), PropKey::Str(self.wk.prototype)) {
                 Some(d) => matches!(d.kind, PropKind::Accessor { .. }),
-                None => false,
+                None => self.find_proto_proxy(new_target, PropKey::Str(self.wk.prototype)).is_some(),
             }
     }
 
@@ -1074,12 +1104,24 @@ impl Vm {
         cur
     }
 
+    /// `function.prototype` if that is an object that needs no call to read
+    pub(super) fn own_or_inherited_prototype(&self, function: GcRef) -> Option<GcRef> {
+        self.lookup_proto_prop(Some(function), PropKey::Str(self.wk.prototype)).and_then(|d| match d.kind {
+            PropKind::Data { value, .. } => value.as_obj(),
+            _ => None,
+        })
+    }
+
+    /// Why an object can't be made for a `new.target` that `is_revoked_function` and has no `prototype`
+    pub(super) fn revoked_new_target_error(&mut self) -> JsValue {
+        make_error_obj(
+            &mut self.heap, &mut self.strings, &self.wk, self.realm.type_error_proto, "TypeError",
+            "Cannot use a proxy that has been revoked as a constructor",
+        )
+    }
+
     pub(super) fn proto_from_new_target(&self, new_target: GcRef, default: GcRef) -> GcRef {
-        self.lookup_proto_prop(Some(new_target), PropKey::Str(self.wk.prototype))
-            .and_then(|d| match d.kind {
-                PropKind::Data { value, .. } => value.as_obj(),
-                _ => None,
-            })
+        self.own_or_inherited_prototype(new_target)
             .unwrap_or_else(|| self.realm_counterpart(default, self.function_realm_id(new_target)))
     }
 
@@ -1176,15 +1218,8 @@ impl Vm {
             PropDesc::method(JsValue::from_i32(arg_count as i32), false),
         ));
         args_obj.cls = crate::heap::CLS_ARGUMENTS;
-        if let Some(iter_fn) = self.lookup_proto_prop(Some(self.realm.array_proto), PropKey::Sym(SYM_ITERATOR)) {
-            if let PropKind::Data { value: iv, .. } = iter_fn.kind {
-                prop_list_define(
-                    &mut args_obj.props,
-                    PropKey::Sym(SYM_ITERATOR),
-                    PropDesc::method(iv, false),
-                );
-            }
-        }
+        let values = JsValue::from_obj(self.realm.array_values);
+        prop_list_define(&mut args_obj.props, PropKey::Sym(SYM_ITERATOR), PropDesc::method(values, false));
         let callee_k = self.wk.callee;
         if !strict && simple_param_list {
             prop_list_define(
@@ -1192,14 +1227,17 @@ impl Vm {
                 PropKey::Str(callee_k),
                 PropDesc::method(self.callee, false),
             );
-            let mapped_len = (param_keys.len()).min(arg_count);
-            if mapped_len > 0 {
-                let mut seen: Vec<StrRef> = Vec::with_capacity(mapped_len);
-                let mut map: Vec<(PropKey, usize)> = Vec::with_capacity(mapped_len);
-                for i in (0..mapped_len).rev() {
+            if !param_keys.is_empty() && arg_count > 0 {
+                let mut seen: Vec<StrRef> = Vec::with_capacity(param_keys.len());
+                let mut map: Vec<(PropKey, usize)> = Vec::with_capacity(param_keys.len().min(arg_count));
+                // Of parameters with the same name only the last one counts, even if there is no argument for it
+                for i in (0..param_keys.len()).rev() {
                     let pk = param_keys[i];
-                    if !crate::limits::scanned(&seen).contains(&pk) {
-                        seen.push(pk);
+                    if crate::limits::scanned(&seen).contains(&pk) {
+                        continue;
+                    }
+                    seen.push(pk);
+                    if i < arg_count {
                         let idx_k = self.strings.intern_str(&i.to_string());
                         map.push((PropKey::Str(idx_k), param_slots[i]));
                     }
@@ -1344,33 +1382,12 @@ impl Vm {
             } else if self.this_val.is_obj() {
                 self.this_val
             } else {
-                let proto = if self.this_val.is_str() {
-                    self.realm.string_proto
-                } else if self.this_val.is_number() {
-                    self.realm.number_proto
-                } else if self.this_val.is_bool() {
-                    self.realm.boolean_proto
-                } else if self.this_val.is_sym() {
-                    self.realm.symbol_proto
-                } else if self.this_val.is_bigint() {
-                    self.realm.bigint_proto
-                } else {
-                    self.realm.object_proto
-                };
-                JsValue::from_obj(self.heap.alloc(HeapObj::Object(JsObject::new_boxed(Some(proto), self.this_val))))
+                JsValue::from_obj(self.box_primitive(self.this_val))
             };
             let this_key = self.wk.special_this;
             let nt_key = self.wk.special_new_target;
             let nt_val = if self.invoke_type == INVOKE_CONSTRUCT {
                 if self.new_target.is_obj() { self.new_target } else { self.callee }
-            } else {
-                JsValue::UNDEFINED
-            };
-            let super_val = if fn_type == fn_type::DERIVED_CONSTRUCTOR {
-                self.callee
-                    .as_obj()
-                    .and_then(|r| self.heap.proto_of(r))
-                    .map_or(JsValue::NULL, JsValue::from_obj)
             } else {
                 JsValue::UNDEFINED
             };
@@ -1416,7 +1433,8 @@ impl Vm {
                 env.push_binding(k_ici, if callee_in_class_init { JsValue::TRUE } else { JsValue::FALSE }, 0);
             }
             if fn_type == fn_type::DERIVED_CONSTRUCTOR {
-                env.push_binding(super_key, super_val, 0);
+                // Reading it gives the current parent of `[derivedConstructor]`
+                env.push_binding(super_key, JsValue::EMPTY, 0);
             }
             if let Some(sh) = super_home_val.filter(|_| !inherit_eval_this) {
                 env.push_binding(super_home_key, JsValue::from_obj(sh), 0);

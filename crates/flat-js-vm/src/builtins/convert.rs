@@ -230,7 +230,8 @@ pub(crate) fn to_boolean(v: JsValue, heap: &Heap, strings: &StringPool) -> bool 
 }
 
 pub(super) fn parse_array_index_str(s: &str) -> Option<u32> {
-    if s.is_empty() || (s.len() > 1 && s.starts_with('0')) {
+    // The parser would also accept a sign
+    if !s.starts_with(|c: char| c.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0')) {
         return None;
     }
     let v: u32 = s.parse().ok()?;

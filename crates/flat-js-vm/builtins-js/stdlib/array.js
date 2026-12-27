@@ -379,15 +379,19 @@ function arrayCreate(len) {
     if (len > 4294967295) throw new RangeErrorCtor("Invalid array length");
     return new ArrayCtor(len);
 }
+// The Array constructors of all realms
+const arrayCtors = __vm__.states.arrayCtors || (__vm__.states.arrayCtors = new WeakMap());
+const hasArrayCtor = WeakMap.prototype.has;
+rApply(WeakMap.prototype.set, arrayCtors, [ArrayCtor, true]);
 function arraySpeciesCreate(O, len) {
     if (!isArrayFn(O)) return arrayCreate(len);
     let C = O.constructor;
-    if (C === ArrayCtor || C === undefined) {
-        if (C === undefined) return arrayCreate(len);
-    } else if (isConstructor(C) && full.proxyInfo(C) === undefined) {
+    if (C === undefined) return arrayCreate(len);
+    if (C !== ArrayCtor && isConstructor(C)) {
+        // Throws for a revoked proxy
+        realmProto(C, arrProto);
         // The Array constructor of another realm counts as this realm's
-        const otherProto = realmProto(C, arrProto);
-        if (otherProto !== arrProto && __vm__.peek(C, "prototype") === otherProto) return arrayCreate(len);
+        if (rApply(hasArrayCtor, arrayCtors, [C])) return arrayCreate(len);
     }
     if (isObj(C)) {
         C = C[symSpecies];

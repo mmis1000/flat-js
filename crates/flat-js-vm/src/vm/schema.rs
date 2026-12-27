@@ -30,7 +30,7 @@ portable_enum! {
 }
 
 portable_struct! {
-    Caller { prog_id: Running, scope, arg_base, arg_count, is_top_level, is_eval, this_val, callee, invoke_type, strict, try_base }
+    Caller { prog_id: Running, scope, arg_base, arg_count, is_top_level, is_eval, this_val, callee, invoke_type, strict, try_base, realm_id }
     ClassInitFrame { receiver, items, index, skip_finalize, ret_dst, restore_sp, push_receiver, caller_pc, caller }
     DecoratedElement { name, kind, is_static, fn_ref, decorators }
     DecorationState { class_decorators, pending, elements, metadata, result_ctor }

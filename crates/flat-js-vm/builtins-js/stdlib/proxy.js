@@ -125,9 +125,9 @@
         return true;
     }
 
-    // User code that the native defineProperty would need: ToUint32 and ToNumber of an array length
+    // User code and errors of ToUint32 and ToNumber for an array length
     function convertLength(O, key, desc) {
-        if (key === "length" && isObj(desc.value) && slotOf(O) === "Array") {
+        if (key === "length" && "value" in desc && slotOf(O) === "Array") {
             const len = desc.value >>> 0;
             if (len !== +desc.value) throw new RangeErrorCtor("Invalid array length");
             desc.value = len;
@@ -191,9 +191,8 @@
         const element = defineElement(O, key, desc);
         if (element !== undefined) return element;
         convertLength(O, key, desc);
-        if (key === "length" && desc.value !== undefined && desc.value >>> 0 !== +desc.value && slotOf(O) === "Array") {
-            throw new RangeErrorCtor("Invalid array length");
-        }
+        // Throws if the variable of the export is not initialized
+        if (vmIsModuleNs(O)) internalDesc(O, key);
         try {
             origDefProp(O, key, desc);
             return true;
@@ -374,7 +373,7 @@
                 const tk = targetKeys[i];
                 const td = internalDesc(target, tk);
                 if (td !== undefined && !td.configurable) vmCall(arrPush, targetNonCfg, tk);
-                else if (td !== undefined) vmCall(arrPush, targetCfg, tk);
+                else vmCall(arrPush, targetCfg, tk);
             }
             if (ext && targetNonCfg.length === 0) return keys;
             const unchecked = new SetCtor();
@@ -609,6 +608,7 @@
     }
 
     full.ownKeys = reflOwnKeys;
+    __vm__.lib.getProto = reflGetProto;
     full.getOwnDesc = internalDesc;
     full.defineProperty = objDefineProperty;
     full.keys = objKeys;
@@ -774,6 +774,12 @@
         origSetProto(obj, proto);
         return obj;
     });
+    // The same for constructors that check their arguments before they read it
+    __vm__.defineRootHook("[constructThenRead]", (Ctor, args, newTarget) => {
+        const obj = Reflect_construct(Ctor, args);
+        origSetProto(obj, protoFor(newTarget, Ctor.prototype));
+        return obj;
+    });
     __vm__.defineRootHook("[proxyGet]", (O, P, receiver) => reflGet(O, P, receiver));
     __vm__.defineRootHook("[proxySetSloppy]", (O, P, V, receiver) => reflSet(O, P, V, receiver));
     __vm__.defineRootHook("[proxySetStrict]", (O, P, V, receiver) => {
@@ -881,7 +887,7 @@
     // Call fn(key) for each own enumerable property that still exists when its turn comes
     function eachEnumerable(from, symbols, fn) {
         const plain = proxyInfo(from) === undefined;
-        const keys = plain && !symbols ? origObjKeys(from) : reflOwnKeys(from);
+        const keys = reflOwnKeys(from);
         for (let i = 0; i < keys.length; i++) {
             const k = keys[i];
             if (!symbols && typeof k !== "string") continue;

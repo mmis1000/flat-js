@@ -414,7 +414,9 @@
     const nativeHasOwn = Object.prototype.hasOwnProperty;
     setFallback(nativeBind, function (thisArg) {
         if (!isCallable(this)) throw new TypeErrorCtor("Bind must be called on a function");
+        const proto = (0, __vm__.lib.getProto)(this);
         const bound = nativeBindAll(this, arguments);
+        setProto(bound, proto);
         let length = 0;
         if (rApply(nativeHasOwn, this, ["length"])) {
             const n = this.length;

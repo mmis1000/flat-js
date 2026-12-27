@@ -427,6 +427,7 @@ impl Vm {
             _ => None,
         };
         if let Some(message) = mismatch {
+            self.switch_realm(caller.realm_id);
             let err = make_error_obj(
                 &mut self.heap, &mut self.strings, &self.wk,
                 self.realm.type_error_proto, "TypeError",

@@ -116,7 +116,7 @@ impl Vm {
                         }
                     }
                     sp -= 1;
-                    let left = self.stack[sp - 1];
+                    let left = self.without_bigint(self.stack[sp - 1]);
                     if let Some(idx) = self.typed_array_key(left) {
                         // A typed array that this inherits from has the last word about an index
                         let k = self.to_property_key(left);
@@ -273,13 +273,20 @@ impl Vm {
                     }
                     sp -= 2;
                     let mut target = self.stack[sp];
-                    let key = self.stack[sp + 1];
+                    let key = self.without_bigint(self.stack[sp + 1]);
                     let mut ok = true;
                     if let Some(found) = target.as_obj().and_then(|r| match self.heap.get(r) {
                         HeapObj::Env(e) if e.parent.is_none() => e.with_obj,
                         _ => None,
                     }) {
                         target = JsValue::from_obj(found);
+                    }
+                    crate::builtins::fill_string_object(&mut self.heap, &mut self.strings, &self.wk, target);
+                    if let Some(s) = target.as_str() {
+                        ok = match self.parse_array_index(key) {
+                            Some(i) => i >= self.strings.len_of(s),
+                            None => key.as_str() != Some(self.wk.length),
+                        };
                     }
                     if let Some(mut r) = target.as_obj() {
                         if matches!(self.heap.get(r), HeapObj::SuperRef(_)) {
@@ -416,27 +423,15 @@ impl Vm {
                             }
                             _ => {
                                 let k = self.to_property_key(key);
-                                let mns_del = if let PropKey::Str(ksr) = k {
-                                    match self.heap.get(r) {
-                                        HeapObj::Object(o) => o.module_ns.as_ref().map(|mns| !mns.iter().any(|(en, _, _)| *en == ksr)),
-                                        _ => None,
-                                    }
-                                } else {
-                                    None
-                                };
-                                if let Some(mns_ok) = mns_del {
-                                    ok = mns_ok;
-                                } else {
-                                    if let (true, PropKey::Str(name)) = (r == self.realm.global_obj, k) {
-                                        ok = self.delete_global(name);
-                                    } else if let Some(props) = self.heap.own_props_mut(r) {
-                                        ok = prop_list_delete(props, k);
-                                    }
-                                    if ok {
-                                        if let HeapObj::Object(o) = self.heap.get_mut(r) {
-                                            if let Some(ma) = &mut o.mapped_args {
-                                                ma.1.retain(|(pk, _)| *pk != k);
-                                            }
+                                if let (true, PropKey::Str(name)) = (r == self.realm.global_obj, k) {
+                                    ok = self.delete_global(name);
+                                } else if let Some(props) = self.heap.own_props_mut(r) {
+                                    ok = prop_list_delete(props, k);
+                                }
+                                if ok {
+                                    if let HeapObj::Object(o) = self.heap.get_mut(r) {
+                                        if let Some(ma) = &mut o.mapped_args {
+                                            ma.1.retain(|(pk, _)| *pk != k);
                                         }
                                     }
                                 }
@@ -635,10 +630,8 @@ impl Vm {
                     let target = self.stack[sp - 1];
                     if !src.is_nullish() {
                         let fast_plain = src.as_obj().map_or(false, |sr| match self.heap.get(sr) {
-                            HeapObj::Object(o) => o
-                                .props
-                                .iter()
-                                .all(|(_, d)| !d.enumerable || matches!(d.kind, PropKind::Data { .. })),
+                            HeapObj::Object(o) => o.primitive.is_none() && o.mapped_args.is_none() && o.module_ns.is_none()
+                                && o.props.iter().all(|(_, d)| !d.enumerable || matches!(d.kind, PropKind::Data { .. })),
                             _ => false,
                         });
                         if fast_plain {
