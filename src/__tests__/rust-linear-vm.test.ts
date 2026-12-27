@@ -68,6 +68,22 @@ test('sliced and single-instruction execution stop at the same original program 
     expect(b.readResult()).toBe(35)
 })
 
+test('single steps read fresh and cached literals across eval and generator calls', () => {
+    const source = `
+        function values() {
+            return [1 / -0, 1 / 0, 0.125, -9, 42, 12345678901234567890n, "a\\ud800b"].join("|")
+        }
+        function* pairs(a = values()) { yield a; yield values() }
+        const out = []
+        for (let i = 0; i < 4; ++i) out.push(values(), ...pairs(), eval("values()"))
+        JSON.stringify(out)
+    `
+    const vm = new RustVmSession()
+    vm.loadSource(source)
+    expect(vm.runToCompletion(1)).toBe(runInNewContext(source))
+    vm.dispose()
+})
+
 test('Float16 searches compare exact values, signed zeros and different NaN payloads', () => {
     expect(evalRustVm(`
         const bits = new Uint16Array([0xbc00, 0x8000, 0, 0x7e01, 0xfc01, 1, 0xfc00])

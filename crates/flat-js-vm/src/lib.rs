@@ -1373,6 +1373,29 @@ mod tests {
     }
 
     #[test]
+    fn single_literals_preserve_zero_sign_stack_growth_and_stop_positions() {
+        use crate::bytecode::op;
+        let mut vm = Vm::new();
+        let lit = op::LITERAL as f64;
+        vm.load_words(&[lit, -0.0, lit, 0.0, lit, 42.0, lit, 7.0, op::RETURN as f64]).unwrap();
+        vm.stack.truncate(1);
+        assert_eq!(vm.step(0), StepResult::Yielded);
+        assert_eq!((vm.pc, vm.sp), (0, 0));
+        assert_eq!(vm.step(1), StepResult::Yielded);
+        assert_eq!((vm.pc, vm.sp), (2, 1));
+        assert_eq!(vm.stack[0].to_f64().to_bits(), (-0.0f64).to_bits());
+        assert_eq!(vm.step(1), StepResult::Yielded);
+        assert_eq!((vm.pc, vm.sp), (4, 2));
+        assert_eq!(vm.stack[1], JsValue::ZERO);
+        vm.stop_at_pc = 6;
+        assert_eq!(vm.step(1), StepResult::Done(JsValue::UNDEFINED));
+        assert_eq!((vm.pc, vm.sp), (6, 3));
+        assert_eq!(vm.stack[2], JsValue::from_i32(42));
+        assert_eq!(vm.step(1), StepResult::Done(JsValue::UNDEFINED));
+        assert_eq!((vm.pc, vm.sp), (6, 3));
+    }
+
+    #[test]
     fn vm_host_call_trampoline_roundtrip() {
         let mut vm = Vm::new();
         vm.define_global("hostAdd", JsValue::from_host(77));

@@ -17,12 +17,41 @@ impl ActiveProgram<'_> {
         self.index.slot(pos - self.hints.len())
     }
 
+    /// A literal that is already available, or the position and slot to decode.
+    #[inline(always)]
+    fn literal(&self, pc: usize) -> Result<JsValue, (usize, usize)> {
+        let word = self.code[pc + 1];
+        if word >= 0 {
+            return Ok(if word == 0 && self.hints[pc] == Hint::NegativeZero {
+                JsValue::from_f64(-0.0)
+            } else {
+                JsValue::from_i32(word)
+            });
+        }
+        let pos = (word & i32::MAX) as usize;
+        let slot = self.slot(pos);
+        let value = self.pool[slot];
+        if value.is_empty() { Err((pos, slot)) } else { Ok(value) }
+    }
+
     /// The caller has already identified a pool operand. An empty slot means
     /// this instruction must take the normal path to decode it first.
     #[inline(always)]
     fn cached(&self, operand: usize) -> JsValue {
         self.pool[self.slot((self.code[operand] & i32::MAX) as usize)]
     }
+}
+
+// These borrows end whenever a call could have changed or reclaimed a program.
+macro_rules! active_program {
+    ($vm:ident) => {{
+        if $vm.prog_id == 0 {
+            ActiveProgram { code: &$vm.code, hints: &$vm.hints, pool: &$vm.pool, index: &$vm.pool_index }
+        } else {
+            let p = &$vm.extra_programs[$vm.prog_id - 1];
+            ActiveProgram { code: &p.code, hints: &p.hints, pool: &p.pool, index: &p.pool_index }
+        }
+    }};
 }
 
 impl Vm {
@@ -50,11 +79,30 @@ impl Vm {
     }
 
     /// Execute up to `fuel` VM instructions in a flat non-reentrant dispatch loop.
-    ///
+    #[inline]
+    pub fn step(&mut self, fuel: u32) -> StepResult {
+        self.uncaught = None;
+        // A single literal needs no dispatch loop, unless decoding, stack growth or
+        // a pending stop requires the full interpreter.
+        if fuel == 1 && !self.must_watch_pc() && self.sp < self.stack.len() {
+            let program = active_program!(self);
+            if program.code[self.pc] == op::LITERAL {
+                if let Ok(value) = program.literal(self.pc) {
+                    self.stack[self.sp] = value;
+                    self.sp += 1;
+                    self.pc += 2;
+                    return StepResult::Yielded;
+                }
+            }
+        }
+        self.dispatch(fuel)
+    }
+
     /// Only the common cases of common opcodes live here; everything else goes through
     /// `step_slow`. Keep this function small: engines give up on optimizing very large functions,
     /// and when every opcode body was inlined here all bytecode ran at baseline-compiler speed.
-    pub fn step(&mut self, mut fuel: u32) -> StepResult {
+    #[inline(never)]
+    fn dispatch(&mut self, mut fuel: u32) -> StepResult {
         let mut pc = self.pc;
         let mut sp = self.sp;
         let mut scope = self.scope;
@@ -103,21 +151,7 @@ impl Vm {
             }};
         }
 
-        // These borrows end whenever a call could have changed or reclaimed a program.
-        macro_rules! active_program {
-            () => {{
-                if self.prog_id == 0 {
-                    ActiveProgram { code: &self.code, hints: &self.hints, pool: &self.pool, index: &self.pool_index }
-                } else {
-                    let p = &self.extra_programs[self.prog_id - 1];
-                    ActiveProgram { code: &p.code, hints: &p.hints, pool: &p.pool, index: &p.pool_index }
-                }
-            }};
-        }
-        let mut program = active_program!();
-        // An opaque function pointer keeps LLVM and wasm-opt from inlining the only call.
-        self.uncaught = None;
-        let step_slow: fn(&mut Self) -> StepResult = core::hint::black_box(Self::step_slow);
+        let mut program = active_program!(self);
 
         // Whether reaching some `pc` ends or suspends execution. This only changes in callees.
         let mut watch_pc = self.must_watch_pc();
@@ -136,7 +170,7 @@ impl Vm {
                 sp = self.sp;
                 scope = self.scope;
                 watch_pc = self.must_watch_pc();
-                program = active_program!();
+                program = active_program!(self);
             }};
         }
 
@@ -161,7 +195,7 @@ impl Vm {
                 pc = $addr;
                 if pc < $op_pc {
                     maybe_gc!();
-                    program = active_program!();
+                    program = active_program!(self);
                 }
             }};
         }
@@ -209,7 +243,7 @@ impl Vm {
                             pc = op_pc + 19;
                             fuel -= 11;
                             maybe_gc!();
-                            program = active_program!();
+                            program = active_program!(self);
                             continue;
                         }
                     }
@@ -252,7 +286,7 @@ impl Vm {
                             // The current program roots the names, the callee roots its home and
                             // all arguments and the receiver are still in the current frame.
                             maybe_gc!();
-                            program = active_program!();
+                            program = active_program!(self);
                             self.strict = strict;
                             local = Some(env);
                             fuel -= ((end - op_pc) / 2) as u32;
@@ -260,21 +294,13 @@ impl Vm {
                             continue;
                         }
                     }
-                    let value = match hint {
-                        _ if word < 0 => {
-                            let pos = (word & 0x7fff_ffff) as usize;
-                            let slot = program.slot(pos);
-                            let cached = program.pool[slot];
-                            if cached.is_empty() {
-                                let value = self.decode_pool_literal(self.prog_id, pos, slot);
-                                program = active_program!();
-                                value
-                            } else {
-                                cached
-                            }
+                    let value = match program.literal(op_pc) {
+                        Ok(value) => value,
+                        Err((pos, slot)) => {
+                            let value = self.decode_pool_literal(self.prog_id, pos, slot);
+                            program = active_program!(self);
+                            value
                         }
-                        Hint::NegativeZero => JsValue::from_f64(-0.0),
-                        _ => JsValue::from_i32(word),
                     };
                     push!(value);
                     if hint != Hint::Property || fuel == 0 || watch_pc {
@@ -349,7 +375,7 @@ impl Vm {
                     }
                     self.remember_scope(op_pc, &env);
                     scope = self.heap.alloc(HeapObj::Env(env));
-                    program = active_program!();
+                    program = active_program!(self);
                     continue;
                 }
                 op::LEAVE_SCOPE => {
@@ -385,7 +411,7 @@ impl Vm {
                         let key = program.cached(op_pc + 2);
                         if let Some(name) = key.as_str() {
                             let value = self.fast_get_name(scope, name, local.as_ref());
-                            program = active_program!();
+                            program = active_program!(self);
                             if let Some(value) = value {
                                 push!(value);
                                 pc = op_pc + 4;
@@ -441,7 +467,7 @@ impl Vm {
                 op::SET | op::SET_KEEP_CTX => {
                     let val = self.stack[sp - 1];
                     if self.fast_set(self.stack[sp - 3], self.stack[sp - 2], val) {
-                        program = active_program!();
+                        program = active_program!(self);
                         sp -= 2;
                         if op == op::SET {
                             self.stack[sp - 1] = val;
@@ -484,14 +510,14 @@ impl Vm {
                     materialize!();
                     sp -= 4;
                     self.enter_try(scope, sp);
-                    program = active_program!();
+                    program = active_program!(self);
                     continue;
                 }
                 op::EXIT_TRY_CATCH_FINALLY => {
                     if let Some(registers) = self.leave_try() {
                         (pc, sp, scope) = registers;
                         local = None;
-                        program = active_program!();
+                        program = active_program!(self);
                         continue;
                     }
                 }
@@ -508,7 +534,7 @@ impl Vm {
                     && fuel >= 12 && program.hints[op_pc] == Hint::IteratorValue =>
                 {
                     if let Some(consumed) = self.next_loop_value(scope, sp) {
-                        program = active_program!();
+                        program = active_program!(self);
                         if consumed {
                             sp -= 4;
                             pc = op_pc + 16;
@@ -524,7 +550,7 @@ impl Vm {
                     let key = if op == op::ENTRY_IS_DONE { self.wk.done } else { self.wk.value };
                     if let Some(r) = self.stack[sp - 1].as_obj() {
                         if let Some(v) = self.fast_get_chain(r, key) {
-                            program = active_program!();
+                            program = active_program!(self);
                             self.stack[sp - 1] = if op == op::ENTRY_IS_DONE { JsValue::from_bool(self.is_truthy(v)) } else { v };
                             continue;
                         }
@@ -532,7 +558,7 @@ impl Vm {
                 }
                 op::GET | op::GET_KEEP_CTX => {
                     if let Some(val) = self.fast_get(self.stack[sp - 2], self.stack[sp - 1]) {
-                        program = active_program!();
+                        program = active_program!(self);
                         if op == op::GET {
                             sp -= 2;
                         }
@@ -573,7 +599,7 @@ impl Vm {
                                     continue;
                                 }
                             } else if let Some(result) = self.fast_leaf_call(callee, this_val, arg_start, count) {
-                                program = active_program!();
+                                program = active_program!(self);
                                 sp = ret_dst + 1;
                                 self.stack[ret_dst] = result;
                                 if crate::limits::slice_is_over() {
@@ -597,7 +623,7 @@ impl Vm {
                 }
                 op::ARRAY_LITERAL | op::OBJECT_LITERAL => {
                     maybe_gc!();
-                    program = active_program!();
+                    program = active_program!(self);
                     let obj = if op == op::ARRAY_LITERAL {
                         HeapObj::Array(JsArray::new(Some(self.realm.array_proto)))
                     } else {
@@ -696,7 +722,7 @@ impl Vm {
             self.sp = sp;
             self.scope = scope;
             self.ensure_stack(sp + 8);
-            let result = step_slow(self);
+            let result = self.step_slow();
             if let Some(err) = self.uncaught.take() {
                 self.last_error = err;
                 self.fuel_left = fuel;

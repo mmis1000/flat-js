@@ -111,6 +111,7 @@ mod variables;
 impl Vm {
     /// Execute the single instruction at `self.pc`, covering every opcode that `step` does not fully handle.
     /// Returns `Yielded` when `step` should go on with the next instruction.
+    #[inline(never)]
     pub(super) fn step_slow(&mut self) -> StepResult {
         let op = if self.prog_id == 0 {
             self.code[self.pc]

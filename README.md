@@ -235,7 +235,7 @@ It runs the same bytecode. Calls of script functions, also from getters, proxy t
 
 The Rust VM recognizes common instruction sequences when it loads a program. It runs them together when the fuel budget and debugger allow it. Each original instruction remains a valid stopping point. The VM keeps eligible local scopes on the Rust stack until a reference can escape or execution pauses. Portable snapshots store the original program and rebuild its caches on restore.
 
-After building both the package and the Rust VM, run `node scripts/bench-rust-runtime.cjs` to measure execution time and startup memory. Pass the path to an older `.wasm` file to alternate the two builds on the same bytecode. Each case checks its result against Node. Set `ROUNDS` to change the sample count or `FILTER` to select case names with a regular expression.
+After building both the package and the Rust VM, run `node scripts/bench-rust-runtime.cjs` to measure execution time and startup memory. Pass the path to an older `.wasm` file to alternate the two builds on the same bytecode. Each case checks its result against Node. Set `ROUNDS` to change the sample count or `FILTER` to select case names with a regular expression. Set `FUEL=1` to measure one instruction per VM call, the slice size used by the Rust arena. The default is 1,000,000 instructions per call.
 
 ### TypeScript runtime
 

@@ -41,7 +41,7 @@ function run(vm, words, expected) {
     writeWords(vm.exp, Program.Extra, words)
     assert.equal(vm.exp.vm_prepare_extra(0, words.length), 0)
     const start = performance.now()
-    const result = vm.runToCompletion(1000000)
+    const result = vm.runToCompletion(fuel)
     const ms = performance.now() - start
     assert.equal(result, expected)
     return ms
@@ -55,11 +55,14 @@ function median(times) {
 
 const rounds = Number(process.env.ROUNDS || 7)
 assert(Number.isSafeInteger(rounds) && rounds > 0, 'ROUNDS must be a positive integer')
+const fuel = Number(process.env.FUEL || 1_000_000)
+assert(Number.isInteger(fuel) && fuel > 0 && fuel <= 0xffff_ffff, 'FUEL must be a positive 32-bit unsigned integer')
 const filter = new RegExp(process.env.FILTER || '')
 const paths = process.argv.slice(2).map(file => path.resolve(file))
 paths.push(path.resolve(__dirname, '../lib/wasm-lab/core-rust-linear.wasm'))
 const vms = paths.map(file => new RustVmSession(file, { randomSeed: 1n }))
 console.log('Builds in order', paths)
+console.log('Instructions per slice', fuel)
 console.log('VM bytes at startup', vms.map(vm => vm.exp.vm_memory_used()))
 for (const [name, body] of Object.entries(cases)) {
     if (!filter.test(name)) continue
