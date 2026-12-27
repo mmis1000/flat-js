@@ -178,7 +178,7 @@ function testRuntimeThrows(
             const context = ctxProvider(results)
 
             runtime.run(program, 0, fakeGlobalThis, [context], undefined, [], compiler.compile)
-        }).toThrowError(error)
+        }).toThrow(error)
     })
 }
 
@@ -284,7 +284,7 @@ test('Runtime: web-compat bad left hand call assignment targets', () => {
 
         expect(() => {
             runtime.run(program, 0, fakeGlobalThis, [printProvider(results)], undefined, [], compiler.compile)
-        }).toThrowError(ReferenceError)
+        }).toThrow(ReferenceError)
         expect(results).toEqual(expectedResults)
     }
 })

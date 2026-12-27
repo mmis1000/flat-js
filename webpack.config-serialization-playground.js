@@ -24,7 +24,7 @@ module.exports = {
       },
       {
         test: /\.ttf$/,
-        use: ['file-loader'],
+        type: 'asset/resource',
       },
       {
         test: /\.tsx?$/,
@@ -35,6 +35,9 @@ module.exports = {
             appendTsSuffixTo: [/\.vue$/],
             compilerOptions: {
               ignoreDeprecations: '6.0',
+              // The ES build of Monaco is only found through a real `import`
+              module: 'esnext',
+              moduleResolution: 'bundler',
             },
           },
         },

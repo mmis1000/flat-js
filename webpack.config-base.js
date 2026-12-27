@@ -32,7 +32,7 @@ module.exports = (dev = false) => ({
         },
         {
           test: /\.ttf$/,
-          use: ['file-loader']
+          type: 'asset/resource',
         },
         {
           test: /\.wasm$/,
@@ -45,6 +45,8 @@ module.exports = (dev = false) => ({
             options: {
               configFile: path.resolve(__dirname, 'web/tsconfig.json'),
               transpileOnly: dev,
+              // The ES build of Monaco is only found through a real `import`
+              compilerOptions: { module: 'esnext', moduleResolution: 'bundler' },
               appendTsSuffixTo: [/\.vue$/]
             },
           },
@@ -60,7 +62,8 @@ module.exports = (dev = false) => ({
     },
     plugins: [
       new VueLoaderPlugin(),
-      ...(dev ? [] : [new MiniCssExtractPlugin()]),
+      // The parts of Monaco import its style sheets in different orders. Their rules do not overlap.
+      ...(dev ? [] : [new MiniCssExtractPlugin({ ignoreOrder: true })]),
       new HtmlWebpackPlugin({
         template: path.join(__dirname, 'web/index.html'),
         filename: 'index.html',
