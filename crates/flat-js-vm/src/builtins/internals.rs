@@ -479,6 +479,7 @@ pub fn make_stdlib_internals(
     def_method(heap, strings, function_proto, obj, "typedArrayFind", B_VM_TYPED_ARRAY_FIND, 5);
     def_method(heap, strings, function_proto, obj, "typedArrayReverse", B_VM_TYPED_ARRAY_REVERSE, 1);
     def_method(heap, strings, function_proto, obj, "typedArrayJoin", B_VM_TYPED_ARRAY_JOIN, 2);
+    def_method(heap, strings, function_proto, obj, "sharesMemory", B_VM_SHARES_MEMORY, 2);
     def_method(heap, strings, function_proto, obj, "replaceText", B_VM_REPLACE_TEXT, 4);
     def_method(heap, strings, function_proto, obj, "isConstructor", B_VM_IS_CONSTRUCTOR, 1);
     obj

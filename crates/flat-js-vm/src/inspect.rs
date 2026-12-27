@@ -300,7 +300,7 @@ impl Inspector<'_> {
                 };
                 self.with_props(r, &or("Promise"), BRACES, vec![state])
             }
-            HeapObj::WeakMap(_) => self.with_props(r, &or("WeakMap"), BRACES, vec!["<items unknown>".to_string()]),
+            HeapObj::WeakMap(w) => self.with_props(r, &or(if w.is_set { "WeakSet" } else { "WeakMap" }), BRACES, vec!["<items unknown>".to_string()]),
             _ => {
                 let prefix = self.tagged(r, &name);
                 self.with_props(r, &prefix, BRACES, Vec::new())

@@ -246,6 +246,8 @@ if (taProto && taProto !== Object.prototype) {
         const C = taDefaultCtor(this);
         const out = new C(len);
         copyElements(out, 0, this, 0, len);
+        // Elements that a conversion above removed read as undefined, which is no BigInt
+        for (let i = curLen; i < len; i++) out[i] = undefined;
         out[k] = val;
         return out;
     }, 2);
@@ -362,8 +364,8 @@ if (taProto && taProto !== Object.prototype) {
         const targetLen = validateTypedArray(this);
         if (slotOf(source) === "TypedArray") {
             const srcLen = validateTypedArray(source);
-            if (holdsBigInt(this) !== holdsBigInt(source)) throw new TypeErrorCtor("Cannot mix BigInt and other types");
             if (srcLen + targetOffset > targetLen) throw new RangeErrorCtor("Source is too large");
+            if (holdsBigInt(this) !== holdsBigInt(source)) throw new TypeErrorCtor("Cannot mix BigInt and other types");
             copyElements(this, targetOffset, source, 0, srcLen);
         } else {
             const src = toObj(source);
@@ -444,11 +446,13 @@ if (taProto && taProto !== Object.prototype) {
             const bpe = NativeTA.BYTES_PER_ELEMENT;
             const WrappedTA = function (arg0, arg1, arg2) {
                 if (new.target === undefined) throw new TypeErrorCtor("Constructor " + taName + " requires 'new'");
-                if (!isObj(arg0)) {
-                    const len = toIndex(arg0);
-                    return withProto(new NativeTA(len), new.target);
-                }
+                const len0 = isObj(arg0) ? undefined : toIndex(arg0);
                 const proto = new.target === WrappedTA ? concreteProto : protoFor(new.target, concreteProto);
+                if (len0 !== undefined) {
+                    const empty = new NativeTA(len0);
+                    if (proto !== concreteProto) rawSetProto(empty, proto);
+                    return empty;
+                }
                 const kind = slotOf(arg0);
                 let inst;
                 if (kind === "TypedArray") {
@@ -475,10 +479,6 @@ if (taProto && taProto !== Object.prototype) {
                 if (proto !== concreteProto) rawSetProto(inst, proto);
                 return inst;
             };
-            function withProto(inst, newTarget) {
-                if (newTarget !== WrappedTA) rawSetProto(inst, protoFor(newTarget, concreteProto));
-                return inst;
-            }
             __vm__.setMeta(WrappedTA, taName, 3, true);
             Object.setPrototypeOf(WrappedTA, taCtor);
             defineProperty(WrappedTA, "prototype", { value: concreteProto, writable: false, enumerable: false, configurable: false });
@@ -534,18 +534,12 @@ if (typeof Uint8Array === "function") {
         if (maxBytes === 0) return { read, written };
         const chunk = [0, 0, 0, 0];
         let chunkLen = 0;
-        let chunkStart = 0;
         while (i < len) {
             const cc = vmCall(strCharCodeAt, str, i);
             if (isAsciiWs(cc)) { i++; continue; }
             if (cc === 61) { // '='
                 if (chunkLen < 2) {
                     throw new SyntaxErrorCtor("Invalid base64 padding");
-                }
-                // Check remaining space before consuming padding
-                const needed = chunkLen === 2 ? 1 : 2;
-                if (maxBytes >= 0 && written + needed > maxBytes) {
-                    return { read: chunkStart, written };
                 }
                 i++;
                 if (chunkLen === 2) {
@@ -578,18 +572,12 @@ if (typeof Uint8Array === "function") {
             if (v === -1) {
                 throw new SyntaxErrorCtor("Invalid character in base64 string");
             }
-            if (chunkLen === 0) {
-                if (maxBytes >= 0 && written >= maxBytes) {
-                    return { read, written };
-                }
-                chunkStart = i;
-            }
+            // Another character would give a byte for which there is no room
+            const remaining = maxBytes - written;
+            if (remaining === 1 && chunkLen === 2 || remaining === 2 && chunkLen === 3) return { read, written };
             chunk[chunkLen++] = v;
             i++;
             if (chunkLen === 4) {
-                if (maxBytes >= 0 && written + 3 > maxBytes) {
-                    return { read, written };
-                }
                 outArr[written++] = (chunk[0] << 2) | (chunk[1] >> 4);
                 outArr[written++] = ((chunk[1] & 0x0F) << 4) | (chunk[2] >> 2);
                 outArr[written++] = ((chunk[2] & 0x03) << 6) | chunk[3];
@@ -609,10 +597,6 @@ if (typeof Uint8Array === "function") {
         }
         if (lastChunkHandling === "strict") {
             throw new SyntaxErrorCtor("Missing base64 padding in strict mode");
-        }
-        const needed = chunkLen === 2 ? 1 : 2;
-        if (maxBytes >= 0 && written + needed > maxBytes) {
-            return { read, written };
         }
         if (chunkLen === 2) {
             outArr[written++] = (chunk[0] << 2) | (chunk[1] >> 4);

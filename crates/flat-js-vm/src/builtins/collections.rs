@@ -2,6 +2,13 @@
 
 use super::*;
 
+fn weak_collection(v: JsValue, is_set: bool, heap: &mut Heap) -> Option<&mut JsWeakMap> {
+    match heap.get_mut(v.as_obj()?) {
+        HeapObj::WeakMap(w) if w.is_set == is_set => Some(w),
+        _ => None,
+    }
+}
+
 /// `WeakRef`, `WeakMap`, `WeakSet`, `FinalizationRegistry` and `DisposableStack`
 pub(super) fn call_weak(
     id: u16,
@@ -37,10 +44,10 @@ pub(super) fn call_weak(
             Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "WeakRef.prototype.deref called on incompatible receiver"))
         }
         B_WEAKSET_CTOR => {
-            Ok(JsValue::from_obj(heap.alloc(HeapObj::WeakMap(JsWeakMap::new(Some(realm.weakset_proto))))))
+            Ok(JsValue::from_obj(heap.alloc(HeapObj::WeakMap(JsWeakMap { is_set: true, ..JsWeakMap::new(Some(realm.weakset_proto)) }))))
         }
         B_WEAKSET_ADD => {
-            let Some(HeapObj::WeakMap(w)) = this_val.as_obj().map(|r| heap.get_mut(r)) else {
+            let Some(w) = weak_collection(this_val, true, heap) else {
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Method WeakSet.prototype.add called on incompatible receiver"));
             };
             if let Some((table, id)) = w.place_mut(arg(0)).filter(|_| can_be_held_weakly(arg(0), symbols)) {
@@ -50,13 +57,13 @@ pub(super) fn call_weak(
             Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Invalid value used in weak set"))
         }
         B_WEAKSET_HAS => {
-            let Some(HeapObj::WeakMap(w)) = this_val.as_obj().map(|r| heap.get_mut(r)) else {
+            let Some(w) = weak_collection(this_val, true, heap) else {
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Method WeakSet.prototype.has called on incompatible receiver"));
             };
             Ok(JsValue::from_bool(w.place(arg(0)).is_some_and(|(table, id)| table.get(id).is_some())))
         }
         B_WEAKSET_DELETE => {
-            let Some(HeapObj::WeakMap(w)) = this_val.as_obj().map(|r| heap.get_mut(r)) else {
+            let Some(w) = weak_collection(this_val, true, heap) else {
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Method WeakSet.prototype.delete called on incompatible receiver"));
             };
             Ok(JsValue::from_bool(w.place_mut(arg(0)).is_some_and(|(table, id)| table.delete(id))))
@@ -64,13 +71,13 @@ pub(super) fn call_weak(
         // --- WeakMap ---
         B_WEAKMAP_CTOR => Ok(JsValue::from_obj(heap.alloc(HeapObj::WeakMap(JsWeakMap::new(Some(realm.weakmap_proto)))))),
         B_WEAKMAP_GET => {
-            let Some(HeapObj::WeakMap(w)) = this_val.as_obj().map(|r| heap.get_mut(r)) else {
+            let Some(w) = weak_collection(this_val, false, heap) else {
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Method WeakMap.prototype.get called on incompatible receiver"));
             };
             Ok(w.place(arg(0)).and_then(|(table, id)| table.get(id)).unwrap_or(JsValue::UNDEFINED))
         }
         B_WEAKMAP_SET => {
-            let Some(HeapObj::WeakMap(w)) = this_val.as_obj().map(|r| heap.get_mut(r)) else {
+            let Some(w) = weak_collection(this_val, false, heap) else {
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Method WeakMap.prototype.set called on incompatible receiver"));
             };
             if let Some((table, id)) = w.place_mut(arg(0)).filter(|_| can_be_held_weakly(arg(0), symbols)) {
@@ -80,13 +87,13 @@ pub(super) fn call_weak(
             Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Invalid value used as weak map key"))
         }
         B_WEAKMAP_HAS => {
-            let Some(HeapObj::WeakMap(w)) = this_val.as_obj().map(|r| heap.get_mut(r)) else {
+            let Some(w) = weak_collection(this_val, false, heap) else {
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Method WeakMap.prototype.has called on incompatible receiver"));
             };
             Ok(JsValue::from_bool(w.place(arg(0)).is_some_and(|(table, id)| table.get(id).is_some())))
         }
         B_WEAKMAP_DELETE => {
-            let Some(HeapObj::WeakMap(w)) = this_val.as_obj().map(|r| heap.get_mut(r)) else {
+            let Some(w) = weak_collection(this_val, false, heap) else {
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Method WeakMap.prototype.delete called on incompatible receiver"));
             };
             Ok(JsValue::from_bool(w.place_mut(arg(0)).is_some_and(|(table, id)| table.delete(id))))

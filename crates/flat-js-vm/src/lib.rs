@@ -256,6 +256,8 @@ pub extern "C" fn vm_set_time_zone(handle: u32, length: u32) -> i32 {
         let Some(slot) = get_slot_mut(handle) else { return STATUS_ERROR };
         let name = slot.io_buf.get(..length as usize).and_then(|bytes| core::str::from_utf8(bytes).ok());
         let Some(index) = name.and_then(temporal::find_zone) else { return STATUS_ERROR };
+        // The own zone of a system has a primary name
+        let index = time_data::ZONE_NAMES[index].1 as usize;
         slot.vm.heap.time_zone = Some(index).filter(|&i| time_data::ZONE_NAMES[i].0 != "UTC");
         STATUS_DONE
     }

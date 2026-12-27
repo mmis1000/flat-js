@@ -33,6 +33,9 @@ pub(super) fn call_loop(
             let (Some(to), Some(from)) = (object, arg(2).as_obj()) else { return Ok(JsValue::FALSE) };
             JsValue::from_bool(copy(to, number(1), from, number(3), number(4), arg(5) == JsValue::TRUE, heap))
         }
+        B_VM_SHARES_MEMORY => {
+            JsValue::from_bool(matches!((object, arg(1).as_obj()), (Some(a), Some(b)) if shares_memory(a, b, heap)))
+        }
         B_VM_TYPED_ARRAY_FILL => {
             if let Some(View { buffer, kind, start, len }) = object.and_then(|r| view(r, heap)) {
                 let size = kind.elem_size();
@@ -149,15 +152,21 @@ pub(super) fn number_at(data: &[u8], at: usize, kind: TypedArrayKind) -> f64 {
 /// How many elements are copied at once from one buffer to another
 const COPY_PIECE: usize = 4096;
 
-/// Copies `count` elements. With `forward`, elements that were written may be read again, and that is not done here:
-/// false means that the caller has to copy them one by one.
+/// Whether two buffer objects are for the same memory
+pub(super) fn shares_memory(a: GcRef, b: GcRef, heap: &Heap) -> bool {
+    a == b || matches!((heap.get(a), heap.get(b)), (HeapObj::ArrayBuffer(a), HeapObj::ArrayBuffer(b)) if a.data.is_same(&b.data))
+}
+
+/// Copies `count` elements. With `forward`, elements that were written are read again.
+/// False means that the caller has to copy them one by one.
 fn copy(to: GcRef, to_index: usize, from: GcRef, from_index: usize, count: usize, forward: bool, heap: &mut Heap) -> bool {
     let (Some(target), Some(source)) = (view(to, heap), view(from, heap)) else { return true };
     let count = count.min(target.len.saturating_sub(to_index)).min(source.len.saturating_sub(from_index));
     if count == 0 {
         return true;
     }
-    if (forward && target.buffer == source.buffer) || is_big(target.kind) != is_big(source.kind) {
+    let is_same_memory = shares_memory(target.buffer, source.buffer, heap);
+    if (forward && is_same_memory && target.kind != source.kind) || is_big(target.kind) != is_big(source.kind) {
         return false;
     }
     let (to_size, from_size) = (target.kind.elem_size(), source.kind.elem_size());
@@ -167,8 +176,15 @@ fn copy(to: GcRef, to_index: usize, from: GcRef, from_index: usize, count: usize
     if !limits::spend(if raw { count as u64 * to_size as u64 / 16 } else { count as u64 / 2 }) {
         return true;
     }
-    // What was written must not be read again, so only another buffer can be copied in pieces
-    let piece = if target.buffer == source.buffer { count } else { count.min(COPY_PIECE) };
+    if forward && is_same_memory {
+        let HeapObj::ArrayBuffer(b) = heap.get_mut(target.buffer) else { return true };
+        for i in 0..count * to_size {
+            b.data[to_start + i] = b.data[from_start + i];
+        }
+        return true;
+    }
+    // What was written must not be read again, so only other memory can be copied in pieces
+    let piece = if is_same_memory { count } else { count.min(COPY_PIECE) };
     if !limits::fits(piece * from_size) {
         limits::exceed(Exceeded::Memory);
         return true;

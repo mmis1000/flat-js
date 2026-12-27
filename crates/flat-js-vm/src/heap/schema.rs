@@ -39,7 +39,7 @@ portable_struct! {
     JsBigInt { neg, limbs }
     JsMap { entries, proto, props }
     JsSet { entries, proto, props }
-    JsWeakMap { objects: ByObject, symbols: BySymbol, proto, props }
+    JsWeakMap { objects: ByObject, symbols: BySymbol, is_set, proto, props }
     JsArrayBuffer { data, max_byte_length, shared, detached, immutable, proto }
     JsTypedArray { buffer, kind, byte_offset, length, length_tracking, proto, props }
     JsDataView { buffer, byte_offset, byte_length, length_tracking, proto, props }

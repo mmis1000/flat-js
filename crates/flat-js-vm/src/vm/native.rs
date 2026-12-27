@@ -824,10 +824,10 @@ impl Vm {
                     use crate::builtins::{B_MAP_ITER_NEXT, B_SET_ITER_NEXT};
                     let ok = match this_val.as_obj().map(|r| self.heap.get(r)) {
                         Some(HeapObj::Iterator(it)) => match (&it.kind, id) {
-                            (_, B_ITER_NEXT) => true,
+                            (JsIterKind::Array(_) | JsIterKind::ArrayKeys(_) | JsIterKind::ArrayEntries(_), i) => i == B_ITER_NEXT,
                             (JsIterKind::Map(_) | JsIterKind::MapKeys(_) | JsIterKind::MapValues(_), i) => i == B_MAP_ITER_NEXT,
                             (JsIterKind::Set(_) | JsIterKind::SetEntries(_), i) => i == B_SET_ITER_NEXT,
-                            (JsIterKind::String(_), i) => i != B_MAP_ITER_NEXT && i != B_SET_ITER_NEXT,
+                            (JsIterKind::String(_), i) => i == crate::builtins::B_STRING_ITER_NEXT,
                             _ => false,
                         },
                         _ => false,

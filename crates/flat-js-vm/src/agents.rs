@@ -21,6 +21,14 @@ impl Bytes {
         matches!(self, Bytes::Shared(data) if Rc::strong_count(data) > 1)
     }
 
+    /// Whether these are the same bytes, not only equal ones
+    pub fn is_same(&self, other: &Bytes) -> bool {
+        match (self, other) {
+            (Bytes::Shared(a), Bytes::Shared(b)) => Rc::ptr_eq(a, b),
+            _ => core::ptr::eq(self, other),
+        }
+    }
+
     pub fn take(&mut self) -> Vec<u8> {
         core::mem::take(&mut **self)
     }

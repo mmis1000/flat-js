@@ -369,11 +369,12 @@
     let joining = null;
     function joinWith(O, sep, elementToString) {
         for (let j = joining; j !== null; j = j.up) if (j.O === O) return "";
+        // Only an element can make a cycle
+        const len = toLen(O.length);
+        const separator = sep === undefined ? "," : toStr(sep);
         const saved = joining;
         joining = { __proto__: null, O, up: saved };
         try {
-            const len = toLen(O.length);
-            const separator = sep === undefined ? "," : toStr(sep);
             let out = "";
             for (let k = 0; k < len; k++) {
                 if (k > 0) out += separator;

@@ -86,11 +86,12 @@ pub(super) fn call_array_buffer(
                 let x = to_number_checked(arg(0), heap, strings, wk, realm)?;
                 if x.is_nan() { 0.0 } else { x.trunc() }
             };
-            if !n.is_finite() || n < 0.0 || (n as usize) > max_len {
-                return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Invalid resize length"));
-            }
             if detached {
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot resize a detached ArrayBuffer"));
+            }
+            let is_shrunk_shared = matches!(heap.get(r), HeapObj::ArrayBuffer(ab) if ab.shared && n < ab.data.len() as f64);
+            if !(0.0..=max_len as f64).contains(&n) || is_shrunk_shared {
+                return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Invalid resize length"));
             }
             let new_len = n as usize;
             if !crate::limits::has_memory(new_len * 2) {
@@ -121,10 +122,10 @@ pub(super) fn call_array_buffer(
             } else {
                 let n = to_number_checked(arg(0), heap, strings, wk, realm)?;
                 let n = if n.is_nan() { 0.0 } else { n.trunc() };
-                if !(0.0..=64.0 * 1024.0 * 1024.0).contains(&n) {
+                if !(0.0..=9007199254740991.0).contains(&n) {
                     return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Invalid array buffer length"));
                 }
-                Some(n as usize)
+                Some(n)
             };
             let HeapObj::ArrayBuffer(ab) = heap.get(r) else { unreachable!() };
             if ab.detached {
@@ -134,10 +135,11 @@ pub(super) fn call_array_buffer(
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot transfer an immutable ArrayBuffer"));
             }
             let max_byte_length = if id == B_AB_TRANSFER { ab.max_byte_length } else { None };
-            let new_len = new_len.unwrap_or(ab.data.len());
-            if max_byte_length.map_or(false, |m| new_len > m) {
+            let new_len = new_len.unwrap_or(ab.data.len() as f64);
+            if new_len > max_byte_length.map_or(64.0 * 1024.0 * 1024.0, |m| m as f64) {
                 return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Invalid array buffer length"));
             }
+            let new_len = new_len as usize;
             if new_len > ab.data.len() && !crate::limits::has_memory(new_len) {
                 return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Array buffer allocation failed"));
             }

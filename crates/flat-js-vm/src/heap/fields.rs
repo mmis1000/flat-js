@@ -294,8 +294,9 @@ impl Heap {
                 }
             }
             HeapObj::WeakMap(w) => {
-                let JsWeakMap { objects, symbols, proto, props } = w;
+                let JsWeakMap { objects, symbols, is_set, proto, props } = w;
                 f.proto(*proto);
+                f.raw("set", &[*is_set as u64]);
                 f.opt_props(props);
                 f.table(objects, |id| JsValue::from_obj(GcRef(id)));
                 f.table(symbols, JsValue::from_sym);

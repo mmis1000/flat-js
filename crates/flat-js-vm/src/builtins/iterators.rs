@@ -69,8 +69,8 @@ pub(super) fn call_iterator(
         }
         B_ITER_SELF => Ok(this_val),
         B_ARRAY_VALUES | B_ARRAY_KEYS | B_ARRAY_ENTRIES => {
-            let Some(ar) = this_val.as_obj() else {
-                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Array iterator requires an object"));
+            let Some(ar) = to_object(this_val, heap, strings, wk, realm).as_obj() else {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot convert undefined or null to object"));
             };
             let kind = match id {
                 B_ARRAY_KEYS => JsIterKind::ArrayKeys(ar),

@@ -645,7 +645,7 @@ impl Vm {
                 if invoke_type == INVOKE_CONSTRUCT && eff_new_target != callee_val && !matches!(id, B_PROXY_CTOR | B_SYMBOL_CTOR | B_BIGINT_CTOR) {
                     use crate::builtins::*;
                     // These check their arguments before they read the prototype
-                    let is_strict_first = matches!(id, B_WEAKREF_CTOR | B_FIN_REG_CTOR | B_FUNCTION_CTOR | B_GENERATOR_FUNCTION_CTOR
+                    let is_strict_first = matches!(id, B_NUMBER_CTOR | B_STRING_CTOR | B_WEAKREF_CTOR | B_FIN_REG_CTOR | B_FUNCTION_CTOR | B_GENERATOR_FUNCTION_CTOR
                         | B_ASYNC_FUNCTION_CTOR | B_ASYNC_GENERATOR_FUNCTION_CTOR);
                     if let Some(hook) = eff_new_target.as_obj()
                         .filter(|&nt| self.has_exotic_prototype(nt))
@@ -850,13 +850,11 @@ impl Vm {
             B_ARRAY_TO_SPLICED => is_index(0) && is_index(1),
             B_ARRAY_SLICE | B_ARRAY_SPLICE => is_index(0) && is_index(1) && self.has_builtin_array_species(),
             B_ARRAY_CONCAT => {
-                let spreads = |r: GcRef| {
-                    self.heap.own_props(r).is_some_and(|p| prop_list_get(p, PropKey::Sym(SYM_IS_CONCAT_SPREADABLE)).is_some())
-                };
+                let is_spreadable = PropKey::Sym(SYM_IS_CONCAT_SPREADABLE);
                 self.has_builtin_array_species()
                     && args.iter().all(|&v| !v.is_obj() || is_plain(v))
-                    && !spreads(self.realm.array_proto)
-                    && !spreads(self.realm.object_proto)
+                    && self.lookup_proto_prop(Some(self.realm.array_proto), is_spreadable).is_none()
+                    && self.find_proto_proxy(self.realm.array_proto, is_spreadable).is_none()
             }
             B_ARRAY_FLAT => {
                 is_index(0) && self.has_builtin_array_species() && {

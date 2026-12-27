@@ -22,6 +22,7 @@ function bufferSlice(proto, kind, Ctor) {
     };
     const Bytes = Uint8ArrayCtor;
     const setBytes = Bytes.prototype.set;
+    const { sharesMemory } = __vm__;
     return function slice(start, end) {
         live(this);
         const len = rApply(getLength, this, []);
@@ -32,7 +33,7 @@ function bufferSlice(proto, kind, Ctor) {
         const out = new C(size);
         live(out);
         if (!isShared && rApply(isImmutable, out, [])) throw new TypeErrorCtor("Species constructor returned an immutable buffer");
-        if (out === this) throw new TypeErrorCtor("Species constructor returned the same buffer");
+        if (sharesMemory(out, this)) throw new TypeErrorCtor("Species constructor returned the same buffer");
         if (rApply(getLength, out, []) < size) throw new TypeErrorCtor("Species constructor returned a buffer that is too small");
         live(this);
         const now = rApply(getLength, this, []);
@@ -148,7 +149,9 @@ if (typeof SharedArrayBuffer === "function") {
     def(sabProto, "slice", bufferSlice(sabProto, "SharedArrayBuffer", WrappedSAB), 2);
 
     if (typeof nativeSABGrow === "function") {
+        const isGrowable = objectGetOwnPropertyDescriptor(sabProto, "growable").get;
         def(sabProto, "grow", function grow(newLength) {
+            if (!rApply(isGrowable, this, [])) throw new TypeErrorCtor("SharedArrayBuffer is not growable");
             const n = toIndex(newLength);
             return vmCall(nativeSABGrow, this, n);
         }, 1);
@@ -298,20 +301,21 @@ if (typeof DataView === "function") {
             throw new TypeErrorCtor("First argument to DataView constructor must be an ArrayBuffer");
         }
         const offset = dvToIndex(byteOffset);
-        const check = () => {
+        const sizeOf = () => {
             if (!isShared && rApply(dvDetached, buffer, [])) throw new TypeErrorCtor("ArrayBuffer is detached");
-            const size = rApply(isShared ? dvSharedLength : dvBufferLength, buffer, []);
-            if (offset + (viewByteLength === undefined ? 0 : viewByteLength) > size) throw new RangeErrorCtor("Start offset is outside the bounds of the buffer");
+            return rApply(isShared ? dvSharedLength : dvBufferLength, buffer, []);
         };
-        let viewByteLength;
+        const checkEnd = (end, size) => {
+            if (end > size) throw new RangeErrorCtor("Start offset is outside the bounds of the buffer");
+        };
         const hasLen = byteLength !== undefined;
-        check();
-        if (hasLen) {
-            viewByteLength = dvToIndex(byteLength);
-            check();
-        }
+        const size = sizeOf();
+        checkEnd(offset, size);
+        // The length is checked against the size from before its conversion, and again once the prototype is known
+        const viewByteLength = hasLen ? dvToIndex(byteLength) : 0;
+        checkEnd(offset + viewByteLength, size);
         const customProto = new.target === DataViewWrapper ? null : protoFor(new.target, dvProto);
-        if (customProto !== null) check();
+        checkEnd(offset + viewByteLength, sizeOf());
         const dv = hasLen ? new NativeDataView(buffer, offset, viewByteLength) : new NativeDataView(buffer, offset);
         if (customProto !== null) objectSetPrototypeOf(dv, customProto);
         return dv;

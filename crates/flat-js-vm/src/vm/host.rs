@@ -83,8 +83,11 @@ impl Vm {
     /// Once everything else ran, call a `FinalizationRegistry` back for one object that is gone.
     pub(super) fn queue_finalizer(&mut self) {
         let Some((callback, held)) = self.heap.next_finalized() else { return };
+        let request = JsArray::from_vec(vec![callback, held], Some(self.realm.array_proto));
+        let request = JsValue::from_obj(self.heap.alloc(HeapObj::Array(request)));
         let target_promise = self.alloc_promise(0, JsValue::UNDEFINED);
-        self.queue_job(PromiseReaction::Then { target_promise, on_fulfilled: callback.as_obj(), on_rejected: None }, false, held);
+        let on_fulfilled = self.root_hook("[cleanUp]");
+        self.queue_job(PromiseReaction::Then { target_promise, on_fulfilled, on_rejected: None }, false, request);
     }
 
     /// Resume after `StepResult::HostCall` by throwing a JS error value.

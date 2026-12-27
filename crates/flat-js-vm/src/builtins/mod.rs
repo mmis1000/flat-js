@@ -101,7 +101,7 @@ pub fn call_leaf_builtin(
             call_object(id, this_val, args, heap, strings, symbols, wk, realm)
         }
         B_VM_JSON_TEXT | B_VM_WELL_FORMED | B_VM_REPLACE_TEXT | B_VM_TYPED_ARRAY_COPY | B_VM_TYPED_ARRAY_FILL | B_VM_TYPED_ARRAY_FIND
-        | B_VM_TYPED_ARRAY_REVERSE | B_VM_TYPED_ARRAY_JOIN => call_loop(id, this_val, args, heap, strings, symbols, wk, realm),
+        | B_VM_TYPED_ARRAY_REVERSE | B_VM_TYPED_ARRAY_JOIN | B_VM_SHARES_MEMORY => call_loop(id, this_val, args, heap, strings, symbols, wk, realm),
         B_TEXT_ENCODE | B_TEXT_ENCODE_INTO | B_TEXT_DECODE | B_TEXT_TO_BASE64 | B_TEXT_FROM_BASE64
         | B_BYTES_COPY | B_BYTES_TO_TEXT | B_BYTES_RECEIVED | B_KEEP_FOR_MODULE
         | B_CLONE_PLAIN => {

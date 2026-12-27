@@ -176,6 +176,8 @@ pub const B_ASYNC_GEN_THROW: u16 = 476;
 pub const B_VM_CALL: u16 = 477;
 /// `drainAsyncGenerator(generator)`: a `return()` that it handled is done, so go on with what is queued
 pub const B_VM_DRAIN_ASYNC_GEN: u16 = 504;
+/// `sharesMemory(buffer, other)`: whether two buffer objects are for the same bytes
+pub const B_VM_SHARES_MEMORY: u16 = 505;
 pub const B_DATE_TO_DATE_STRING: u16 = 471;
 pub const B_DATE_TO_TIME_STRING: u16 = 472;
 pub const B_DATE_NOW: u16 = 204;

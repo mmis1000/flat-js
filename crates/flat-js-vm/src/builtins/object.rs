@@ -534,6 +534,29 @@ fn check_initialized(
     Ok(())
 }
 
+/// ToObject. Null and undefined stay what they are, for the caller to throw.
+pub(super) fn to_object(v: JsValue, heap: &mut Heap, strings: &mut StringPool, wk: &WellKnownStrings, realm: &Realm) -> JsValue {
+    if v.is_obj() || v.is_nullish() {
+        return v;
+    }
+    let proto = if v.is_number() {
+        realm.number_proto
+    } else if v.is_str() {
+        realm.string_proto
+    } else if v.is_bool() {
+        realm.boolean_proto
+    } else if v.is_sym() {
+        realm.symbol_proto
+    } else if v.is_bigint() {
+        realm.bigint_proto
+    } else {
+        realm.object_proto
+    };
+    let obj = JsValue::from_obj(heap.alloc(HeapObj::Object(JsObject::new_boxed(Some(proto), v))));
+    fill_string_object(heap, strings, wk, obj);
+    obj
+}
+
 /// Gives a String object made by `Vm::box_primitive` the properties of its characters and its length, which it needs before
 /// anything lists or changes its properties. Does nothing to other values.
 pub(crate) fn fill_string_object(heap: &mut Heap, strings: &mut StringPool, wk: &WellKnownStrings, v: JsValue) {
@@ -763,27 +786,10 @@ pub(super) fn call_object(
         // --- Object ---
         B_OBJECT_CTOR => {
             let v = arg(0);
-            if v.is_obj() {
-                Ok(v)
-            } else if v.is_nullish() {
+            if v.is_nullish() {
                 Ok(JsValue::from_obj(heap.alloc(HeapObj::Object(JsObject::new(Some(realm.object_proto))))))
             } else {
-                let proto = if v.is_number() {
-                    realm.number_proto
-                } else if v.is_str() {
-                    realm.string_proto
-                } else if v.is_bool() {
-                    realm.boolean_proto
-                } else if v.is_sym() {
-                    realm.symbol_proto
-                } else if v.is_bigint() {
-                    realm.bigint_proto
-                } else {
-                    realm.object_proto
-                };
-                let obj = JsValue::from_obj(heap.alloc(HeapObj::Object(JsObject::new_boxed(Some(proto), v))));
-                fill_string_object(heap, strings, wk, obj);
-                Ok(obj)
+                Ok(to_object(v, heap, strings, wk, realm))
             }
         }
         B_OBJECT_PROTO_VALUE_OF => Ok(this_val),

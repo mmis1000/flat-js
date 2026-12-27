@@ -177,17 +177,15 @@ pub(super) fn call_array(
                     } else {
                         0
                     };
-                    let mut saw_empty = false;
                     for i in from..arr.elements.len() {
                         let el = arr.elements[i];
+                        // A prototype may have an element for the hole
                         if el.is_empty() {
-                            saw_empty = true;
-                        } else if strict_eq_heap(el, search, heap) {
+                            return Ok(JsValue::from_i32(-2));
+                        }
+                        if strict_eq_heap(el, search, heap) {
                             return Ok(JsValue::from_i32(i as i32));
                         }
-                    }
-                    if saw_empty {
-                        return Ok(JsValue::from_i32(-2));
                     }
                     return Ok(JsValue::from_i32(-1));
                 }

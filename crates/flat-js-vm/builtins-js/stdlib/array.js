@@ -277,7 +277,8 @@ defFallback(arrProto, "toSpliced", function toSpliced(start, skipCount) {
     if (arguments.length === 0) actualSkip = 0;
     else if (arguments.length === 1) actualSkip = len - actualStart;
     else actualSkip = mathMin(mathMax(toIntOrInf(skipCount), 0), len - actualStart);
-    const newLen = len + insertCount - actualSkip;
+    // In this order, because the sum may be too large for an exact number
+    const newLen = len + (insertCount - actualSkip);
     if (newLen > 9007199254740991) throw new TypeErrorCtor("Invalid array length");
     const A = new ArrayCtor(newLen);
     let i = 0;
@@ -578,7 +579,7 @@ defFallback(arrProto, "splice", function splice(start, deleteCount) {
         const dc = toIntOrInf(deleteCount);
         actualDeleteCount = mathMin(mathMax(dc, 0), len - actualStart);
     }
-    if (len + insertCount - actualDeleteCount > 9007199254740991) {
+    if (len + (insertCount - actualDeleteCount) > 9007199254740991) {
         throw new TypeErrorCtor("Invalid array length");
     }
     const A = arraySpeciesCreate(O, actualDeleteCount);

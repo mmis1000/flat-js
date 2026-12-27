@@ -1395,12 +1395,14 @@ impl JsSet {
     }
 }
 
-/// Ephemeron `WeakMap`: entries are retained only while their key `GcRef` is reachable.
+/// Ephemeron `WeakMap` or `WeakSet`: entries are retained only while their key `GcRef` is reachable.
 #[derive(Default)]
 pub struct JsWeakMap {
     pub objects: IdTable,
     /// These stay, because symbols are never collected.
     pub symbols: IdTable,
+    /// `WeakSet`
+    pub is_set: bool,
     pub proto: Option<GcRef>,
     pub props: Option<Box<PropList>>,
 }
@@ -1410,6 +1412,7 @@ impl JsWeakMap {
         Self {
             objects: IdTable::default(),
             symbols: IdTable::default(),
+            is_set: false,
             proto,
             props: None,
         }

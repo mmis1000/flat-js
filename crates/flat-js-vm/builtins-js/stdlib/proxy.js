@@ -780,6 +780,8 @@
         origSetProto(obj, protoFor(newTarget, Ctor.prototype));
         return obj;
     });
+    // What the callback of a `FinalizationRegistry` returns is not used
+    __vm__.defineRootHook("[cleanUp]", (request) => { rApply(request[0], undefined, [request[1]]); });
     __vm__.defineRootHook("[proxyGet]", (O, P, receiver) => reflGet(O, P, receiver));
     __vm__.defineRootHook("[proxySetSloppy]", (O, P, V, receiver) => reflSet(O, P, V, receiver));
     __vm__.defineRootHook("[proxySetStrict]", (O, P, V, receiver) => {
