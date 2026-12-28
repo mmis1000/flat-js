@@ -896,6 +896,32 @@ test('the same read, write and call sites follow descriptor and prototype change
     expectSameAsNode(source)
 })
 
+test('a cached property miss follows the live prototype and preserves the receiver', () => {
+    const source = `
+        const values = []
+        function read(o, key) { return o[key] }
+        const left = { tag: 1 }, right = { tag: 2 }
+        const parent = { get field() { return this.tag + 10 } }
+        const alternate = new Proxy({ field: 20 }, {
+            get(target, key, receiver) {
+                values.push(key)
+                return receiver.tag + target[key]
+            }
+        })
+        Object.setPrototypeOf(left, parent)
+        Object.setPrototypeOf(right, null)
+        for (let i = 0; i < 20; ++i) {
+            if (i === 4) Object.setPrototypeOf(right, alternate)
+            if (i === 8) Object.setPrototypeOf(left, { field: 5 })
+            if (i === 12) right.field = 7
+            if (i === 16) delete right.field
+            values.push(read(left, "field"), read(right, "field"))
+        }
+        values.join()
+    `
+    compareSlices(source, runInNewContext(source))
+})
+
 test('shared data properties preserve key order, descriptors, identity and JSON semantics', () => {
     const source = `
         function make(i) { return { z:i, "11":i, "4":i, a:i, z:i+1 } }
@@ -1006,6 +1032,31 @@ test('merge comparisons can reenter sorting and throw during conversion', () => 
     expectSameAsNode(source)
 })
 
+test('single steps preserve outer binding references, uninitialized reads and short-circuit assignments', () => {
+    const source = `
+        const out = []
+        function run(first) {
+            let saved
+            function change(value) {
+                saved ??= next
+                next += value
+                return [saved, next, first]
+            }
+            try { change(42) } catch (e) { out.push(e.name) }
+            let next = first
+            for (let i = 0; i < 12; ++i) {
+                const before = next
+                out.push(...change(i), before, Object.is(saved, -0))
+                if (i === 6) saved = null
+            }
+        }
+        run(-0)
+        run(1.25)
+        out.join()
+    `
+    compareSlices(source, runInNewContext(source))
+})
+
 test('single steps read fresh and cached literals across eval and generator calls', () => {
     const source = `
         function values() {
@@ -1020,6 +1071,27 @@ test('single steps read fresh and cached literals across eval and generator call
     vm.loadSource(source)
     expect(vm.runToCompletion(1)).toBe(runInNewContext(source))
     vm.dispose()
+})
+
+test('typed array searches handle offset views, duplicate matches and partial groups in both directions', () => {
+    const program = (scalar: boolean) => `
+        const out = []
+        for (const C of [Uint8Array, Int16Array, Uint32Array, Float16Array, Float32Array, Float64Array, BigInt64Array]) {
+            const asValue = C === BigInt64Array ? BigInt : Number
+            const a = new C([-2, 3, -2, 5, 7, -2, -2, 4, 7, 3, 7, 3, 3, -2, 9].map(x => asValue(x)))
+            for (let len = 0; len < a.length; ++len) {
+                const view = a.subarray(1, 1 + len)
+                const list = ${scalar ? 'Array.from(view)' : 'view'}
+                for (const key of [asValue(-2), asValue(7), asValue(9), asValue(6)]) {
+                    for (const from of [-5, -1, 0, 1, 3, len - 1, len]) {
+                        out.push(list.indexOf(key, from), list.lastIndexOf(key, from), list.includes(key, from))
+                    }
+                }
+            }
+        }
+        out.join()
+    `
+    expect(evalRustVm(program(false))).toBe(runInNewContext(program(true)))
 })
 
 test('Float16 searches compare exact values, signed zeros and different NaN payloads', () => {

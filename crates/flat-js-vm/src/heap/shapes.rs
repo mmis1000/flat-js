@@ -40,6 +40,18 @@ struct Site {
     slots: [u8; 4],
 }
 
+impl Site {
+    #[inline(always)]
+    fn cached(&self, id: u32, name: StrRef) -> Option<u8> {
+        if self.name != name.0 { return None; }
+        if self.ids[0] == id { return Some(self.slots[0]); }
+        if self.ids[1] == id { return Some(self.slots[1]); }
+        if self.ids[2] == id { return Some(self.slots[2]); }
+        if self.ids[3] == id { return Some(self.slots[3]); }
+        None
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Shapes {
     next: u32,
@@ -91,15 +103,7 @@ impl Shapes {
     #[inline]
     fn position(&mut self, shape: &Shape, name: StrRef, site: usize) -> Option<usize> {
         let entry = &mut self.sites[site % SITES];
-        let slot = if entry.name == name.0 && entry.ids[0] == shape.id {
-            entry.slots[0]
-        } else if entry.name == name.0 && entry.ids[1] == shape.id {
-            entry.slots[1]
-        } else if entry.name == name.0 && entry.ids[2] == shape.id {
-            entry.slots[2]
-        } else if entry.name == name.0 && entry.ids[3] == shape.id {
-            entry.slots[3]
-        } else {
+        let slot = entry.cached(shape.id, name).unwrap_or_else(|| {
             let slot = shape.keys.iter().position(|&k| k == name).map_or(ABSENT, |i| i as u8);
             if entry.name == name.0 {
                 entry.ids.copy_within(0..3, 1);
@@ -111,7 +115,7 @@ impl Shapes {
             entry.ids[0] = shape.id;
             entry.slots[0] = slot;
             slot
-        };
+        });
         (slot != ABSENT).then_some(slot as usize)
     }
 }
@@ -153,6 +157,15 @@ impl ObjectProps {
             Storage::Dictionary(_) => None,
             Storage::Shared { shape, values, .. } => Some((&shape.keys, values)),
         }
+    }
+
+    /// None means the site needs a fresh lookup. Some(None) means the site
+    /// already recorded ABSENT, a slot outside the range of any shared layout.
+    #[inline(always)]
+    pub(crate) fn cached_value(&self, table: &Shapes, site: usize, name: StrRef) -> Option<Option<JsValue>> {
+        let Storage::Shared { shape, values, .. } = &self.0 else { return None };
+        let slot = table.sites[site % SITES].cached(shape.id, name)?;
+        Some(values.get(slot as usize).copied())
     }
 
     pub(crate) fn trace(&self, tracer: &mut Tracer) {

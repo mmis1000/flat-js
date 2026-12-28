@@ -2,6 +2,11 @@
 
 use super::*;
 
+#[inline]
+fn property_site(program: usize, pc: usize) -> usize {
+    pc ^ program.wrapping_mul(197)
+}
+
 /// Keep the public JS functions and their portable identities. All realms
 /// use the same built-in code. Only entries in that code can be intrinsic.
 pub(super) struct RegExpMethods {
@@ -336,12 +341,38 @@ impl Vm {
         self.fast_set(target, key, next, pc).then_some(if op::is_postfix(op) { old } else { next })
     }
 
+    /// Read the current value at a cached position. A known absence
+    /// starts lookup at the receiver's current prototype.
+    #[inline(always)]
+    pub(super) fn get_at_site(&mut self, target: JsValue, key: JsValue, pc: usize) -> Option<JsValue> {
+        if let (Some(r), Some(name)) = (target.as_obj(), key.as_str()) {
+            let o = match self.heap.get(r) {
+                HeapObj::Object(o) if o.mapped_args.is_none() && o.module_ns.is_none() && o.primitive.is_none() => o,
+                _ => return self.fast_get(target, key, pc),
+            };
+            let site = property_site(self.prog_id, pc);
+            match o.props.cached_value(&self.strings.shapes, site, name) {
+                Some(Some(value)) => return Some(value),
+                Some(None) => {
+                    let Some(proto) = o.proto else { return Some(JsValue::UNDEFINED) };
+                    return self.fast_get_from(r, proto, name, pc);
+                }
+                None => {}
+            }
+        }
+        self.fast_get(target, key, pc)
+    }
+
     /// Data property found on a chain of non-exotic objects; `None` means "take the slow path".
     #[inline]
     pub(super) fn fast_get_chain(&mut self, start: GcRef, name: StrRef, pc: usize) -> Option<JsValue> {
+        self.fast_get_from(start, start, name, pc)
+    }
+
+    #[inline]
+    fn fast_get_from(&mut self, start: GcRef, mut cur: GcRef, name: StrRef, pc: usize) -> Option<JsValue> {
         let hint = &mut self.prop_cache[name.0 as usize % PROP_CACHE_LEN];
-        let site = pc ^ self.prog_id.wrapping_mul(197);
-        let mut cur = start;
+        let site = property_site(self.prog_id, pc);
         loop {
             let read = |props: Option<&PropList>, hint: &mut u32| Some(props?.get_hinted(name, hint)?.kind);
             let (kind, proto) = match self.heap.get(cur) {
@@ -483,7 +514,7 @@ impl Vm {
             }
             HeapObj::Object(o) if o.mapped_args.is_none() && o.module_ns.is_none() => {
                 let hint = &mut self.prop_cache[name.0 as usize % PROP_CACHE_LEN];
-                let site = pc ^ self.prog_id.wrapping_mul(197);
+                let site = property_site(self.prog_id, pc);
                 if let Some(written) = o.props.write(name, val, &mut self.strings.shapes, site, hint) {
                     return written;
                 }

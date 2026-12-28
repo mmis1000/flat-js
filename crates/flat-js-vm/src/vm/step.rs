@@ -24,6 +24,12 @@ struct SourceStep {
 
 const BREAKPOINT: u32 = 1 << 31;
 
+#[inline(always)]
+fn read_static_slot(env: &JsEnv, slot: usize, unchecked: bool) -> Option<JsValue> {
+    let value = env.get_slot(slot);
+    (unchecked || (env.get_flag(slot) & SLOT_TDZ == 0 && !value.is_empty())).then_some(value)
+}
+
 impl ActiveProgram<'_> {
     #[inline(always)]
     fn slot(&self, pos: usize) -> usize {
@@ -116,20 +122,47 @@ impl Vm {
     #[inline]
     pub fn step(&mut self, fuel: u32) -> StepResult {
         self.uncaught = None;
-        // A single literal needs no dispatch loop, unless decoding, stack growth or
-        // a pending stop requires the full interpreter.
-        if fuel == 1 && !self.must_watch_pc() && self.sp < self.stack.len() {
-            let program = active_program!(self);
-            if program.code[self.pc] == op::LITERAL {
-                if let Ok(value) = program.literal(self.pc) {
-                    self.stack[self.sp] = value;
-                    self.sp += 1;
-                    self.pc += 2;
-                    return StepResult::Yielded;
-                }
-            }
+        if fuel == 1 && !self.must_watch_pc() && self.sp < self.stack.len() && self.step_stack().is_some() {
+            return StepResult::Yielded;
         }
         crate::limits::with_counters(|c| self.dispatch::<false>(fuel, &mut SourceStep::default(), c))
+    }
+
+    /// A single stack operation can skip dispatch. Leave the stack and PC intact
+    /// if we need to decode a literal, call user code or handle an exception.
+    #[inline(always)]
+    fn step_stack(&mut self) -> Option<()> {
+        let program = active_program!(self);
+        let op = program.code[self.pc];
+        let mut sp = self.sp;
+        let value = match op {
+            op::LITERAL => program.literal(self.pc).ok()?,
+            op::GET_STATIC..=op::GET_STATIC_UNCHECKED_KEEP_CTX => {
+                let idx = self.stack[sp - 1].to_i32_fast() as usize;
+                let depth = self.stack[sp - 2].to_i32_fast() as u32;
+                let env = self.heap.get_env(self.heap.env_outer(self.scope, depth));
+                if op == op::GET_STATIC || op == op::GET_STATIC_UNCHECKED { sp -= 2; }
+                read_static_slot(env, idx, op >= op::GET_STATIC_UNCHECKED)?
+            }
+            op::B_PLUS..=op::B_LESS_THAN_EQUALS | op::B_ASTERISK..=op::B_PERCENT => {
+                sp -= 2;
+                fast_number_binop(op, self.stack[sp], self.stack[sp + 1])?
+            }
+            op::POP => {
+                self.sp -= 1;
+                self.pc += 1;
+                return Some(());
+            }
+            op::UNDEFINED_LITERAL => JsValue::UNDEFINED,
+            op::NULL_LITERAL => JsValue::NULL,
+            op::DUPLICATE => self.stack[sp - 1],
+            op::GET_RECORD => JsValue::from_obj(self.scope),
+            _ => return None,
+        };
+        self.stack[sp] = value;
+        self.sp = sp + 1;
+        self.pc += if op == op::LITERAL { 2 } else { 1 };
+        Some(())
     }
 
     /// As repeated single steps. The caller has checked the starting PC.
@@ -189,9 +222,7 @@ impl Vm {
                 let at = $at;
                 let env = read_env!($code[at + 1] as u32);
                 let slot = $code[at + 3] as usize;
-                let val = env.get_slot(slot);
-                ($code[at + 4] == op::GET_STATIC_UNCHECKED || (env.get_flag(slot) & SLOT_TDZ == 0 && !val.is_empty()))
-                    .then_some(val)
+                read_static_slot(env, slot, $code[at + 4] == op::GET_STATIC_UNCHECKED)
             }};
         }
         macro_rules! binding_env {
@@ -662,8 +693,7 @@ impl Vm {
                     let idx = self.stack[sp - 1].to_i32_fast() as usize;
                     let depth = self.stack[sp - 2].to_i32_fast() as u32;
                     let env = read_env!(depth);
-                    let val = env.get_slot(idx);
-                    if op >= op::GET_STATIC_UNCHECKED || ((env.get_flag(idx) & SLOT_TDZ) == 0 && !val.is_empty()) {
+                    if let Some(val) = read_static_slot(env, idx, op >= op::GET_STATIC_UNCHECKED) {
                         if op == op::GET_STATIC || op == op::GET_STATIC_UNCHECKED {
                             sp -= 2;
                         }
@@ -810,7 +840,7 @@ impl Vm {
                 op::GET | op::GET_KEEP_CTX => {
                     let target = self.stack[sp - 2];
                     let key = self.stack[sp - 1];
-                    if let Some(val) = self.fast_get(target, key, op_pc) {
+                    if let Some(val) = self.get_at_site(target, key, op_pc) {
                         program = active_program!(self);
                         if op == op::GET {
                             sp -= 2;

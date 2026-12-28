@@ -271,7 +271,18 @@ fn find(array: GcRef, value: JsValue, from: usize, to: usize, mode: i32, heap: &
     fn search<const N: usize>(bytes: &[u8], item: &[u8; 8], mode: i32) -> Option<usize> {
         let chunks = bytes.as_chunks::<N>().0;
         let key: &[u8; N] = item[..N].try_into().unwrap();
-        if mode == FIND_LAST { chunks.iter().rposition(|v| v == key) } else { chunks.iter().position(|v| v == key) }
+        // Check four elements per branch, then locate the first or last
+        // match in the group. The remaining partial group uses the same scan.
+        let any = |[a, b, c, d]: &[[u8; N]; 4]| (a == key) | (b == key) | (c == key) | (d == key);
+        if mode == FIND_LAST {
+            let (head, groups) = chunks.as_rchunks::<4>();
+            let end = groups.iter().rposition(any).map_or(head.len(), |i| head.len() + 4 * (i + 1));
+            chunks[..end].iter().rposition(|v| v == key)
+        } else {
+            let (groups, _) = chunks.as_chunks::<4>();
+            let skip = groups.iter().position(any).unwrap_or(groups.len()) * 4;
+            chunks[skip..].iter().position(|v| v == key).map(|i| skip + i)
+        }
     }
     let bytes = &data[range.start * size..range.end * size];
     let offset = match size {
