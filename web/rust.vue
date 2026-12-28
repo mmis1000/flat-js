@@ -2,7 +2,7 @@
     <site-header title="Rust arena" badge="Rust WASM" />
     <div
         class="app"
-        :class="{ running: state !== 'idle', 'debug-collapsed': debugPaneCollapsed }"
+        :class="{ running: state !== 'idle' || replayActive, 'debug-collapsed': debugPaneCollapsed }"
         :data-mobile-top="mobileTopTab"
         :data-mobile-bottom="mobileBottomTab"
     >
@@ -15,11 +15,11 @@
             <button
                 type="button"
                 :class="{ active: mobileTopTab === 'debug' }"
-                :disabled="state === 'idle'"
+                :disabled="state === 'idle' && !replayActive"
                 @click="mobileTopTab = 'debug'"
             >Debug</button>
         </div>
-        <div v-show="state !== 'idle'" class="area-debug pane">
+        <div v-show="state !== 'idle' || replayActive" class="area-debug pane">
             <div class="pane-title debug-pane-title">
                 <span class="debug-pane-heading">Debug</span>
                 <button
@@ -47,7 +47,7 @@
                 <div class="controls">
                     <span class="pane-name">Code</span>
                     <button
-                        v-if="state !== 'idle'"
+                        v-if="state !== 'idle' || replayActive"
                         type="button"
                         class="debug-rail-toggle"
                         :aria-pressed="!debugPaneCollapsed"
@@ -207,6 +207,54 @@
             <div class="game-pane">
                 <game-canvas :sim="sim" :view-mode="gameViewMode" :show-hitboxes="showHitboxes" />
             </div>
+            <div v-if="replayActive" class="replay-bar">
+                <div class="replay-controls">
+                    <button
+                        type="button"
+                        :class="{ active: replayPlayDir === -1 }"
+                        :title="`Play backward (-${gameSpeedMultiplier}×)`"
+                        @click="startReplayPlay(-1)"
+                    >
+                        ◀ -1×
+                    </button>
+                    <button
+                        type="button"
+                        :class="{ active: replayPlayDir !== 0 }"
+                        :title="replayPlayDir !== 0 ? 'Pause replay' : 'Play replay'"
+                        @click="toggleReplayPause"
+                    >
+                        {{ replayPlayDir !== 0 ? 'Pause' : 'Play' }}
+                    </button>
+                    <button
+                        type="button"
+                        :class="{ active: replayPlayDir === 1 }"
+                        :title="`Play forward (+${gameSpeedMultiplier}×)`"
+                        @click="startReplayPlay(1)"
+                    >
+                        +1× ▶
+                    </button>
+                </div>
+                <input
+                    type="range"
+                    class="replay-scrubber"
+                    aria-label="Replay timeline"
+                    :min="0"
+                    :max="replayMaxFrame"
+                    :value="replayFrameIndex"
+                    @input="onReplayScrub"
+                >
+                <span class="replay-meta" :title="replayStatsTitle">
+                    {{ replayTickLabel }}
+                </span>
+                <button
+                    type="button"
+                    class="replay-close"
+                    title="Close replay timeline"
+                    @click="clearReplay"
+                >
+                    ×
+                </button>
+            </div>
         </div>
         <div class="area-output pane">
             <div class="pane-title pane-name">Output</div>
@@ -250,6 +298,7 @@ import {
     VM_STATUS,
 } from './rust-vm-adapter'
 import { listFrames, type ListedFrame } from './rust-debug-frames'
+import { RustReplayPlayer, RustReplayRecorder } from './rust-replay-timeline'
 import wasmUrl from '../lib/wasm-lab/core-rust-linear.wasm'
 
 type State = 'play' | 'paused' | 'idle'
@@ -319,6 +368,20 @@ export default defineComponent({
             moduleOrder: [] as LoadedRustModule[],
             moduleIndex: 0,
             progMap: new Map<number, { name: string; info: DebugInfo }>(),
+            replayRecorder: null as RustReplayRecorder | null,
+            replayPlayer: null as RustReplayPlayer | null,
+            replayFrameIndex: 0,
+            replayMaxFrame: 0,
+            replayTick: 0,
+            replayTotalTicks: 0,
+            replayStep: 0,
+            replayBytes: 0,
+            replayPlayDir: 0 as -1 | 0 | 1,
+            replayLastDir: 1 as -1 | 1,
+            replayRafId: 0,
+            replayLastRafTs: 0,
+            runTotalSteps: 0,
+            runStepsSinceCheckpoint: 0,
         }
     },
     computed: {
@@ -331,13 +394,24 @@ export default defineComponent({
             const sum = h.reduce((a, b) => a + b, 0)
             return (sum / h.length).toFixed(1)
         },
+        replayActive(): boolean {
+            return this.replayPlayer !== null && this.state === 'idle'
+        },
+        replayTickLabel(): string {
+            return `${this.replayTick.toLocaleString()} / ${this.replayTotalTicks.toLocaleString()} ticks`
+        },
+        replayStatsTitle(): string {
+            const mb = (this.replayBytes / (1024 * 1024)).toFixed(2)
+            const ckpts = this.replayPlayer?.trace.checkpoints.length ?? 0
+            return `Step ${this.replayStep.toLocaleString()} · ${ckpts} checkpoints · ${mb} MB`
+        },
     },
     watch: {
         state(val: State) {
-            if (val === 'idle' && this.mobileTopTab === 'debug') {
+            if (val === 'idle' && !this.replayActive && this.mobileTopTab === 'debug') {
                 this.mobileTopTab = 'code'
             }
-            if (val === 'idle') {
+            if (val === 'idle' && !this.replayActive) {
                 this.debugPaneCollapsed = false
             }
         },
@@ -362,6 +436,7 @@ export default defineComponent({
     },
     methods: {
         applySnippet() {
+            this.clearReplay()
             const s = CODE_SNIPPETS.find(x => x.id === this.selectedSnippetId)
             this.replaceFiles(s ? [sourceFile(entryName, s.code)] : arenaExample())
         },
@@ -417,7 +492,8 @@ export default defineComponent({
             return false
         },
         loadObjectProps(refId: number): RustDebugBinding[] {
-            return this.session ? this.session.getObjectProps(refId) : []
+            const activeSession = this.session ?? this.replayPlayer?.session ?? null
+            return activeSession ? activeSession.getObjectProps(refId) : []
         },
         selectFrame(index: number) {
             this.selectedFrameIndex = index
@@ -431,7 +507,7 @@ export default defineComponent({
             })
         },
         syncDebuggerPanels() {
-            const session = this.session
+            const session = this.session ?? this.replayPlayer?.session ?? null
             if (!session) {
                 this.debugFrames = []
                 this.debugScopes = []
@@ -475,30 +551,177 @@ export default defineComponent({
                 this.highlightRafId = 0
             }
         },
-        releaseVmExecution() {
+        releaseVmExecution(keepReplay = false) {
             this.cancelDebugHighlightRaf()
             if (this.session) {
                 this.session.dispose()
                 this.session = null
             }
+            this.replayRecorder = null
             this.moduleOrder = []
             this.moduleIndex = 0
-            this.progMap = new Map()
-            this.debugFrames = []
-            this.debugScopes = []
-            this.highlights = []
-            this.highlighted = ''
-            this.selectedFrameIndex = 0
+            if (!keepReplay) {
+                this.progMap = new Map()
+                this.debugFrames = []
+                this.debugScopes = []
+                this.highlights = []
+                this.highlighted = ''
+                this.selectedFrameIndex = 0
+            }
         },
         releaseVmResources() {
+            this.clearReplay()
             this.releaseVmExecution()
             this.sim = null
             this.simRunner = null
         },
+        stopReplayPlayback() {
+            this.replayPlayDir = 0
+            if (this.replayRafId) {
+                cancelAnimationFrame(this.replayRafId)
+                this.replayRafId = 0
+            }
+            this.replayLastRafTs = 0
+        },
+        clearReplay() {
+            this.stopReplayPlayback()
+            if (this.replayPlayer) {
+                this.replayPlayer.dispose()
+                this.replayPlayer = null
+                this.progMap = new Map()
+                this.debugFrames = []
+                this.debugScopes = []
+                this.highlights = []
+                this.highlighted = ''
+                this.selectedFrameIndex = 0
+            }
+            this.replayFrameIndex = 0
+            this.replayMaxFrame = 0
+            this.replayTick = 0
+            this.replayTotalTicks = 0
+            this.replayStep = 0
+            this.replayBytes = 0
+        },
+        recordReplayCheckpoint(session: Pick<RustVmSession, 'exp'>, sim: Sim) {
+            if (!this.replayRecorder) return
+            this.runStepsSinceCheckpoint = 0
+            this.replayRecorder.recordCheckpoint(
+                session.exp.memory.buffer,
+                sim.view.tick,
+                this.runTotalSteps,
+                sim.view,
+            )
+        },
+        enterReplayMode(): boolean {
+            if (!this.replayRecorder || !this.session || !this.sim || !this.wasmModule) {
+                return false
+            }
+            const trace = this.replayRecorder.finish(
+                this.session.exp.memory.buffer,
+                this.sim.view.tick,
+                this.runTotalSteps,
+                this.sim.view,
+                this.progMap,
+            )
+            this.replayRecorder = null
+            if (!trace || trace.frames.length === 0) return false
+
+            const player = markRaw(new RustReplayPlayer(this.wasmModule, trace))
+            this.replayPlayer = player
+            this.progMap = markRaw(trace.progMap)
+            this.replayMaxFrame = Math.max(0, player.frameCount - 1)
+            this.replayTotalTicks = trace.totalTicks
+            this.replayBytes = player.totalBytes
+            this.sim = markRaw(player.sim)
+            this.seekReplay(this.replayMaxFrame)
+            return true
+        },
+        seekReplay(frameIndex: number) {
+            const player = this.replayPlayer
+            if (!player) return
+            const clamped = Math.max(0, Math.min(this.replayMaxFrame, Math.round(frameIndex)))
+            const frame = player.seekToFrame(clamped)
+            this.replayFrameIndex = clamped
+            this.replayTick = frame.tick
+            this.replayStep = frame.step
+            this.result = player.getOutputAt(clamped)
+            this.syncDebuggerPanels()
+        },
+        onReplayScrub(event: Event) {
+            this.stopReplayPlayback()
+            const target = event.target as HTMLInputElement | null
+            if (!target) return
+            this.seekReplay(Number(target.value))
+        },
+        findFrameForTick(targetTick: number): number {
+            const frames = this.replayPlayer?.trace.frames
+            if (!frames || frames.length === 0) return 0
+            let lo = 0
+            let hi = frames.length - 1
+            while (lo < hi) {
+                const mid = (lo + hi + 1) >>> 1
+                if (frames[mid].tick <= targetTick) lo = mid
+                else hi = mid - 1
+            }
+            return lo
+        },
+        toggleReplayPause() {
+            if (!this.replayPlayer) return
+            if (this.replayPlayDir !== 0) {
+                this.stopReplayPlayback()
+                return
+            }
+            this.startReplayPlay(this.replayLastDir)
+        },
+        startReplayPlay(dir: -1 | 1) {
+            if (!this.replayPlayer) return
+            if (this.replayPlayDir === dir) {
+                this.stopReplayPlayback()
+                return
+            }
+            this.stopReplayPlayback()
+            this.replayLastDir = dir
+            if (dir === -1 && this.replayFrameIndex <= 0) {
+                this.seekReplay(this.replayMaxFrame)
+            } else if (dir === 1 && this.replayFrameIndex >= this.replayMaxFrame) {
+                this.seekReplay(0)
+            }
+            this.replayPlayDir = dir
+            let virtualTick = this.replayTick
+            const stepFrame = (ts: number) => {
+                if (this.replayPlayDir === 0 || !this.replayPlayer) return
+                if (this.replayLastRafTs === 0) {
+                    this.replayLastRafTs = ts
+                }
+                const dtSec = Math.min(0.1, Math.max(0, (ts - this.replayLastRafTs) / 1000))
+                this.replayLastRafTs = ts
+                const speed = Math.max(0.1, Math.min(128, this.gameSpeedMultiplier))
+                virtualTick += this.replayPlayDir * TICKS_PER_SECOND * speed * dtSec
+                if (this.replayPlayDir < 0 && virtualTick <= 0) {
+                    this.seekReplay(0)
+                    this.stopReplayPlayback()
+                    return
+                }
+                if (this.replayPlayDir > 0 && virtualTick >= this.replayTotalTicks) {
+                    this.seekReplay(this.replayMaxFrame)
+                    this.stopReplayPlayback()
+                    return
+                }
+                const nextFrame = this.findFrameForTick(virtualTick)
+                if (nextFrame !== this.replayFrameIndex) {
+                    this.seekReplay(nextFrame)
+                }
+                this.replayRafId = requestAnimationFrame(stepFrame)
+            }
+            this.replayRafId = requestAnimationFrame(stepFrame)
+        },
         async setupExecution(): Promise<boolean> {
+            this.clearReplay()
             this.releaseVmExecution()
             resetVmMathRandom()
             this.selectedFrameIndex = 0
+            this.runTotalSteps = 0
+            this.runStepsSinceCheckpoint = 0
             try {
                 if (!this.wasmModule) {
                     this.result += 'Loading Rust WASM VM...\n'
@@ -508,36 +731,59 @@ export default defineComponent({
                 const { sim, runner } = createSimulationSession({ stageMode: this.stageMode })
                 this.sim = sim
                 this.simRunner = runner
+                const recorder = markRaw(new RustReplayRecorder())
+                this.replayRecorder = recorder
+
+                let liveSession: RustVmSession | null = null
+                const afterTrap = () => {
+                    if (liveSession) this.recordReplayCheckpoint(liveSession, sim)
+                }
 
                 const session = createRustSession(this.wasmModule, {
                     setup: HOST_SETUP,
                     functions: {
                         random: ctx => {
                             ctx.returnNumber(vmMathRandom())
+                            afterTrap()
                         },
                         print: ctx => {
-                            this.result += ctx.argString(0) + '\n'
+                            const line = ctx.argString(0) + '\n'
+                            this.result += line
+                            recorder.recordOutput({ kind: 'append', text: line })
+                            ctx.returnUndefined()
+                            afterTrap()
                         },
-                        clear: () => {
+                        clear: ctx => {
                             this.result = ''
+                            recorder.recordOutput({ kind: 'clear' })
+                            ctx.returnUndefined()
+                            afterTrap()
                         },
                         rotate: ctx => {
                             const deg = ctx.argNumber(0) || 0
                             if (deg !== 0) sim.beginRotateRadians((deg * Math.PI) / 180)
+                            ctx.returnUndefined()
+                            afterTrap()
                         },
                         move: ctx => {
                             const dist = ctx.argNumber(0) || 0
                             if (dist !== 0) sim.beginMove(dist)
                             ctx.returnNumber(0)
+                            afterTrap()
                         },
-                        shoot: () => {
+                        shoot: ctx => {
                             sim.beginShoot()
+                            ctx.returnUndefined()
+                            afterTrap()
                         },
                         won: ctx => {
                             ctx.returnBoolean(sim.view.won)
+                            afterTrap()
                         },
                         waitForScan: ctx => {
                             sim.armScanBarrier(ctx.argNumber(0) || 36)
+                            ctx.returnUndefined()
+                            afterTrap()
                         },
                         getScanResult: ctx => {
                             let json = '[]'
@@ -545,9 +791,12 @@ export default defineComponent({
                                 json = JSON.stringify(res)
                             })
                             ctx.returnString(json)
+                            afterTrap()
                         },
-                        waitForLastMove: () => {
+                        waitForLastMove: ctx => {
                             sim.armLastMoveDistanceBarrier()
+                            ctx.returnUndefined()
+                            afterTrap()
                         },
                         getLastMoveDistance: ctx => {
                             let dist = 0
@@ -555,9 +804,11 @@ export default defineComponent({
                                 dist = d
                             })
                             ctx.returnNumber(dist)
+                            afterTrap()
                         },
                     },
                 })
+                liveSession = session
                 session.setDebugEnabled(true)
                 session.setHostYieldCheck(() => sim.vmBarrierBlocksExecution())
 
@@ -568,12 +819,15 @@ export default defineComponent({
                 session.setDebugStops(this.files, this.progMap)
                 if (!this.startCurrentModule(session)) {
                     session.dispose()
+                    this.replayRecorder = null
                     this.result += 'Failed to start entry module in Rust VM\n'
                     return false
                 }
+                recorder.recordInitial(session.exp.memory.buffer, sim.view)
                 this.session = markRaw(session)
                 return true
             } catch (err) {
+                this.replayRecorder = null
                 this.printError(err)
                 this.mobileBottomTab = 'output'
                 return false
@@ -748,6 +1002,7 @@ export default defineComponent({
                     let highlightChangedBatch = false
                     for (let t = 0; t < ticksPerTimer; t++) {
                         runner.stepOneTick()
+                        this.replayRecorder?.recordTick(sim.view.tick, this.runTotalSteps, sim.view)
                         if (sim.view.won) {
                             wonThisBatch = true
                             break
@@ -771,12 +1026,19 @@ export default defineComponent({
                             const st = leaving ? session.step(1)
                                 : session.stepUntilStop(MAX_STEPS_PER_TICK - guardSteps, prevLocation, undefined, true)
                             // A VM waiting on another agent can return without executing an instruction.
-                            guardSteps += leaving ? 1 : Math.max(1, session.stepCount)
+                            const ranSteps = leaving ? 1 : Math.max(1, session.stepCount)
+                            guardSteps += ranSteps
+                            this.runTotalSteps += ranSteps
+                            this.runStepsSinceCheckpoint += ranSteps
+                            if (this.runStepsSinceCheckpoint >= 5000) {
+                                this.recordReplayCheckpoint(session, sim)
+                            }
                             if (sim.vmBarrierBlocksExecution()) {
                                 break
                             }
                             if (st === VM_STATUS.DONE) {
                                 if (this.advanceModuleOnDone(session)) {
+                                    this.recordReplayCheckpoint(session, sim)
                                     const location = session.currentLocation()
                                     if (location && location !== prevLocation) {
                                         prevLocation = location
@@ -831,7 +1093,8 @@ export default defineComponent({
                     this.syncDebuggerPanels()
                 }
                 if (this.state === 'idle') {
-                    this.releaseVmExecution()
+                    const enteredReplay = !this.continuousRun && this.enterReplayMode()
+                    this.releaseVmExecution(enteredReplay)
                 }
             } catch (err) {
                 this.printError(err)
@@ -879,6 +1142,7 @@ export default defineComponent({
         stop() {
             this.continuousRun = false
             this.state = 'idle'
+            this.clearReplay()
             this.releaseVmExecution()
         },
         runRepl() {

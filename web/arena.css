@@ -85,6 +85,61 @@
     background: var(--bg-sunken);
     overflow: hidden;
 }
+.replay-bar {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    flex: none;
+    padding: var(--space-1) var(--space-2);
+    border-top: 1px solid var(--line);
+    background: var(--bg-surface, var(--bg));
+    font-size: var(--size-small);
+}
+.replay-controls {
+    display: inline-flex;
+    flex: none;
+}
+.replay-controls button {
+    border-radius: 0;
+}
+.replay-controls button + button {
+    margin-left: -1px;
+}
+.replay-controls button:first-child {
+    border-radius: var(--radius) 0 0 var(--radius);
+}
+.replay-controls button:last-child {
+    border-radius: 0 var(--radius) var(--radius) 0;
+}
+.replay-controls button.active {
+    border-color: var(--accent);
+    background: var(--accent);
+    color: var(--on-accent);
+}
+.replay-scrubber {
+    flex: 1 1 auto;
+    min-width: 80px;
+    height: auto;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    accent-color: var(--accent);
+    cursor: pointer;
+}
+.replay-meta {
+    flex: none;
+    color: var(--text-muted);
+    font-family: var(--mono);
+    font-size: var(--size-small);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+}
+.replay-close {
+    flex: none;
+    padding: 0 var(--space-1);
+    line-height: 1.2;
+}
 .result {
     flex: 1 1 0;
     min-width: 0;
