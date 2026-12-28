@@ -15,8 +15,12 @@ pub(super) enum Hint {
     SetLiteral,
     ReadName,
     Static,
-    StepBack,
+    ReadProperty,
     NextIteration,
+    StepBack,
+    IteratorBinding,
+    InitializeConst,
+    NormalClose,
     CompareBranch,
     CompareLocals,
     LocalPair,
@@ -165,6 +169,19 @@ pub(super) fn analyze(code: &[i32], negative_zero: &[bool]) -> (Vec<Hint>, PoolI
                  op::LITERAL, 0, op::LITERAL, 0, op::SET_INITIALIZED_STATIC, op::POP, ..] if name < 0)
             {
                 hints[pc - 4] = Hint::NextIteration;
+            } else if op == op::GET_STATIC_UNCHECKED && matches!(code[pc - 4..],
+                [op::LITERAL, 0, op::LITERAL, 2, op::GET_STATIC_UNCHECKED, op::LEAVE_SCOPE,
+                 op::LITERAL, iter, op::LITERAL, var_type::VAR, op::LITERAL, entry, op::LITERAL, var_type::VAR,
+                 op::LITERAL, name, op::LITERAL, var_type::LET | var_type::CONST, op::LITERAL, 3, op::ENTER_SCOPE,
+                 op::LITERAL, 0, op::LITERAL, 2, op::SET_INITIALIZED_STATIC, op::POP, ..]
+                 if iter < 0 && entry < 0 && name < 0)
+            {
+                hints[pc - 4] = Hint::IteratorBinding;
+            } else if op == op::SET_INITIALIZED_STATIC && matches!(code[pc + 1..],
+                [op::POP, op::LITERAL, depth, op::LITERAL, slot, op::FREEZE_VARIABLE_STATIC, ..]
+                 if depth == code[pc - 3] && slot == code[pc - 1])
+            {
+                hints[pc - 4] = Hint::InitializeConst;
             }
         } else if lits[2].is_some() && hints[pc - 2] == Hint::Integer && matches!(op, op::JUMP | op::CALL_VALUE | op::CALL_RESOLVED
             | op::B_PLUS..=op::B_LESS_THAN_EQUALS | op::B_ASTERISK..=op::B_PERCENT | op::B_EQUALS_EQUALS_EQUALS | op::B_EXCLAMATION_EQUALS_EQUALS)
@@ -202,6 +219,15 @@ pub(super) fn analyze(code: &[i32], negative_zero: &[bool]) -> (Vec<Hint>, PoolI
         }
         if matches!(op, op::GET | op::GET_KEEP_CTX) && pc >= 2 && hints[pc - 2] == Hint::Pool {
             hints[pc - 2] = Hint::Property;
+            if pc >= 7 && hints[pc - 7] == Hint::Static && matches!(code[pc - 3], op::GET_STATIC | op::GET_STATIC_UNCHECKED) {
+                hints[pc - 7] = Hint::ReadProperty;
+            }
+        }
+        // Iterator cleanup starts by jumping to the final EXIT on normal completion.
+        if op == op::JUMP_IF_NOT && pc >= 3 && hints[pc - 3] == Hint::Integer && code[pc - 1] == op::PENDING_COMPLETION
+            && code[pc - 2] > pc as i32 && code.get(code[pc - 2] as usize) == Some(&op::EXIT_TRY_CATCH_FINALLY)
+        {
+            hints[pc - 3] = Hint::NormalClose;
         }
         if matches!(op, op::SET | op::SET_KEEP_CTX | op::DEFINE_KEEP_CTX) {
             // A property reference is evaluated before its RHS. Only a

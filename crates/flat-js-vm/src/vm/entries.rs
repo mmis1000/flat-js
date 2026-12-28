@@ -44,7 +44,7 @@ impl Vm {
     /// A stack-local iteration binding has no observers. When it has escaped, give
     /// the next iteration a separate binding so closures still see the previous one.
     #[inline]
-    pub(super) fn next_iteration(&self, scope: &mut GcRef, local: &mut Option<JsEnv>, name: JsValue) -> bool {
+    pub(super) fn next_iteration(&self, scope: &mut GcRef, local: &mut Option<JsEnv>, name: JsValue, unescaped: Option<GcRef>) -> bool {
         let Some(name) = name.as_str() else { return false };
         let env = local.as_ref().unwrap_or_else(|| self.heap.get_env(*scope));
         let Some(parent) = env.parent else { return false };
@@ -53,10 +53,25 @@ impl Vm {
         {
             return false;
         }
-        if local.is_none() {
+        if local.is_none() && unescaped != Some(*scope) {
             *local = Some(env.clone());
             *scope = parent;
         }
+        true
+    }
+
+    /// Carry the iterator into the next block, resetting the temporary and
+    /// the lexical binding exactly as ENTER_SCOPE would.
+    pub(super) fn next_iterator_binding(env: &mut JsEnv, name: JsValue, entry: JsValue, iter: JsValue) -> bool {
+        let (Some(name), Some(entry), Some(iter)) = (name.as_str(), entry.as_str(), iter.as_str()) else { return false };
+        if env.env_kind != crate::heap::ENV_BLOCK || env.with_obj.is_some() || env.indirect.is_some()
+            || env.names() != [name, entry, iter] || env.get_flag(1) != SLOT_VAR || env.get_flag(2) != SLOT_VAR
+        {
+            return false;
+        }
+        env.set_flag(0, SLOT_LEXICAL | SLOT_TDZ);
+        env.set_slot(0, JsValue::UNDEFINED);
+        env.set_slot(1, JsValue::UNDEFINED);
         true
     }
 
@@ -127,7 +142,7 @@ impl Vm {
     /// An uninterrupted expression has no need for a new environment or caller frame.
     /// Read the current function's capture and receiver, never those of a previous invocation.
     #[inline(never)]
-    pub(super) fn try_leaf(&mut self, callee: JsValue, receiver: JsValue, start: usize, count: usize, fuel: u32) -> Option<(JsValue, u32)> {
+    pub(super) fn try_leaf(&mut self, callee: JsValue, receiver: JsValue, start: usize, count: usize, fuel: u32, return_pc: Option<usize>) -> Option<(JsValue, u32)> {
         let HeapObj::Fn(f) = self.heap.get(callee.as_obj()?) else { return None };
         let e = self.entries.0[f.entry % CAPACITY].as_ref()?;
         let params = e.function.as_ref()?;
@@ -135,6 +150,7 @@ impl Vm {
         if e.start != f.entry || e.program != f.prog_id || f.realm_id != self.cur_realm_id
             || !matches!(f.fn_type, fn_type::FUNCTION_DECLARATION..=fn_type::SET_ACCESSOR)
             || self.frames.len() >= self.max_depth || self.pending_new_target.is_some() || self.debug_enabled
+            || self.strict && return_pc.is_some_and(|pc| self.returns_next(pc))
         {
             return None;
         }

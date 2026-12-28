@@ -251,6 +251,57 @@ test('warm constructor calls observe changes of prototype and new.target and res
     expectSameAsNode(source)
 })
 
+test('iteration environments stop being reusable when a binding escapes', () => {
+    const loop = (capture: string) => `
+        const fns = [], out = []
+        for (let i = 0; i < 16; ++i) {
+            const p = { x: i * 2 }
+            if (i === 4) fns.push(() => [i, p.x])
+            if (i === 9) fns.push(${capture})
+            out.push(p.x)
+        }
+        for (let x of [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]) {
+            ++x
+            if (x === 4 || x === 9) fns.push(() => ++x)
+            if (x === 6) continue
+            out.push(x)
+        }
+        for (const x of [10, 11, 12, 13, 14, 15, 16, 17]) {
+            try {
+                if (x === 12) continue
+                if (x === 16) break
+            } finally {
+                if (x === 14) fns.push(() => x)
+                out.push(-x)
+            }
+        }
+        JSON.stringify([out, fns.map(f => f()), fns.map(f => f())])
+    `
+    const source = loop('() => [i, p.x]')
+    compareSlices(source, runInNewContext(source))
+    expectSameAsNode(source)
+    expectSameAsNode(loop('eval("() => [i, p.x]")'))
+})
+
+test('normal loop completion skips iterator close and abrupt completion performs it once', () => {
+    const source = `
+        const log = []
+        const proto = Object.getPrototypeOf([][Symbol.iterator]())
+        const a = [1,2,3,4,5,6]
+        Object.defineProperty(proto, "return", {configurable: true, get() {
+            log.push("get")
+            return function() { log.push(this.next().value); return {} }
+        }})
+        for (const x of a) log.push(x)
+        for (const x of a) { if (x === 4) break }
+        try { for (const x of a) { if (x === 5) throw x } } catch (e) { log.push(e) }
+        delete proto.return
+        log.join("|")
+    `
+    compareSlices(source, runInNewContext(source))
+    expectSameAsNode(source)
+})
+
 test('the same read, write and call sites follow descriptor and prototype changes', () => {
     const source = `
         const out = []

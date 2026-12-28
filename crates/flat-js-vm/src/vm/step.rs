@@ -127,13 +127,27 @@ impl Vm {
         let mut pc = self.pc;
         let mut sp = self.sp;
         let mut scope = self.scope;
+        // Whether reaching a pc ends or suspends execution. This only changes in callees.
+        let mut watch_pc = self.must_watch_pc();
 
         // Keep the innermost scope on the Rust stack until a reference to it can escape.
         // While it is here, `scope` is its parent. At every observable boundary the heap
         // and the VM registers have the same representation as for single stepping.
         let mut local: Option<JsEnv> = None;
+        // A nested block or a try frame needs a parent handle. The parent can
+        // still be reused until a call, slow operation or VM boundary exposes it.
+        let mut unescaped = None;
+        macro_rules! keep_parent {
+            () => {
+                if local.is_some() {
+                    scope = Self::materialize_scope(&mut self.heap, &mut local);
+                    unescaped = (!self.debug_enabled && !watch_pc).then_some(scope);
+                }
+            };
+        }
         macro_rules! materialize {
             () => {
+                unescaped.take();
                 if local.is_some() {
                     scope = Self::materialize_scope(&mut self.heap, &mut local);
                 }
@@ -184,9 +198,6 @@ impl Vm {
 
         let mut program = active_program!(self);
 
-        // Whether reaching some `pc` ends or suspends execution. This only changes in callees.
-        let mut watch_pc = self.must_watch_pc();
-
         macro_rules! sync_to_self {
             () => {{
                 materialize!();
@@ -197,6 +208,7 @@ impl Vm {
         }
         macro_rules! sync_from_self {
             () => {{
+                unescaped.take();
                 pc = self.pc;
                 sp = self.sp;
                 scope = self.scope;
@@ -227,6 +239,25 @@ impl Vm {
                 if pc < $op_pc {
                     maybe_gc!();
                     program = active_program!(self);
+                }
+            }};
+        }
+
+        // The increment, POP and back edge may also follow NextIteration.
+        macro_rules! step_back {
+            ($at:expr, $cost:expr) => {{
+                let at = $at;
+                let idx = program.code[at + 3] as usize;
+                let (env, _) = binding_env!(program.code[at + 1] as u32);
+                let old = env.get_slot(idx);
+                if old.is_int32() && env.get_flag(idx) & (SLOT_TDZ | SLOT_FN_NAME | SLOT_FROZEN) == 0 {
+                    let delta = if op::is_increment(program.code[at + 4]) { 1 } else { -1 };
+                    if let Some(n) = old.as_i32_unchecked().checked_add(delta) {
+                        env.set_slot(idx, JsValue::from_i32(n));
+                        fuel -= $cost;
+                        jump_to!(program.code[at + 7] as usize, at + 8);
+                        continue;
+                    }
                 }
             }};
         }
@@ -268,30 +299,39 @@ impl Vm {
                 let word = code[pc];
                 let hint = program.hints[op_pc];
                 pc += 1;
-                if matches!(hint, Hint::Static | Hint::NextIteration) && fuel >= 2 && !watch_pc {
+                if matches!(hint, Hint::Static | Hint::NextIteration | Hint::ReadProperty) && fuel >= 2 && !watch_pc {
                     if hint == Hint::NextIteration && fuel >= 11 {
-                        if self.next_iteration(&mut scope, &mut local, program.cached(op_pc + 7)) {
+                        if self.next_iteration(&mut scope, &mut local, program.cached(op_pc + 7), unescaped) {
                             pc = op_pc + 19;
                             fuel -= 11;
                             maybe_gc!();
                             program = active_program!(self);
+                            if fuel >= 6 && program.hints.get(pc) == Some(&Hint::StepBack) {
+                                step_back!(pc, 6);
+                            }
                             continue;
                         }
                     }
-                    if matches!(code[pc + 2], op::GET_STATIC | op::GET_STATIC_UNCHECKED) {
-                        if let Some(value) = static_value!(code, op_pc) {
-                            push!(value);
-                            pc += 3;
-                            fuel -= 2;
-                            continue;
-                        }
+                    let read = matches!(code[pc + 2], op::GET_STATIC | op::GET_STATIC_UNCHECKED);
+                    if let Some(value) = read.then(|| static_value!(code, op_pc)).flatten() {
+                        push!(value);
+                        pc += 3;
+                        fuel -= 2;
+                        if hint != Hint::ReadProperty || fuel < 2 { continue; }
+                        let Ok(key) = program.literal(pc) else { continue };
+                        push!(key);
+                        op_pc = pc + 2;
+                        op = code[op_pc];
+                        pc = op_pc + 1;
+                        fuel -= 2;
+                    } else {
+                        push!(JsValue::from_i32(word));
+                        push!(JsValue::from_i32(code[pc + 1]));
+                        fuel -= 2;
+                        op_pc = pc + 2;
+                        op = code[op_pc];
+                        pc = op_pc + 1;
                     }
-                    push!(JsValue::from_i32(word));
-                    push!(JsValue::from_i32(code[pc + 1]));
-                    fuel -= 2;
-                    op_pc = pc + 2;
-                    op = code[op_pc];
-                    pc = op_pc + 1;
                 } else if hint == Hint::Immediate && fuel != 0 && !watch_pc {
                     fuel -= 1;
                     op_pc = pc;
@@ -304,17 +344,28 @@ impl Vm {
                     push!(JsValue::from_i32(word));
                 } else {
                     if hint == Hint::StepBack && fuel >= 5 && !watch_pc {
-                        let idx = code[op_pc + 3] as usize;
-                        let (env, _) = binding_env!(word as u32);
-                        let old = env.get_slot(idx);
-                        if old.is_int32() && env.get_flag(idx) & (SLOT_TDZ | SLOT_FN_NAME | SLOT_FROZEN) == 0 {
-                            let delta = if op::is_increment(code[op_pc + 4]) { 1 } else { -1 };
-                            if let Some(n) = old.as_i32_unchecked().checked_add(delta) {
-                                env.set_slot(idx, JsValue::from_i32(n));
-                                fuel -= 5;
-                                jump_to!(code[op_pc + 7] as usize, op_pc + 8);
-                                continue;
-                            }
+                        step_back!(op_pc, 5);
+                    }
+                    if hint == Hint::IteratorBinding && fuel >= 15 && !watch_pc && local.is_none() && unescaped == Some(scope) {
+                        let env = self.heap.get_env_mut(scope);
+                        if Self::next_iterator_binding(env, program.cached(op_pc + 15), program.cached(op_pc + 11), program.cached(op_pc + 7)) {
+                            pc = op_pc + 27;
+                            fuel -= 15;
+                            maybe_gc!();
+                            program = active_program!(self);
+                            continue;
+                        }
+                    }
+                    if hint == Hint::InitializeConst && fuel >= 6 && !watch_pc {
+                        let (env, global) = binding_env!(word as u32);
+                        if !global {
+                            let i = code[op_pc + 3] as usize;
+                            env.set_flag(i, env.get_flag(i) & !SLOT_TDZ | SLOT_FROZEN);
+                            sp -= 1;
+                            env.set_slot(i, self.stack[sp]);
+                            pc = op_pc + 11;
+                            fuel -= 6;
+                            continue;
                         }
                     }
                     if !watch_pc && fuel >= 6 && matches!(hint, Hint::LocalPair | Hint::LocalUpdate) {
@@ -326,7 +377,12 @@ impl Vm {
                             }
                             fuel -= 6;
                             pc = op_pc + 11;
-                            push!(result);
+                            if fuel != 0 && code.get(pc) == Some(&op::POP) {
+                                fuel -= 1;
+                                pc += 1;
+                            } else {
+                                push!(result);
+                            }
                             continue;
                         }
                     }
@@ -367,7 +423,7 @@ impl Vm {
                         }
                     }
                     if hint == Hint::Entry && !watch_pc {
-                        materialize!();
+                        keep_parent!();
                         if let Some((end, env, strict)) = self.cached_entry(op_pc, scope, fuel) {
                             // The current program roots the names, the callee roots its home and
                             // all arguments and the receiver are still in the current frame.
@@ -609,13 +665,23 @@ impl Vm {
                     }
                 }
                 op::INIT_TRY_CATCH => {
-                    materialize!();
+                    keep_parent!();
                     sp -= 4;
                     self.enter_try(scope, sp);
                     program = active_program!(self);
                     continue;
                 }
                 op::EXIT_TRY_CATCH_FINALLY => {
+                    if !watch_pc && fuel >= 4 && self.try_frames.last().is_some_and(|frame| {
+                        frame.state == TryState::Try && frame.resolve_kind == ResolveKind::Normal
+                            && program.hints.get(frame.finally_addr as usize) == Some(&Hint::NormalClose)
+                    }) {
+                        let frame = self.try_frames.pop().unwrap();
+                        (pc, sp, scope) = (frame.exit_addr, frame.saved_sp, frame.saved_scope);
+                        local = None;
+                        fuel -= 4;
+                        continue;
+                    }
                     if let Some(registers) = self.leave_try() {
                         (pc, sp, scope) = registers;
                         local = None;
@@ -726,8 +792,8 @@ impl Vm {
                             }
                         }
                     }
-                    if !watch_pc && !(resolved && self.strict && self.returns_next(pc)) {
-                        if let Some((v, rest)) = self.try_leaf(callee, this_val, arg_start, count, fuel) {
+                    if !watch_pc {
+                        if let Some((v, rest)) = self.try_leaf(callee, this_val, arg_start, count, fuel, resolved.then_some(pc)) {
                             fuel = rest;
                             sp = ret_dst + 1;
                             self.stack[ret_dst] = v;
