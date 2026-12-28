@@ -576,6 +576,61 @@ test('shared data properties preserve key order, descriptors, identity and JSON 
     expectSameAsNode(source)
 })
 
+test('dense callbacks keep completed iterations when a later element needs JavaScript', () => {
+    const source = `
+        const out = []
+        function test() {
+            const a = Array.from({length: 48}, (_, i) => i)
+            let sum = 0
+            a.forEach(x => { sum += x })
+            out.push(sum, a.filter(x => x % 3).reduce((s, x) => s + x, 0))
+            out.push(a.map((x, i) => i - x).join())
+            a[32] = { valueOf() { out.push("convert"); delete a[36]; a[39] = 90; return 51 } }
+            out.push(a.map(x => x + 1).join())
+            const records = a.map((x, i) => ({k: i % 5, i}))
+            records[23] = { get k() { out.push("getter"); return 6 } }
+            records[25] = new Proxy({k: 4}, {get(t, k) { out.push(k); return t[k] }})
+            out.push(records.map(p => p.k).join())
+            const b = Array.from({length: 32}, (_, i) => i)
+            b[22] = 1n
+            try { b.forEach(x => { sum += x }) } catch (e) { out.push(sum, e.name) }
+        }
+        test()
+        out.join("|")
+    `
+    compareSlices(source, runInNewContext(source))
+    expectSameAsNode(source)
+})
+
+test('short comparisons preserve stable object order and resume at an observable property', () => {
+    const source = `
+        const out = []
+        const data = Array.from({length: 65}, (_, i) => ({k: i * 7 % 9, i}))
+        const byKey = (a, b) => a.k - b.k
+        out.push(data.toSorted(byKey).map(x => x.i).join())
+        let seen = false
+        Object.defineProperty(data[39], "k", { get() { seen = true; return -1 } })
+        out.push(data.sort(byKey).map(x => x.i).join(), seen)
+        const nums = Array.from({length: 64}, (_, i) => i * 3 % 11)
+        nums[41] = {valueOf() { throw new RangeError() }}
+        try { nums.sort((a, b) => a - b) } catch (e) { out.push(e.name) }
+        out.push(nums[0], nums[1], nums[63])
+        out.join("|")
+    `
+    compareSlices(source, runInNewContext(source))
+    expectSameAsNode(source)
+})
+
+test('long dense maps retain their per-write native work limit', () => {
+    const vm = new RustVmSession()
+    vm.loadSource('const list = new Array(2000).fill(3)')
+    vm.runToCompletion()
+    vm.loadSource('list.map(x => x + 1)')
+    vm.exp.vm_set_limits(0, 1000, 1e8, 100_000)
+    expect(() => vm.runToCompletion(1_000_000)).toThrow('LimitExceeded(Work)')
+    vm.dispose()
+})
+
 test('merge comparisons can reenter sorting and throw during conversion', () => {
     const source = `
         const out = []

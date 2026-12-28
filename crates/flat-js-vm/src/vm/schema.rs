@@ -82,7 +82,7 @@ portable_fields! {
         // `portable::snapshot` saves these itself
         extra_programs, strings, symbols, heap, stack, sp, cur_realm_id, global_lex_names, global_var_names, other_global_names,
         // The new VM has its own
-        wk, realm, realms, root_env, internals, dispatcher, stdlib_prog_count, free_programs,
+        wk, realm, realms, root_env, internals, dispatcher, stdlib_prog_count, builtin_loops, free_programs,
         // Only other hosts use the main program
         code, negative_zero, code_len, pool, pool_index, pool_refs, hints, main_stops, main_source_utf16, main_fn_spans, templates,
         // Caches, limits, and what is only used within a step

@@ -347,6 +347,12 @@ impl Vm {
 
     /// A built-in goes through its receiver, its first argument and its result about once.
     #[inline]
+    pub(super) fn native_call_cost(total: usize) -> u64 {
+        // Most built-ins copy or look at a part only.
+        if total > crate::limits::LONG { total as u64 / 4 } else { 0 }
+    }
+
+    #[inline]
     pub(super) fn count_native_work(&self, this_val: JsValue, first: JsValue, res: &Result<JsValue, JsValue>) {
         let len = |v: JsValue| {
             if v.is_str() {
@@ -362,10 +368,8 @@ impl Vm {
             }
         };
         let total = len(this_val) + len(first) + res.map_or(0, len);
-        if total > crate::limits::LONG {
-            // Most built-ins copy or look at a part only
-            crate::limits::spend(total as u64 / 4);
-        }
+        let cost = Self::native_call_cost(total);
+        if cost != 0 { crate::limits::spend(cost); }
     }
 
     /// Settle a promise with what a reaction handler returned. Reading `then` may enter a getter, which runs here.

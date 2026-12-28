@@ -422,7 +422,19 @@ impl Vm {
                             continue;
                         }
                     }
-                    if hint == Hint::CompareLocals && fuel >= 8 && !watch_pc {
+                    if matches!(hint, Hint::ArrayLoop | Hint::MergeLoop) && !watch_pc && !self.debug_enabled && local.is_none() && fuel != 0 {
+                        let result = self.run_array_loop(scope, op_pc, hint, fuel + 1, &counters);
+                        program = active_program!(self);
+                        if let Some((next, rest)) = result {
+                            pc = next;
+                            fuel = rest;
+                            maybe_gc!();
+                            program = active_program!(self);
+                            continue;
+                        }
+                    }
+                    let code = program.code;
+                    if matches!(hint, Hint::CompareLocals | Hint::ArrayLoop) && fuel >= 8 && !watch_pc {
                         if let Some(result) = self.local_pair(code, op_pc + 2, scope, local.as_ref(), false) {
                             fuel -= 8;
                             if result.as_bool_unchecked() == (code[op_pc + 13] == op::JUMP_IF) {

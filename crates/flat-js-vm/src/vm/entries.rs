@@ -143,6 +143,12 @@ impl Vm {
     /// Read the current function's capture and receiver, never those of a previous invocation.
     #[inline(never)]
     pub(super) fn try_leaf(&mut self, callee: JsValue, receiver: JsValue, start: usize, count: usize, fuel: u32, return_pc: Option<usize>) -> Option<(JsValue, u32)> {
+        let (leaf, capture) = self.inline_leaf(callee, return_pc)?;
+        leaf.result(&mut self.heap, self.root_env, capture, receiver, &self.stack[start..start + count], fuel)
+    }
+
+    #[inline(always)]
+    pub(super) fn inline_leaf(&self, callee: JsValue, return_pc: Option<usize>) -> Option<(leaf::Leaf, GcRef)> {
         let HeapObj::Fn(f) = self.heap.get(callee.as_obj()?) else { return None };
         let e = self.entries.0[f.entry % CAPACITY].as_ref()?;
         let params = e.function.as_ref()?;
@@ -157,7 +163,7 @@ impl Vm {
         if params.self_slot.is_some_and(|i| e.layout.names()[i as usize] != f.name) {
             return None;
         }
-        leaf.result(self, f.capture, receiver, start, count, fuel)
+        Some((leaf, f.capture))
     }
 
     /// Only run the entire prologue. A short slice still executes the original literal instructions.

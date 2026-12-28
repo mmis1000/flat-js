@@ -78,6 +78,7 @@ impl Vm {
             staging_extra_code: Vec::new(),
             staging_extra_neg_zero: Vec::new(),
             stdlib_prog_count: 0,
+            builtin_loops: Default::default(),
             prog_id: 0,
             is_eval: false,
             next_eval_is_script: false,
@@ -176,6 +177,7 @@ impl Vm {
         let boot_env = self.heap.alloc(HeapObj::Env(boot_env_obj));
         let prog_id = self.add_program(code, Vec::new());
         self.stdlib_prog_count = prog_id;
+        self.builtin_loops = array_loops::install(&mut self.extra_programs[prog_id - 1]);
         self.prog_id = prog_id;
         self.pc = 0;
         self.scope = boot_env;

@@ -24,6 +24,8 @@ pub(super) enum Hint {
     NormalClose,
     CompareBranch,
     CompareLocals,
+    ArrayLoop,
+    MergeLoop,
     LocalPair,
     LocalUpdate,
     ArrayNext,

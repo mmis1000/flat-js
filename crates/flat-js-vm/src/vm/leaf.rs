@@ -7,6 +7,7 @@ use super::*;
 #[derive(Clone, Copy)]
 enum Operand {
     Parameter(u8),
+    Property(u8, StrRef),
     Outer(u32, u32),
     Number(JsValue),
     ThisProperty(StrRef),
@@ -22,6 +23,8 @@ pub(super) struct Leaf {
 }
 
 impl Leaf {
+    pub(super) fn read_only(self) -> bool { !self.assignment }
+
     /// The layout was recorded by EnterFunction, after checking for eval, arguments,
     /// rest and parameter expressions. Every accepted instruction is accounted for.
     pub(super) fn recognize(vm: &Vm, entry: usize, body: usize, slots: &[u8], binds_this: bool) -> Option<Self> {
@@ -44,6 +47,11 @@ impl Leaf {
                 } else {
                     Operand::Outer(depth as u32 - 1, slot as u32)
                 };
+                if let (Operand::Parameter(i), [op::LITERAL, key, op::GET, ..]) = (input, &code[pc + 5..]) {
+                    if *key < 0 {
+                        return Some((Operand::Property(i, literal(*key).as_str()?), pc + 8, 5));
+                    }
+                }
                 Some((input, pc + 5, 3))
             }
             [op::GET_RECORD, op::LITERAL, name, op::GET, op::LITERAL, key, op::GET, ..]
@@ -88,26 +96,27 @@ impl Leaf {
         Some(Self { left, right, assignment, discard, fuel: fuel + 1 })
     }
 
-    #[inline]
-    pub(super) fn result(self, vm: &mut Vm, capture: GcRef, receiver: JsValue, start: usize, count: usize, fuel: u32) -> Option<(JsValue, u32)> {
+    #[inline(always)]
+    pub(super) fn result(self, heap: &mut Heap, root: GcRef, capture: GcRef, receiver: JsValue, args: &[JsValue], fuel: u32) -> Option<(JsValue, u32)> {
         let remaining = fuel.checked_sub(self.fuel)?;
-        let args = &vm.stack[start..start + count];
+        let property = |v: JsValue, name| {
+            let HeapObj::Object(o) = heap.get(v.as_obj()?) else { return None };
+            if o.mapped_args.is_some() || o.module_ns.is_some() || o.primitive.is_some() { return None; }
+            match o.props.kind(name)? {
+                PropKind::Data { value, .. } => Some(value),
+                _ => None,
+            }
+        };
         let read = |operand| match operand {
             Operand::Parameter(i) => Some(args.get(i as usize).copied().unwrap_or(JsValue::UNDEFINED)),
+            Operand::Property(i, name) => property(*args.get(i as usize)?, name),
             Operand::Number(value) => Some(value),
             Operand::Outer(depth, slot) => {
-                let env = vm.heap.get_env(vm.heap.env_outer(capture, depth));
+                let env = heap.get_env(heap.env_outer(capture, depth));
                 let value = env.get_slot(slot as usize);
                 (env.get_flag(slot as usize) & SLOT_TDZ == 0 && !value.is_empty()).then_some(value)
             }
-            Operand::ThisProperty(name) => {
-                let HeapObj::Object(o) = vm.heap.get(receiver.as_obj()?) else { return None };
-                if o.mapped_args.is_some() || o.module_ns.is_some() || o.primitive.is_some() { return None; }
-                match o.props.kind(name)? {
-                    PropKind::Data { value, .. } => Some(value),
-                    _ => None,
-                }
-            }
+            Operand::ThisProperty(name) => property(receiver, name),
         };
         let left = read(self.left)?;
         let value = match self.right {
@@ -116,14 +125,14 @@ impl Leaf {
         };
         if self.assignment {
             let Operand::Outer(depth, slot) = self.left else { return None };
-            let r = vm.heap.env_outer(capture, depth);
-            let env = vm.heap.get_env(r);
-            if r == vm.root_env || env.indirect.is_some() || env.with_obj.is_some()
+            let r = heap.env_outer(capture, depth);
+            let env = heap.get_env(r);
+            if r == root || env.indirect.is_some() || env.with_obj.is_some()
                 || env.get_flag(slot as usize) & (SLOT_TDZ | SLOT_FROZEN | SLOT_FN_NAME) != 0
             {
                 return None;
             }
-            vm.heap.get_env_mut(r).set_slot(slot as usize, value);
+            heap.get_env_mut(r).set_slot(slot as usize, value);
         }
         Some((if self.discard { JsValue::UNDEFINED } else { value }, remaining))
     }

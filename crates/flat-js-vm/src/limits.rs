@@ -107,6 +107,13 @@ pub(crate) fn with_counters<T>(f: impl FnOnce(Counters<'_>) -> T) -> T {
 }
 
 impl Counters<'_> {
+    /// A fused sequence may only cross a native call that fits this slice.
+    #[inline]
+    pub(crate) fn fits_work(&self, units: u64) -> bool {
+        let next = self.work.get().saturating_add(units);
+        next < SLICE_WORK && next <= OPERATION_LIMIT.get()
+    }
+
     #[inline(always)]
     pub(crate) fn slice_is_over(&self) -> bool { self.work.get() >= SLICE_WORK }
 

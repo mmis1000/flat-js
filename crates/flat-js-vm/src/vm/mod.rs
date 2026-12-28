@@ -3,6 +3,7 @@
 //! and precise GC safepoints.
 
 mod array_callbacks;
+mod array_loops;
 mod calls;
 mod classes;
 mod coercion;
@@ -841,6 +842,7 @@ pub struct Vm {
     staging_extra_code: Vec<i32>,
     staging_extra_neg_zero: Vec<bool>,
     stdlib_prog_count: usize,
+    builtin_loops: array_loops::Plans,
     pub(crate) prog_id: usize,
     pub(crate) is_eval: bool,
     pub(crate) next_eval_is_script: bool,
