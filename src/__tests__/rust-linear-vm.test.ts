@@ -288,6 +288,59 @@ test('dynamic updates preserve conversion, inherited access and prefix and postf
     expectSameAsNode(source)
 })
 
+test('counted numeric updates keep rounding, aliases, overflow and the last loop binding', () => {
+    const source = `
+        const out = []
+        function calc(n, scale) {
+            let s = 0.25, product = -0, fixed = 1
+            for (let i = 0; i < n; ++i) s += i
+            for (var j = 37; j > n; --j) s -= j
+            for (let k = 20; k >= 0; k--) product *= scale
+            for (let k = 0; k <= n; k++) fixed /= scale
+            out.push(s, j, Object.is(product, -0), fixed)
+            let m = 64
+            for (let i = 0; i < m; i++) m -= i
+            for (var p = 1; p < 33; p++) p += p
+            for (var z = 2147483630; z < 2147483651; z++) s += z
+            for (let t = -2147483630; t > -2147483651; --t) s += t
+            out.push(m, p, s, z)
+        }
+        calc(16.5, 1.0000001)
+        calc(28, -1)
+        calc(5, { valueOf() { out.push("number"); return 0.5 } })
+        out.join("|")
+    `
+    compareSlices(source, runInNewContext(source))
+    expectSameAsNode(source)
+})
+
+test('numeric iteration resumes at the first hole, conversion or abrupt completion', () => {
+    const source = `
+        const out = []
+        function collect(a) {
+            let sum = 0.5
+            for (const v of a) sum += v
+            for (let v of a) sum -= v
+            return sum
+        }
+        const a = Array.from({length: 57}, (_, i) => i / 3)
+        out.push(collect(a))
+        const proto = Object.create(Array.prototype)
+        Object.defineProperty(proto, 21, {get() { out.push("hole"); return 4 }})
+        delete a[21]
+        Object.setPrototypeOf(a, proto)
+        a[35] = {valueOf() { out.push("convert"); a[40] = 11; return 7 }}
+        out.push(collect(a))
+        const it = a.values()
+        it.return = () => { out.push("closed"); return {} }
+        a[29] = {valueOf() { it.next(); throw 42 }}
+        try { collect(it) } catch (e) { out.push(e, it.next().value) }
+        out.join("|")
+    `
+    compareSlices(source, runInNewContext(source))
+    expectSameAsNode(source)
+})
+
 test('paired reads and updates keep the original coercion order, exceptions and suspension points', () => {
     const source = `
         const out = []

@@ -3,6 +3,8 @@
 use super::*;
 use super::program::{Hint, PoolIndex};
 
+pub(super) mod folds;
+
 /// Slices for the program that owns the current instruction pointer.
 struct ActiveProgram<'a> {
     code: &'a [i32],
@@ -333,7 +335,7 @@ impl Vm {
             // and the slow path sees exactly the operands and pc it would see after single steps.
             if op == op::LITERAL {
                 let word = code[pc];
-                let hint = program.hints[op_pc];
+                let mut hint = program.hints[op_pc];
                 pc += 1;
                 if matches!(hint, Hint::Static | Hint::NextIteration | Hint::ReadProperty) && fuel >= 2 && !watch_pc {
                     if hint == Hint::NextIteration && fuel >= 11 {
@@ -379,6 +381,25 @@ impl Vm {
                     }
                     push!(JsValue::from_i32(word));
                 } else {
+                    if matches!(hint, Hint::FoldConstant | Hint::FoldLocals | Hint::FoldArray) {
+                        if !watch_pc && !self.debug_enabled && fuel >= 20 && !counters.slice_is_over() && !counters.collection_is_due()
+                            && !self.heap.should_collect() && !self.strings.should_collect()
+                        {
+                            let mut env = folds::Scope { heap: &mut self.heap, root: self.root_env, scope, local: local.as_mut(), reusable: unescaped == Some(scope) };
+                            if let Some(left) = program.fold(&mut env, op_pc, hint, fuel + 1) {
+                                fuel = left;
+                                pc = op_pc;
+                                maybe_gc!();
+                                program = active_program!(self);
+                                continue;
+                            }
+                        }
+                        hint = match hint {
+                            Hint::FoldArray => Hint::ArrayNext,
+                            Hint::FoldConstant => Hint::CompareBranch,
+                            _ => Hint::CompareLocals,
+                        };
+                    }
                     if hint == Hint::StepBack && fuel >= 5 && !watch_pc {
                         step_back!(op_pc, 5);
                     }

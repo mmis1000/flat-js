@@ -24,6 +24,9 @@ pub(super) enum Hint {
     NormalClose,
     CompareBranch,
     CompareLocals,
+    FoldConstant,
+    FoldLocals,
+    FoldArray,
     ArrayLoop,
     MergeLoop,
     LocalPair,
@@ -255,6 +258,9 @@ pub(super) fn analyze(code: &[i32], negative_zero: &[bool]) -> (Vec<Hint>, PoolI
                 | op::PREFIX_MINUS_MINUS_STATIC | op::PREFIX_MINUS_MINUS_STATIC_UNCHECKED)
         {
             hints[pc - 8] = Hint::StepBack;
+        }
+        if op == op::JUMP && pc >= 2 && hints[pc - 2] == Hint::Immediate && code[pc - 1] < pc as i32 {
+            super::step::folds::mark(code, &mut hints, code[pc - 1] as usize, pc);
         }
         lits = [None; 3];
         pc += 1;
