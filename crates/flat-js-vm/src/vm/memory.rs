@@ -5,6 +5,11 @@ use super::*;
 impl Vm {
     #[inline(always)]
     pub(super) fn gc_due(&mut self) -> bool {
+        self.needs_gc(crate::limits::collection_is_due())
+    }
+
+    #[inline(always)]
+    pub(super) fn needs_gc(&mut self, memory_due: bool) -> bool {
         #[cfg(feature = "gc-stress")]
         {
             self.gc_stress_tick = self.gc_stress_tick.wrapping_add(1);
@@ -12,7 +17,7 @@ impl Vm {
                 return !self.heap.gc_suspended;
             }
         }
-        (self.heap.should_collect() || self.strings.should_collect() || crate::limits::collection_is_due()) && !self.heap.gc_suspended
+        (self.heap.should_collect() || self.strings.should_collect() || memory_due) && !self.heap.gc_suspended
     }
 
     /// Trigger a precise mark-and-sweep GC from all explicit VM roots.

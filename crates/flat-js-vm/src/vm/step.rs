@@ -127,7 +127,7 @@ impl Vm {
                 }
             }
         }
-        self.dispatch::<false>(fuel, &mut SourceStep::default())
+        crate::limits::with_counters(|c| self.dispatch::<false>(fuel, &mut SourceStep::default(), c))
     }
 
     /// As repeated single steps. The caller has checked the starting PC.
@@ -136,7 +136,7 @@ impl Vm {
     pub(crate) fn step_until_stop(&mut self, fuel: u32, location: u32, max_depth: u32, breakpoints: bool) -> (StepResult, u32) {
         self.uncaught = None;
         let mut step = SourceStep { location, max_depth, breakpoints, used: 0 };
-        let result = self.dispatch::<true>(fuel, &mut step);
+        let result = crate::limits::with_counters(|c| self.dispatch::<true>(fuel, &mut step, c));
         (result, step.used)
     }
 
@@ -144,7 +144,7 @@ impl Vm {
     /// `step_slow`. Keep this function small: engines give up on optimizing very large functions,
     /// and when every opcode body was inlined here all bytecode ran at baseline-compiler speed.
     #[inline(never)]
-    fn dispatch<const OBSERVE: bool>(&mut self, mut fuel: u32, step: &mut SourceStep) -> StepResult {
+    fn dispatch<const OBSERVE: bool>(&mut self, mut fuel: u32, step: &mut SourceStep, counters: crate::limits::Counters<'_>) -> StepResult {
         let mut pc = self.pc;
         let mut sp = self.sp;
         let mut scope = self.scope;
@@ -243,7 +243,7 @@ impl Vm {
         // held in a Rust local is not a root.
         macro_rules! maybe_gc {
             () => {
-                if self.gc_due() {
+                if self.needs_gc(counters.collection_is_due()) {
                     sync_to_self!();
                     self.collect_at_safepoint();
                     if crate::limits::exceeded() {
@@ -449,7 +449,7 @@ impl Vm {
                             continue;
                         }
                     }
-                    if hint == Hint::ArrayNext && fuel >= 18 && !watch_pc && !self.debug_enabled && !crate::limits::slice_is_over() {
+                    if hint == Hint::ArrayNext && fuel >= 18 && !watch_pc && !self.debug_enabled && !counters.slice_is_over() {
                         let entry = program.cached(op_pc + 4);
                         let iter = program.cached(op_pc + 7);
                         if Self::next_array_element(&mut self.heap, scope, local.as_mut(), entry, iter).is_some() {
@@ -750,7 +750,7 @@ impl Vm {
                             sp -= 4;
                             pc = op_pc + 16;
                             fuel -= 12;
-                        } else if crate::limits::slice_is_over() {
+                        } else if counters.slice_is_over() {
                             sync_to_self!();
                             return self.end_slice();
                         }
@@ -827,7 +827,7 @@ impl Vm {
                                 program = active_program!(self);
                                 sp = ret_dst + 1;
                                 self.stack[ret_dst] = result;
-                                if crate::limits::slice_is_over() {
+                                if counters.slice_is_over() {
                                     sync_to_self!();
                                     return self.end_slice();
                                 }
@@ -898,7 +898,7 @@ impl Vm {
                     if a.is_obj() == b.is_obj() || a.is_nullish() || b.is_nullish() {
                         sp -= 1;
                         self.stack[sp - 1] = JsValue::from_bool(self.abstract_eq(a, b) == (op == op::B_EQUALS_EQUALS));
-                        if crate::limits::slice_is_over() {
+                        if counters.slice_is_over() {
                             sync_to_self!();
                             return self.end_slice();
                         }
@@ -991,7 +991,7 @@ impl Vm {
                     return r;
                 }
             }
-            if crate::limits::slice_is_over() {
+            if counters.slice_is_over() {
                 return self.end_slice();
             }
             sync_from_self!();

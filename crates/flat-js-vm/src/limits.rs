@@ -94,6 +94,26 @@ pub fn slice_is_over() -> bool {
     WORK.get() >= SLICE_WORK
 }
 
+/// Resolve the two hot thread-local addresses once per dispatch. Native calls
+/// and collections still update these same cells during the slice.
+pub(crate) struct Counters<'a> {
+    work: &'a Cell<u64>,
+    collect_at: &'a Cell<usize>,
+}
+
+#[inline(always)]
+pub(crate) fn with_counters<T>(f: impl FnOnce(Counters<'_>) -> T) -> T {
+    WORK.with(|work| COLLECT_AT.with(|collect_at| f(Counters { work, collect_at })))
+}
+
+impl Counters<'_> {
+    #[inline(always)]
+    pub(crate) fn slice_is_over(&self) -> bool { self.work.get() >= SLICE_WORK }
+
+    #[inline(always)]
+    pub(crate) fn collection_is_due(&self) -> bool { memory::live() >= self.collect_at.get() }
+}
+
 /// Start counting for a new slice.
 pub fn start_slice() {
     WORK.set(0);
