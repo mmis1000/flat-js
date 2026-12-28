@@ -4,6 +4,7 @@
 |---|---|
 | [Compiler](compiler.md) | Turn source into bytecode: `compile`, `compileModule`, the compiler of the embedding API, worker compilers, stored bytecode, the CLI |
 | [Embedding API](embed.md) | Run scripts in the Rust VM: sessions, host functions, limits, modules, snapshots |
+| [Rust VM performance](rust-vm-performance.md) | How optimizations interact with stepping and snapshots, how to reproduce performance measurements |
 | [TypeScript runtime](typescript-runtime.md) | Run bytecode with the objects of the host: `run`, stepping, module loader, snapshots |
 
 ## Which runtime
