@@ -343,6 +343,38 @@ test('RegExp calls recheck exec, flags and symbol methods without changing publi
     debug.dispose()
 })
 
+test('numeric loops and postfix updates preserve result bits and the depth limit of apply', () => {
+    const cases = [
+        ['let s = 0, half = .5; for (let i = 0; i < 4; i++) s += half', '4 / 2'],
+        ['let s = 0; for (const v of [.5, .5, .5, .5]) s += v', '4 / 2'],
+        ['let s = 2147483647; for (const v of [1, -2147483646]) s += v', '4 / 2'],
+        ['let s = 32, d = 2; for (let i = 0; i < 4; i++) s /= d', '4 / 2'],
+        ['let o = {v: 4 / 2}; let s = o.v++', '2'],
+        ['let a = [4 / 2]; let s = a[0]--', '2'],
+        ['globalThis.v = 4 / 2; let s = v++', '2'],
+    ]
+    for (const fuel of [1, 100_000]) {
+        const vm = new RustVmSession()
+        vm.exp.vm_set_limits(0, 1, 500_000_000, 400_000_000)
+        for (const [body, reference] of cases) {
+            vm.loadSource(reference)
+            expect(vm.runToCompletion(fuel)).toBe(2)
+            const bits = vm.exp.vm_result_bits(0)
+            const run = (suffix: string) => {
+                vm.loadSource(`(function() { "use strict"; ${body}; ${suffix} })(2, 9)`)
+                return vm.runToCompletion(fuel)
+            }
+            expect(run('return s')).toBe(2)
+            expect(vm.exp.vm_result_bits(0)).toBe(bits)
+            const apply = () => run('arguments.length = s; let n = Math.max.apply(null, arguments); return n')
+            // A floating-point length takes the general JS path and needs an extra frame.
+            if (reference === '2') expect(apply()).toBe(9)
+            else expect(apply).toThrow(/RangeError/)
+        }
+        vm.dispose()
+    }
+})
+
 test('counted numeric updates keep rounding, aliases, overflow and the last loop binding', () => {
     const source = `
         const out = []

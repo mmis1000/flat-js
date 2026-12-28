@@ -151,6 +151,22 @@ impl Vm {
         }
     }
 
+    /// The value returned by a postfix operation is the converted number.
+    /// Both paths use the same numeric representation for it and the write.
+    #[inline]
+    pub(super) fn number_update(&self, prim: JsValue, increment: bool) -> (JsValue, JsValue) {
+        let delta = if increment { 1 } else { -1 };
+        if prim.is_int32() {
+            let old = prim.as_i32_unchecked();
+            let next = old.checked_add(delta)
+                .map_or_else(|| JsValue::from_f64(old as f64 + delta as f64), JsValue::from_i32);
+            (prim, next)
+        } else {
+            let old = value_to_f64(prim, &self.strings);
+            (JsValue::from_number(old), JsValue::from_number(old + delta as f64))
+        }
+    }
+
     pub(super) fn finish_update_op_with_prim(&mut self, mut uc: UpdateOpCont, prim: JsValue) -> CoerceOutcome {
         self.restore_update_op_caller(&uc);
         let (old_num, next) = if prim.is_sym() {
@@ -172,18 +188,8 @@ impl Vm {
             };
             let next_val = JsValue::from_bigint(self.heap.alloc(HeapObj::BigInt(res_bi)));
             (prim, next_val)
-        } else if prim.is_int32() {
-            let oi = prim.as_i32_unchecked();
-            let n = if uc.is_inc {
-                oi.checked_add(1).map_or_else(|| JsValue::from_f64(oi as f64 + 1.0), JsValue::from_i32)
-            } else {
-                oi.checked_sub(1).map_or_else(|| JsValue::from_f64(oi as f64 - 1.0), JsValue::from_i32)
-            };
-            (prim, n)
         } else {
-            let of = value_to_f64(prim, &self.strings);
-            let delta = if uc.is_inc { 1.0 } else { -1.0 };
-            (JsValue::from_number(of), JsValue::from_number(of + delta))
+            self.number_update(prim, uc.is_inc)
         };
         uc.result_val = if uc.is_post { old_num } else { next };
         if uc.is_static {

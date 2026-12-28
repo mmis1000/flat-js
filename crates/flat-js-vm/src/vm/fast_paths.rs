@@ -315,8 +315,7 @@ impl Vm {
         };
         let old = self.fast_get(target, key, pc)?;
         if !old.is_number() { return None; }
-        let delta = if op::is_increment(op) { 1.0 } else { -1.0 };
-        let next = JsValue::from_number(old.to_f64() + delta);
+        let (old, next) = self.number_update(old, op::is_increment(op));
         self.fast_set(target, key, next, pc).then_some(if op::is_postfix(op) { old } else { next })
     }
 

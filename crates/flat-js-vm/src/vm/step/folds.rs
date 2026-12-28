@@ -88,17 +88,6 @@ impl Scope<'_> {
     }
 }
 
-#[inline(always)]
-fn update(op: i32, left: f64, right: f64) -> f64 {
-    match op {
-        op::B_PLUS => left + right,
-        op::B_MINUS => left - right,
-        op::B_ASTERISK => left * right,
-        op::B_SLASH => left / right,
-        _ => unreachable!(),
-    }
-}
-
 impl ActiveProgram<'_> {
     #[inline(never)]
     pub(super) fn fold(&self, s: &mut Scope, pc: usize, hint: Hint, fuel: u32) -> Option<u32> {
@@ -127,7 +116,9 @@ impl ActiveProgram<'_> {
         let slot = |at: usize| (code[at + 1] as u32, code[at + 3] as usize);
         let (depth, dst) = slot(body);
         if (depth, dst) == (0, index) { return None; }
-        let mut total = s.number(depth, dst, true)?.to_f64();
+        // Keep the ordinary arithmetic tags as well as the numeric value.
+        // Later instructions can select different paths for an integral f64.
+        let mut total = s.number(depth, dst, true)?;
         let limit = if constant {
             code[pc + 8] as f64
         } else {
@@ -136,7 +127,7 @@ impl ActiveProgram<'_> {
             s.number(d, i, false)?.to_f64()
         };
         let rhs = slot(body + 5);
-        let fixed = s.number(rhs.0, rhs.1, false)?.to_f64();
+        let fixed = s.number(rhs.0, rhs.1, false)?;
         let op = compound_operator(code[body + 10])?;
         let delta = if op::is_increment(code[step + 4]) { 1 } else { -1 };
         let mut i = value.as_i32_unchecked();
@@ -151,14 +142,14 @@ impl ActiveProgram<'_> {
             };
             if !take { break; }
             let Some(next) = i.checked_add(delta) else { break };
-            let x = if rhs == (0, index) { i as f64 } else if rhs == (depth, dst) { total } else { fixed };
-            total = update(op, total, x);
+            let x = if rhs == (0, index) { JsValue::from_i32(i) } else if rhs == (depth, dst) { total } else { fixed };
+            total = fast_number_binop(op, total, x)?;
             i = next;
             left -= cost;
             if cfg!(feature = "gc-stress") { break; }
         }
         if left == fuel { return None; }
-        s.write(depth, dst, JsValue::from_number(total));
+        s.write(depth, dst, total);
         s.write(0, index, JsValue::from_i32(i));
         Some(left)
     }
@@ -188,14 +179,14 @@ impl ActiveProgram<'_> {
         let depth = code[body + 1] as u32;
         let dst = code[body + 3] as usize;
         let op = compound_operator(code[body + 10])?;
-        let mut total = s.number(depth, dst, true)?.to_f64();
+        let mut total = s.number(depth, dst, true)?;
         let mut i = it.index;
         let mut left = fuel;
         while left >= cost {
             // As in next_array_element, a present dense element is an own
             // data property. A hole or the sparse tail needs normal lookup.
             let Some(v) = a.elements.get(i).filter(|v| v.is_number()) else { break };
-            total = update(op, total, v.to_f64());
+            total = fast_number_binop(op, total, *v)?;
             i += 1;
             left -= cost;
             if cfg!(feature = "gc-stress") { break; }
@@ -203,7 +194,7 @@ impl ActiveProgram<'_> {
         if left == fuel { return None; }
         let HeapObj::Iterator(it) = s.heap.get_mut(iter) else { unreachable!() };
         it.index = i;
-        s.write(depth, dst, JsValue::from_number(total));
+        s.write(depth, dst, total);
         Some(left)
     }
 }
