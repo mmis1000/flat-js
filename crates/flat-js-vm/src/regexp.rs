@@ -13,17 +13,27 @@ use crate::portable::codec::{load_field, portable_struct, save_field, Portable, 
 use crate::value::{GcRef, JsValue, StrRef};
 
 use core::ops::Range;
+use std::rc::Rc;
 
-/// Freed automatically when the GC sweep drops the object.
-pub struct JsRegExp {
+/// Cache only fresh templates, before a script can change lastIndex or
+/// attach properties. A string sweep discards these before reusing any key.
+#[derive(Default)]
+pub(crate) struct PatternCache(Vec<Option<Box<(StrRef, StrRef, JsRegExp)>>>);
+
+struct Pattern {
     regex: regress::Regex,
+    /// Group names in source order, each with the capture indexes that share the name.
+    names: Vec<(String, Vec<usize>)>,
+}
+
+#[derive(Clone)]
+pub struct JsRegExp {
+    compiled: Rc<Pattern>,
     /// As it was given
     pub pattern: StrRef,
     /// Escaped so that `/source/` is a valid literal
     pub source: StrRef,
     pub flags: StrRef,
-    /// Group names in source order, each with the capture indexes that share the name
-    names: Vec<(String, Vec<usize>)>,
     pub has_indices: bool,
     pub global: bool,
     pub ignore_case: bool,
@@ -43,6 +53,26 @@ pub struct JsRegExp {
 const MAX_NESTING: usize = 500;
 
 impl JsRegExp {
+    pub(crate) fn from_strings(pattern: StrRef, flags: StrRef, strings: &mut StringPool, proto: GcRef) -> Result<Self, String> {
+        const CAPACITY: usize = 64;
+        let slot = (pattern.0 as usize ^ (flags.0 as usize).wrapping_mul(31)) % CAPACITY;
+        if let Some((p, f, original)) = strings.patterns.0.get(slot).and_then(Option::as_deref) {
+            if *p == pattern && *f == flags {
+                return Ok(Self { proto: Some(proto), legacy_home: Some(proto), ..original.clone() });
+            }
+        }
+        let source = strings.get(pattern).to_utf16();
+        let flag_text = strings.get(flags).to_rust_string();
+        let mut re = Self::compile(&source, &flag_text, strings, None)?;
+        if source.len() <= 512 {
+            strings.patterns.0.resize_with(CAPACITY, || None);
+            strings.patterns.0[slot] = Some(Box::new((pattern, flags, re.clone())));
+        }
+        re.proto = Some(proto);
+        re.legacy_home = Some(proto);
+        Ok(re)
+    }
+
     pub fn compile(source: &[u16], flags_str: &str, strings: &mut StringPool, proto: Option<GcRef>) -> Result<Self, String> {
         let mut seen = [false; 8];
         for ch in flags_str.chars() {
@@ -73,11 +103,10 @@ impl JsRegExp {
             configurable: false,
         });
         Ok(Self {
-            regex,
+            compiled: Rc::new(Pattern { regex, names }),
             pattern: strings.intern_utf16(source),
             source: strings.intern_utf16(&escape_source(source)),
             flags: strings.intern_str(&canon_flags),
-            names,
             has_indices,
             global,
             ignore_case,
@@ -126,16 +155,16 @@ impl JsRegExp {
         found
     }
 
-    fn each_match(&self, s: &JsString, start: usize, f: impl FnMut(&regress::Match) -> bool) {
+    fn each_match(&self, s: &JsString, start: usize, f: impl FnMut(regress::Match) -> bool) {
         crate::limits::metered(|| self.each_match_unmetered(s, start, f));
     }
 
-    fn each_match_unmetered(&self, s: &JsString, start: usize, mut f: impl FnMut(&regress::Match) -> bool) {
+    fn each_match_unmetered(&self, s: &JsString, start: usize, f: impl FnMut(regress::Match) -> bool) {
         let wide;
         let units: &[u16] = match s {
             JsString::Latin1(b) if b.is_ascii() => {
                 let text = core::str::from_utf8(b).unwrap_or("");
-                self.regex.find_from(text, start).all(|m| f(&m));
+                self.compiled.regex.find_from(text, start).all(f);
                 return;
             }
             JsString::Latin1(_) => {
@@ -145,9 +174,9 @@ impl JsRegExp {
             JsString::Utf16(u) => u,
         };
         if self.unicode || self.unicode_sets {
-            self.regex.find_from_utf16(units, start).all(|m| f(&m));
+            self.compiled.regex.find_from_utf16(units, start).all(f);
         } else {
-            self.regex.find_from_ucs2(units, start).all(|m| f(&m));
+            self.compiled.regex.find_from_ucs2(units, start).all(f);
         }
     }
 }
@@ -384,7 +413,7 @@ portable_struct! {
 impl Portable for JsRegExp {
     fn save(&self, w: &mut Writer) {
         let JsRegExp {
-            pattern, flags, proto, legacy_home, props, source: _, regex: _, names: _, has_indices: _, global: _, ignore_case: _, multiline: _, dot_all: _,
+            pattern, flags, proto, legacy_home, props, source: _, compiled: _, has_indices: _, global: _, ignore_case: _, multiline: _, dot_all: _,
             unicode: _, unicode_sets: _, sticky: _,
         } = self;
         pattern.save(w);
@@ -473,7 +502,7 @@ pub fn regexp_match(
     let Some((r, HeapObj::RegExp(re))) = re_ref.map(|r| (r, heap.get(r))) else {
         return Err(type_error(heap, strings, wk, realm, "RegExp.prototype.exec requires a RegExp"));
     };
-    let last_index = args.get(2).copied().unwrap_or(re.last_index().0);
+    let last_index = args.get(2).copied().filter(|v| !v.is_undefined()).unwrap_or(re.last_index().0);
     let Some(s) = args.get(1).and_then(|v| v.as_str()) else { return Ok(JsValue::UNDEFINED) };
     if !last_index.is_number() {
         return Ok(JsValue::UNDEFINED);
@@ -497,13 +526,13 @@ pub fn regexp_match(
         }
         re.each_match(text, start, |m| {
             if !re.sticky || m.start() == start {
-                found = Some((m.range(), m.captures.clone()));
+                found = Some((m.range(), m.captures));
             }
             false
         });
     }
     let (writable, sticky, has_indices, home) = (re.last_index().1, re.sticky, re.has_indices, re.legacy_home);
-    let names = re.names.clone();
+    let compiled = re.compiled.clone();
     let new_index = match &found {
         Some((m, _)) if tracks => Some(m.end),
         None if tracks || sticky => Some(0),
@@ -519,6 +548,11 @@ pub fn regexp_match(
     }
     let Some((whole, captures)) = found else { return Ok(JsValue::NULL) };
     note_match(home, s, LastSpans::new(&whole, &captures), heap, realm);
+    // The built-in test method only checks whether the result was null.
+    if args.get(3) == Some(&JsValue::TRUE) {
+        return Ok(JsValue::TRUE);
+    }
+    let names = &compiled.names;
 
     let index = JsValue::from_i32(whole.start as i32);
     let ranges: Vec<Option<Range<usize>>> = core::iter::once(Some(whole)).chain(captures).collect();
@@ -526,7 +560,7 @@ pub fn regexp_match(
         .iter()
         .map(|g| g.clone().map_or(JsValue::UNDEFINED, |g| slice(strings, s, g)))
         .collect();
-    let groups = groups_object(&names, &values, heap, strings);
+    let groups = groups_object(names, &values, heap, strings);
     let out = heap.alloc(HeapObj::Array(JsArray::from_vec(values, Some(realm.array_proto))));
     let mut define = |heap: &mut Heap, obj: GcRef, name: &str, v: JsValue| {
         let key = strings.intern_str(name);
@@ -543,7 +577,7 @@ pub fn regexp_match(
                 JsValue::from_obj(heap.alloc(HeapObj::Array(JsArray::from_vec(pair, Some(realm.array_proto)))))
             }));
         }
-        let groups = groups_object(&names, &pairs, heap, strings);
+        let groups = groups_object(names, &pairs, heap, strings);
         let indices = heap.alloc(HeapObj::Array(JsArray::from_vec(pairs, Some(realm.array_proto))));
         let key = strings.intern_str("groups");
         heap.define_own_str_prop(indices, key, PropDesc::data(groups));
@@ -634,7 +668,7 @@ pub fn regexp_scan(args: &[JsValue], heap: &mut Heap, strings: &mut StringPool, 
         last = Some(LastSpans::new(&m.range(), &m.captures));
         if mode == SCAN_REPLACE && ranges.is_empty() {
             group_count = m.captures.len();
-            template = parse_template(replacement, &re.names, group_count);
+            template = parse_template(replacement, &re.compiled.names, group_count);
             uses_groups = template.iter().any(|p| matches!(p, Part::Group(_)));
         }
         ranges.push(m.range());

@@ -35,6 +35,38 @@ const cases: [source: string, result: unknown][] = [
     ['try { new RegExp("(?:a)\\\\1", "u") } catch (e) { e.name }', 'SyntaxError'],
     ['/^(?:(?<x>a)|(?<x>b)){2}\\k<x>$/.test("abb")', true],
 
+    // The result of a built-in test is private, but its captures and lastIndex are observable.
+    [`const r = /(?<x>a)(b)/dg
+      r.lastIndex = { valueOf() { return 1 } }
+      ;[r.test("aab"), r.lastIndex, RegExp.$1, RegExp.$2, r.test("aab"), r.lastIndex].join()`, 'true,3,a,b,false,0'],
+    [`const r = /./uy
+      r.lastIndex = 1
+      ;[r.test("😀"), r.lastIndex].join()`, 'true,2'],
+    [`const r = /a/g
+      Object.defineProperty(r, "lastIndex", { writable: false })
+      try { r.test("a") } catch (e) { e.name }`, 'TypeError'],
+    [`const r = /a/
+      r.lastIndex = { valueOf() { throw "index" } }
+      try { r.test("a") } catch (e) { e }`, 'index'],
+    [`const r = /a/
+      let log = ""
+      Object.defineProperty(r, "exec", { get() { log += "E"; return s => { log += s; return null } } })
+      r.test({ toString() { log += "S"; return "a" } }) + log`, 'falseSEa'],
+    [`try { RegExp.prototype.test.call({ exec() { return false } }, "a") } catch (e) { e.name }`, 'TypeError'],
+    [`const r = /a/gi
+      const first = r.flags
+      Object.defineProperty(RegExp.prototype, "global", { get() {
+          Object.defineProperty(this, "ignoreCase", { value: false })
+          return true
+      } })
+      first + ":" + r.flags`, 'gi:g'],
+    [`function make() { return /x/gy }
+      const a = make(), b = make(), c = new RegExp("x", "gy")
+      a.test("xx")
+      b.compile("a", "i")
+      a.extra = 42
+      ;[a.lastIndex, b.source, c.source, c.lastIndex, c.extra, make().lastIndex].join()`, '1,a,x,0,,0'],
+
     // Long patterns
     ['new RegExp(Array(50000).fill("ab").join("|")).exec("zab")[0]', 'ab'],
 

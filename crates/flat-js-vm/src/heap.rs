@@ -351,6 +351,7 @@ impl StringEntry {
 const MIN_BUCKETS: usize = 1024;
 
 pub struct StringPool {
+    pub(crate) patterns: crate::regexp::PatternCache,
     entries: Vec<StringEntry>,
     marks: Vec<bool>,
     /// Hash bucket heads (indices into `entries`); the length is a power of two.
@@ -369,6 +370,7 @@ pub struct StringPool {
 impl Default for StringPool {
     fn default() -> Self {
         Self {
+            patterns: Default::default(),
             entries: Vec::new(),
             marks: Vec::new(),
             buckets: vec![NIL; MIN_BUCKETS],
@@ -759,6 +761,8 @@ impl StringPool {
 
     /// Free every unmarked string and clear the marks.
     fn sweep(&mut self) {
+        // Pattern keys and their escaped source strings are borrowed from this pool.
+        self.patterns = Default::default();
         let mut freed = false;
         // Backwards, so that the first free entries are used first
         for (i, mark) in self.marks.iter_mut().enumerate().rev() {

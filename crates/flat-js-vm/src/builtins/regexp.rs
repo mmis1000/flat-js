@@ -2,6 +2,23 @@
 
 use super::*;
 
+/// Each flag must still resolve directly to its original native accessor.
+/// Otherwise the JS getter reads them in order, including any side effects.
+fn original_flags(re: &JsRegExp, heap: &Heap, wk: &WellKnownStrings, realm: &Realm) -> bool {
+    if re.proto != Some(realm.regexp_proto) || re.props.as_ref().is_none_or(|p| p.len() != 1) {
+        return false;
+    }
+    let Some(props) = heap.own_props(realm.regexp_proto) else { return false };
+    let getters = [B_RE_HAS_INDICES_GET, B_RE_GLOBAL_GET, B_RE_ICASE_GET, B_RE_MULTILINE_GET,
+        B_RE_DOTALL_GET, B_RE_UNICODE_GET, B_RE_UNICODE_SETS_GET, B_RE_STICKY_GET];
+    wk.regexp_flags.iter().zip(getters).all(|(&key, id)| {
+        let Some(PropDesc { kind: PropKind::Accessor { get: Some(r), .. }, .. }) = props.get(PropKey::Str(key)) else {
+            return false;
+        };
+        matches!(heap.get(*r), HeapObj::NativeFn(f) if f.id == id)
+    })
+}
+
 /// `RegExp`
 pub(super) fn call_regexp(
     id: u16,
@@ -43,7 +60,7 @@ pub(super) fn call_regexp(
             Ok(JsValue::UNDEFINED)
         }
         B_VM_REGEXP_FLAGS => Ok(match arg(0).as_obj().map(|r| heap.get(r)) {
-            Some(HeapObj::RegExp(re)) => JsValue::from_str(re.flags),
+            Some(HeapObj::RegExp(re)) if arg(1) != JsValue::TRUE || original_flags(re, heap, wk, realm) => JsValue::from_str(re.flags),
             _ => JsValue::UNDEFINED,
         }),
         B_VM_REGEXP_PATTERN => Ok(match arg(0).as_obj().map(|r| heap.get(r)) {
@@ -95,9 +112,6 @@ pub(super) fn compile_regexp(
     wk: &WellKnownStrings,
     realm: &Realm,
 ) -> Result<JsRegExp, JsValue> {
-    let text = |v: JsValue, strings: &StringPool| v.as_str().map(|s| strings.get(s).clone());
-    let pattern = text(pattern, strings).map_or(Vec::new(), |s| s.to_utf16());
-    let flags = text(flags, strings).map_or(String::new(), |s| s.to_rust_string());
-    JsRegExp::compile(&pattern, &flags, strings, Some(realm.regexp_proto))
+    JsRegExp::from_strings(pattern.as_str().unwrap_or(wk.empty), flags.as_str().unwrap_or(wk.empty), strings, realm.regexp_proto)
         .map_err(|e| make_error_obj(heap, strings, wk, realm.syntax_error_proto, "SyntaxError", &e))
 }

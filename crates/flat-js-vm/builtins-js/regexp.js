@@ -28,7 +28,8 @@
     const symSearch = Symbol.search;
     const symSplit = Symbol.split;
     const vmDefineBuiltin = __vm__.defineBuiltin;
-    // (R, S, lastIndex?) => match array or null; undefined when S or lastIndex still needs a conversion
+    // (R, S, lastIndex?, testOnly?) returns undefined when S or lastIndex needs conversion.
+    // A successful test skips building the result array but still updates the legacy match.
     const rxMatch = __vm__.regexpMatch;
     // (R, S, mode, arg) with the SCAN_* modes
     const rxScan = __vm__.regexpScan;
@@ -86,17 +87,17 @@
     const defaultExec = reProto.exec;
 
     // RegExpExec
-    function rxExec(R, S) {
+    function rxExec(R, S, testOnly) {
         const ex = R.exec;
-        if (isCallable(ex) && ex !== defaultExec) {
+        if (ex !== defaultExec && isCallable(ex)) {
             const res = rApply(ex, R, [S]);
             if (res !== null && !isObj(res)) {
                 throw new TypeErrorCtor("RegExp exec method returned something other than an Object or null");
             }
             return res;
         }
-        const m = rxMatch(R, S);
-        return m !== undefined ? m : rxMatch(R, S, toLength(R.lastIndex));
+        const m = rxMatch(R, S, undefined, testOnly);
+        return m !== undefined ? m : rxMatch(R, S, toLength(R.lastIndex), testOnly);
     }
     // Whether matching R runs no user code, so the native scan gives the same result
     function isPlain(R, flags) {
@@ -104,7 +105,7 @@
     }
     def(reProto, "test", function test(S) {
         if (!isObj(this)) throw new TypeErrorCtor("RegExp.prototype.test requires an object");
-        return rxExec(this, toStr(S)) !== null;
+        return rxExec(this, typeof S === "string" ? S : toStr(S), true) !== null;
     }, 1);
 
     def(reProto, "toString", function toString() {
@@ -114,6 +115,8 @@
 
     const flagsGetter = function flags() {
         const R = this;
+        const original = rxFlags(R, true);
+        if (original !== undefined) return original;
         if (!isObj(R)) throw new TypeErrorCtor("RegExp.prototype.flags getter called on non-object");
         let result = "";
         if (R.hasIndices) result += "d";

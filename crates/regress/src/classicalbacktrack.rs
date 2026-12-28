@@ -494,7 +494,7 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
         core::mem::swap(&mut self.bts, &mut saved_bts);
 
         // Enter into the lookaround's instruction stream.
-        let matched = self.try_at_pos(*input, ip, pos, Dir::new()).is_some();
+        let matched = budget::with_counter(|counter| self.try_at_pos(*input, ip, pos, Dir::new(), counter)).is_some();
 
         // Put back our bts.
         core::mem::swap(&mut self.bts, &mut saved_bts);
@@ -524,8 +524,9 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
         ip: &mut IP,
         pos: &mut Input::Position,
         _dir: Dir,
+        counter: &core::cell::Cell<u64>,
     ) -> bool {
-        if budget::left() == 0 {
+        if counter.get() == 0 {
             self.bts.truncate(1);
             return false;
         }
@@ -661,6 +662,7 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
         mut ip: IP,
         mut pos: Input::Position,
         dir: Dir,
+        counter: &core::cell::Cell<u64>,
     ) -> Option<Input::Position> {
         debug_assert!(
             self.bts.len() == 1,
@@ -686,7 +688,7 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
                     };
                 }
 
-                if !budget::spend(1) {
+                if !budget::spend_from(counter, 1) {
                     break 'backtrack;
                 }
 
@@ -896,7 +898,7 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
                         let matched;
                         if let Some(orig_range) = cg.as_range() {
                             let len = input.pos_to_offset(orig_range.end).saturating_sub(input.pos_to_offset(orig_range.start));
-                            budget::spend(len as u64 / 4);
+                            budget::spend_from(counter, len as u64 / 4);
                             if icase {
                                 matched = matchers::backref_icase(input, dir, orig_range, &mut pos);
                             } else {
@@ -1017,7 +1019,7 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
 
             // This after the backtrack loop.
             // A break 'backtrack will jump here.
-            if self.try_backtrack(input, &mut ip, &mut pos, dir) {
+            if self.try_backtrack(input, &mut ip, &mut pos, dir, counter) {
                 continue 'nextinsn;
             } else {
                 // We have exhausted the backtracking stack.
@@ -1084,7 +1086,7 @@ impl<Input: InputIndexer> BacktrackExecutor<'_, Input> {
     ) -> Option<Match> {
         let inp = self.input;
         // For anchored regexes, only try matching at the current position
-        if let Some(end) = self.matcher.try_at_pos(inp, 0, pos, Forward::new()) {
+        if let Some(end) = budget::with_counter(|counter| self.matcher.try_at_pos(inp, 0, pos, Forward::new(), counter)) {
             // If we matched the empty string, we have to increment.
             if end != pos {
                 *next_start = Some(end)
@@ -1107,14 +1109,14 @@ impl<Input: InputIndexer> BacktrackExecutor<'_, Input> {
         prefix_search: &PrefixSearch,
     ) -> Option<Match> {
         let inp = self.input;
-        loop {
+        budget::with_counter(|counter| loop {
             // Find the next start location, or None if none.
             // Don't try this unless CODE_UNITS_ARE_BYTES - i.e. don't do byte searches
             // on UTF-16 or UCS2.
             if Input::CODE_UNITS_ARE_BYTES {
                 pos = inp.find_bytes(pos, prefix_search)?;
             }
-            if let Some(end) = self.matcher.try_at_pos(inp, 0, pos, Forward::new()) {
+            if let Some(end) = self.matcher.try_at_pos(inp, 0, pos, Forward::new(), counter) {
                 // If we matched the empty string, we have to increment.
                 if end != pos {
                     *next_start = Some(end)
@@ -1123,12 +1125,12 @@ impl<Input: InputIndexer> BacktrackExecutor<'_, Input> {
                 }
                 return Some(self.successful_match(pos, end));
             }
-            if budget::left() == 0 {
+            if counter.get() == 0 {
                 return None;
             }
             // Didn't find it at this position, try the next one.
             pos = inp.next_right_pos(pos)?;
-        }
+        })
     }
 }
 

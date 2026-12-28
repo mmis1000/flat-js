@@ -14,8 +14,15 @@ impl Vm {
         let args = &self.stack[start..start + count];
         match id {
             B_VM_NEXT_PRESENT_INDEX | B_VM_PREV_PRESENT_INDEX | B_VM_CREATE_DATA | B_VM_MERGE_NEXT
+            | B_VM_REGEXP_FLAGS | B_VM_REGEXP_PATTERN | B_VM_REGEXP_SCAN | B_VM_PEEK
             | B_VM_IS_OBJ | B_VM_IS_CALLABLE | B_VM_RECORD_OF
             | B_NUMBER_IS_NAN | B_NUMBER_IS_FINITE | B_NUMBER_IS_INTEGER | B_NUMBER_IS_SAFE_INTEGER => {}
+            B_VM_REGEXP_MATCH => {
+                let HeapObj::RegExp(re) = self.heap.get(args.first()?.as_obj()?) else { return None };
+                if (re.global || re.sticky) && !re.last_index().1 {
+                    return None;
+                }
+            }
             B_MAP_GET..=B_MAP_CLEAR if matches!(receiver.as_obj().map(|r| self.heap.get(r)), Some(HeapObj::Map(_))) => {}
             B_SET_ADD..=B_SET_CLEAR if matches!(receiver.as_obj().map(|r| self.heap.get(r)), Some(HeapObj::Set(_))) => {}
             B_STRING_CHAR_AT | B_STRING_CHAR_CODE_AT | B_STRING_AT | B_STRING_CODE_POINT_AT

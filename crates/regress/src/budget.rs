@@ -18,7 +18,19 @@ pub fn left() -> u64 {
 
 #[inline(always)]
 pub(crate) fn spend(steps: u64) -> bool {
-    let left = LEFT.get().saturating_sub(steps);
-    LEFT.set(left);
-    left != 0
+    LEFT.with(|counter| spend_from(counter, steps))
+}
+
+/// Resolve the thread-local address once per search, including every
+/// candidate position. Nested lookarounds share the same counter.
+#[inline(always)]
+pub(crate) fn with_counter<T>(f: impl FnOnce(&Cell<u64>) -> T) -> T {
+    LEFT.with(f)
+}
+
+#[inline(always)]
+pub(crate) fn spend_from(counter: &Cell<u64>, steps: u64) -> bool {
+    let remaining = counter.get().saturating_sub(steps);
+    counter.set(remaining);
+    remaining != 0
 }

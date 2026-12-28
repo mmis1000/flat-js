@@ -684,9 +684,7 @@ impl Vm {
                     sp -= 2;
                     let src_sr = value_to_string(self.stack[sp], &self.heap, &mut self.strings, &self.wk);
                     let flg_sr = value_to_string(self.stack[sp + 1], &self.heap, &mut self.strings, &self.wk);
-                    let src_s = self.strings.get(src_sr).to_utf16();
-                    let flg_s = self.strings.get(flg_sr).to_rust_string();
-                    match JsRegExp::compile(&src_s, &flg_s, &mut self.strings, Some(self.realm.regexp_proto)) {
+                    match JsRegExp::from_strings(src_sr, flg_sr, &mut self.strings, self.realm.regexp_proto) {
                         Ok(re) => {
                             let r = self.heap.alloc(HeapObj::RegExp(Box::new(re)));
                             self.stack[sp] = JsValue::from_obj(r);

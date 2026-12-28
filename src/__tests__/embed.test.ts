@@ -1272,6 +1272,25 @@ describe('the time zone', () => {
 })
 
 describe('snapshots', () => {
+    test.each(kinds)('shared patterns keep independent match state (%s)', (_, portable) => {
+        const session = start()
+        session.evaluateSync(`
+            function make() { return /(?<letter>.)/dgu }
+            const first = make(), second = make()
+            first.test("😀a")
+            second.label = 42
+            0
+        `)
+        const copy = restoreSession(session.snapshot({ portable }))
+        open.push(copy)
+        expect(copy.evaluateSync(`
+            const captured = RegExp.$1
+            const match = first.exec("😀a")
+            ;[captured, match.groups.letter, match.indices.groups.letter, first.lastIndex, second.lastIndex,
+                second.label, make().lastIndex]
+        `)).toEqual(['😀', 'a', [2, 3], 3, 0, 42, 0])
+    })
+
     test.each(kinds)('a merge can pause in a comparator and resume without replay (%s)', async (_, portable) => {
         const session = start()
         session.injectHostFunction('order')
