@@ -401,34 +401,32 @@ impl JsonWriter<'_> {
                 self.close(a.elements.is_empty(), b']');
             }
             HeapObj::Object(o) => {
-                let is_plain = o.cls == CLS_NONE
-                    && o.primitive.is_none()
-                    && o.mapped_args.is_none()
-                    && o.module_ns.is_none()
-                    && o.props.iter().all(|(k, d)| {
-                        // An object from `JSON.rawJSON` has no prototype
-                        matches!(d.kind, PropKind::Data { .. }) && *k != self.to_json && !(o.proto.is_none() && *k == self.raw_json)
-                    });
+                if o.cls != CLS_NONE || o.primitive.is_some() || o.mapped_args.is_some() || o.module_ns.is_some() {
+                    return None;
+                }
+                // An object from JSON.rawJSON has no prototype.
+                let plain_key = |k| k != self.to_json && !(o.proto.is_none() && k == self.raw_json);
+                let shared = o.props.shared_data();
+                let is_plain = match shared {
+                    Some((keys, _)) => keys.iter().all(|&k| plain_key(PropKey::Str(k))),
+                    None => o.props.iter().all(|(k, d)| matches!(d.kind, PropKind::Data { .. }) && plain_key(*k)),
+                };
                 if !is_plain || !self.is_clean(o.proto) || !limits::spend(o.props.len() as u64 * 8 + 8) {
                     return None;
                 }
                 self.open.push(r);
                 self.out.push(b'{' as u16);
                 let mut is_first = true;
-                let entries = o.props.iter().filter(|(_, d)| d.enumerable).filter_map(|(k, d)| match (k, d.kind) {
-                    (PropKey::Str(k), PropKind::Data { value, .. }) => Some((*k, value)),
-                    _ => None,
-                });
-                if o.props.iter().any(|(k, _)| matches!(k, PropKey::Str(k) if self.strings.get(*k).array_index().is_some())) {
-                    let mut entries: Vec<_> = entries.collect();
-                    sort_ordinary_str_keys(&mut entries, self.strings);
-                    for (key, value) in entries {
-                        self.entry(key, value, &mut is_first)?;
-                    }
+                if let Some((keys, values)) = shared {
+                    let indexed = keys.iter().any(|&k| self.strings.get(k).array_index().is_some());
+                    self.entries(keys.iter().copied().zip(values.iter().copied()), indexed, &mut is_first)?;
                 } else {
-                    for (key, value) in entries {
-                        self.entry(key, value, &mut is_first)?;
-                    }
+                    let entries = o.props.iter().filter(|(_, d)| d.enumerable).filter_map(|(k, d)| match (k, d.kind) {
+                        (PropKey::Str(k), PropKind::Data { value, .. }) => Some((*k, value)),
+                        _ => None,
+                    });
+                    let indexed = o.props.iter().any(|(k, _)| matches!(k, PropKey::Str(k) if self.strings.get(*k).array_index().is_some()));
+                    self.entries(entries, indexed, &mut is_first)?;
                 }
                 self.open.pop();
                 self.close(is_first, b'}');
@@ -436,6 +434,17 @@ impl JsonWriter<'_> {
             _ => return None,
         }
         Some(true)
+    }
+
+    fn entries(&mut self, entries: impl Iterator<Item = (StrRef, JsValue)>, indexed: bool, first: &mut bool) -> Option<()> {
+        if indexed {
+            let mut sorted: Vec<_> = entries.collect();
+            sort_ordinary_str_keys(&mut sorted, self.strings);
+            for (key, value) in sorted { self.entry(key, value, first)?; }
+        } else {
+            for (key, value) in entries { self.entry(key, value, first)?; }
+        }
+        Some(())
     }
 
     fn entry(&mut self, key: StrRef, value: JsValue, is_first: &mut bool) -> Option<()> {

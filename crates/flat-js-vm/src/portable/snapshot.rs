@@ -580,10 +580,10 @@ mod tests {
     /// same way, and then change the number here.
     #[test]
     fn hand_written_parts_did_not_change() {
-        let texts = DESCRIPTIONS.into_iter().chain([include_str!("../index.rs"), include_str!("snapshot.rs")]);
+        let texts = DESCRIPTIONS.into_iter().chain([include_str!("../index.rs"), include_str!("../heap/shapes.rs"), include_str!("snapshot.rs")]);
         let parts = texts.flat_map(|text| ["impl Portable for", "impl Adapter<", "impl<", "impl Vm {"].into_iter().flat_map(move |start| blocks(text, start)));
         let relevant = parts.filter(|part| part.contains("Portable for") || part.contains("Adapter<") || part.contains("save_portable"));
         let hash = relevant.flat_map(str::split_whitespace).fold(0, |hash, word| mix(hash, hash_text(word)));
-        assert_eq!(hash, 17475527785492526672);
+        assert_eq!(hash, 4600533537528710395);
     }
 }

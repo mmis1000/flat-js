@@ -136,7 +136,7 @@ impl Vm {
                         };
                         let mut proto = JsObject::new(Some(parent));
                         if constructible {
-                            proto.props = PropList::with_capacity(1);
+                            proto.props = PropList::with_capacity(1).into();
                             proto.props.push((PropKey::Str(self.wk.constructor), PropDesc::method(JsValue::from_obj(fn_ref), false)));
                         }
                         let fn_proto = self.heap.alloc(HeapObj::Object(proto));

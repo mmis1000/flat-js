@@ -103,7 +103,7 @@ impl Leaf {
             Operand::ThisProperty(name) => {
                 let HeapObj::Object(o) = vm.heap.get(receiver.as_obj()?) else { return None };
                 if o.mapped_args.is_some() || o.module_ns.is_some() || o.primitive.is_some() { return None; }
-                match o.props.get(PropKey::Str(name))?.kind {
+                match o.props.kind(name)? {
                     PropKind::Data { value, .. } => Some(value),
                     _ => None,
                 }

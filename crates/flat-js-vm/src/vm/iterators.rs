@@ -955,7 +955,7 @@ impl Vm {
 
     pub(super) fn make_iter_result(&mut self, value: JsValue, done: bool) -> JsValue {
         let mut entry = JsObject::new(Some(self.realm.object_proto));
-        entry.props = PropList::with_capacity(2);
+        entry.props = PropList::with_capacity(2).into();
         entry.props.push((PropKey::Str(self.wk.value), PropDesc::data(value)));
         entry.props.push((PropKey::Str(self.wk.done), PropDesc::data(JsValue::from_bool(done))));
         JsValue::from_obj(self.heap.alloc(HeapObj::Object(entry)))

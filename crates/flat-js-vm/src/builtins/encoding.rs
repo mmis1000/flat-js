@@ -327,7 +327,7 @@ impl Cloner<'_> {
                     return None;
                 }
                 let mut props = PropList::with_capacity(o.props.len());
-                for (key, prop) in &o.props {
+                for (key, prop) in o.props.iter() {
                     if !prop.enumerable || !matches!(key, PropKey::Str(_)) {
                         continue;
                     }
@@ -342,7 +342,7 @@ impl Cloner<'_> {
                     }
                 }
                 let mut object = JsObject::new(Some(self.object_proto));
-                object.props = props;
+                object.props = props.into();
                 self.heap.replace_obj(copy, HeapObj::Object(object));
                 Some(JsValue::from_obj(copy))
             }

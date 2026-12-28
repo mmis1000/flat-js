@@ -131,26 +131,29 @@ impl Vm {
 
     /// Data property found on a chain of non-exotic objects; `None` means "take the slow path".
     #[inline]
-    pub(super) fn fast_get_chain(&mut self, start: GcRef, name: StrRef) -> Option<JsValue> {
+    pub(super) fn fast_get_chain(&mut self, start: GcRef, name: StrRef, pc: usize) -> Option<JsValue> {
         let hint = &mut self.prop_cache[name.0 as usize % PROP_CACHE_LEN];
+        let site = pc ^ self.prog_id.wrapping_mul(197);
         let mut cur = start;
         loop {
-            let (props, proto) = match self.heap.get(cur) {
+            let read = |props: Option<&PropList>, hint: &mut u32| Some(props?.get_hinted(name, hint)?.kind);
+            let (kind, proto) = match self.heap.get(cur) {
                 HeapObj::Object(o) if o.mapped_args.is_none() && o.module_ns.is_none() && o.primitive.is_none() => {
-                    (Some(&o.props), o.proto)
+                    let index = if cur == start { site } else { site ^ 0x139 };
+                    (o.props.read(name, &mut self.strings.shapes, index, hint), o.proto)
                 }
                 // The caller checked the elements and `length` of `start` itself
-                HeapObj::Array(a) if cur == start => (a.props.as_deref(), a.proto),
+                HeapObj::Array(a) if cur == start => (read(a.props.as_deref(), hint), a.proto),
                 // Array.prototype
-                HeapObj::Array(a) if a.len() == 0 && name != self.wk.length => (a.props.as_deref(), a.proto),
-                HeapObj::Fn(f) => (f.props.as_ref(), f.proto),
-                HeapObj::NativeFn(f) => (f.props.as_deref(), f.proto),
-                HeapObj::Map(m) => (m.props.as_deref(), m.proto),
-                HeapObj::Set(s) => (s.props.as_deref(), s.proto),
+                HeapObj::Array(a) if a.len() == 0 && name != self.wk.length => (read(a.props.as_deref(), hint), a.proto),
+                HeapObj::Fn(f) => (read(f.props.as_ref(), hint), f.proto),
+                HeapObj::NativeFn(f) => (read(f.props.as_deref(), hint), f.proto),
+                HeapObj::Map(m) => (read(m.props.as_deref(), hint), m.proto),
+                HeapObj::Set(s) => (read(s.props.as_deref(), hint), s.proto),
                 _ => return None,
             };
-            if let Some(d) = props.and_then(|p| p.get_hinted(name, hint)) {
-                return match d.kind {
+            if let Some(kind) = kind {
+                return match kind {
                     PropKind::Data { value, .. } => Some(value),
                     PropKind::Accessor { get: Some(get), .. } if name == self.wk.size => {
                         let get = JsValue::from_obj(get);
@@ -171,7 +174,7 @@ impl Vm {
     /// `target[key]` when it needs no call, conversion or error; must agree with
     /// `get_property_or_env`, which handles every `None`.
     #[inline]
-    pub(super) fn fast_get(&mut self, target: JsValue, key: JsValue) -> Option<JsValue> {
+    pub(super) fn fast_get(&mut self, target: JsValue, key: JsValue, pc: usize) -> Option<JsValue> {
         let Some(r) = target.as_obj() else {
             if key.is_int32() {
                 let unit = self.strings.get(target.as_str()?).code_unit_at(key.as_i32_unchecked() as usize)?;
@@ -207,10 +210,10 @@ impl Vm {
                 if self.strings.get(name).code_unit_at(0).map_or(true, |c| (48..58).contains(&c)) {
                     return None;
                 }
-                self.fast_get_chain(r, name)
+                self.fast_get_chain(r, name, pc)
             }
             HeapObj::Object(_) | HeapObj::Fn(_) | HeapObj::NativeFn(_) | HeapObj::Map(_) | HeapObj::Set(_) => {
-                self.fast_get_chain(r, key.as_str()?)
+                self.fast_get_chain(r, key.as_str()?, pc)
             }
             HeapObj::TypedArray(_) if key.is_int32() => Some(self.read_typed_array(r, key.as_i32_unchecked() as usize)),
             _ => None,
@@ -220,7 +223,7 @@ impl Vm {
     /// Write a data property, element or local binding without calling user code.
     /// Returns `false`, having changed nothing, when `set_property_or_env` must handle the write.
     #[inline]
-    pub(super) fn fast_set(&mut self, target: JsValue, key: JsValue, val: JsValue) -> bool {
+    pub(super) fn fast_set(&mut self, target: JsValue, key: JsValue, val: JsValue, pc: usize) -> bool {
         let Some(r) = target.as_obj() else { return false };
         if r == self.realm.global_obj {
             return false;
@@ -263,15 +266,34 @@ impl Vm {
             }
             HeapObj::Object(o) if o.mapped_args.is_none() && o.module_ns.is_none() => {
                 let hint = &mut self.prop_cache[name.0 as usize % PROP_CACHE_LEN];
-                match o.props.get_hinted_mut(name, hint) {
-                    Some(PropDesc { kind: PropKind::Data { value, writable: true }, .. }) => {
-                        *value = val;
-                        true
-                    }
-                    _ => false,
+                let site = pc ^ self.prog_id.wrapping_mul(197);
+                if let Some(written) = o.props.write(name, val, &mut self.strings.shapes, site, hint) {
+                    return written;
                 }
+                if !o.extensible || o.cls != crate::heap::CLS_NONE || o.primitive.is_some() || o.is_error {
+                    return false;
+                }
+                let proto = o.proto;
+                self.add_ordinary_data(r, proto, name, val)
             }
             _ => false,
         }
+    }
+
+    /// OrdinarySet can add a missing key when the chain allows a new own
+    /// property. Check inherited setters and non-writable data on each write.
+    fn add_ordinary_data(&mut self, r: GcRef, mut proto: Option<GcRef>, name: StrRef, val: JsValue) -> bool {
+        while let Some(p) = proto {
+            let HeapObj::Object(o) = self.heap.get(p) else { return false };
+            if o.mapped_args.is_some() || o.module_ns.is_some() || o.primitive.is_some() { return false; }
+            match o.props.kind(name) {
+                None => proto = o.proto,
+                Some(PropKind::Data { writable: true, .. }) => break,
+                _ => return false,
+            }
+        }
+        let HeapObj::Object(o) = self.heap.get_mut(r) else { return false };
+        o.props.define(name, val, &mut self.strings.shapes);
+        true
     }
 }

@@ -245,7 +245,7 @@ impl Vm {
             PropDesc::readonly(JsValue::from_str(tag_s), false, false),
         );
         if let HeapObj::Object(o) = self.heap.get_mut(ns_ref) {
-            o.props = props;
+            o.props = props.into();
             o.extensible = false;
             o.module_ns = Some(Box::new(mns));
         }

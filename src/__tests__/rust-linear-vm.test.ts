@@ -251,6 +251,69 @@ test('warm constructor calls observe changes of prototype and new.target and res
     expectSameAsNode(source)
 })
 
+test('the same read, write and call sites follow descriptor and prototype changes', () => {
+    const source = `
+        const out = []
+        const a = { f(){ return this.x + 1 } }, b = { f(){ return this.x + 2 } }
+        const ps = [{x:1}, {b:2,x:3}, {a:1,b:2,x:4}, {a:1,b:2,c:3,x:5}]
+        for (const p of ps) Object.setPrototypeOf(p, a)
+        function step(p) { "use strict"; p.x = p.x + 1; out.push(p.x, p.f()) }
+        for (let i = 0; i < 24; ++i) step(ps[i % 4])
+        Object.setPrototypeOf(ps[0], b)
+        step(ps[0])
+        b.f = function(){ return this.x * 2 }
+        step(ps[0])
+        Object.defineProperty(a, "f", { get() { out.push("get"); return () => this.x * 3 } })
+        step(ps[2])
+        delete ps[1].x
+        Object.defineProperty(a, "x", { get() { return 7 }, set(v) { out.push("set", v) } })
+        step(ps[1])
+        Object.defineProperty(ps[2], "x", { value: 77, writable: false })
+        try { step(ps[2]) } catch (e) { out.push(e.name) }
+        Object.preventExtensions(ps[3])
+        step(ps[3])
+        delete ps[3].x
+        Object.setPrototypeOf(a, new Proxy({}, { get(){ out.push("proxy") } }))
+        step(ps[3])
+        const q = Object.create(new Proxy({}, {
+            get(t, k) { out.push("proxy get", k); return k === "x" ? 10 : () => 6 },
+            set(t, k, v) { out.push("proxy set", k, v); return true }
+        }))
+        step(q)
+        out.join("|")
+    `
+    compareSlices(source, runInNewContext(source))
+    expectSameAsNode(source)
+})
+
+test('shared data properties preserve key order, descriptors, identity and JSON semantics', () => {
+    const source = `
+        function make(i) { return { z:i, "11":i, "4":i, a:i, z:i+1 } }
+        const a = make(4), b = make(9), out = []
+        out.push(JSON.stringify(a), Object.getOwnPropertyNames(a), Object.getOwnPropertyDescriptor(a, "z").value)
+        a.z = -0
+        out.push(Object.is(Object.getOwnPropertyDescriptor(a, "z").value, -0), b.z)
+        delete a.a
+        a.c = 3
+        a.a = 7
+        const sym = Symbol("id")
+        a[sym] = 8
+        Object.defineProperty(a, "c", {enumerable:false})
+        out.push(Object.keys(a), Object.getOwnPropertyNames(a), Reflect.ownKeys(a).at(-1) === sym)
+        for (let i = 0; i < 40; i++) b["p" + i] = i
+        Object.seal(b)
+        b.p38++
+        out.push(b.p38, delete b.p38, Object.isSealed(b), Object.keys(b).join())
+        const p = JSON.parse('{"x":1,"2":3,"__proto__":5,"x":4,"1":6}')
+        out.push(JSON.stringify(p), Object.getPrototypeOf(p) === Object.prototype)
+        const f = Object.freeze(make(5))
+        out.push(Reflect.set(f, "z", 0), f.z)
+        out.join("|")
+    `
+    compareSlices(source, runInNewContext(source))
+    expectSameAsNode(source)
+})
+
 test('merge comparisons can reenter sorting and throw during conversion', () => {
     const source = `
         const out = []

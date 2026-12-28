@@ -568,7 +568,7 @@ impl Vm {
                 }
                 op::SET | op::SET_KEEP_CTX => {
                     let val = self.stack[sp - 1];
-                    if self.fast_set(self.stack[sp - 3], self.stack[sp - 2], val) {
+                    if self.fast_set(self.stack[sp - 3], self.stack[sp - 2], val, op_pc) {
                         program = active_program!(self);
                         sp -= 2;
                         if op == op::SET {
@@ -583,7 +583,7 @@ impl Vm {
                     if let Some(r) = self.stack[sp - 3].as_obj() {
                         match self.heap.get_mut(r) {
                             HeapObj::Object(o) if key.is_str() => {
-                                prop_list_define(&mut o.props, PropKey::Str(key.as_str_unchecked()), PropDesc::data(val));
+                                o.props.define(key.as_str_unchecked(), val, &mut self.strings.shapes);
                                 sp -= 2;
                                 continue;
                             }
@@ -651,7 +651,7 @@ impl Vm {
                 op::ENTRY_IS_DONE | op::ENTRY_GET_VALUE => {
                     let key = if op == op::ENTRY_IS_DONE { self.wk.done } else { self.wk.value };
                     if let Some(r) = self.stack[sp - 1].as_obj() {
-                        if let Some(v) = self.fast_get_chain(r, key) {
+                        if let Some(v) = self.fast_get_chain(r, key, op_pc) {
                             program = active_program!(self);
                             self.stack[sp - 1] = if op == op::ENTRY_IS_DONE { JsValue::from_bool(self.is_truthy(v)) } else { v };
                             continue;
@@ -659,7 +659,7 @@ impl Vm {
                     }
                 }
                 op::GET | op::GET_KEEP_CTX => {
-                    if let Some(val) = self.fast_get(self.stack[sp - 2], self.stack[sp - 1]) {
+                    if let Some(val) = self.fast_get(self.stack[sp - 2], self.stack[sp - 1], op_pc) {
                         program = active_program!(self);
                         if op == op::GET {
                             sp -= 2;

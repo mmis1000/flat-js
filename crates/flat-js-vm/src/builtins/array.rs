@@ -511,7 +511,7 @@ pub(super) fn no_inherited_indices(heap: &Heap, strings: &StringPool, start: Opt
     let mut cur = start;
     while let Some(r) = cur {
         let (props, proto) = match heap.get(r) {
-            HeapObj::Object(o) if o.primitive.is_none() => (Some(&o.props), o.proto),
+            HeapObj::Object(o) if o.primitive.is_none() => (Some(&*o.props), o.proto),
             // Array.prototype
             HeapObj::Array(a) if a.len() == 0 => (a.props.as_deref(), a.proto),
             _ => return false,

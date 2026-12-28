@@ -98,9 +98,16 @@ pub(super) fn call_internal(
                 return Ok(JsValue::FALSE);
             };
             if let HeapObj::Object(o) = heap.get_mut(r) {
-                if o.extensible && o.module_ns.is_none() && r != realm.global_obj && prop_list_get(&o.props, key).is_none() {
-                    prop_list_define(&mut o.props, key, PropDesc::data(v));
-                    return Ok(JsValue::TRUE);
+                if o.extensible && o.module_ns.is_none() && r != realm.global_obj {
+                    if let PropKey::Str(name) = key {
+                        if o.props.kind(name).is_none() {
+                            o.props.define(name, v, &mut strings.shapes);
+                            return Ok(JsValue::TRUE);
+                        }
+                    } else if prop_list_get(&o.props, key).is_none() {
+                        prop_list_define(&mut o.props, key, PropDesc::data(v));
+                        return Ok(JsValue::TRUE);
+                    }
                 }
             }
             Ok(JsValue::FALSE)

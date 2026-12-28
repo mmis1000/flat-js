@@ -11,8 +11,10 @@ use crate::weak::{IdTable, Registry};
 
 pub(crate) mod fields;
 mod schema;
+mod shapes;
 
 pub use crate::index::PropList;
+pub use shapes::ObjectProps;
 
 use crate::bigint::JsBigInt;
 use crate::value::{GcRef, JsValue, StrRef};
@@ -352,6 +354,7 @@ const MIN_BUCKETS: usize = 1024;
 
 pub struct StringPool {
     pub(crate) patterns: crate::regexp::PatternCache,
+    pub(crate) shapes: shapes::Shapes,
     entries: Vec<StringEntry>,
     marks: Vec<bool>,
     /// Hash bucket heads (indices into `entries`); the length is a power of two.
@@ -371,6 +374,7 @@ impl Default for StringPool {
     fn default() -> Self {
         Self {
             patterns: Default::default(),
+            shapes: Default::default(),
             entries: Vec::new(),
             marks: Vec::new(),
             buckets: vec![NIL; MIN_BUCKETS],
@@ -763,6 +767,7 @@ impl StringPool {
     fn sweep(&mut self) {
         // Pattern keys and their escaped source strings are borrowed from this pool.
         self.patterns = Default::default();
+        self.shapes.sweep();
         let mut freed = false;
         // Backwards, so that the first free entries are used first
         for (i, mark) in self.marks.iter_mut().enumerate().rev() {
@@ -1079,7 +1084,7 @@ pub fn prop_list_delete(props: &mut PropList, key: PropKey) -> bool {
 
 pub struct JsObject {
     pub proto: Option<GcRef>,
-    pub props: PropList,
+    pub props: ObjectProps,
     pub extensible: bool,
     pub is_error: bool,
     /// Which internal slots this ordinary object carries (`CLS_*`).
@@ -1105,7 +1110,7 @@ impl JsObject {
     pub fn new(proto: Option<GcRef>) -> Self {
         Self {
             proto,
-            props: PropList::new(),
+            props: PropList::new().into(),
             extensible: true,
             is_error: false,
             cls: CLS_NONE,
@@ -1118,7 +1123,7 @@ impl JsObject {
     pub fn new_boxed(proto: Option<GcRef>, primitive: JsValue) -> Self {
         Self {
             proto,
-            props: PropList::new(),
+            props: PropList::new().into(),
             extensible: true,
             is_error: false,
             cls: CLS_NONE,
@@ -2005,7 +2010,7 @@ impl Tracer<'_> {
                         self.str(target);
                     }
                 }
-                self.props(&o.props);
+                o.props.trace(self);
             }
             HeapObj::Array(a) => {
                 self.opt(a.proto);

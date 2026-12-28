@@ -803,7 +803,8 @@ pub(super) fn call_object(
                 // Getters and exotic objects are read by the JS side
                 let data = |p: &crate::heap::PropList| p.iter().all(|(_, d)| matches!(d.kind, PropKind::Data { .. }));
                 let plain = match target.as_obj().map(|r| heap.get(r)) {
-                    Some(HeapObj::Object(o)) => o.mapped_args.is_none() && o.module_ns.is_none() && o.primitive.is_none() && data(&o.props),
+                    Some(HeapObj::Object(o)) => o.mapped_args.is_none() && o.module_ns.is_none() && o.primitive.is_none()
+                        && (o.props.shared_data().is_some() || data(&o.props)),
                     Some(HeapObj::Array(a)) => a.props.is_none(),
                     _ => false,
                 };
@@ -858,6 +859,9 @@ pub(super) fn call_object(
                     v
                 } else {
                     match heap.get(r) {
+                        HeapObj::Object(o) if let Some((keys, values)) = o.props.shared_data() => {
+                            keys.iter().copied().zip(values.iter().copied()).collect()
+                        }
                         HeapObj::Object(o) => o
                             .props
                             .iter()
@@ -1206,18 +1210,10 @@ fn described_indices(a: &JsArray, strings: &StringPool) -> std::collections::Has
     a.props.iter().flat_map(|p| p.iter()).filter_map(|(k, _)| index(k)).collect()
 }
 
-pub(super) fn sort_ordinary_str_keys<T>(items: &mut Vec<(StrRef, T)>, strings: &StringPool) {
-    let mut indices: Vec<(u32, (StrRef, T))> = Vec::new();
-    let mut others: Vec<(StrRef, T)> = Vec::new();
-    for item in items.drain(..) {
-        let s = strings.get(item.0).to_rust_string();
-        if let Some(idx) = parse_array_index_str(&s) {
-            indices.push((idx, item));
-        } else {
-            others.push(item);
-        }
+pub(super) fn sort_ordinary_str_keys<T>(items: &mut [(StrRef, T)], strings: &StringPool) {
+    // Array indices come first in numeric order. All other names keep insertion order.
+    let order = |item: &(StrRef, T)| strings.get(item.0).array_index().unwrap_or(usize::MAX);
+    if !items.iter().map(order).is_sorted() {
+        items.sort_by_cached_key(order);
     }
-    indices.sort_by_key(|(idx, _)| *idx);
-    items.extend(indices.into_iter().map(|(_, it)| it));
-    items.extend(others);
 }

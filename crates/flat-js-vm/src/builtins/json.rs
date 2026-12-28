@@ -216,7 +216,7 @@ impl<'a> JsonParser<'a> {
                         if !self.eat(b':') { return Err("Expected ':'"); }
                         let (v, node) = self.parse_value(heap, strings, realm)?;
                         let ks = strings.intern_utf16(&k);
-                        prop_list_set_data(&mut obj.props, PropKey::Str(ks), v);
+                        obj.props.define(ks, v, &mut strings.shapes);
                         if self.track { prop_list_set_data(&mut nodes.props, PropKey::Str(ks), node); }
                         self.skip_ws();
                         if self.eat(b'}') { break; }

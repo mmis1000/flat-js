@@ -1272,6 +1272,27 @@ describe('the time zone', () => {
 })
 
 describe('snapshots', () => {
+    test.each(kinds)('property sites read current values after restoring objects and changing prototypes (%s)', (_, portable) => {
+        const session = start()
+        session.evaluateSync(`
+            const proto = { read() { return this.k } }
+            const a = { __proto__: proto, k: 2, x: 3 }, b = { __proto__: proto, x: 4, k: 5 }
+            function inc(p) { p.k = p.k + 1; return p.read() }
+            for (let i = 0; i < 40; ++i) inc(i % 2 ? a : b)
+            Object.getOwnPropertyDescriptor(a, "k")
+            inc(a)
+        `)
+        const copy = restoreSession(session.snapshot({ portable }))
+        open.push(copy)
+        expect(copy.evaluateSync(`
+            const before = [inc(a), inc(b)]
+            Object.setPrototypeOf(a, { read() { return -this.k } })
+            const value = inc(a)
+            Object.defineProperty(b, "k", { get() { return 42 } })
+            ;[...before, value, Object.keys(a), b.read(), Object.keys(b)]
+        `)).toEqual([24, 26, -25, ['k', 'x'], 42, ['x', 'k']])
+    })
+
     test.each(kinds)('shared patterns keep independent match state (%s)', (_, portable) => {
         const session = start()
         session.evaluateSync(`
