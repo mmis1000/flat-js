@@ -97,6 +97,110 @@ test('sliced and single-instruction execution stop at the same original program 
     `, 35)
 })
 
+test('apply and construct observe only the requested argument indices, in order', () => {
+    const source = `
+        const out = []
+        function pair(a, b) { return this.x + ":" + a + ":" + b + ":" + arguments.length }
+        function Item(a, b) { this.sum = a + b }
+        function exercise() {
+            "use strict"
+            const a = arguments
+            const ctx = {x: 4}
+            Object.defineProperty(a, Symbol.iterator, {get() { throw "iterator" }})
+            Object.defineProperty(a, 99, {get() { throw "unrelated" }})
+            out.push(pair.apply(ctx, a), Reflect.apply(pair, ctx, a), Reflect.construct(Item, a).sum)
+            a.length = 1
+            out.push(pair.apply(ctx, a))
+            a.length = 2
+            delete a[0]
+            a[0] = 8
+            out.push(pair.apply(ctx, a))
+            Object.defineProperty(a, 0, {configurable: true, get() { out.push("zero"); a[1]++; return 11 }})
+            out.push(Reflect.apply(pair, ctx, a))
+            delete a[0]
+            Object.setPrototypeOf(a, { get 0() { out.push("inherited"); return 9 } })
+            out.push(Reflect.construct(Item, a).sum)
+            Object.defineProperty(a, "length", {get() { out.push("length"); return 2 }})
+            try { Reflect.apply(0, ctx, a) } catch (e) { out.push(e.name) }
+            try { Reflect.construct(Item, a, () => {}) } catch (e) { out.push(e.name) }
+            out.push(pair.apply(ctx, a))
+        }
+        function mapped(x, x) {
+            x = 17
+            out.push(pair.apply({x: 1}, arguments))
+            Object.defineProperty(arguments, 1, {value: 23, writable: false})
+            x = 25
+            out.push(pair.apply({x: 2}, arguments))
+        }
+        exercise(5, 7)
+        mapped(2, 3)
+        out.join("|")
+    `
+    compareSlices(source, runInNewContext(source))
+    expectSameAsNode(source)
+})
+
+test('instanceof rechecks prototypes, custom methods, bound targets and proxy traps', () => {
+    const source = `
+        const out = []
+        function C() {}
+        const first = new C(), bound = C.bind(null)
+        const check = x => { out.push(x instanceof C, x instanceof bound) }
+        check(first)
+        C.prototype = {}
+        check(first)
+        let next = Object.create(C.prototype)
+        check(next)
+        for (let n = 0; n < 12; n++) next = Object.create(next)
+        check(next)
+        const {proxy, revoke} = Proxy.revocable({}, {
+            getPrototypeOf() { out.push("getPrototypeOf"); return C.prototype }
+        })
+        check(proxy)
+        revoke()
+        try { check(proxy) } catch (e) { out.push(e.name) }
+        const override = { get [Symbol.hasInstance]() {
+            out.push("method")
+            return function(x) { return this === C && x === first }
+        }}
+        Object.setPrototypeOf(C, override)
+        check(first)
+        Object.setPrototypeOf(C, Function.prototype)
+        Object.defineProperty(C, Symbol.hasInstance, {configurable: true, value: x => x === 10})
+        check(10)
+        delete C[Symbol.hasInstance]
+        C.prototype = 1
+        check(10)
+        try { check(first) } catch (e) { out.push(e.name) }
+        out.join("|")
+    `
+    compareSlices(source, runInNewContext(source))
+    expectSameAsNode(source)
+})
+
+test('typeof and loose equality keep TDZ checks and observable coercions', () => {
+    const source = `
+        const out = []
+        function compare(v, w) {
+            try { out.push(typeof later); let later } catch (e) { out.push(e.name) }
+            try { out.push(typeof v, typeof w, v == w, w != v) } catch (e) { out.push(e.name) }
+        }
+        const obj = { [Symbol.toPrimitive](hint) { out.push(hint); return 3 } }
+        compare(null, undefined); compare(null, obj); compare(-0, 0)
+        compare(3n, "3"); compare(obj, 3); compare(obj, obj); compare(NaN, NaN)
+        compare(Symbol(), { valueOf() { throw new RangeError() } })
+        const re = /z/g
+        re.lastIndex = 2
+        Object.defineProperty(re, "lastIndex", {writable: false})
+        try { (function() { "use strict"; re.lastIndex = 4 })() } catch (e) { out.push(e.name) }
+        Object.defineProperty(re, "exec", {get() { out.push(this === re); return 9 }})
+        out.push(re.lastIndex, re.exec)
+        out.join("|")
+    `
+    compareSlices(source, runInNewContext(source))
+    expectSameAsNode(source)
+})
+
 test('paired reads and updates keep the original coercion order, exceptions and suspension points', () => {
     const source = `
         const out = []

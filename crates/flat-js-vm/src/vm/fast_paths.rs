@@ -3,6 +3,32 @@
 use super::*;
 
 impl Vm {
+    /// An ordinary function with no own @@hasInstance inherits the fixed
+    /// Function.prototype method. Only walk ordinary objects, and bound the
+    /// walk so a long chain still yields through the metered JS method.
+    #[inline(never)]
+    pub(super) fn ordinary_instanceof(&self, left: JsValue, right: JsValue) -> Option<bool> {
+        let HeapObj::Fn(f) = self.heap.get(right.as_obj()?) else { return None };
+        if self.debug_enabled || f.realm_id != self.cur_realm_id || f.proto != Some(self.realm.function_proto)
+            || self.frames.len() + 4 >= self.max_depth || self.native_depth >= MAX_NATIVE_DEPTH
+        {
+            return None;
+        }
+        let props = f.props.as_ref()?;
+        if props.get(PropKey::Sym(SYM_HAS_INSTANCE)).is_some() { return None; }
+        let PropKind::Data { value, .. } = props.get(PropKey::Str(self.wk.prototype))?.kind else { return None };
+        let prototype = value.as_obj()?;
+        let Some(mut cur) = left.as_obj() else { return (!left.is_host()).then_some(false) };
+        for _ in 0..8 {
+            let HeapObj::Object(o) = self.heap.get(cur) else { return None };
+            if o.module_ns.is_some() { return None; }
+            let Some(next) = o.proto else { return Some(false) };
+            if next == prototype { return Some(true); }
+            cur = next;
+        }
+        None
+    }
+
     /// Same-realm built-ins which cannot call back or throw with these operands. Keep the
     /// usual fallback checks and native work accounting, and borrow the arguments in place.
     #[inline(never)]
@@ -148,6 +174,7 @@ impl Vm {
                 HeapObj::Array(a) if a.len() == 0 && name != self.wk.length => (read(a.props.as_deref(), hint), a.proto),
                 HeapObj::Fn(f) => (read(f.props.as_ref(), hint), f.proto),
                 HeapObj::NativeFn(f) => (read(f.props.as_deref(), hint), f.proto),
+                HeapObj::RegExp(re) => (read(re.props.as_deref(), hint), re.proto),
                 HeapObj::Map(m) => (read(m.props.as_deref(), hint), m.proto),
                 HeapObj::Set(s) => (read(s.props.as_deref(), hint), s.proto),
                 _ => return None,
@@ -212,7 +239,7 @@ impl Vm {
                 }
                 self.fast_get_chain(r, name, pc)
             }
-            HeapObj::Object(_) | HeapObj::Fn(_) | HeapObj::NativeFn(_) | HeapObj::Map(_) | HeapObj::Set(_) => {
+            HeapObj::Object(_) | HeapObj::Fn(_) | HeapObj::NativeFn(_) | HeapObj::RegExp(_) | HeapObj::Map(_) | HeapObj::Set(_) => {
                 self.fast_get_chain(r, key.as_str()?, pc)
             }
             HeapObj::TypedArray(_) if key.is_int32() => Some(self.read_typed_array(r, key.as_i32_unchecked() as usize)),
@@ -275,6 +302,16 @@ impl Vm {
                 }
                 let proto = o.proto;
                 self.add_ordinary_data(r, proto, name, val)
+            }
+            HeapObj::RegExp(re) => {
+                let hint = &mut self.prop_cache[name.0 as usize % PROP_CACHE_LEN];
+                match re.props.as_mut().and_then(|p| p.get_hinted_mut(name, hint)) {
+                    Some(PropDesc { kind: PropKind::Data { value, writable: true }, .. }) => {
+                        *value = val;
+                        true
+                    }
+                    _ => false,
+                }
             }
             _ => false,
         }

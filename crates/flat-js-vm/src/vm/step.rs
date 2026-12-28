@@ -688,6 +688,13 @@ impl Vm {
                         }
                     }
                 }
+                op::INSTANCE_OF if !self.must_watch_pc() => {
+                    if let Some(result) = self.ordinary_instanceof(self.stack[sp - 2], self.stack[sp - 1]) {
+                        sp -= 1;
+                        self.stack[sp - 1] = JsValue::from_bool(result);
+                        continue;
+                    }
+                }
                 op::B_IN => {
                     let key = self.stack[sp - 2];
                     if key.is_int32() && key.as_i32_unchecked() >= 0 {
@@ -870,6 +877,31 @@ impl Vm {
                     }) {
                         sp -= 1;
                         self.stack[sp - 1] = v;
+                        continue;
+                    }
+                }
+                op::TYPEOF => {
+                    self.stack[sp - 1] = JsValue::from_str(self.typeof_val(self.stack[sp - 1]));
+                    continue;
+                }
+                op::TYPEOF_STATIC_REFERENCE | op::TYPEOF_STATIC_REFERENCE_UNCHECKED => {
+                    let idx = self.stack[sp - 1].to_i32_fast() as usize;
+                    let env = read_env!(self.stack[sp - 2].to_i32_fast() as u32);
+                    if op == op::TYPEOF_STATIC_REFERENCE_UNCHECKED || env.get_flag(idx) & SLOT_TDZ == 0 {
+                        self.stack[sp - 2] = JsValue::from_str(self.typeof_val(env.get_slot(idx)));
+                        sp -= 1;
+                        continue;
+                    }
+                }
+                op::B_EQUALS_EQUALS | op::B_EXCLAMATION_EQUALS => {
+                    let (a, b) = (self.stack[sp - 2], self.stack[sp - 1]);
+                    if a.is_obj() == b.is_obj() || a.is_nullish() || b.is_nullish() {
+                        sp -= 1;
+                        self.stack[sp - 1] = JsValue::from_bool(self.abstract_eq(a, b) == (op == op::B_EQUALS_EQUALS));
+                        if crate::limits::slice_is_over() {
+                            sync_to_self!();
+                            return self.end_slice();
+                        }
                         continue;
                     }
                 }

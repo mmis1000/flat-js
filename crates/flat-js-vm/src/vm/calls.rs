@@ -758,7 +758,16 @@ impl Vm {
                     Some(PropKind::Data { value, .. }) if value.is_int32() => value.as_i32_unchecked().max(0) as usize,
                     _ => return false,
                 };
+                // CreateListFromArrayLike only reads length and indices below
+                // it. In particular, strict arguments have a throwing callee.
+                if length > o.props.len() { return false; }
+                if !self.debug_enabled && length <= 64 && o.mapped_args.is_none()
+                    && (0..length).all(|i| self.argument_at(o, i).is_some())
+                {
+                    return true;
+                }
                 let mut present = 0;
+                crate::limits::scan(o.props.len());
                 let is_data = o.props.iter().all(|(k, d)| {
                     if matches!(k, PropKey::Str(s) if self.strings.get(*s).array_index().is_some_and(|i| i < length)) {
                         present += 1;
@@ -970,12 +979,31 @@ impl Vm {
         has(self.wk.name, JsValue::from_str(name)) && has(self.wk.length, JsValue::from_i32(length as i32))
     }
 
-    /// Whether `promise.constructor[Symbol.species]` is certainly the intrinsic Promise.
-    /// CreateListFromArrayLike for arrays and `arguments` objects without accessors; anything else was
-    /// already sent to the JS fallback by `FB_LIST_1` / `FB_LIST_2`.
+    /// Fresh unmapped arguments start with their indices in order. Deletion or
+    /// redefinition can change both the position and the kind of a property.
+    fn argument_at(&self, o: &JsObject, i: usize) -> Option<JsValue> {
+        match o.props.at(i)? {
+            (PropKey::Str(key), PropDesc { kind: PropKind::Data { value, .. }, .. })
+                if self.strings.get(*key).array_index() == Some(i) => Some(*value),
+            _ => None,
+        }
+    }
+
+    /// CreateListFromArrayLike after `FB_LIST_1` or `FB_LIST_2` ruled out observable reads.
     pub(super) fn array_like_args(&mut self, list: GcRef) -> Result<Vec<JsValue>, JsValue> {
         if let HeapObj::Array(a) = self.heap.get(list) {
             return Ok(a.elements.iter().map(|&v| if v.is_empty() { JsValue::UNDEFINED } else { v }).collect());
+        }
+        if let HeapObj::Object(o) = self.heap.get(list) {
+            if o.cls == crate::heap::CLS_ARGUMENTS && o.mapped_args.is_none() {
+                if let Some(PropKind::Data { value, .. }) = o.props.kind(self.wk.length) {
+                    if value.is_int32() && (0..=64).contains(&value.as_i32_unchecked()) {
+                        let n = value.as_i32_unchecked() as usize;
+                        let data = (0..n).map(|i| self.argument_at(o, i)).collect::<Option<Vec<_>>>();
+                        if let Some(items) = data { return Ok(items); }
+                    }
+                }
+            }
         }
         let list = JsValue::from_obj(list);
         let len = match self.get_property_or_env(list, JsValue::from_str(self.wk.length))? {
@@ -993,6 +1021,7 @@ impl Vm {
         Ok(items)
     }
 
+    /// Whether `promise.constructor[Symbol.species]` is certainly the intrinsic Promise.
     pub(super) fn is_plain_promise(&self, r: GcRef) -> bool {
         let HeapObj::Promise(p) = self.heap.get(r) else { return true };
         let own = |obj: GcRef, key: PropKey| self.heap.own_props(obj).and_then(|p| prop_list_get(p, key)).map(|d| d.kind);
