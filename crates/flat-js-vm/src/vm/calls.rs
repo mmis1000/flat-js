@@ -1539,25 +1539,27 @@ impl Vm {
     /// Ordinary same-realm constructors whose own prototype is a data property.
     /// Reflect.construct, class initializers and proxies keep the general call path.
     #[inline(never)]
-    pub(super) fn try_construct_plain_function(&mut self, arg_start: usize, count: usize) -> bool {
-        let callee = self.stack[arg_start - 1];
-        let Some(r) = callee.as_obj() else { return false };
-        let HeapObj::Fn(f) = self.heap.get(r) else { return false };
+    pub(super) fn plain_constructor_proto(&self, callee: JsValue) -> Option<GcRef> {
+        let r = callee.as_obj()?;
+        let HeapObj::Fn(f) = self.heap.get(r) else { return None };
         if self.debug_enabled || self.native_depth >= MAX_NATIVE_DEPTH || self.pending_new_target.is_some()
             || self.pending_instance_proto.is_some() || f.is_builtin || f.realm_id != self.cur_realm_id
             || !matches!(f.fn_type, fn_type::FUNCTION_DECLARATION | fn_type::FUNCTION_EXPRESSION)
             || self.heap.class_ext(r).is_some()
         {
-            return false;
+            return None;
         }
         let Some(PropKind::Data { value, .. }) = f.props.as_ref()
             .and_then(|p| p.get(PropKey::Str(self.wk.prototype))).map(|d| d.kind)
-        else { return false };
+        else { return None };
+        Some(value.as_obj().unwrap_or(self.realm.object_proto))
+    }
+
+    pub(super) fn enter_constructor(&mut self, callee: JsValue, proto: GcRef, arg_start: usize, count: usize) {
+        let HeapObj::Fn(f) = self.heap.get(callee.as_obj().unwrap()) else { unreachable!() };
         let target = (f.prog_id, f.entry, f.capture);
-        let proto = value.as_obj().unwrap_or(self.realm.object_proto);
         let receiver = JsValue::from_obj(self.heap.alloc(HeapObj::Object(JsObject::new(Some(proto)))));
         self.enter_plain_frame(target, callee, receiver, arg_start, count, arg_start - 1, INVOKE_CONSTRUCT);
-        true
     }
 
     #[inline(always)]

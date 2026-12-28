@@ -15,6 +15,7 @@ mod shapes;
 
 pub use crate::index::PropList;
 pub use shapes::ObjectProps;
+pub(crate) use shapes::FieldLayout;
 
 use crate::bigint::JsBigInt;
 use crate::value::{GcRef, JsValue, StrRef};

@@ -386,16 +386,24 @@ impl Vm {
 
     /// OrdinarySet can add a missing key when the chain allows a new own
     /// property. Check inherited setters and non-writable data on each write.
-    fn add_ordinary_data(&mut self, r: GcRef, mut proto: Option<GcRef>, name: StrRef, val: JsValue) -> bool {
-        while let Some(p) = proto {
+    pub(super) fn can_add_data(&self, mut proto: Option<GcRef>, name: StrRef) -> bool {
+        // Bound the speculative walk, including when a constructor
+        // checks several fields before allocating its receiver.
+        for _ in 0..8 {
+            let Some(p) = proto else { return true };
             let HeapObj::Object(o) = self.heap.get(p) else { return false };
             if o.mapped_args.is_some() || o.module_ns.is_some() || o.primitive.is_some() { return false; }
             match o.props.kind(name) {
                 None => proto = o.proto,
-                Some(PropKind::Data { writable: true, .. }) => break,
+                Some(PropKind::Data { writable: true, .. }) => return true,
                 _ => return false,
             }
         }
+        proto.is_none()
+    }
+
+    fn add_ordinary_data(&mut self, r: GcRef, proto: Option<GcRef>, name: StrRef, val: JsValue) -> bool {
+        if !self.can_add_data(proto, name) { return false; }
         let HeapObj::Object(o) = self.heap.get_mut(r) else { return false };
         o.props.define(name, val, &mut self.strings.shapes);
         true

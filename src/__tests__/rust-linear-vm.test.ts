@@ -515,6 +515,46 @@ test('warm constructor calls observe changes of prototype and new.target and res
     expectSameAsNode(source)
 })
 
+test('simple constructor layouts read fresh arguments and recheck every inherited field', () => {
+    const source = `
+        const out = []
+        function Record(a, b) {
+            "use strict"
+            this.a = a
+            this.b = b
+            this.label = "field"
+            this.sign = -0
+            this.active = false
+            this.parent = null
+        }
+        for (let i = 0; i < 25; i++) {
+            if (i === 7) Record.prototype = {set b(v) { out.push("set", this.a, v); this.seen = true }}
+            if (i === 9) Object.defineProperty(Record.prototype, "label", {value: "readonly"})
+            if (i === 10) Record.prototype = new Proxy({}, {
+                set(t, key, v, receiver) {
+                    out.push("proxy", key)
+                    return Reflect.set(t, key, v, receiver)
+                }
+            })
+            if (i === 11) Record.prototype = null
+            if (i === 13) Record.prototype = {}
+            try {
+                const b = {}
+                const p = i % 2 ? new Record(i, b) : new Record(i)
+                out.push(p.a, p.b === b, p.seen, p.active, p.parent, Object.is(p.sign, -0), Object.keys(p).join())
+            } catch (e) { out.push(e.name) }
+        }
+        function Duplicate(x, x) { this.x = x }
+        function Proto(x) { this.__proto__ = x }
+        for (let i = 0; i < 7; i++) {
+            out.push(new Duplicate(i, i + 1).x, new Duplicate(i).x, new Proto({x:i}).x)
+        }
+        out.join("|")
+    `
+    compareSlices(source, runInNewContext(source))
+    expectSameAsNode(source)
+})
+
 test('iteration environments stop being reusable when a binding escapes', () => {
     const loop = (capture: string) => `
         const fns = [], out = []

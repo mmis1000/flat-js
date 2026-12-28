@@ -1,8 +1,92 @@
-//! A plain activation whose entire body reads operands, computes or assigns one result and returns.
+//! Short calls and initializers with no intermediate observable work.
 //! The input arguments are already contiguous on the caller's stack. Keep them there
 //! only when no instruction can expose (or suspend) the activation.
 
 use super::*;
+use crate::heap::FieldLayout;
+
+fn function_code(vm: &Vm) -> (&[i32], &[program::Hint], impl Fn(i32) -> JsValue + Copy + '_) {
+    let (code, hints, pool, index) = if vm.prog_id == 0 {
+        (&vm.code, &vm.hints, &vm.pool, &vm.pool_index)
+    } else {
+        let p = &vm.extra_programs[vm.prog_id - 1];
+        (&p.code, &p.hints, &p.pool, &p.pool_index)
+    };
+    let literal = move |word: i32| pool[index.slot((word & i32::MAX) as usize - hints.len())];
+    (&code[..hints.len()], hints, literal)
+}
+
+enum Initializer {
+    Parameter(u8),
+    Literal(JsValue),
+}
+
+pub(super) struct Fields {
+    pub(super) cost: u32,
+    pub(super) layout: FieldLayout,
+    sources: Box<[Initializer]>,
+}
+
+impl Fields {
+    /// Only accept a sequence of simple this.name assignments followed by
+    /// an implicit or explicit return of undefined. Record no receiver or
+    /// argument values across calls.
+    pub(super) fn recognize(vm: &mut Vm, entry: usize, body: usize, slots: &[u8]) -> Option<Box<Self>> {
+        let (code, hints, literal) = function_code(vm);
+        let mut names = Vec::new();
+        let mut sources = Vec::new();
+        let mut pc = body;
+        let mut cost = ((body - entry) / 2) as u32 + 1;
+        while let [op::GET_RECORD, op::LITERAL, this, op::GET, op::LITERAL, key, ..] = code[pc..] {
+            if names.len() == FieldLayout::MAX || this >= 0 || key >= 0 || literal(this).as_str() != Some(vm.wk.special_this) { return None; }
+            let name = literal(key).as_str()?;
+            pc += 6;
+            cost += 4;
+            let source = match code[pc..] {
+                [op::LITERAL, 0, op::LITERAL, slot, op::GET_STATIC | op::GET_STATIC_UNCHECKED, ..] => {
+                    let argument = slots.iter().rposition(|&i| i as i32 == slot)?;
+                    pc += 5;
+                    cost += 3;
+                    Initializer::Parameter(argument as u8)
+                }
+                [op::LITERAL, word, ..] => {
+                    let v = if word < 0 { literal(word) }
+                        else if hints[pc] == program::Hint::NegativeZero { JsValue::from_f64(-0.0) }
+                        else { JsValue::from_i32(word) };
+                    if !v.is_number() && !v.is_bool() && !v.is_str() { return None; }
+                    pc += 2;
+                    cost += 1;
+                    Initializer::Literal(v)
+                }
+                [op::NULL_LITERAL | op::UNDEFINED_LITERAL, ..] => {
+                    let value = if code[pc] == op::NULL_LITERAL { JsValue::NULL } else { JsValue::UNDEFINED };
+                    pc += 1;
+                    cost += 1;
+                    Initializer::Literal(value)
+                }
+                _ => return None,
+            };
+            if !matches!(code[pc..], [op::SET, op::POP, ..]) { return None; }
+            pc += 2;
+            cost += 2;
+            names.push(name);
+            sources.push(source);
+        }
+        if names.is_empty() || !matches!(code[pc..], [op::UNDEFINED_LITERAL, op::RETURN, ..]) { return None; }
+        let layout = vm.strings.shapes.layout(&names)?;
+        Some(Box::new(Self { cost: cost + 2, layout, sources: sources.into_boxed_slice() }))
+    }
+
+    pub(super) fn create(&self, proto: GcRef, args: &[JsValue]) -> JsObject {
+        let mut obj = JsObject::new(Some(proto));
+        let values = self.sources.iter().map(|field| match field {
+            Initializer::Parameter(i) => args.get(*i as usize).copied().unwrap_or(JsValue::UNDEFINED),
+            Initializer::Literal(v) => *v,
+        }).collect();
+        obj.props = self.layout.bind(values);
+        obj
+    }
+}
 
 #[derive(Clone, Copy)]
 enum Operand {
@@ -28,14 +112,7 @@ impl Leaf {
     /// The layout was recorded by EnterFunction, after checking for eval, arguments,
     /// rest and parameter expressions. Every accepted instruction is accounted for.
     pub(super) fn recognize(vm: &Vm, entry: usize, body: usize, slots: &[u8], binds_this: bool) -> Option<Self> {
-        let (code, hints, pool, index) = if vm.prog_id == 0 {
-            (&vm.code, &vm.hints, &vm.pool, &vm.pool_index)
-        } else {
-            let p = &vm.extra_programs[vm.prog_id - 1];
-            (&p.code, &p.hints, &p.pool, &p.pool_index)
-        };
-        let code = &code[..hints.len()];
-        let literal = |word: i32| pool[index.slot((word & i32::MAX) as usize - hints.len())];
+        let (code, hints, literal) = function_code(vm);
         let operand = |pc| match code[pc..] {
             [op::LITERAL, depth, op::LITERAL, slot, op::GET_STATIC | op::GET_STATIC_UNCHECKED, ..]
                 if depth >= 0 && slot >= 0 =>

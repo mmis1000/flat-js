@@ -827,15 +827,26 @@ impl Vm {
                 op::NEW => {
                     let count = self.stack[sp - 1].to_i32_fast() as usize;
                     let arg_start = sp - 1 - count;
-                    if matches!(self.stack[arg_start - 1].as_obj().map(|r| self.heap.get(r)), Some(HeapObj::Fn(_))) {
+                    let callee = self.stack[arg_start - 1];
+                    if let Some(proto) = self.plain_constructor_proto(callee) {
+                        if !watch_pc {
+                            if let Some((value, left)) = self.init_fields(callee, proto, arg_start, count, fuel) {
+                                self.stack[arg_start - 1] = value;
+                                sp = arg_start;
+                                fuel = left;
+                                self.new_target = callee;
+                                maybe_gc!();
+                                program = active_program!(self);
+                                continue;
+                            }
+                        }
                         materialize!();
                         self.pc = pc;
                         self.sp = sp - 1;
                         self.scope = scope;
-                        if self.try_construct_plain_function(arg_start, count) {
-                            sync_from_self!();
-                            continue;
-                        }
+                        self.enter_constructor(callee, proto, arg_start, count);
+                        sync_from_self!();
+                        continue;
                     }
                 }
                 op::CALL_VALUE | op::CALL_RESOLVED => {

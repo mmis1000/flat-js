@@ -38,6 +38,7 @@ struct Parameters {
     self_slot: Option<u8>,
     new_target: Option<u8>,
     leaf: Option<leaf::Leaf>,
+    fields: Option<Box<leaf::Fields>>,
 }
 
 impl Vm {
@@ -89,8 +90,9 @@ impl Vm {
             return;
         };
         let this = slot(self.wk.special_this);
-        let function = Parameters {
+        let mut function = Parameters {
             leaf: leaf::Leaf::recognize(self, start, pc + 1, &slots, this.is_some()),
+            fields: None,
             slots,
             strict: self.strict,
             this,
@@ -100,6 +102,9 @@ impl Vm {
         };
         let mut layout = JsEnv::new_with_flags(None, env.names(), env.flags());
         layout.env_kind = env.env_kind;
+        if function.this.is_some() && function.new_target.is_some() {
+            function.fields = leaf::Fields::recognize(self, start, pc + 1, &function.slots);
+        }
         self.save_entry(start, pc, layout, Some(function));
     }
 
@@ -164,6 +169,25 @@ impl Vm {
             return None;
         }
         Some((leaf, f.capture))
+    }
+
+    /// A plain constructor can initialize an unobservable receiver in one
+    /// pass if all the inherited descriptors still allow ordinary additions.
+    #[inline(never)]
+    pub(super) fn init_fields(&mut self, callee: JsValue, proto: GcRef, start: usize, count: usize, fuel: u32) -> Option<(JsValue, u32)> {
+        let HeapObj::Fn(f) = self.heap.get(callee.as_obj()?) else { return None };
+        let e = self.entries.0[f.entry % CAPACITY].as_ref()?;
+        let params = e.function.as_ref()?;
+        let fields = params.fields.as_deref()?;
+        if e.start != f.entry || e.program != f.prog_id || params.new_target.is_none()
+            || self.frames.len() >= self.max_depth || params.self_slot.is_some_and(|i| e.layout.names()[i as usize] != f.name)
+        {
+            return None;
+        }
+        let rest = fuel.checked_sub(fields.cost)?;
+        if !fields.layout.keys().iter().all(|&name| self.can_add_data(Some(proto), name)) { return None; }
+        let instance = fields.create(proto, &self.stack[start..start + count]);
+        Some((JsValue::from_obj(self.heap.alloc(HeapObj::Object(instance))), rest))
     }
 
     /// Only run the entire prologue. A short slice still executes the original literal instructions.

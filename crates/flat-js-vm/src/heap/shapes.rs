@@ -18,6 +18,21 @@ struct Shape {
     keys: Box<[StrRef]>,
 }
 
+/// A checked list of distinct fields for an ordinary constructor. Its
+/// lifetime in the entry cache ends at the next full collection.
+pub(crate) struct FieldLayout(Rc<Shape>);
+
+impl FieldLayout {
+    pub(crate) const MAX: usize = MAX_KEYS;
+
+    pub(crate) fn keys(&self) -> &[StrRef] { &self.0.keys }
+
+    pub(crate) fn bind(&self, values: Vec<JsValue>) -> ObjectProps {
+        assert_eq!(self.0.keys.len(), values.len());
+        ObjectProps(Storage::Shared { shape: self.0.clone(), values, view: OnceCell::new() })
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct Site {
     name: u32,
@@ -33,6 +48,14 @@ pub(crate) struct Shapes {
 }
 
 impl Shapes {
+    pub(crate) fn layout(&mut self, names: &[StrRef]) -> Option<FieldLayout> {
+        let mut shape = None;
+        for &name in names {
+            shape = Some(self.extend(shape.as_deref(), name)?);
+        }
+        Some(FieldLayout(shape?))
+    }
+
     /// Before the string pool recycles a key, discard all untraced names.
     /// Objects keep their own layouts alive. Identifiers are never recycled.
     pub(super) fn sweep(&mut self) {
