@@ -1472,7 +1472,8 @@ impl Vm {
                 env.push_binding(derived_ctor_key, self.callee, 0);
             }
         }
-        if !self.is_eval && !self.is_top_level && self.invoke_type == INVOKE_APPLY && !self.debug_enabled
+        if !self.is_eval && !self.is_top_level && !self.debug_enabled
+            && (self.invoke_type == INVOKE_APPLY || self.new_target == self.callee)
             && !binds_arguments && !has_param_exprs && rest_idx < 0
             && (matches!(fn_type, fn_type::FUNCTION_DECLARATION | fn_type::ARROW_FUNCTION
                 | fn_type::METHOD_DECLARATION | fn_type::GET_ACCESSOR | fn_type::SET_ACCESSOR)
@@ -1501,7 +1502,46 @@ impl Vm {
         if !matches!(f.fn_type, fn_type::FUNCTION_DECLARATION..=fn_type::SET_ACCESSOR) || f.realm_id != self.cur_realm_id || self.pending_new_target.is_some() {
             return false;
         }
-        let (prog_id, entry, capture) = (f.prog_id, f.entry, f.capture);
+        let target = (f.prog_id, f.entry, f.capture);
+        self.enter_plain_frame(target, callee_val, this_val, arg_start, arg_count, ret_dst, INVOKE_APPLY);
+        true
+    }
+
+    /// Ordinary same-realm constructors whose own prototype is a data property.
+    /// Reflect.construct, class initializers and proxies keep the general call path.
+    #[inline(never)]
+    pub(super) fn try_construct_plain_function(&mut self, arg_start: usize, count: usize) -> bool {
+        let callee = self.stack[arg_start - 1];
+        let Some(r) = callee.as_obj() else { return false };
+        let HeapObj::Fn(f) = self.heap.get(r) else { return false };
+        if self.debug_enabled || self.native_depth >= MAX_NATIVE_DEPTH || self.pending_new_target.is_some()
+            || self.pending_instance_proto.is_some() || f.is_builtin || f.realm_id != self.cur_realm_id
+            || !matches!(f.fn_type, fn_type::FUNCTION_DECLARATION | fn_type::FUNCTION_EXPRESSION)
+            || self.heap.class_ext(r).is_some()
+        {
+            return false;
+        }
+        let Some(PropKind::Data { value, .. }) = f.props.as_ref()
+            .and_then(|p| p.get(PropKey::Str(self.wk.prototype))).map(|d| d.kind)
+        else { return false };
+        let target = (f.prog_id, f.entry, f.capture);
+        let proto = value.as_obj().unwrap_or(self.realm.object_proto);
+        let receiver = JsValue::from_obj(self.heap.alloc(HeapObj::Object(JsObject::new(Some(proto)))));
+        self.enter_plain_frame(target, callee, receiver, arg_start, count, arg_start - 1, INVOKE_CONSTRUCT);
+        true
+    }
+
+    #[inline(always)]
+    fn enter_plain_frame(
+        &mut self,
+        (prog_id, entry, capture): (usize, usize, GcRef),
+        callee_val: JsValue,
+        this_val: JsValue,
+        arg_start: usize,
+        arg_count: usize,
+        ret_dst: usize,
+        invoke: u8,
+    ) {
         self.frames.push(CallFrame {
             kind: FrameType::Normal,
             prog_id: self.prog_id,
@@ -1530,18 +1570,16 @@ impl Vm {
         self.is_eval = false;
         self.this_val = this_val;
         self.callee = callee_val;
-        self.new_target = JsValue::UNDEFINED;
-        self.invoke_type = INVOKE_APPLY;
+        self.new_target = if invoke == INVOKE_CONSTRUCT { callee_val } else { JsValue::UNDEFINED };
+        self.invoke_type = invoke;
         self.try_base = self.try_frames.len();
-        true
     }
 
     /// Return from a frame pushed for an ordinary same-realm call with nothing left to unwind.
     /// Returns `false`, having changed nothing, when `execute_return` must handle it.
     #[inline(always)]
     pub(super) fn try_return_to_plain_frame(&mut self, value: JsValue) -> bool {
-        if self.invoke_type != INVOKE_APPLY
-            || self.is_top_level
+        if self.is_top_level
             || self.is_eval
             || self.try_frames.len() > self.try_base
             || self.gen_callers.last().map_or(false, |gc| gc.gen_frame_base == self.frames.len())
@@ -1556,6 +1594,16 @@ impl Vm {
         {
             return false;
         }
+        let value = if self.invoke_type == INVOKE_CONSTRUCT {
+            if self.debug_enabled || !matches!(self.callee.as_obj().map(|r| self.heap.get(r)),
+                Some(HeapObj::Fn(f)) if matches!(f.fn_type, fn_type::FUNCTION_DECLARATION | fn_type::FUNCTION_EXPRESSION))
+            {
+                return false;
+            }
+            if value.is_obj() { value } else { self.this_val }
+        } else {
+            value
+        };
         self.sp = caller.ret_dst + 1;
         self.prog_id = caller.prog_id;
         self.pc = caller.pc;

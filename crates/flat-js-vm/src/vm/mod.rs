@@ -13,6 +13,7 @@ mod fast_paths;
 mod generators;
 mod host;
 mod iterators;
+mod leaf;
 mod memory;
 mod modules;
 mod native;

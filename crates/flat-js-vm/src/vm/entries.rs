@@ -36,6 +36,8 @@ struct Parameters {
     this: Option<u8>,
     home: Option<u8>,
     self_slot: Option<u8>,
+    new_target: Option<u8>,
+    leaf: Option<leaf::Leaf>,
 }
 
 impl Vm {
@@ -68,13 +70,16 @@ impl Vm {
         }
         let env = self.heap.get_env(env);
         let slot = |name| env.resolve_index(name).map(|n| n as u8);
-        let Some(slots) = (0..params).map(|i| slot(self.stack[sp + params - i - 1].as_str_unchecked())).collect::<Option<_>>() else {
+        let Some(slots) = (0..params).map(|i| slot(self.stack[sp + params - i - 1].as_str_unchecked())).collect::<Option<Box<[_]>>>() else {
             return;
         };
+        let this = slot(self.wk.special_this);
         let function = Parameters {
+            leaf: leaf::Leaf::recognize(self, start, pc + 1, &slots, this.is_some()),
             slots,
             strict: self.strict,
-            this: slot(self.wk.special_this),
+            this,
+            new_target: slot(self.wk.special_new_target),
             home: slot(self.wk.special_super_home),
             self_slot: self_slot.map(|i| i as u8),
         };
@@ -119,6 +124,26 @@ impl Vm {
         hints[start] = Hint::Entry;
     }
 
+    /// An uninterrupted expression has no need for a new environment or caller frame.
+    /// Read the current function's capture and receiver, never those of a previous invocation.
+    #[inline(never)]
+    pub(super) fn try_leaf(&mut self, callee: JsValue, receiver: JsValue, start: usize, count: usize, fuel: u32) -> Option<(JsValue, u32)> {
+        let HeapObj::Fn(f) = self.heap.get(callee.as_obj()?) else { return None };
+        let e = self.entries.0[f.entry % CAPACITY].as_ref()?;
+        let params = e.function.as_ref()?;
+        let leaf = params.leaf?;
+        if e.start != f.entry || e.program != f.prog_id || f.realm_id != self.cur_realm_id
+            || !matches!(f.fn_type, fn_type::FUNCTION_DECLARATION..=fn_type::SET_ACCESSOR)
+            || self.frames.len() >= self.max_depth || self.pending_new_target.is_some() || self.debug_enabled
+        {
+            return None;
+        }
+        if params.self_slot.is_some_and(|i| e.layout.names()[i as usize] != f.name) {
+            return None;
+        }
+        leaf.result(self, f.capture, receiver, start, count, fuel)
+    }
+
     /// Only run the entire prologue. A short slice still executes the original literal instructions.
     #[inline(never)]
     pub(super) fn cached_entry(&self, pc: usize, scope: GcRef, fuel: u32) -> Option<(usize, JsEnv, bool)> {
@@ -132,13 +157,18 @@ impl Vm {
             layout
         };
         let Some(f) = &e.function else { return Some((e.end, activation(), self.strict)) };
-        if self.is_eval || self.is_top_level || self.invoke_type != INVOKE_APPLY || self.debug_enabled
+        if self.is_eval || self.is_top_level || self.debug_enabled
             || self.frames.len() + self.gen_callers.len() > self.max_depth
         {
             return None;
         }
         let HeapObj::Fn(callee) = self.heap.get(self.callee.as_obj()?) else { return None };
         if callee.entry != pc || callee.prog_id != self.prog_id {
+            return None;
+        }
+        if self.invoke_type == INVOKE_CONSTRUCT && (!matches!(callee.fn_type, fn_type::FUNCTION_DECLARATION | fn_type::FUNCTION_EXPRESSION)
+            || f.new_target.is_none() || self.new_target != self.callee)
+        {
             return None;
         }
         let mut layout = activation();
@@ -153,6 +183,9 @@ impl Vm {
             layout.set_slot(slot as usize, self.callee);
         }
         if let Some(slot) = f.this {
+            if self.invoke_type == INVOKE_CONSTRUCT {
+                layout.set_slot(f.new_target? as usize, self.new_target);
+            }
             let this = if f.strict || self.this_val.is_obj() {
                 self.this_val
             } else if self.this_val.is_nullish() {

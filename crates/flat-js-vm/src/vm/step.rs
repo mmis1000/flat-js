@@ -675,10 +675,24 @@ impl Vm {
                         continue;
                     }
                 }
-                op::CALL_VALUE | op::CALL_RESOLVED => {
+                op::NEW => {
                     let count = self.stack[sp - 1].to_i32_fast() as usize;
                     let arg_start = sp - 1 - count;
-                    let (this_val, ret_dst) = if op == op::CALL_RESOLVED {
+                    if matches!(self.stack[arg_start - 1].as_obj().map(|r| self.heap.get(r)), Some(HeapObj::Fn(_))) {
+                        materialize!();
+                        self.pc = pc;
+                        self.sp = sp - 1;
+                        self.scope = scope;
+                        if self.try_construct_plain_function(arg_start, count) {
+                            sync_from_self!();
+                            continue;
+                        }
+                    }
+                }
+                op::CALL_VALUE | op::CALL_RESOLVED => {
+                    let mut count = self.stack[sp - 1].to_i32_fast() as usize;
+                    let mut arg_start = sp - 1 - count;
+                    let (mut this_val, ret_dst) = if op == op::CALL_RESOLVED {
                         let target = self.stack[arg_start - 3];
                         let receiver = match target.as_obj().map(|r| self.heap.get(r)) {
                             Some(HeapObj::Env(_) | HeapObj::SuperRef(_)) => self.call_receiver(target),
@@ -688,18 +702,18 @@ impl Vm {
                     } else {
                         (JsValue::UNDEFINED, arg_start - 1)
                     };
-                    let callee = self.stack[arg_start - 1];
+                    let mut callee = self.stack[arg_start - 1];
+                    let mut resolved = op == op::CALL_RESOLVED;
                     if let Some(HeapObj::NativeFn(f)) = callee.as_obj().map(|r| self.heap.get(r)) {
                         if f.realm_id == self.cur_realm_id && self.pending_new_target.is_none() && self.native_depth < MAX_NATIVE_DEPTH {
                             if f.id == B_VM_CALL && count >= 2 {
-                                materialize!();
-                                self.pc = pc;
-                                self.sp = sp - 1;
-                                self.scope = scope;
-                                if self.try_enter_plain_function(self.stack[arg_start], self.stack[arg_start + 1], arg_start + 2, count - 2, ret_dst) {
-                                    sync_from_self!();
-                                    continue;
-                                }
+                                // The built-ins pass the function and receiver before the arguments.
+                                // Keep the stack intact in case the original CALL needs the slow path.
+                                callee = self.stack[arg_start];
+                                this_val = self.stack[arg_start + 1];
+                                arg_start += 2;
+                                count -= 2;
+                                resolved = false;
                             } else if let Some(result) = self.fast_leaf_call(callee, this_val, arg_start, count) {
                                 program = active_program!(self);
                                 sp = ret_dst + 1;
@@ -712,11 +726,22 @@ impl Vm {
                             }
                         }
                     }
+                    if !watch_pc && !(resolved && self.strict && self.returns_next(pc)) {
+                        if let Some((v, rest)) = self.try_leaf(callee, this_val, arg_start, count, fuel) {
+                            fuel = rest;
+                            sp = ret_dst + 1;
+                            self.stack[ret_dst] = v;
+                            self.new_target = JsValue::UNDEFINED;
+                            maybe_gc!();
+                            program = active_program!(self);
+                            continue;
+                        }
+                    }
                     materialize!();
                     self.pc = pc;
                     self.sp = sp - 1;
                     self.scope = scope;
-                    if (op == op::CALL_RESOLVED && self.try_replace_function(callee, this_val, arg_start, count))
+                    if (resolved && self.try_replace_function(callee, this_val, arg_start, count))
                         || self.try_enter_plain_function(callee, this_val, arg_start, count, ret_dst)
                     {
                         sync_from_self!();

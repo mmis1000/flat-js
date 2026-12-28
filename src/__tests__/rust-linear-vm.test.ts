@@ -159,6 +159,98 @@ test('literal writes preserve descriptors, negative zero and the order of bindin
     expectSameAsNode(source)
 })
 
+test('short calls read live parameters, captures and own data or fall back before observable work', () => {
+    const source = `
+        const out = []
+        function add(a, b) { return a + b }
+        function last(x, x) { return x }
+        const make = n => x => x + n
+        const one = make(1), two = make(2)
+        const p = { x: 7, f(a) { return a + this.x } }
+        const q = { x: 9, f: p.f }
+        const half = n => n * 0.5
+        const zero = _ => -0
+        for (let i = 0; i < 25; i++) {
+            out.push(add(i,i), last(i), last(1,i), one(i), two(i), p.f(i), q.f(i), half(i), 1/zero(i))
+        }
+        Object.defineProperty(p, "x", {get(){out.push("get"); return 12}})
+        out.push(p.f(2))
+        const r = new Proxy(q, {get(t,k){out.push(k);return t[k]}})
+        out.push(r.f(20))
+        out.push(add({ valueOf(){out.push("coerce");return 2} }, 3), add("x", 4), add(1n, 3n))
+        try { add(1n, 3) } catch (e) { out.push(e.name) }
+        function before() {
+            const f = () => x
+            for (let i = 0; i < 8; ++i) {
+                try { f() } catch (e) { out.push(e.name) }
+            }
+            let x = 14
+            return f()
+        }
+        out.push(before())
+        function counter(n) {
+            return [x => n += x, x => { n *= x }, () => n]
+        }
+        const a = counter(2), b = counter(7)
+        for (let i = 0; i < 10; ++i) out.push(a[0](i), b[0](i), a[1](2), a[2](), b[2]())
+        out.push(a[0]({valueOf(){out.push("rhs"); return 4}}), b[0]("test"))
+        const initial = 3
+        const frozen = n => initial += n
+        for (let i = 0; i < 10; i++) {
+            try { frozen(4) } catch(e) { out.push(e.name) }
+        }
+        out.join("|")
+    `
+    compareSlices(source, runInNewContext(source))
+    expectSameAsNode(source)
+})
+
+test('a short call still observes the depth limit after warming up', () => {
+    for (const fuel of [1, 100_000]) {
+        const vm = new RustVmSession()
+        vm.exp.vm_set_limits(0, 2, 0x7fff_ffff, 400_000_000)
+        vm.loadSource(`
+            function plus(x) { return x + 1 }
+            function deeper(n) { return n ? deeper(n - 1) : plus(n) }
+            for (let i = 0; i < 12; i++) plus(i)
+            try { deeper(1) } catch (e) { e.name }
+        `)
+        expect(vm.runToCompletion(fuel)).toBe('RangeError')
+        vm.dispose()
+    }
+})
+
+test('warm constructor calls observe changes of prototype and new.target and respect return values', () => {
+    const source = `
+        const out = []
+        function C(v) {
+            if (!new.target) return "call"
+            this.v = v
+            this.direct = new.target === C
+            if (v === 12) return {v: -1}
+            return 2
+        }
+        function Other() {}
+        for (let i = 0; i < 16; i++) {
+            if (i === 4) C.prototype = {a:41}
+            if (i === 8) C.prototype = null
+            if (i === 11) C.prototype = {a:59}
+            const c = new C(i)
+            out.push(c.v, c.a, c.direct, Object.getPrototypeOf(c) === Object.prototype, C(i))
+        }
+        const indirect = Reflect.construct(C, [7], Other)
+        out.push(indirect.direct, indirect instanceof Other)
+        const proxy = new Proxy(C, {construct(t, args){out.push("construct");return new t(...args)}})
+        out.push(new proxy(10).v)
+        class Sub extends C { #field = 10; read(){return this.#field + this.v} }
+        const derived = new Sub(5)
+        out.push(derived.direct, derived.read())
+        out.join("|")
+    `
+    compareSlices(source, runInNewContext(source))
+    expectSameAsNode(source)
+})
+
 test('single steps read fresh and cached literals across eval and generator calls', () => {
     const source = `
         function values() {

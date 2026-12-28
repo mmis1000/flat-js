@@ -8,7 +8,7 @@ const MAX_JUMPS: usize = 16;
 
 impl Vm {
     /// Whether all that is left to do at `pc` is to return the value on the stack
-    fn returns_next(&self, mut pc: usize) -> bool {
+    pub(super) fn returns_next(&self, mut pc: usize) -> bool {
         let code = if self.prog_id == 0 { &self.code } else { &self.extra_programs[self.prog_id - 1].code };
         for _ in 0..MAX_JUMPS {
             pc = match code[pc..] {
