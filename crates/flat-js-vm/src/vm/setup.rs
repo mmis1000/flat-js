@@ -47,6 +47,16 @@ fn wasm_image_matches_all_builtin_words() {
     assert!(unpack_builtins() == builtin_words());
 }
 
+#[test]
+fn reset_discards_source_stops_even_on_retained_programs() {
+    let mut vm = Vm::new();
+    vm.main_stops.push(10);
+    vm.extra_programs[0].stops.push(11);
+    vm.reset_execution();
+    assert!(vm.main_stops.is_empty());
+    assert!(vm.extra_programs[0].stops.is_empty());
+}
+
 impl Vm {
     pub fn new() -> Self {
         let mut strings = StringPool::new();
@@ -388,6 +398,10 @@ impl Vm {
         self.gen_callers.clear();
         self.microtasks.clear();
         self.extra_programs.truncate(self.stdlib_prog_count);
+        self.main_stops.clear();
+        for program in &mut self.extra_programs {
+            program.stops.clear();
+        }
         self.free_programs.clear();
         self.templates.clear();
         self.prog_id = 0;

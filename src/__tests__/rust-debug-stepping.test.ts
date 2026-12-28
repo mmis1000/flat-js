@@ -1,12 +1,38 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { runInNewContext } from 'node:vm'
 import { compile } from '../compiler'
-import { Breakpoints } from '../../web/breakpoints'
+import { BREAKPOINT, Breakpoints, SourceStops } from '../../web/breakpoints'
 import { sourceFile } from '../../web/module-project'
 import { createRustSession } from '../../web/rust-host'
-import { linkAndLoadRustModules, VM_STATUS, type VmStepStatus } from '../../web/rust-vm-adapter'
+import { linkAndLoadRustModules, RustVmSession, VM_STATUS, type VmStepStatus } from '../../web/rust-vm-adapter'
 
-const wasm = new WebAssembly.Module(readFileSync(join(__dirname, '../../lib/wasm-lab/core-rust-linear.wasm')))
+const bytes = readFileSync(join(__dirname, '../../lib/wasm-lab/core-rust-linear.wasm'))
+const wasm = new WebAssembly.Module(bytes)
+
+test('arena sessions accept Wasm modules and instances created in another realm', () => {
+    const foreign: WebAssembly.Module = runInNewContext('new WebAssembly.Module(bytes)', { bytes })
+    const instance: WebAssembly.Instance = runInNewContext('new WebAssembly.Instance(foreign)', { foreign })
+    const api = { functions: {}, setup: '(_, publish) => publish("answer", 42)' }
+    const a = createRustSession(foreign, api)
+    const b = createRustSession(foreign, api)
+    const c = new RustVmSession(instance)
+    try {
+        expect(c.exp.memory).toBe(instance.exports.memory)
+        expect(a.exp.memory).not.toBe(b.exp.memory)
+        for (const session of [a, b, c]) {
+            const [words] = compile(session === c ? '6 * 7' : 'answer', { evalMode: true })
+            expect(session.loadExtraProgram(words)).toBe(VM_STATUS.DONE)
+            expect(session.step(50000)).toBe(VM_STATUS.DONE)
+            expect(session.exp.vm_result_f64(session.handle)).toBe(42)
+            expect(() => session.snapshot(foreign, true)).toThrow('This VM has no snapshots')
+        }
+    } finally {
+        a.dispose()
+        b.dispose()
+        c.dispose()
+    }
+})
 
 test('bare arena sessions retain their own memory and host setup', () => {
     const make = (n: number) => createRustSession(wasm, {
@@ -145,6 +171,77 @@ test.each(['play', 'step', 'step in'])('source stops agree with individual steps
         a.vm.dispose()
         b.vm.dispose()
     }
+})
+
+test.each(['extra', 'module'])('a main program replaces debugger locations from a previous %s', kind => {
+    const vm = new RustVmSession(wasm)
+    const name = 'main.js'
+    const source = 'var first = 1;\n++first'
+    const files = [sourceFile(name, source)]
+    files[0].breakpoints = [2]
+    const [words, info] = compile(source, { range: true })
+    try {
+        vm.setDebugEnabled(true)
+        let previous: number
+        if (kind === 'extra') {
+            expect(vm.loadExtraProgram(words)).toBe(VM_STATUS.DONE)
+            previous = vm.getCurrentProgId()
+            vm.setDebugStops(files, new Map([[previous, { name, info }]]))
+            expect(vm.step(50000)).toBe(VM_STATUS.DONE)
+        } else {
+            const { progMap, order } = linkAndLoadRustModules(vm, files, name)
+            previous = order[0].progId
+            vm.setDebugStops(files, progMap)
+            vm.moduleStartEvaluate(order[0].vmModId)
+            expect(vm.step(50000)).toBe(VM_STATUS.DONE)
+            vm.moduleMarkFinished(order[0].vmModId, false)
+        }
+        const next = 'var second = 2;\n++second'
+        const [main, positions] = compile(next, { range: true })
+        expect(vm.loadProgram(main)).toBe(VM_STATUS.DONE)
+        vm.setDebugStops([sourceFile(name, next)], new Map([[0, { name, info: positions }]]))
+        expect(vm.sourceLocation(previous, info.sourceMap.find((r, pc) => r && !info.internals[pc]))).toBe(0)
+        expect(vm.stepUntilStop(50000, 0)).toBe(VM_STATUS.YIELD_FUEL)
+        expect(vm.currentLocation()).toBeGreaterThan(0)
+    } finally {
+        vm.dispose()
+    }
+})
+
+test('failed source stop uploads can be retried or replaced', () => {
+    const vm = new RustVmSession(wasm)
+    const name = 'test.js'
+    const source = '1 + 2'
+    const [words, info] = compile(source, { range: true })
+    const files = [sourceFile(name, source)]
+    const missing = new Map([[47, { name, info }]])
+    try {
+        expect(vm.loadProgram(words)).toBe(VM_STATUS.DONE)
+        for (let n = 0; n < 2; ++n) {
+            expect(() => vm.setDebugStops(files, missing)).toThrow('Failed to set Rust debugger source locations')
+        }
+        vm.setDebugStops(files, new Map([[0, { name, info }]]))
+        expect(vm.stepUntilStop(1000, 0)).toBe(VM_STATUS.YIELD_FUEL)
+        expect(vm.currentLocation()).toBeGreaterThan(0)
+    } finally {
+        vm.dispose()
+    }
+})
+
+test('a rejected breakpoint edit keeps the last accepted stop table until retry', () => {
+    const stops = new SourceStops()
+    const name = 'test.js'
+    const file = sourceFile(name, 'var n = 1;\n++n')
+    const [, info] = compile(file.code, { range: true })
+    const programs = new Map([[0, { name, info }]])
+    const accepted: Uint32Array[] = []
+    const upload = (_: number, words: Uint32Array) => { accepted.push(words) }
+    stops.update([file], programs, upload)
+    file.breakpoints = [2]
+    expect(() => stops.update([file], programs, () => { throw new Error('rejected') })).toThrow('rejected')
+    stops.update([file], programs, upload)
+    expect(accepted).toHaveLength(2)
+    expect(accepted.map(words => words.some(word => !!(word & BREAKPOINT)))).toEqual([false, true])
 })
 
 test('a breakpoint stops within one range and a new program drops stale locations', () => {

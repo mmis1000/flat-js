@@ -80,6 +80,11 @@ export class SourceStops {
     private readonly breakpoints = new Breakpoints()
     private nextId = 1
 
+    reset() {
+        this.programs.clear()
+        this.nextId = 1
+    }
+
     forget(program: number) {
         this.programs.delete(program)
     }
@@ -99,6 +104,7 @@ export class SourceStops {
             const { info } = section
             const points = this.breakpoints.positions(files, section)
             let data = this.programs.get(id)
+            let nextId = this.nextId
             if (!data || data.info !== info) {
                 const words = new Uint32Array(info.sourceMap.length)
                 const ids = new Map<string, number>()
@@ -107,18 +113,21 @@ export class SourceStops {
                     if (!range || (info.internals[pc] ?? true)) continue
                     const key = range.join(',')
                     let token = ids.get(key)
-                    if (token === undefined) ids.set(key, token = this.nextId++)
+                    if (token === undefined) ids.set(key, token = nextId++)
                     words[pc] = token
                 }
                 data = { info, ids, words }
-                this.programs.set(id, data)
             } else {
                 if (data.points === points) continue
+                // A failed upload must leave the last accepted table intact.
+                data = { ...data, words: data.words.slice() }
                 if (data.points) for (const pc of data.points) data.words[pc] &= ~BREAKPOINT
             }
             if (points) for (const pc of points) data.words[pc] |= BREAKPOINT
-            data.points = points
             upload(id, data.words)
+            this.nextId = nextId
+            data.points = points
+            this.programs.set(id, data)
         }
     }
 }

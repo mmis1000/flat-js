@@ -202,12 +202,13 @@ export class RustVmSession {
         vm: WebAssembly.Module | WebAssembly.Instance | VmExports,
         compileFn?: (src: string, flags: number, hasPrivate: (name: string) => boolean) => number[]
     ) {
-        if (vm instanceof WebAssembly.Instance) {
+        // Modules and instances can come from another window or realm.
+        if ('exports' in vm) {
             this.exp = vm.exports as unknown as RustVmExports
             this.handle = this.exp.vm_new()
         } else {
-            if (vm instanceof WebAssembly.Module) vm = instantiate(vm)
-            else this.snapshotVm = vm
+            if ('vm_new' in vm) this.snapshotVm = vm
+            else vm = instantiate(vm)
             this.exp = vm as unknown as RustVmExports
             this.handle = VM
         }
@@ -262,7 +263,7 @@ export class RustVmSession {
         writeWords(this.exp, Program.Main, words, this.handle)
         const st = this.exp.vm_prepare(this.handle, words.length)
         if (st === VM_STATUS.DONE) {
-            this.stops.forget(0)
+            this.stops.reset()
             this.setProgramSource(0, source, fnSpans)
         }
         return st
