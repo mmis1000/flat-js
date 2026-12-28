@@ -157,35 +157,52 @@ impl Vm {
         let HeapObj::NativeFn(f) = self.heap.get(r) else { return None };
         let id = f.id;
         let args = &self.stack[start..start + count];
+        let first = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+        // When the type guards already satisfy a fallback check, only
+        // the remaining modes need to go through native_fallback.
+        use crate::heap::{FB_ARG_OBJ, FB_THIS_OBJ};
+        let mut checks = f.fb_mode;
         match id {
             B_VM_NEXT_PRESENT_INDEX | B_VM_PREV_PRESENT_INDEX | B_VM_CREATE_DATA | B_VM_MERGE_NEXT
             | B_VM_REGEXP_FLAGS | B_VM_REGEXP_PATTERN | B_VM_REGEXP_SCAN | B_VM_PEEK
             | B_VM_IS_OBJ | B_VM_IS_CALLABLE | B_VM_RECORD_OF
             | B_NUMBER_IS_NAN | B_NUMBER_IS_FINITE | B_NUMBER_IS_INTEGER | B_NUMBER_IS_SAFE_INTEGER => {}
             B_VM_REGEXP_MATCH => {
-                let HeapObj::RegExp(re) = self.heap.get(args.first()?.as_obj()?) else { return None };
+                let HeapObj::RegExp(re) = self.heap.get(first.as_obj()?) else { return None };
                 if (re.global || re.sticky) && !re.last_index().1 {
                     return None;
                 }
             }
             B_MAP_GET..=B_MAP_CLEAR if matches!(receiver.as_obj().map(|r| self.heap.get(r)), Some(HeapObj::Map(_))) => {}
             B_SET_ADD..=B_SET_CLEAR if matches!(receiver.as_obj().map(|r| self.heap.get(r)), Some(HeapObj::Set(_))) => {}
-            B_STRING_CHAR_AT | B_STRING_CHAR_CODE_AT | B_STRING_AT | B_STRING_CODE_POINT_AT
-                if receiver.is_str() && count <= 1 && args.iter().all(|v| v.is_number()) => {}
-            B_STRING_SLICE | B_STRING_SUBSTRING
-                if receiver.is_str() && count <= 2 && args.iter().all(|v| v.is_number() || v.is_undefined()) => {}
+            B_STRING_CHAR_AT | B_STRING_CHAR_CODE_AT | B_STRING_AT | B_STRING_CODE_POINT_AT | B_STRING_SLICE | B_STRING_SUBSTRING => {
+                let s = receiver.as_str()?;
+                if f.fb_mode & !(FB_ARG_OBJ | FB_THIS_OBJ) != 0 { return None; }
+                let range = id == B_STRING_SLICE || id == B_STRING_SUBSTRING;
+                if count > 1 + range as usize || !args.iter().all(|v| v.is_number() || v.is_undefined()) { return None; }
+                let pos = first.to_f64() as i64;
+                let value = if range {
+                    let end = args.get(1).filter(|v| !v.is_undefined()).map(|v| v.to_f64() as i64);
+                    string_range(id, s, pos, end, &mut self.strings)
+                } else {
+                    string_item(id, s, pos, &mut self.strings, &self.wk)
+                };
+                self.count_native_work(receiver, first, &Ok(value));
+                return Some(value);
+            }
             B_STRING_INDEX_OF | B_STRING_LAST_INDEX_OF | B_STRING_INCLUDES | B_STRING_STARTS_WITH | B_STRING_ENDS_WITH
-                if receiver.is_str() && (1..=2).contains(&count) && args[0].is_str() && (count == 1 || args[1].is_number()) => {}
-            B_MATH_ABS..=B_MATH_IMUL | B_MATH_ACOS..=B_MATH_TANH if count <= 2 && args.iter().all(|v| v.is_number()) => {}
+                if receiver.is_str() && (1..=2).contains(&count) && first.is_str() && (count == 1 || args[1].is_number())
+                => checks &= !(FB_ARG_OBJ | FB_THIS_OBJ),
+            B_MATH_ABS..=B_MATH_IMUL | B_MATH_ACOS..=B_MATH_TANH if count <= 2 && args.iter().all(|v| v.is_number())
+                => checks &= !FB_ARG_OBJ,
             B_ARRAY_PUSH | B_ARRAY_POP if receiver.is_obj() => {}
             _ => return None,
         }
-        if f.fb_mode != 0 && (f.fb_mode & crate::heap::FB_LAZY_GLOBALS != 0
+        if checks != 0 && (f.fb_mode & crate::heap::FB_LAZY_GLOBALS != 0
             || self.native_fallback(r, id, f.fb_mode, receiver, start, count, JsValue::UNDEFINED).is_some())
         {
             return None;
         }
-        let first = args.first().copied().unwrap_or(JsValue::UNDEFINED);
         let result = call_leaf_builtin(id, receiver, args, &mut self.heap, &mut self.strings, &mut self.symbols, &self.wk, &self.realm);
         self.count_native_work(receiver, first, &result);
         result.ok()

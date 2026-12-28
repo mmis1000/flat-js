@@ -63,7 +63,7 @@ use reflect::*;
 pub(crate) use regexp::original_flags;
 use regexp::call_regexp;
 use string::*;
-pub(crate) use string::find_units;
+pub(crate) use string::{find_units, string_item, string_range};
 use typed_array::*;
 pub(crate) use typed_array::{f16_bits_to_f64, write_ta_elem_f64};
 

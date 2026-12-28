@@ -288,6 +288,30 @@ test('dynamic updates preserve conversion, inherited access and prefix and postf
     expectSameAsNode(source)
 })
 
+test('string positions stay wide through bounds checks and preserve UTF-16 units', () => {
+    const source = `
+        const s = "a😀漢\\ud800z"
+        const out = []
+        for (const i of [0, 1, 2, 3, 4, 5, -1, -3, 1.9, -.9, 2 ** 32, 2 ** 32 + 1,
+            -(2 ** 32), Infinity, -Infinity, NaN, undefined]) {
+            out.push(s.charAt(i), s.at(i), s.charCodeAt(i), s.codePointAt(i),
+                s.slice(i, -1), s.substring(i, 3), s.slice(1, i), s.substring(0, i))
+        }
+        const str = { toString() { out.push("receiver"); return s } }
+        const start = { valueOf() { out.push("start"); return 1 } }
+        const end = { valueOf() { out.push("end"); return 3 } }
+        out.push(String.prototype.slice.call(str, start, end), s.codePointAt(start))
+        for (const pos of [Symbol(), 1n]) {
+            try { s.charCodeAt(pos) } catch (e) { out.push(e.name) }
+        }
+        String.prototype.charCodeAt = i => i * 3
+        out.push(s.charCodeAt(3))
+        JSON.stringify(out)
+    `
+    compareSlices(source, runInNewContext(source))
+    expectSameAsNode(source)
+})
+
 test('RegExp calls recheck exec, flags and symbol methods without changing public identities', () => {
     const source = `
         const out = []

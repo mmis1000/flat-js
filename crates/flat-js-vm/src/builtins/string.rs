@@ -3,6 +3,48 @@
 use super::*;
 use crate::heap::{JsString, MAX_STRING_LEN};
 
+/// Keep the converted index wide until it has passed the bounds check.
+/// A string position such as 2^32 would otherwise wrap to zero on wasm32.
+pub(crate) fn string_item(id: u16, s: StrRef, mut pos: i64, strings: &mut StringPool, wk: &WellKnownStrings) -> JsValue {
+    let len = strings.len_of(s) as i64;
+    if id == B_STRING_AT && pos < 0 { pos += len; }
+    if pos < 0 || pos >= len {
+        return match id {
+            B_STRING_CHAR_AT => JsValue::from_str(wk.empty),
+            B_STRING_CHAR_CODE_AT => JsValue::NAN,
+            _ => JsValue::UNDEFINED,
+        };
+    }
+    let p = pos as usize;
+    let text = strings.get(s);
+    let first = text.code_unit_at(p).unwrap();
+    if id == B_STRING_CHAR_CODE_AT { return JsValue::from_i32(first as i32); }
+    if id == B_STRING_CODE_POINT_AT {
+        if (0xD800..=0xDBFF).contains(&first) {
+            if let Some(second @ 0xDC00..=0xDFFF) = text.code_unit_at(p + 1) {
+                let cp = ((first as i32 - 0xD800) << 10) + (second as i32 - 0xDC00) + 0x10000;
+                return JsValue::from_i32(cp);
+            }
+        }
+        return JsValue::from_i32(first as i32);
+    }
+    JsValue::from_str(strings.intern_utf16(&[first]))
+}
+
+pub(crate) fn string_range(id: u16, s: StrRef, start: i64, end: Option<i64>, strings: &mut StringPool) -> JsValue {
+    let len = strings.len_of(s);
+    let end = end.unwrap_or(len as i64);
+    let (from, to) = if id == B_STRING_SLICE {
+        let to = resolve_slice_index(end, len);
+        (resolve_slice_index(start, len).min(to), to)
+    } else {
+        let a = start.clamp(0, len as i64) as usize;
+        let b = end.clamp(0, len as i64) as usize;
+        (a.min(b), a.max(b))
+    };
+    JsValue::from_str(strings.slice(s, from, to))
+}
+
 /// `String`
 pub(super) fn call_string(
     id: u16,
@@ -71,44 +113,15 @@ pub(super) fn call_string(
                 .collect();
             Ok(JsValue::from_str(strings.intern_utf16(&units)))
         }
-        B_STRING_CHAR_AT => {
-            let sr = value_to_string(this_val, heap, strings, wk);
-            let idx = value_to_f64(arg(0), strings) as isize;
-            let unit = if idx >= 0 { strings.get(sr).code_unit_at(idx as usize) } else { None };
-            match unit {
-                Some(u) => Ok(JsValue::from_str(strings.intern_utf16(&[u]))),
-                None => Ok(JsValue::from_str(wk.empty)),
-            }
+        B_STRING_CHAR_AT | B_STRING_CHAR_CODE_AT | B_STRING_AT | B_STRING_CODE_POINT_AT => {
+            let s = value_to_string(this_val, heap, strings, wk);
+            Ok(string_item(id, s, value_to_f64(arg(0), strings) as i64, strings, wk))
         }
-        B_STRING_CHAR_CODE_AT => {
-            let sr = value_to_string(this_val, heap, strings, wk);
-            let idx = value_to_f64(arg(0), strings) as isize;
-            let unit = if idx >= 0 { strings.get(sr).code_unit_at(idx as usize) } else { None };
-            match unit {
-                Some(u) => Ok(JsValue::from_i32(u as i32)),
-                None => Ok(JsValue::NAN),
-            }
-        }
-        B_STRING_SLICE => {
-            let sr = value_to_string(this_val, heap, strings, wk);
-            let len = strings.len_of(sr);
-            let s = if args.is_empty() || arg(0).is_undefined() { 0 } else { resolve_slice_index(value_to_f64(arg(0), strings) as i64, len) };
-            let e = if args.len() < 2 || arg(1).is_undefined() { len } else { resolve_slice_index(value_to_f64(arg(1), strings) as i64, len) };
-            Ok(JsValue::from_str(strings.slice(sr, s.min(e), e)))
-        }
-        B_STRING_SUBSTRING => {
-            let sr = value_to_string(this_val, heap, strings, wk);
-            let len = strings.len_of(sr);
-            let clamp = |v: JsValue, def: usize| {
-                if v.is_undefined() { def } else {
-                    let f = value_to_f64(v, strings);
-                    if f.is_nan() || f < 0.0 { 0 } else { (f as usize).min(len) }
-                }
-            };
-            let mut s = clamp(arg(0), 0);
-            let mut e = clamp(arg(1), len);
-            if s > e { core::mem::swap(&mut s, &mut e); }
-            Ok(JsValue::from_str(strings.slice(sr, s, e)))
+        B_STRING_SLICE | B_STRING_SUBSTRING => {
+            let s = value_to_string(this_val, heap, strings, wk);
+            let start = value_to_f64(arg(0), strings) as i64;
+            let end = (!arg(1).is_undefined()).then(|| value_to_f64(arg(1), strings) as i64);
+            Ok(string_range(id, s, start, end, strings))
         }
         B_STRING_INDEX_OF | B_STRING_INCLUDES | B_STRING_STARTS_WITH | B_STRING_ENDS_WITH => {
             let sr = value_to_string(this_val, heap, strings, wk);
@@ -212,37 +225,6 @@ pub(super) fn call_string(
                 }
             }
             Ok(JsValue::from_str(strings.intern_utf16(&units)))
-        }
-        B_STRING_AT => {
-            let sr = value_to_string(this_val, heap, strings, wk);
-            let len = strings.len_of(sr) as i64;
-            let idx_f = value_to_f64(arg(0), strings);
-            let mut k = if idx_f.is_nan() { 0 } else { idx_f.trunc() as i64 };
-            if k < 0 { k += len; }
-            if k >= 0 && k < len {
-                Ok(JsValue::from_str(strings.slice(sr, k as usize, k as usize + 1)))
-            } else {
-                Ok(JsValue::UNDEFINED)
-            }
-        }
-        B_STRING_CODE_POINT_AT => {
-            let sr = value_to_string(this_val, heap, strings, wk);
-            let units = strings.get(sr);
-            let pf = value_to_f64(arg(0), strings);
-            let pos = if pf.is_nan() { 0 } else { pf.trunc() as i64 };
-            if pos < 0 || pos as usize >= units.len() {
-                return Ok(JsValue::UNDEFINED);
-            }
-            let p = pos as usize;
-            let first = units.code_unit_at(p).unwrap() as u32;
-            if (0xD800..=0xDBFF).contains(&first) && p + 1 < units.len() {
-                let second = units.code_unit_at(p + 1).unwrap() as u32;
-                if (0xDC00..=0xDFFF).contains(&second) {
-                    let cp = ((first - 0xD800) << 10) + (second - 0xDC00) + 0x10000;
-                    return Ok(JsValue::from_i32(cp as i32));
-                }
-            }
-            Ok(JsValue::from_i32(first as i32))
         }
         B_STRING_CONCAT => {
             let first = value_to_string(this_val, heap, strings, wk);
