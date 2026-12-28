@@ -746,6 +746,17 @@ struct GlobalHint {
     absent: Option<(GcRef, StrRef, usize)>,
 }
 
+#[inline]
+fn compound_operator(op: i32) -> Option<i32> {
+    Some(match op {
+        op::B_PLUS_EQUAL_STATIC | op::B_PLUS_EQUAL_STATIC_UNCHECKED => op::B_PLUS,
+        op::B_MINUS_EQUAL_STATIC | op::B_MINUS_EQUAL_STATIC_UNCHECKED => op::B_MINUS,
+        op::B_SLASH_EQUAL_STATIC | op::B_SLASH_EQUAL_STATIC_UNCHECKED => op::B_SLASH,
+        op::B_ASTERISK_EQUAL_STATIC | op::B_ASTERISK_EQUAL_STATIC_UNCHECKED => op::B_ASTERISK,
+        _ => return None,
+    })
+}
+
 /// Binary operator `op`, except equality and `**`, on two numbers. `None` means the operands need
 /// conversion, which `step_slow` does.
 #[inline(always)]

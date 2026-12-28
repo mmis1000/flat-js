@@ -35,17 +35,7 @@ test('several scripts, strings and host errors', () => {
     expect(session.runToCompletion()).toBe(2)
 })
 
-test('sliced and single-instruction execution stop at the same original program positions', () => {
-    const source = `
-        function sum(n) {
-            let total = 0
-            for (let i = 0; i < n; ++i) total += i
-            return total
-        }
-        let result = 0
-        for (const n of [1, 2, 3, 4, 5, 6]) result += sum(n)
-        result
-    `
+function compareSlices(source: string, expected: unknown) {
     const a = new RustVmSession()
     let b = new RustVmSession()
     for (const vm of [a, b]) vm.loadSource(source)
@@ -54,18 +44,119 @@ test('sliced and single-instruction execution stop at the same original program 
         return [exp.vm_current_prog_id(0), exp.vm_current_pc(0)]
     }
     let status: number = RUST_VM_STATUS_YIELD_FUEL
-    for (let i = 0; i < 1000; ++i) {
-        const fuel = [7, 1, 2, 37, 11, 3, 16, 67][i % 8]
+    for (let i = 0; i < 5000; ++i) {
+        const fuel = [7, 1, 2, 37, 11, 3, 16, 67, 8, 19, 29, 173][i % 12]
         for (let j = 0; j < fuel && status === RUST_VM_STATUS_YIELD_FUEL; j++) status = a.step(1)
         expect(b.step(fuel)).toBe(status)
         expect(position(b)).toEqual(position(a))
         if (status === RUST_VM_STATUS_DONE) break
         expect(status).toBe(RUST_VM_STATUS_YIELD_FUEL)
-        if (i === 20) b = RustVmSession.restore(b.snapshot())
+        if (i === 20) {
+            const saved = b.snapshot()
+            b.dispose()
+            b = RustVmSession.restore(saved)
+        }
     }
     expect(status).toBe(RUST_VM_STATUS_DONE)
-    expect(a.readResult()).toBe(35)
-    expect(b.readResult()).toBe(35)
+    expect(a.readResult()).toEqual(expected)
+    expect(b.readResult()).toEqual(expected)
+    a.dispose()
+    b.dispose()
+}
+
+test('sliced and single-instruction execution stop at the same original program positions', () => {
+    compareSlices(`
+        function sum(n) {
+            let total = 0
+            for (let i = 0; i < n; ++i) total += i
+            return total
+        }
+        let result = 0
+        for (const n of [1, 2, 3, 4, 5, 6]) result += sum(n)
+        result
+    `, 35)
+})
+
+test('paired reads and updates keep the original coercion order, exceptions and suspension points', () => {
+    const source = `
+        const out = []
+        function pair(a, b) {
+            if (a < b) out.push("less")
+            out.push(a + b, a * b, a / b, a ^ b)
+            a += b; a -= b; a *= b; a /= b
+            out.push(a)
+        }
+        for (let i = 0; i < 15; i++) pair(i, i + 1)
+        pair(-0, -1); pair(2147483647, 1); pair(NaN, 2)
+        pair({valueOf(){out.push("a"); return 2}}, {valueOf(){out.push("b"); return 4}})
+        function invalid(n) {
+            const c = 1
+            try { c += n } catch (e) { out.push(e.name) }
+            try { if (n >= x) out.push("bad"); let x = 2 } catch(e) { out.push(e.name) }
+            try { n *= x; let x = 2 } catch(e) { out.push(e.name) }
+        }
+        invalid(3); invalid(4)
+        out.join("|")
+    `
+    compareSlices(source, runInNewContext(source))
+    expectSameAsNode(source)
+})
+
+test('dense iteration keeps the original next method, refreshes elements and closes on an abrupt exit', () => {
+    const source = `
+        const trace = []
+        const list = [0, 1, 2, 3, 4, 5, 6]
+        const iterator = list.values()
+        const proto = Object.getPrototypeOf(iterator)
+        const saved = proto.next
+        list[Symbol.iterator] = () => iterator
+        proto.return = function() { trace.push("close"); return {} }
+        try {
+            for (const v of list) {
+                trace.push(v)
+                if (v === 1) {
+                    proto.next = () => { throw "replaced" }
+                    list[2] = 20
+                    Object.defineProperty(list, "3", {get() { trace.push("get"); return 30 }})
+                    delete list[4]
+                    list.push(7)
+                }
+                if (v === 6) break
+            }
+        } finally { proto.next = saved }
+        trace.push(iterator.next().value, iterator.next().done)
+        const closures = []
+        for (let n of [2, 4, 6, 8]) {
+            closures.push(() => n)
+            n++
+        }
+        for (let i = closures.length - 1; i >= 0; i--) trace.push(closures[i]())
+        trace.join()
+    `
+    compareSlices(source, runInNewContext(source))
+    expectSameAsNode(source)
+})
+
+test('literal writes preserve descriptors, negative zero and the order of binding reads', () => {
+    const source = `
+        "use strict"
+        function update(p, v, log) {
+            p.x = v
+            p.y = -0
+            p.z = "text"
+            try { p.bad = later; let later } catch (e) { log.push(e.name) }
+            log.push(p.x, 1/p.y, p.z)
+        }
+        const out = [], obj = {x:0, y:1}
+        for (let i = 0; i < 20; ++i) update(obj, i, out)
+        Object.defineProperty(obj, "x", {set(v){out.push("set", v)}})
+        update(obj, 2, out)
+        update(new Proxy(obj, {set(t, k, v) {out.push(k); return true}}), 5, out)
+        try { update(Object.freeze({}), 1, out) } catch (e) { out.push(e.name) }
+        out.join("|")
+    `
+    compareSlices(source, runInNewContext(source))
+    expectSameAsNode(source)
 })
 
 test('single steps read fresh and cached literals across eval and generator calls', () => {

@@ -11,10 +11,17 @@ pub(super) enum Hint {
     Integer,
     Pool,
     Property,
+    SetProperty,
+    SetLiteral,
     ReadName,
     Static,
+    StepBack,
     NextIteration,
     CompareBranch,
+    CompareLocals,
+    LocalPair,
+    LocalUpdate,
+    ArrayNext,
     IteratorValue,
     Immediate,
     NoArguments,
@@ -117,6 +124,17 @@ pub(super) fn analyze(code: &[i32], negative_zero: &[bool]) -> (Vec<Hint>, PoolI
                         && pool_str_is((key & i32::MAX) as usize, b"value")
                     {
                         hints[pc] = Hint::IteratorValue;
+                        // The temporary and the iterator are both in the current
+                        // block in a for-of loop with a lexical loop variable.
+                        if pc >= 9 && hints[pc - 9] == Hint::Integer {
+                            if let [op::LITERAL, _, op::GET_RECORD, op::LITERAL, entry,
+                                op::GET_RECORD, op::LITERAL, iter, op::GET] = code[pc - 9..pc]
+                            {
+                                if entry == dst && iter < 0 && pool_str_is((iter & i32::MAX) as usize, b"[iter]") {
+                                    hints[pc - 9] = Hint::ArrayNext;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -153,17 +171,60 @@ pub(super) fn analyze(code: &[i32], negative_zero: &[bool]) -> (Vec<Hint>, PoolI
         {
             hints[pc - 2] = Hint::Immediate;
         }
-        // A common loop test puts the destination, a binding and a constant on the
+        // A common loop test puts the destination and the two operands on the
         // stack, then consumes all three in the comparison and conditional jump.
-        if pc >= 9 && matches!(op, op::B_LESS_THAN | op::B_LESS_THAN_EQUALS | op::B_GREATER_THAN | op::B_GREATER_THAN_EQUALS)
+        let branch = matches!(op, op::B_LESS_THAN | op::B_LESS_THAN_EQUALS | op::B_GREATER_THAN | op::B_GREATER_THAN_EQUALS)
+            && matches!(code.get(pc + 1).copied(), Some(op::JUMP_IF_NOT | op::JUMP_IF));
+        if branch && pc >= 9
             && hints[pc - 9] == Hint::Integer && hints[pc - 7] == Hint::Static
             && matches!(code[pc - 3], op::GET_STATIC | op::GET_STATIC_UNCHECKED)
-            && hints[pc - 2] == Hint::Immediate && matches!(code.get(pc + 1).copied(), Some(op::JUMP_IF_NOT | op::JUMP_IF))
+            && hints[pc - 2] == Hint::Immediate
         {
             hints[pc - 9] = Hint::CompareBranch;
         }
+        if pc >= 10 && hints[pc - 10] == Hint::Static && hints[pc - 5] == Hint::Static
+            && matches!(code[pc - 1], op::GET_STATIC | op::GET_STATIC_UNCHECKED)
+        {
+            match code[pc - 6] {
+                op::GET_STATIC | op::GET_STATIC_UNCHECKED if matches!(op,
+                    op::B_PLUS..=op::B_LESS_THAN_EQUALS | op::B_ASTERISK..=op::B_PERCENT) =>
+                {
+                    if branch && pc >= 12 && hints[pc - 12] == Hint::Integer {
+                        hints[pc - 12] = Hint::CompareLocals;
+                    }
+                    hints[pc - 10] = Hint::LocalPair;
+                }
+                op::GET_STATIC_KEEP_CTX | op::GET_STATIC_UNCHECKED_KEEP_CTX if super::compound_operator(op).is_some() => {
+                    hints[pc - 10] = Hint::LocalUpdate;
+                }
+                _ => {}
+            }
+        }
         if matches!(op, op::GET | op::GET_KEEP_CTX) && pc >= 2 && hints[pc - 2] == Hint::Pool {
             hints[pc - 2] = Hint::Property;
+        }
+        if matches!(op, op::SET | op::SET_KEEP_CTX | op::DEFINE_KEEP_CTX) {
+            // A property reference is evaluated before its RHS. Only a
+            // literal or a plain binding read can be consumed here.
+            if pc >= 7 && hints[pc - 7] == Hint::Pool && hints[pc - 5] == Hint::Static
+                && matches!(code[pc - 1], op::GET_STATIC | op::GET_STATIC_UNCHECKED)
+            {
+                hints[pc - 7] = Hint::SetProperty;
+            } else if pc >= 4 && hints[pc - 4] == Hint::Pool
+                && matches!(hints[pc - 2], Hint::Integer | Hint::NegativeZero | Hint::Pool)
+            {
+                hints[pc - 4] = Hint::SetLiteral;
+            }
+        }
+        if op == op::JUMP && pc >= 8 && hints[pc - 2] == Hint::Immediate && code[pc - 1] < pc as i32
+            && code[pc - 3] == op::POP && hints[pc - 8] == Hint::Static
+            && matches!(code[pc - 4],
+                op::POST_FIX_PLUS_PLUS_STATIC | op::POST_FIX_PLUS_PLUS_STATIC_UNCHECKED
+                | op::POST_FIX_MINUS_MINUS_STATIC | op::POST_FIX_MINUS_MINUS_STATIC_UNCHECKED
+                | op::PREFIX_PLUS_PLUS_STATIC | op::PREFIX_PLUS_PLUS_STATIC_UNCHECKED
+                | op::PREFIX_MINUS_MINUS_STATIC | op::PREFIX_MINUS_MINUS_STATIC_UNCHECKED)
+        {
+            hints[pc - 8] = Hint::StepBack;
         }
         lits = [None; 3];
         pc += 1;

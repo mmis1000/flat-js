@@ -291,7 +291,7 @@ impl Vm {
                     let mut cached_next_fn: Option<JsValue> = None;
                     // Fast path for built-in JsIterator (no frame push!)
                     if let Some(ir) = iter_val.as_obj() {
-                        let iter_target = match self.heap.get(ir) {
+                        match self.heap.get(ir) {
                             HeapObj::Iterator(it) => match it.kind {
                                 JsIterKind::Custom(inner, nf) => {
                                     iter_val = JsValue::from_obj(inner);
@@ -300,17 +300,21 @@ impl Vm {
                                     } else {
                                         cache_wrapper = Some(ir);
                                     }
-                                    None
                                 }
-                                _ => Some(ir),
+                                // This record represents the built-in next method captured by
+                                // GetIterator. A hole or getter must not cause another lookup.
+                                _ => {
+                                    sync_to_self!();
+                                    match self.invoke_builtin_iter_next(iter_val, sp - 1) {
+                                        CallOutcome::Returned | CallOutcome::EnteredFrame => sync_from_self!(),
+                                        CallOutcome::HostCall(id) => return StepResult::HostCall(id),
+                                        CallOutcome::CompileRequest => return StepResult::CompileRequest,
+                                        CallOutcome::Throw(err) => handle_throw!(err),
+                                    }
+                                    continue;
+                                }
                             },
-                            _ => None,
-                        };
-                        if let Some(builtin_ir) = iter_target {
-                            if let Some((done, val)) = advance_builtin_iterator(builtin_ir, &mut self.heap, &mut self.strings, &self.realm) {
-                                self.stack[sp - 1] = self.make_iter_result(val, done);
-                                continue;
-                            }
+                            _ => {}
                         }
                     }
                     let slot = sp - 1;

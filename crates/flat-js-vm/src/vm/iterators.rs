@@ -3,6 +3,40 @@
 use super::*;
 
 impl Vm {
+    /// Read both temporaries without exposing the loop scope. The iterator
+    /// record already captured the original next method in wrap_iterator.
+    /// Only advance once the current element is known to be an own data value.
+    #[inline(never)]
+    pub(super) fn next_array_element(
+        heap: &mut Heap,
+        scope: GcRef,
+        local: Option<&mut JsEnv>,
+        entry: JsValue,
+        iterator: JsValue,
+    ) -> Option<()> {
+        let env = local.as_deref().unwrap_or_else(|| heap.get_env(scope));
+        if env.env_kind != crate::heap::ENV_BLOCK || env.with_obj.is_some() || env.indirect.is_some() {
+            return None;
+        }
+        let dst = env.resolve_index(entry.as_str()?)?;
+        let src = env.resolve_index(iterator.as_str()?)?;
+        if env.get_flag(dst) & (SLOT_TDZ | SLOT_FROZEN | SLOT_FN_NAME) != 0 || env.get_flag(src) & SLOT_TDZ != 0 {
+            return None;
+        }
+        let iter = env.get_slot(src).as_obj()?;
+        let HeapObj::Iterator(it) = heap.get(iter) else { return None };
+        let JsIterKind::Array(array) = it.kind else { return None };
+        let HeapObj::Array(a) = heap.get(array) else { return None };
+        let value = *a.elements.get(it.index)?;
+        if it.done || value.is_empty() {
+            return None;
+        }
+        let HeapObj::Iterator(it) = heap.get_mut(iter) else { unreachable!() };
+        it.index += 1;
+        local.unwrap_or_else(|| heap.get_env_mut(scope)).set_slot(dst, value);
+        Some(())
+    }
+
     /// For an uninterrupted for-of step the intermediate {value, done} object
     /// cannot escape. Keep the regular path for user iterators, holes and accessors.
     #[inline(never)]
@@ -44,7 +78,8 @@ impl Vm {
             JsIterKind::String(_) => B_STRING_ITER_NEXT,
             JsIterKind::Keys(..) | JsIterKind::Custom(..) => return false,
         };
-        matches!(f.as_obj().map(|r| self.heap.get(r)), Some(HeapObj::NativeFn(nf)) if nf.id == id)
+        matches!(f.as_obj().map(|r| self.heap.get(r)), Some(HeapObj::NativeFn(nf))
+            if nf.id == id && nf.realm_id == self.cur_realm_id)
     }
 
     /// The iterator record of `GetIterator`. A built-in iterator is its own record, unless a program replaced its `next`.

@@ -55,6 +55,27 @@ macro_rules! active_program {
 }
 
 impl Vm {
+    // No reads here may call JS. A rejected pair runs from the first literal,
+    // so TDZ checks, conversions and errors happen in the ordinary order.
+    #[inline(never)]
+    fn local_pair(&self, code: &[i32], pc: usize, scope: GcRef, local: Option<&JsEnv>, update: bool) -> Option<JsValue> {
+        let read = |at: usize, writable: bool| {
+            let depth = code[at + 1] as u32;
+            let slot = code[at + 3] as usize;
+            let env = match (local, depth) {
+                (Some(env), 0) => env,
+                _ => self.heap.get_env(self.heap.env_outer(scope, depth - local.is_some() as u32)),
+            };
+            let flags = env.get_flag(slot);
+            if flags & SLOT_TDZ != 0 || writable && flags & (SLOT_FROZEN | SLOT_FN_NAME) != 0 {
+                return None;
+            }
+            Some(env.get_slot(slot))
+        };
+        let op = code[pc + 10];
+        fast_number_binop(if update { compound_operator(op)? } else { op }, read(pc, update)?, read(pc + 5, false)?)
+    }
+
     #[inline(always)]
     pub(crate) fn ensure_stack(&mut self, needed: usize) {
         if needed >= self.stack.len() {
@@ -125,6 +146,16 @@ impl Vm {
                     (_, depth) => self.heap.get_env(self.heap.env_outer(scope, depth - local.is_some() as u32)),
                 }
             };
+        }
+        macro_rules! static_value {
+            ($code:expr, $at:expr) => {{
+                let at = $at;
+                let env = read_env!($code[at + 1] as u32);
+                let slot = $code[at + 3] as usize;
+                let val = env.get_slot(slot);
+                ($code[at + 4] == op::GET_STATIC_UNCHECKED || (env.get_flag(slot) & SLOT_TDZ == 0 && !val.is_empty()))
+                    .then_some(val)
+            }};
         }
         macro_rules! binding_env {
             ($depth:expr) => {{
@@ -247,6 +278,14 @@ impl Vm {
                             continue;
                         }
                     }
+                    if matches!(code[pc + 2], op::GET_STATIC | op::GET_STATIC_UNCHECKED) {
+                        if let Some(value) = static_value!(code, op_pc) {
+                            push!(value);
+                            pc += 3;
+                            fuel -= 2;
+                            continue;
+                        }
+                    }
                     push!(JsValue::from_i32(word));
                     push!(JsValue::from_i32(code[pc + 1]));
                     fuel -= 2;
@@ -264,6 +303,44 @@ impl Vm {
                     }
                     push!(JsValue::from_i32(word));
                 } else {
+                    if hint == Hint::StepBack && fuel >= 5 && !watch_pc {
+                        let idx = code[op_pc + 3] as usize;
+                        let (env, _) = binding_env!(word as u32);
+                        let old = env.get_slot(idx);
+                        if old.is_int32() && env.get_flag(idx) & (SLOT_TDZ | SLOT_FN_NAME | SLOT_FROZEN) == 0 {
+                            let delta = if op::is_increment(code[op_pc + 4]) { 1 } else { -1 };
+                            if let Some(n) = old.as_i32_unchecked().checked_add(delta) {
+                                env.set_slot(idx, JsValue::from_i32(n));
+                                fuel -= 5;
+                                jump_to!(code[op_pc + 7] as usize, op_pc + 8);
+                                continue;
+                            }
+                        }
+                    }
+                    if !watch_pc && fuel >= 6 && matches!(hint, Hint::LocalPair | Hint::LocalUpdate) {
+                        let update = hint == Hint::LocalUpdate;
+                        if let Some(result) = self.local_pair(code, op_pc, scope, local.as_ref(), update) {
+                            if update {
+                                let (env, _) = binding_env!(word as u32);
+                                env.set_slot(code[op_pc + 3] as usize, result);
+                            }
+                            fuel -= 6;
+                            pc = op_pc + 11;
+                            push!(result);
+                            continue;
+                        }
+                    }
+                    if hint == Hint::CompareLocals && fuel >= 8 && !watch_pc {
+                        if let Some(result) = self.local_pair(code, op_pc + 2, scope, local.as_ref(), false) {
+                            fuel -= 8;
+                            if result.as_bool_unchecked() == (code[op_pc + 13] == op::JUMP_IF) {
+                                jump_to!(word as usize, op_pc + 13);
+                            } else {
+                                pc = op_pc + 14;
+                            }
+                            continue;
+                        }
+                    }
                     if hint == Hint::CompareBranch && fuel >= 6 && !watch_pc {
                         let env = read_env!(code[op_pc + 3] as u32);
                         let slot = code[op_pc + 5] as usize;
@@ -277,6 +354,15 @@ impl Vm {
                             } else {
                                 pc = op_pc + 11;
                             }
+                            continue;
+                        }
+                    }
+                    if hint == Hint::ArrayNext && fuel >= 18 && !watch_pc && !self.debug_enabled && !crate::limits::slice_is_over() {
+                        let entry = program.cached(op_pc + 4);
+                        let iter = program.cached(op_pc + 7);
+                        if Self::next_array_element(&mut self.heap, scope, local.as_mut(), entry, iter).is_some() {
+                            pc = op_pc + 25;
+                            fuel -= 18;
                             continue;
                         }
                     }
@@ -303,8 +389,24 @@ impl Vm {
                         }
                     };
                     push!(value);
-                    if hint != Hint::Property || fuel == 0 || watch_pc {
+                    if fuel == 0 || watch_pc {
                         continue;
+                    }
+                    match hint {
+                        Hint::Property => {}
+                        Hint::SetProperty if fuel >= 4 => {
+                            let Some(rhs) = static_value!(program.code, pc) else { continue };
+                            push!(rhs);
+                            pc += 5;
+                            fuel -= 3;
+                        }
+                        Hint::SetLiteral if fuel >= 2 => {
+                            let Ok(rhs) = program.literal(pc) else { continue };
+                            push!(rhs);
+                            pc += 2;
+                            fuel -= 1;
+                        }
+                        _ => continue,
                     }
                     fuel -= 1;
                     op_pc = pc;
@@ -659,12 +761,7 @@ impl Vm {
                     let a = self.stack[sp - 2];
                     let idx = self.stack[sp - 3].to_i32_fast() as usize;
                     let depth = self.stack[sp - 4].to_i32_fast() as u32;
-                    let bin_op = match op {
-                        op::B_PLUS_EQUAL_STATIC | op::B_PLUS_EQUAL_STATIC_UNCHECKED => op::B_PLUS,
-                        op::B_MINUS_EQUAL_STATIC | op::B_MINUS_EQUAL_STATIC_UNCHECKED => op::B_MINUS,
-                        op::B_SLASH_EQUAL_STATIC | op::B_SLASH_EQUAL_STATIC_UNCHECKED => op::B_SLASH,
-                        _ => op::B_ASTERISK,
-                    };
+                    let bin_op = compound_operator(op).unwrap();
                     let (env, _) = binding_env!(depth);
                     if (env.get_flag(idx) & (SLOT_FROZEN | SLOT_FN_NAME)) == 0 {
                         if let Some(res) = fast_number_binop(bin_op, a, b).or_else(|| {
