@@ -31,25 +31,43 @@ impl Vm {
         }
     }
 
-    /// What was entered since there were `frames` and `gen_callers` returns to the realm `realm_id`: the native function that
-    /// entered it ran in a realm of its own.
-    fn return_to_realm(&mut self, frames: usize, gen_callers: usize, realm_id: u16) {
+    /// Native forwarding can cross several realms before calling JavaScript.
+    /// The result must return to the original caller even after suspension.
+    pub(super) fn finish_native_dispatch(&mut self, outcome: &CallOutcome, frames: usize, gen_callers: usize, realm_id: u16) {
+        match outcome {
+            CallOutcome::EnteredFrame => {}
+            CallOutcome::CompileRequest => {
+                if let Some(pending) = &mut self.pending_compile {
+                    pending.caller_realm_id = realm_id;
+                }
+                return;
+            }
+            CallOutcome::Returned | CallOutcome::Throw(_) | CallOutcome::HostCall(_) => {
+                self.switch_realm(realm_id);
+                return;
+            }
+        }
         let generator = self.gen_callers.get_mut(gen_callers).filter(|gc| gc.gen_frame_base == frames);
-        let continuation = if let Some(gc) = generator {
-            gc.caller.realm_id = realm_id;
-            gc.cont_idx
+        let (frame_realm, continuation) = if let Some(gc) = generator {
+            (&mut gc.caller.realm_id, gc.cont_idx)
         } else if let Some(frame) = self.frames.get_mut(frames) {
-            frame.realm_id = realm_id;
-            match frame.kind {
+            let index = match frame.kind {
                 FrameType::NativeContinuation(index) => Some(index),
                 _ => None,
-            }
+            };
+            (&mut frame.realm_id, index)
         } else {
-            None
+            return;
         };
         if let Some(continuation) = continuation.and_then(|i| self.continuations.get_mut(i)) {
             continuation.caller_mut().realm_id = realm_id;
+            // A proxy still has to create the trap arguments or throw in
+            // the dispatching realm. Keep it on the getter's return frame.
+            if matches!(continuation, NativeContinuation::ProxyCallTrap(_)) {
+                return;
+            }
         }
+        *frame_realm = realm_id;
     }
 
     fn realm_by_id(&self, realm_id: u16) -> &Realm {
@@ -712,13 +730,7 @@ impl Vm {
                         }
                     }
                 }
-                match outcome {
-                    CallOutcome::Returned | CallOutcome::Throw(_) => {
-                        self.switch_realm(prev_realm);
-                    }
-                    CallOutcome::EnteredFrame => self.return_to_realm(saved_flen, saved_glen, prev_realm),
-                    CallOutcome::CompileRequest | CallOutcome::HostCall(_) => {}
-                }
+                self.finish_native_dispatch(&outcome, saved_flen, saved_glen, prev_realm);
                 outcome
             }
             Dispatch::NotCallable => {

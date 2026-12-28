@@ -12,6 +12,11 @@ impl Vm {
     }
 
     pub(super) fn resume_native_continuation(&mut self, cont_idx: usize, ret_val: JsValue) {
+        // A generator has already restored its caller's realm.
+        self.resume_native_in_realm(cont_idx, ret_val, self.cur_realm_id);
+    }
+
+    pub(super) fn resume_native_in_realm(&mut self, cont_idx: usize, ret_val: JsValue, realm_id: u16) {
         let cont = self.continuations.remove(cont_idx);
         match cont {
             NativeContinuation::ArrayCallback(cf) => self.advance_callback_frame(cf, ret_val),
@@ -104,7 +109,7 @@ impl Vm {
                 self.resume_to_primitive(tp, ret_val);
             }
             NativeContinuation::ProxyCallTrap(pc) => {
-                self.resume_proxy_call_trap(pc, ret_val);
+                self.resume_proxy_call_trap(pc, ret_val, realm_id);
             }
             NativeContinuation::CreateClassProto(cc) => {
                 self.restore_caller(cc.caller);
@@ -815,14 +820,18 @@ impl Vm {
         (self.root_hook("[construct]").map_or(JsValue::UNDEFINED, JsValue::from_obj), start)
     }
 
-    pub(super) fn resume_proxy_call_trap(&mut self, pc: ProxyCallTrapCont, tv: JsValue) {
+    fn resume_proxy_call_trap(&mut self, pc: ProxyCallTrapCont, tv: JsValue, dispatch_realm: u16) {
         self.restore_caller(pc.caller);
         self.pc = pc.caller_pc;
         let tail = self.resumed_tail_call(pc.invoke_type);
         let (depth, generators) = (self.frames.len(), self.gen_callers.len());
+        self.switch_realm(dispatch_realm);
         let outcome = self.finish_proxy_call_trap(
             pc.p_target, pc.handler, pc.invoke_type, pc.this_val, pc.args, pc.new_target, pc.ret_dst, tv,
         );
+        if dispatch_realm != pc.caller.realm_id {
+            self.finish_native_dispatch(&outcome, depth, generators, pc.caller.realm_id);
+        }
         if tail {
             self.finish_tail_dispatch(&outcome, depth, generators, pc.ret_dst);
         }

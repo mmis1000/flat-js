@@ -5,6 +5,7 @@ import {
     evalRustVm,
     RustVmSession,
     RUST_VM_STATUS_DONE,
+    RUST_VM_STATUS_TIME_REQUEST,
     RUST_VM_STATUS_YIELD_FUEL,
 } from '../rust-vm'
 
@@ -2312,6 +2313,32 @@ describe('Rust linear-memory Wasm VM conformance', () => {
             expect(run('new Date().getTime() + "|" + new Date().toISOString()'))
                 .toBe('1700000000002|2023-11-14T22:13:20.003Z')
             expect(run('new Date(5).getTime()')).toBe(5)
+        })
+
+        test.each([1, 100_000])('a proxy getter can forward to the clock or compiler with fuel %i', fuel => {
+            const vm = new RustVmSession()
+            vm.loadSource(`
+                let calls = 0
+                const handler = {get apply() {try {return undefined} finally {calls++}}}
+                function run(f, x) {'use strict'; return f(x)}
+                const now = run(new Proxy(Date.now, handler))
+                const value = run(new Proxy(eval, handler), '21 * 2')
+                const fn = run(new Proxy(Function, handler), 'return 7')
+                let error
+                try { run(new Proxy(eval, handler), "let =") } catch (e) { error = e.name }
+                ;[now, value, fn(), calls, error].join()
+            `)
+            let status: number = RUST_VM_STATUS_YIELD_FUEL
+            for (let i = 0; i < 10_000 && status === RUST_VM_STATUS_YIELD_FUEL; ++i) {
+                status = vm.exp.vm_step(0, fuel)
+            }
+            expect(status).toBe(RUST_VM_STATUS_TIME_REQUEST)
+            const restored = RustVmSession.restore(vm.snapshot())
+            for (const session of [vm, restored]) {
+                session.exp.vm_host_return_f64(0, 123)
+                expect(session.runToCompletion(fuel)).toBe('123,42,7,4,SyntaxError')
+                session.dispose()
+            }
         })
 
         test('the clock can be read from a microtask', () => {

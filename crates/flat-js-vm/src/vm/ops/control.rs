@@ -67,6 +67,15 @@ impl Vm {
             // `continue` in an opcode arm means "this instruction is finished".
             if done {
                 sync_to_self!();
+                // Returning from a trap getter can forward the call to a
+                // native target. Its result slot is still waiting for the
+                // host, even when control arrived through a finally block.
+                if let Some(call) = &self.pending_host_call {
+                    return StepResult::HostCall(call.host_id);
+                }
+                if self.pending_compile.is_some() {
+                    return StepResult::CompileRequest;
+                }
                 return StepResult::Yielded;
             }
             done = true;

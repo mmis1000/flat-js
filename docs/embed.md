@@ -398,10 +398,10 @@ const { createSession, restoreSession } = require('flat-js-next/embed')
 
 const session = createSession()
 session.injectHostFunction('ask')
-session.onHostCall(() => {}) // answer it later
+session.onHostCall(() => queueMicrotask(save)) // save after the handler returns
 session.evaluate('"Hello " + host__ask("Name?")').catch(() => {}) // fails when the session closes
 
-setImmediate(() => {
+function save() {
     const image = session.snapshot()
     session.close()
 
@@ -413,7 +413,7 @@ setImmediate(() => {
         console.log(result) // Hello Ada
         copy.close()
     })
-})
+}
 ```
 
 - Pass the same options again. Limits, handlers and hooks are not in the snapshot, and neither is a clock. The time zone and the state of `Math.random` are.

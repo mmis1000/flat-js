@@ -418,8 +418,8 @@ impl Vm {
 
         // Unified in-VM trampoline dispatch for NativeContinuation frames
         if let Some(FrameType::NativeContinuation(cont_idx)) = self.frames.last().map(|f| f.kind) {
-            self.frames.pop();
-            self.resume_native_continuation(cont_idx, effective);
+            let frame = self.frames.pop().unwrap();
+            self.resume_native_in_realm(cont_idx, effective, frame.realm_id);
             return if self.pc == usize::MAX { Some(self.last_result) } else { None };
         }
 

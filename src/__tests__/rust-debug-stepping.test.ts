@@ -68,7 +68,11 @@ function project() {
             try { throw new Error("expected") } catch (e) { total += e.message.length }
             const values = [1, 2].map(n => n + total)
             total = eval("values[0] + values[1]") + record(5)
-            if (typeof Date.now() === "number") record(total)`),
+            if (typeof Date.now() === "number") record(total)
+            const handler = {get apply() {return undefined}}
+            const now = new Proxy(Date.now, handler)
+            const evaluate = new Proxy(eval, handler)
+            if (typeof now() === "number") record(evaluate("6 * 7"))`),
         sourceFile('lib.js', `export function double(x) {
             const result = x * 2
             return result
@@ -165,7 +169,7 @@ test.each(['play', 'step', 'step in'])('source stops agree with individual steps
         expect(pauses).toBe(1)
         expect(waits).toBe(1)
         if (play) expect(hits).toBeGreaterThan(2)
-        expect(a.log).toEqual([5, 48])
+        expect(a.log).toEqual([5, 48, 42])
         expect(b.log).toEqual(a.log)
     } finally {
         a.vm.dispose()
@@ -183,6 +187,7 @@ test.each(['extra', 'module'])('a main program replaces debugger locations from 
     try {
         vm.setDebugEnabled(true)
         let previous: number
+        let previousInfo = info
         if (kind === 'extra') {
             expect(vm.loadExtraProgram(words)).toBe(VM_STATUS.DONE)
             previous = vm.getCurrentProgId()
@@ -191,16 +196,19 @@ test.each(['extra', 'module'])('a main program replaces debugger locations from 
         } else {
             const { progMap, order } = linkAndLoadRustModules(vm, files, name)
             previous = order[0].progId
+            previousInfo = progMap.get(previous)!.info
             vm.setDebugStops(files, progMap)
             vm.moduleStartEvaluate(order[0].vmModId)
             expect(vm.step(50000)).toBe(VM_STATUS.DONE)
             vm.moduleMarkFinished(order[0].vmModId, false)
         }
+        const range = previousInfo.sourceMap.find((r, pc) => r && !previousInfo.internals[pc])
+        expect(vm.sourceLocation(previous, range)).toBeGreaterThan(0)
         const next = 'var second = 2;\n++second'
         const [main, positions] = compile(next, { range: true })
         expect(vm.loadProgram(main)).toBe(VM_STATUS.DONE)
         vm.setDebugStops([sourceFile(name, next)], new Map([[0, { name, info: positions }]]))
-        expect(vm.sourceLocation(previous, info.sourceMap.find((r, pc) => r && !info.internals[pc]))).toBe(0)
+        expect(vm.sourceLocation(previous, range)).toBe(0)
         expect(vm.stepUntilStop(50000, 0)).toBe(VM_STATUS.YIELD_FUEL)
         expect(vm.currentLocation()).toBeGreaterThan(0)
     } finally {
