@@ -47,6 +47,7 @@ pub const STATUS_ERROR: i32 = -1;
 struct VmSlot {
     vm: Vm,
     io_buf: Vec<u8>,
+    debug_steps: u32,
     /// See `vm_portable`
     inputs: Vec<Vec<u8>>,
 }
@@ -70,6 +71,7 @@ pub extern "C" fn vm_new() -> u32 {
         let entry = VmSlot {
             vm: Vm::new(),
             io_buf: Vec::new(),
+            debug_steps: 0,
             inputs: Vec::new(),
         };
         let id = table.iter().position(Option::is_none).unwrap_or(table.len());
@@ -275,23 +277,28 @@ pub extern "C" fn vm_seed_random(handle: u32, seed: u64) {
 #[no_mangle]
 pub extern "C" fn vm_step(handle: u32, fuel: u32) -> i32 {
     unsafe {
-        match get_slot_mut(handle) {
-            Some(slot) => match { limits::start_slice(); if !slot.vm.resume_wait() { return STATUS_WAITING; } slot.vm.step(fuel) } {
-                StepResult::Done(v) => {
-                    slot.vm.last_result = v;
-                    STATUS_DONE
-                }
-                StepResult::Yielded => STATUS_YIELD_FUEL,
-                StepResult::HostCall(vm::HOST_ID_TIME) => STATUS_TIME_REQUEST,
-                StepResult::HostCall(vm::HOST_ID_WAIT) => STATUS_WAITING,
-                StepResult::HostCall(_) => STATUS_HOST_CALL,
-                StepResult::CompileRequest => STATUS_COMPILE_REQUEST,
-                StepResult::DebuggerPause => STATUS_DEBUGGER_PAUSE,
-                StepResult::Thrown(_) => STATUS_THROWN,
-                StepResult::Error(_) => STATUS_ERROR,
-            },
-            None => STATUS_ERROR,
+        let Some(slot) = get_slot_mut(handle) else { return STATUS_ERROR };
+        limits::start_slice();
+        if !slot.vm.resume_wait() { return STATUS_WAITING; }
+        let result = slot.vm.step(fuel);
+        step_status(slot, result)
+    }
+}
+
+fn step_status(slot: &mut VmSlot, result: StepResult) -> i32 {
+    match result {
+        StepResult::Done(v) => {
+            slot.vm.last_result = v;
+            STATUS_DONE
         }
+        StepResult::Yielded => STATUS_YIELD_FUEL,
+        StepResult::HostCall(vm::HOST_ID_TIME) => STATUS_TIME_REQUEST,
+        StepResult::HostCall(vm::HOST_ID_WAIT) => STATUS_WAITING,
+        StepResult::HostCall(_) => STATUS_HOST_CALL,
+        StepResult::CompileRequest => STATUS_COMPILE_REQUEST,
+        StepResult::DebuggerPause => STATUS_DEBUGGER_PAUSE,
+        StepResult::Thrown(_) => STATUS_THROWN,
+        StepResult::Error(_) => STATUS_ERROR,
     }
 }
 
@@ -1059,6 +1066,63 @@ pub extern "C" fn vm_module_bind_deferred_import(
 }
 
 // --- Debugger Protocol Exports ---
+
+/// One little-endian u32 per PC. Low 31 bits identify a source range across
+/// all programs (zero hides it). The high bit requests a breakpoint.
+#[no_mangle]
+pub extern "C" fn vm_set_debug_stops(handle: u32, prog_id: u32, count: u32) -> i32 {
+    unsafe {
+        let Some(slot) = get_slot_mut(handle) else { return STATUS_ERROR };
+        let Some(bytes) = (count as usize).checked_mul(4).and_then(|n| slot.io_buf.get(..n)) else { return STATUS_ERROR };
+        let (stops, len) = if prog_id == 0 {
+            (&mut slot.vm.main_stops, slot.vm.code_len)
+        } else if let Some(p) = slot.vm.extra_programs.get_mut(prog_id as usize - 1) {
+            (&mut p.stops, p.code.len())
+        } else {
+            return STATUS_ERROR;
+        };
+        stops.clear();
+        stops.extend(bytes.chunks_exact(4).take(len).map(|b| u32::from_le_bytes(b.try_into().unwrap())));
+        STATUS_DONE
+    }
+}
+
+/// Equivalent to repeated vm_step(1) until a different visible location at
+/// this depth or shallower, a breakpoint, an ordinary VM stop, or no fuel.
+#[no_mangle]
+pub extern "C" fn vm_step_until_stop(handle: u32, fuel: u32, location: u32, max_depth: u32, breakpoints: u32) -> i32 {
+    unsafe {
+        let Some(slot) = get_slot_mut(handle) else { return STATUS_ERROR };
+        slot.debug_steps = 0;
+        limits::start_slice();
+        if !slot.vm.resume_wait() { return STATUS_WAITING; }
+        let (result, used) = slot.vm.step_until_stop(fuel, location, max_depth, breakpoints != 0);
+        slot.debug_steps = used;
+        step_status(slot, result)
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn vm_debug_step_count(handle: u32) -> u32 {
+    unsafe { get_slot_mut(handle).map_or(0, |slot| slot.debug_steps) }
+}
+
+/// The current source location, including its breakpoint bit.
+#[no_mangle]
+pub extern "C" fn vm_debug_stop_word(handle: u32) -> u32 {
+    unsafe {
+        let Some(slot) = get_slot_mut(handle) else { return 0 };
+        let vm = &slot.vm;
+        let stops = match vm.current_prog_id() {
+            0 => &vm.main_stops,
+            id => match vm.extra_programs.get(id - 1) {
+                Some(p) => &p.stops,
+                None => return 0,
+            },
+        };
+        stops.get(vm.current_pc()).copied().unwrap_or(0)
+    }
+}
 
 #[no_mangle]
 pub extern "C" fn vm_set_debug_enabled(handle: u32, enabled: u32) {

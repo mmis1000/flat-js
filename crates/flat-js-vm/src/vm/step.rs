@@ -9,7 +9,18 @@ struct ActiveProgram<'a> {
     hints: &'a [Hint],
     pool: &'a [JsValue],
     index: &'a PoolIndex,
+    stops: &'a [u32],
 }
+
+#[derive(Default)]
+struct SourceStep {
+    location: u32,
+    max_depth: u32,
+    breakpoints: bool,
+    used: u32,
+}
+
+const BREAKPOINT: u32 = 1 << 31;
 
 impl ActiveProgram<'_> {
     #[inline(always)]
@@ -46,10 +57,10 @@ impl ActiveProgram<'_> {
 macro_rules! active_program {
     ($vm:ident) => {{
         if $vm.prog_id == 0 {
-            ActiveProgram { code: &$vm.code, hints: &$vm.hints, pool: &$vm.pool, index: &$vm.pool_index }
+            ActiveProgram { code: &$vm.code, hints: &$vm.hints, pool: &$vm.pool, index: &$vm.pool_index, stops: &$vm.main_stops }
         } else {
             let p = &$vm.extra_programs[$vm.prog_id - 1];
-            ActiveProgram { code: &p.code, hints: &p.hints, pool: &p.pool, index: &p.pool_index }
+            ActiveProgram { code: &p.code, hints: &p.hints, pool: &p.pool, index: &p.pool_index, stops: &p.stops }
         }
     }};
 }
@@ -116,19 +127,29 @@ impl Vm {
                 }
             }
         }
-        self.dispatch(fuel)
+        self.dispatch::<false>(fuel, &mut SourceStep::default())
+    }
+
+    /// As repeated single steps. The caller has checked the starting PC.
+    /// Count the instruction that requests a host service, then let the host
+    /// finish that step with the same policy as an ordinary step(1).
+    pub(crate) fn step_until_stop(&mut self, fuel: u32, location: u32, max_depth: u32, breakpoints: bool) -> (StepResult, u32) {
+        self.uncaught = None;
+        let mut step = SourceStep { location, max_depth, breakpoints, used: 0 };
+        let result = self.dispatch::<true>(fuel, &mut step);
+        (result, step.used)
     }
 
     /// Only the common cases of common opcodes live here; everything else goes through
     /// `step_slow`. Keep this function small: engines give up on optimizing very large functions,
     /// and when every opcode body was inlined here all bytecode ran at baseline-compiler speed.
     #[inline(never)]
-    fn dispatch(&mut self, mut fuel: u32) -> StepResult {
+    fn dispatch<const OBSERVE: bool>(&mut self, mut fuel: u32, step: &mut SourceStep) -> StepResult {
         let mut pc = self.pc;
         let mut sp = self.sp;
         let mut scope = self.scope;
         // Whether reaching a pc ends or suspends execution. This only changes in callees.
-        let mut watch_pc = self.must_watch_pc();
+        let mut watch_pc = OBSERVE || self.must_watch_pc();
 
         // Keep the innermost scope on the Rust stack until a reference to it can escape.
         // While it is here, `scope` is its parent. At every observable boundary the heap
@@ -212,7 +233,7 @@ impl Vm {
                 pc = self.pc;
                 sp = self.sp;
                 scope = self.scope;
-                watch_pc = self.must_watch_pc();
+                watch_pc = OBSERVE || self.must_watch_pc();
                 program = active_program!(self);
             }};
         }
@@ -285,6 +306,21 @@ impl Vm {
             if fuel == 0 {
                 sync_to_self!();
                 return StepResult::Yielded;
+            }
+            if OBSERVE {
+                if step.used != 0 {
+                    let word = program.stops.get(pc).copied().unwrap_or(0);
+                    let location = word & !BREAKPOINT;
+                    if step.breakpoints && word & BREAKPOINT != 0
+                        || location != 0 && location != step.location && self.frame_count() <= step.max_depth as usize
+                    {
+                        sync_to_self!();
+                        return StepResult::Yielded;
+                    }
+                    // Every vm_step(1) starts a fresh native work budget.
+                    crate::limits::start_slice();
+                }
+                step.used += 1;
             }
             fuel -= 1;
 

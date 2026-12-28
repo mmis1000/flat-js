@@ -10,6 +10,7 @@ import { loadPortable, savePortable } from '../src/embed/portable'
 import { boot } from '../src/embed/session'
 import { compileModule, type CompiledModule, type ModuleRequest } from '../src/modules'
 import { resolveFile, type SourceFile } from './module-project'
+import { BREAKPOINT, SourceStops } from './breakpoints'
 
 export const VM_STATUS = {
     DONE: 0,
@@ -70,6 +71,10 @@ export interface RustVmExports {
     vm_set_program_source(handle: number, progId: number, srcLen: number, spanCount: number): void
     vm_seed_random(handle: number, seed: bigint): void
     vm_step(handle: number, fuel: number): number
+    vm_set_debug_stops(handle: number, progId: number, count: number): number
+    vm_step_until_stop(handle: number, fuel: number, location: number, maxDepth: number, breakpoints: number): number
+    vm_debug_step_count(handle: number): number
+    vm_debug_stop_word(handle: number): number
     vm_drain_microtasks(handle: number, fuel: number): number
     vm_result_bits(handle: number): bigint
     vm_result_f64(handle: number): number
@@ -188,6 +193,7 @@ export class RustVmSession {
     private nextHostId = 100
     private readonly compileFn?: (src: string, flags: number, hasPrivate: (name: string) => boolean) => number[]
     private hostYieldCheck: (() => boolean) | null = null
+    private readonly stops = new SourceStops()
 
     /** `vm` is an instance without a VM, or the exports of one that `boot` of the embedding API made. */
     constructor(
@@ -247,6 +253,7 @@ export class RustVmSession {
         writeWords(this.exp, Program.Main, words, this.handle)
         const st = this.exp.vm_prepare(this.handle, words.length)
         if (st === VM_STATUS.DONE) {
+            this.stops.forget(0)
             this.setProgramSource(0, source, fnSpans)
         }
         return st
@@ -256,6 +263,7 @@ export class RustVmSession {
         writeWords(this.exp, Program.Extra, words, this.handle)
         const st = this.exp.vm_prepare_extra(this.handle, words.length)
         if (st === VM_STATUS.DONE) {
+            this.stops.forget(this.getCurrentProgId())
             this.setProgramSource(this.getCurrentProgId(), source, fnSpans)
         }
         return st
@@ -277,6 +285,7 @@ export class RustVmSession {
         const status = this.exp.vm_module_load_bytecode(this.handle, modId, bodyOffset, words.length)
         const progId = this.exp.vm_module_prog_id(this.handle, modId)
         if (status === VM_STATUS.DONE) {
+            this.stops.forget(progId)
             this.setProgramSource(progId, source, fnSpans)
         }
         return { status, progId }
@@ -527,25 +536,58 @@ export class RustVmSession {
     }
 
     step(fuel: number): VmStepStatus {
+        return this.finishStep(this.exp.vm_step(this.handle, fuel) as VmStepStatus, fuel)
+    }
+
+    setDebugStops(files: SourceFile[], programs: LinkedRustProject['progMap']): void {
+        this.stops.update(files, programs, (id, words) => {
+            const ptr = this.exp.vm_io_buf_alloc(this.handle, words.byteLength)
+            new Uint8Array(this.exp.memory.buffer, ptr, words.byteLength).set(new Uint8Array(words.buffer))
+            if (this.exp.vm_set_debug_stops(this.handle, id, words.length) !== VM_STATUS.DONE) {
+                throw new Error('Failed to set Rust debugger source locations')
+            }
+        })
+    }
+
+    sourceLocation(program: number, range: [number, number, number, number] | undefined): number {
+        return this.stops.location(program, range)
+    }
+
+    currentLocation(): number {
+        return this.exp.vm_debug_stop_word(this.handle) & ~BREAKPOINT
+    }
+
+    atBreakpoint(): boolean {
+        return (this.exp.vm_debug_stop_word(this.handle) & BREAKPOINT) !== 0
+    }
+
+    get stepCount(): number {
+        return this.exp.vm_debug_step_count(this.handle)
+    }
+
+    /** Check the starting breakpoint in the caller. A host service resumes
+     * with one instruction, just as it does in the single-step loop. */
+    stepUntilStop(fuel: number, location: number, maxDepth = 0xffffffff, breakpoints = false): VmStepStatus {
+        const status = this.exp.vm_step_until_stop(this.handle, fuel, location, maxDepth, +breakpoints)
+        return this.finishStep(status as VmStepStatus, 1)
+    }
+
+    private finishStep(st: VmStepStatus, fuel: number): VmStepStatus {
         while (true) {
-            const st = this.exp.vm_step(this.handle, fuel) as VmStepStatus
             if (st === VM_STATUS.TIME_REQUEST) {
                 this.exp.vm_host_return_f64(this.handle, Date.now())
-                continue
-            }
-            if (st === VM_STATUS.HOST_CALL) {
+            } else if (st === VM_STATUS.HOST_CALL) {
                 this.handleHostCall()
                 if (this.hostYieldCheck?.()) {
                     return VM_STATUS.YIELD_FUEL
                 }
-                continue
-            }
-            if (st === VM_STATUS.COMPILE_REQUEST) {
+            } else if (st === VM_STATUS.COMPILE_REQUEST) {
                 const status = this.handleCompileRequest()
                 if (status !== VM_STATUS.YIELD_FUEL) return status
-                continue
+            } else {
+                return st
             }
-            return st
+            st = this.exp.vm_step(this.handle, fuel) as VmStepStatus
         }
     }
 

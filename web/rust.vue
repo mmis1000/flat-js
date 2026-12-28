@@ -224,9 +224,8 @@
 </template>
 
 <script lang="ts">
-import { ComponentPublicInstance, defineComponent } from 'vue'
+import { ComponentPublicInstance, defineComponent, markRaw } from 'vue'
 import FileTabs from './components/file-tabs.vue'
-import { Breakpoints } from './breakpoints'
 import SiteHeader from './components/site-header.vue'
 import Monaco from './components/monaco.vue'
 import RustDebugger from './components/rust-debugger.vue'
@@ -255,21 +254,7 @@ import wasmUrl from '../lib/wasm-lab/core-rust-linear.wasm'
 
 type State = 'play' | 'paused' | 'idle'
 
-function sameSourceLoc(
-    progA: number,
-    a: [number, number, number, number] | undefined,
-    progB: number,
-    b: [number, number, number, number] | undefined
-): boolean {
-    return progA === progB && (a === b || (
-        a !== undefined
-        && b !== undefined
-        && a[0] === b[0]
-        && a[1] === b[1]
-        && a[2] === b[2]
-        && a[3] === b[3]
-    ))
-}
+const MAX_STEPS_PER_TICK = 200000
 
 const HOST_SETUP = `(host, publish) => {
     const { stringify, parse } = JSON
@@ -391,14 +376,7 @@ export default defineComponent({
             if (points.has(lineNumber)) points.delete(lineNumber)
             else points.add(lineNumber)
             this.currentFile.breakpoints = [...points].sort((a, b) => a - b)
-        },
-        getPosAtPc(progId: number, pc: number): [number, number, number, number] | undefined {
-            return this.progMap.get(progId)?.info.sourceMap[pc]
-        },
-        isInternalAtPc(progId: number, pc: number): boolean {
-            const section = this.progMap.get(progId)
-            if (!section) return true
-            return section.info.internals[pc] ?? true
+            this.session?.setDebugStops(this.files, this.progMap)
         },
         resolveVisiblePos(progId: number, pc: number): [number, number, number, number] | undefined {
             const section = this.progMap.get(progId)
@@ -586,13 +564,14 @@ export default defineComponent({
                 const linked = linkAndLoadRustModules(session, this.files, entryName)
                 this.moduleOrder = linked.order
                 this.moduleIndex = 0
-                this.progMap = linked.progMap
+                this.progMap = markRaw(linked.progMap)
+                session.setDebugStops(this.files, this.progMap)
                 if (!this.startCurrentModule(session)) {
                     session.dispose()
                     this.result += 'Failed to start entry module in Rust VM\n'
                     return false
                 }
-                this.session = session
+                this.session = markRaw(session)
                 return true
             } catch (err) {
                 this.printError(err)
@@ -605,11 +584,9 @@ export default defineComponent({
             const sim = this.sim
             if (!session) return false
             while (true) {
-                const progId = session.getCurrentProgId()
-                const pc = session.getCurrentPc()
-                if (this.getPosAtPc(progId, pc) && !this.isInternalAtPc(progId, pc)) return true
+                if (session.currentLocation()) return true
                 if (sim?.vmBarrierBlocksExecution()) return true
-                const st = session.step(1)
+                const st = session.stepUntilStop(MAX_STEPS_PER_TICK, 0)
                 if (sim?.vmBarrierBlocksExecution()) return true
                 if (st === VM_STATUS.DONE) {
                     if (this.advanceModuleOnDone(session)) continue
@@ -666,13 +643,14 @@ export default defineComponent({
             const topUserFrame = allFrames.find(f => !f.isNative && this.progMap.has(f.progId))
             const startProgId = topUserFrame ? topUserFrame.progId : session.getCurrentProgId()
             const startPc = topUserFrame ? topUserFrame.pc : session.getCurrentPc()
-            const startPos = this.resolveVisiblePos(startProgId, startPc)
+            const startLocation = session.sourceLocation(startProgId, this.resolveVisiblePos(startProgId, startPc))
             const startDepth = topUserFrame ? topUserFrame.stackIndex + 1 : session.getFrameCount()
             let done = false
 
             // A `debugger` statement that it already stands on does not stop it again
             for (let isFirst = true; ; isFirst = false) {
-                const st = session.step(1)
+                const st = isFirst ? session.step(1)
+                    : session.stepUntilStop(MAX_STEPS_PER_TICK, startLocation, stepIn ? undefined : startDepth)
                 if (sim.vmBarrierBlocksExecution()) {
                     drainVmBarrier()
                     if (this.state === 'idle') {
@@ -686,12 +664,8 @@ export default defineComponent({
                 }
                 if (st === VM_STATUS.DONE) {
                     if (this.advanceModuleOnDone(session)) {
-                        const nextProgId = session.getCurrentProgId()
-                        const nextPc = session.getCurrentPc()
-                        const nextPos = this.getPosAtPc(nextProgId, nextPc)
-                        if (nextPos && !this.isInternalAtPc(nextProgId, nextPc) && !sameSourceLoc(nextProgId, nextPos, startProgId, startPos)) {
-                            break
-                        }
+                        const location = session.currentLocation()
+                        if (location && location !== startLocation) break
                         continue
                     }
                     done = true
@@ -712,14 +686,8 @@ export default defineComponent({
                 if (st === VM_STATUS.DEBUGGER_PAUSE && !isFirst) {
                     break
                 }
-                const progId = session.getCurrentProgId()
-                const pc = session.getCurrentPc()
-                const pos = this.getPosAtPc(progId, pc)
-                const depth = session.getFrameCount()
-                const deeper = !stepIn && depth > startDepth
-                if (!deeper && pos && !this.isInternalAtPc(progId, pc) && !sameSourceLoc(progId, pos, startProgId, startPos)) {
-                    break
-                }
+                const location = session.currentLocation()
+                if (location && location !== startLocation && (stepIn || session.getFrameCount() <= startDepth)) break
             }
 
             if (done || sim.view.won) {
@@ -744,11 +712,12 @@ export default defineComponent({
             }
 
             const initialUserFrame = session.getFrames().find(f => !f.isNative && this.progMap.has(f.progId))
-            let prevProgId = initialUserFrame ? initialUserFrame.progId : session.getCurrentProgId()
-            let prevPos = this.resolveVisiblePos(prevProgId, initialUserFrame ? initialUserFrame.pc : session.getCurrentPc())
+            const initialProgId = initialUserFrame ? initialUserFrame.progId : session.getCurrentProgId()
+            const initialPos = this.resolveVisiblePos(initialProgId, initialUserFrame ? initialUserFrame.pc : session.getCurrentPc())
+            session.setDebugStops(this.files, this.progMap)
+            let prevLocation = session.sourceLocation(initialProgId, initialPos)
             // Where it stopped. That place cannot stop it again before it has left.
             let leaving = resumedFromPause ? [session.getCurrentProgId(), session.getCurrentPc()] : null
-            const breakpoints = new Breakpoints()
 
             const TICK_MS = 1000 / TICKS_PER_SECOND
             const MIN_TIMER_MS = 4
@@ -791,33 +760,29 @@ export default defineComponent({
                             && !finished
                             && !highlightChanged
                             && !sim.vmBarrierBlocksExecution()
-                            && guardSteps++ < 200000
+                            && guardSteps < MAX_STEPS_PER_TICK
                         ) {
-                            const startProgId = session.getCurrentProgId()
-                            const startPc = session.getCurrentPc()
-                            if (leaving && (leaving[0] !== startProgId || leaving[1] !== startPc)) leaving = null
-                            if (!leaving && breakpoints.has(this.files, this.progMap.get(startProgId), startPc)) {
+                            if (leaving && (leaving[0] !== session.getCurrentProgId() || leaving[1] !== session.getCurrentPc())) leaving = null
+                            if (!leaving && session.atBreakpoint()) {
                                 highlightChanged = true
                                 this.pause()
                                 break
                             }
-                            const st = session.step(1)
+                            const st = leaving ? session.step(1)
+                                : session.stepUntilStop(MAX_STEPS_PER_TICK - guardSteps, prevLocation, undefined, true)
+                            // A VM waiting on another agent can return without executing an instruction.
+                            guardSteps += leaving ? 1 : Math.max(1, session.stepCount)
                             if (sim.vmBarrierBlocksExecution()) {
                                 break
                             }
                             if (st === VM_STATUS.DONE) {
                                 if (this.advanceModuleOnDone(session)) {
-                                    const nextProgId = session.getCurrentProgId()
-                                    const nextPc = session.getCurrentPc()
-                                    if (!this.isInternalAtPc(nextProgId, nextPc)) {
-                                        const nextPos = this.getPosAtPc(nextProgId, nextPc)
-                                        if (nextPos && !sameSourceLoc(nextProgId, nextPos, prevProgId, prevPos)) {
-                                            prevProgId = nextProgId
-                                            prevPos = nextPos
-                                            highlightChanged = true
-                                            highlightChangedBatch = true
-                                            this.scheduleDebugHighlight()
-                                        }
+                                    const location = session.currentLocation()
+                                    if (location && location !== prevLocation) {
+                                        prevLocation = location
+                                        highlightChanged = true
+                                        highlightChangedBatch = true
+                                        this.scheduleDebugHighlight()
                                     }
                                     continue
                                 }
@@ -841,17 +806,12 @@ export default defineComponent({
                                 this.pause()
                                 break
                             }
-                            const progId = session.getCurrentProgId()
-                            const pc = session.getCurrentPc()
-                            if (!this.isInternalAtPc(progId, pc)) {
-                                const pos = this.getPosAtPc(progId, pc)
-                                if (pos && !sameSourceLoc(progId, pos, prevProgId, prevPos)) {
-                                    prevProgId = progId
-                                    prevPos = pos
-                                    highlightChanged = true
-                                    highlightChangedBatch = true
-                                    this.scheduleDebugHighlight()
-                                }
+                            const location = session.currentLocation()
+                            if (location && location !== prevLocation) {
+                                prevLocation = location
+                                highlightChanged = true
+                                highlightChangedBatch = true
+                                this.scheduleDebugHighlight()
                             }
                         }
                         if (finished || (<State>this.state) === 'paused') {

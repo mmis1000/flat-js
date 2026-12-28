@@ -22,6 +22,7 @@ impl Vm {
             pool_index: Default::default(),
             pool_refs: Vec::new(),
             hints: Vec::new(),
+            main_stops: Vec::new(),
             main_source_utf16: Vec::new(),
             main_fn_spans: Vec::new(),
             templates: Vec::new(),

@@ -84,7 +84,7 @@ portable_fields! {
         // The new VM has its own
         wk, realm, realms, root_env, internals, dispatcher, stdlib_prog_count, free_programs,
         // Only other hosts use the main program
-        code, negative_zero, code_len, pool, pool_index, pool_refs, hints, main_source_utf16, main_fn_spans, templates,
+        code, negative_zero, code_len, pool, pool_index, pool_refs, hints, main_stops, main_source_utf16, main_fn_spans, templates,
         // Caches, limits, and what is only used within a step
         no_index_state, staging_extra_code, staging_extra_neg_zero, last_vm_error, max_depth, fuel_left, name_scratch, flag_scratch,
         root_refs_scratch, #[cfg(feature = "gc-stress")] gc_stress_tick, leaf_arg_count, global_cache, prop_cache, entries,
@@ -97,7 +97,7 @@ impl Portable for CompiledProgram {
     fn save(&self, w: &mut Writer) {
         let CompiledProgram {
             code, negative_zero, source_utf16, fn_spans, name, referrer, lines, templates,
-            pool: _, pool_index: _, pool_refs: _, hints: _,
+            pool: _, pool_index: _, pool_refs: _, hints: _, stops: _,
         } = self;
         code.save(w);
         negative_zero.iter().enumerate().filter(|(_, is_set)| **is_set).map(|(i, _)| i as u32).collect::<Vec<_>>().save(w);

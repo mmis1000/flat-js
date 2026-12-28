@@ -44,8 +44,12 @@ export class Breakpoints {
     private readonly active = new WeakMap<Positions, { lines: number[], pcs: Set<number> }>()
 
     has(files: SourceFile[], section: Section | undefined, pc: number): boolean {
+        return this.positions(files, section)?.has(pc) ?? false
+    }
+
+    positions(files: SourceFile[], section: Section | undefined): ReadonlySet<number> | undefined {
         const file = section && files.find(({ name }) => name === section.name)
-        if (!file || file.breakpoints.length === 0) return false
+        if (!file || file.breakpoints.length === 0) return
         const { info } = section
         let active = this.active.get(info)
         // A change of the breakpoints makes a new list
@@ -55,6 +59,66 @@ export class Breakpoints {
             const pcs = file.breakpoints.map(line => starts.find(([start]) => start >= line)?.[1])
             this.active.set(info, active = { lines: file.breakpoints, pcs: new Set(pcs.filter(found => found !== undefined)) })
         }
-        return active.pcs.has(pc)
+        return active.pcs
+    }
+}
+
+export const BREAKPOINT = 0x80000000
+
+type Range = [number, number, number, number]
+type ProgramStops = {
+    info: Positions
+    ids: Map<string, number>
+    words: Uint32Array
+    points?: ReadonlySet<number>
+}
+
+/** Equal ranges in the same program share an ID, even at nonadjacent PCs.
+ * Zero hides an instruction. The breakpoint bit is independent of the range. */
+export class SourceStops {
+    private readonly programs = new Map<number, ProgramStops>()
+    private readonly breakpoints = new Breakpoints()
+    private nextId = 1
+
+    forget(program: number) {
+        this.programs.delete(program)
+    }
+
+    location(program: number, range: Range | undefined): number {
+        return range ? this.programs.get(program)?.ids.get(range.join(',')) ?? 0 : 0
+    }
+
+    update(files: SourceFile[], programs: ReadonlyMap<number, Section>, upload: (id: number, words: Uint32Array) => void) {
+        for (const id of this.programs.keys()) {
+            if (!programs.has(id)) {
+                upload(id, new Uint32Array())
+                this.programs.delete(id)
+            }
+        }
+        for (const [id, section] of programs) {
+            const { info } = section
+            const points = this.breakpoints.positions(files, section)
+            let data = this.programs.get(id)
+            if (!data || data.info !== info) {
+                const words = new Uint32Array(info.sourceMap.length)
+                const ids = new Map<string, number>()
+                for (let pc = 0; pc < words.length; pc++) {
+                    const range = info.sourceMap[pc]
+                    if (!range || (info.internals[pc] ?? true)) continue
+                    const key = range.join(',')
+                    let token = ids.get(key)
+                    if (token === undefined) ids.set(key, token = this.nextId++)
+                    words[pc] = token
+                }
+                data = { info, ids, words }
+                this.programs.set(id, data)
+            } else {
+                if (data.points === points) continue
+                if (data.points) for (const pc of data.points) data.words[pc] &= ~BREAKPOINT
+            }
+            if (points) for (const pc of points) data.words[pc] |= BREAKPOINT
+            data.points = points
+            upload(id, data.words)
+        }
     }
 }

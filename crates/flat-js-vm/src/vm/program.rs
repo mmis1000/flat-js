@@ -384,6 +384,7 @@ impl Vm {
             return Err(VmError::InvalidProgram);
         }
         self.code_len = end;
+        self.main_stops.clear();
         (self.hints, self.pool_index, self.pool) = analyze(&self.code[..end], &self.negative_zero);
         self.pool_refs.clear();
         self.reset_execution();

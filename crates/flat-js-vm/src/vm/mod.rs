@@ -234,6 +234,8 @@ pub struct CompiledProgram {
     /// Strings and GC references held by `pool`, so root collection need not walk every pool word.
     pub(crate) pool_refs: Vec<JsValue>,
     hints: Vec<program::Hint>,
+    /// Host-assigned source locations and breakpoints, discarded with the program.
+    pub(crate) stops: Vec<u32>,
     pub(crate) templates: Vec<Template>,
 }
 
@@ -255,6 +257,7 @@ impl CompiledProgram {
             lines: Vec::new(),
             pool_refs: Vec::new(),
             hints,
+            stops: Vec::new(),
             templates: Vec::new(),
         }
     }
@@ -824,6 +827,7 @@ pub struct Vm {
     /// Main-program counterparts of `CompiledProgram::{pool_refs, hints}`.
     pub(crate) pool_refs: Vec<JsValue>,
     hints: Vec<program::Hint>,
+    pub(crate) main_stops: Vec<u32>,
     pub(crate) main_source_utf16: Vec<u16>,
     pub(crate) main_fn_spans: Vec<(usize, u32, u32)>,
     /// Those of the main program
