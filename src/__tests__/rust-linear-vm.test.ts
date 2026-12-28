@@ -288,6 +288,61 @@ test('dynamic updates preserve conversion, inherited access and prefix and postf
     expectSameAsNode(source)
 })
 
+test('RegExp calls recheck exec, flags and symbol methods without changing public identities', () => {
+    const source = `
+        const out = []
+        const p = RegExp.prototype, original = p.exec, test = p.test
+        const r = /(?<word>a)(b)/gdi
+        for (let i = 0; i < 6; i++) {
+            out.push(r.flags, r.test("Abab"), r.lastIndex, RegExp.$1)
+            const m = r.exec("Abab")
+            out.push(m?.groups.word, m?.indices.groups.word, r.lastIndex)
+        }
+        r.lastIndex = { valueOf() { throw new Error("global match must reset the index first") } }
+        out.push("Abab".match(r), r.lastIndex, RegExp.$1, r[Symbol.match]("ab"), r.lastIndex)
+        out.push("a😀b".match(/(?:)/gu).length, "Xab".match(/(?<x>a)b/d).indices.groups.x)
+        const sticky = /a/y
+        sticky.lastIndex = 1
+        out.push("ba".match(sticky).index, sticky.lastIndex, "ba".match(sticky), sticky.lastIndex)
+        const frozen = Object.freeze(/a/g)
+        try { "a".match(frozen) } catch (e) { out.push(e.name) }
+        p.exec = function(s) { out.push(this === r, s); return null }
+        out.push(r.test("ab"), "ab".match(r))
+        p.exec = original
+        r.lastIndex = { valueOf() { out.push("index"); return 0 } }
+        out.push(r.exec({ toString() { out.push("string"); return "ab" } }).index)
+        const flags = Object.getOwnPropertyDescriptor(p, "flags")
+        Object.defineProperty(p, "flags", { get() { out.push("flags"); return "dgi" }, configurable: true })
+        out.push("Ab".match(r))
+        Object.defineProperty(p, "flags", flags)
+        const match = p[Symbol.match]
+        Object.defineProperty(p, Symbol.match, {
+            get() { out.push("prototype match"); return match }, configurable: true
+        })
+        out.push("Ab".match(r))
+        Object.defineProperty(p, "global", { get() { out.push("global"); return false } })
+        out.push(r.flags, "Abab".match(r).index)
+        Object.defineProperty(r, Symbol.match, {
+            get() { out.push("get match"); return function(s) { return this === r && s } }
+        })
+        out.push("z".match(r))
+        r[Symbol.replace] = function(s, t) { return t + s }
+        out.push("ab".replace(r, "x"))
+        const fake = {test, exec() { return {} }}
+        out.push(fake.test(""), r.test === test, r.exec === original)
+        out.join("|")
+    `
+    const expected = runInNewContext(source)
+    compareSlices(source, expected)
+    expect(evalRustVm(source)).toBe(expected)
+    const debug = new RustVmSession()
+    const exp = debug.exp as typeof debug.exp & { vm_set_debug_enabled(handle: number, enabled: number): void }
+    exp.vm_set_debug_enabled(0, 1)
+    debug.loadSource(source)
+    expect(debug.runToCompletion()).toBe(expected)
+    debug.dispose()
+})
+
 test('counted numeric updates keep rounding, aliases, overflow and the last loop binding', () => {
     const source = `
         const out = []

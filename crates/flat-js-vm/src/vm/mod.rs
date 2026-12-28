@@ -843,6 +843,7 @@ pub struct Vm {
     staging_extra_neg_zero: Vec<bool>,
     stdlib_prog_count: usize,
     builtin_loops: array_loops::Plans,
+    regexp_methods: Option<fast_paths::RegExpMethods>,
     pub(crate) prog_id: usize,
     pub(crate) is_eval: bool,
     pub(crate) next_eval_is_script: bool,

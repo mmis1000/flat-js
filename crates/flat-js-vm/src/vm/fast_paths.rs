@@ -2,6 +2,43 @@
 
 use super::*;
 
+/// Keep the public JS functions and their portable identities. All realms
+/// use the same built-in code. Only entries in that code can be intrinsic.
+pub(super) struct RegExpMethods {
+    exec: usize,
+    test: usize,
+    flags: usize,
+    match_symbol: usize,
+    string_match: usize,
+}
+
+impl RegExpMethods {
+    pub(super) fn from_builtins(vm: &mut Vm) -> Option<Self> {
+        let test = vm.strings.intern_str("test");
+        let match_name = vm.strings.intern_str("match");
+        let entry = |proto, key| {
+            let method = match vm.heap.own_props(proto)?.get(key)?.kind {
+                PropKind::Data { value, .. } => value.as_obj()?,
+                PropKind::Accessor { get, .. } => get?,
+            };
+            vm.regexp_entry(method)
+        };
+        let proto = vm.realm.regexp_proto;
+        Some(Self {
+            exec: entry(proto, PropKey::Str(vm.wk.regexp_exec))?,
+            test: entry(proto, PropKey::Str(test))?,
+            flags: entry(proto, PropKey::Str(vm.wk.regexp_flags_key))?,
+            match_symbol: entry(proto, PropKey::Sym(crate::heap::SYM_MATCH))?,
+            string_match: entry(vm.realm.string_proto, PropKey::Str(match_name))?,
+        })
+    }
+}
+
+#[test]
+fn boot_resolves_regexp_methods() {
+    assert!(Vm::new().regexp_methods.is_some());
+}
+
 impl GlobalHint {
     /// Validate a cached slot by the live binding name. Deletions clear that
     /// name and new bindings are appended, even after a deletion.
@@ -23,6 +60,68 @@ impl GlobalHint {
 }
 
 impl Vm {
+    fn regexp_entry(&self, method: GcRef) -> Option<usize> {
+        let HeapObj::Fn(f) = self.heap.get(method) else { return None };
+        (f.is_builtin && f.prog_id == self.stdlib_prog_count && f.realm_id == self.cur_realm_id).then_some(f.entry)
+    }
+
+    fn regexp_intrinsics_allowed(&self) -> bool {
+        !self.debug_enabled && !self.must_watch_pc() && self.pending_new_target.is_none()
+            && self.native_depth < MAX_NATIVE_DEPTH && self.frames.len() + 4 < self.max_depth
+            && self.stdlib_prog_count != 0 && self.extra_programs[self.stdlib_prog_count - 1].stops.is_empty()
+    }
+
+    #[inline(never)]
+    pub(super) fn regexp_call(&mut self, callee: JsValue, receiver: JsValue, input: JsValue) -> Option<JsValue> {
+        let methods = self.regexp_methods.as_ref()?;
+        let entry = self.regexp_entry(callee.as_obj()?)?;
+        let test = entry == methods.test;
+        let string_match = entry == methods.string_match;
+        let is_match = string_match || entry == methods.match_symbol;
+        if !is_match && !test && entry != methods.exec { return None; }
+        let (receiver, input) = if string_match { (input, receiver) } else { (receiver, input) };
+        if !self.regexp_intrinsics_allowed() || !input.is_str() { return None; }
+        let r = receiver.as_obj()?;
+        let HeapObj::RegExp(re) = self.heap.get(r) else { return None };
+        let (index, writable) = re.last_index();
+        if (re.global || re.sticky) && !writable { return None; }
+        if test || is_match {
+            // RegExpExec does Get(R, "exec") after converting the input.
+            let key = PropKey::Str(self.wk.regexp_exec);
+            if re.proto != Some(self.realm.regexp_proto) || re.props.as_ref().is_some_and(|p| p.get(key).is_some()) {
+                return None;
+            }
+            let proto = self.heap.own_props(self.realm.regexp_proto)?;
+            let PropKind::Data { value, .. } = proto.get(key)?.kind else { return None };
+            if self.regexp_entry(value.as_obj()?)? != methods.exec { return None; }
+            if is_match {
+                // Only lastIndex is present on R. Require the original flags
+                // accessor, each individual flag and the actual dispatch method.
+                if !crate::builtins::original_flags(re, &self.heap, &self.wk, &self.realm) { return None; }
+                let PropKind::Accessor { get: Some(get), .. } = proto.get(PropKey::Str(self.wk.regexp_flags_key))?.kind else { return None };
+                if self.regexp_entry(get)? != methods.flags { return None; }
+                if string_match {
+                    let PropKind::Data { value, .. } = proto.get(PropKey::Sym(crate::heap::SYM_MATCH))?.kind else { return None };
+                    if self.regexp_entry(value.as_obj()?)? != methods.match_symbol { return None; }
+                }
+                if re.global {
+                    // Global @@match resets lastIndex before the first search.
+                    let HeapObj::RegExp(re) = self.heap.get_mut(r) else { unreachable!() };
+                    re.set_last_index(JsValue::ZERO, None);
+                    let value = crate::regexp::regexp_scan(&[receiver, input], &mut self.heap, &mut self.strings, &self.realm);
+                    self.count_native_work(JsValue::UNDEFINED, receiver, &Ok(value));
+                    return Some(value);
+                }
+            }
+        }
+        if !index.is_number() { return None; }
+        let args = [receiver, input, JsValue::UNDEFINED, JsValue::from_bool(test)];
+        let result = crate::regexp::regexp_match(&args, &mut self.heap, &mut self.strings, &self.wk, &self.realm);
+        self.count_native_work(JsValue::UNDEFINED, receiver, &result);
+        let value = result.ok()?;
+        Some(if test { JsValue::from_bool(!value.is_null()) } else { value })
+    }
+
     /// An ordinary function with no own @@hasInstance inherits the fixed
     /// Function.prototype method. Only walk ordinary objects, and bound the
     /// walk so a long chain still yields through the metered JS method.
@@ -248,6 +347,14 @@ impl Vm {
             if let Some(kind) = kind {
                 return match kind {
                     PropKind::Data { value, .. } => Some(value),
+                    PropKind::Accessor { get: Some(get), .. } if self.regexp_methods.as_ref().is_some_and(|m| {
+                        self.regexp_entry(get) == Some(m.flags) && self.regexp_intrinsics_allowed()
+                    }) => {
+                        match self.heap.get(start) {
+                            HeapObj::RegExp(re) if crate::builtins::original_flags(re, &self.heap, &self.wk, &self.realm) => Some(JsValue::from_str(re.flags)),
+                            _ => None,
+                        }
+                    }
                     PropKind::Accessor { get: Some(get), .. } if name == self.wk.size => {
                         let get = JsValue::from_obj(get);
                         match self.heap.get(start) {

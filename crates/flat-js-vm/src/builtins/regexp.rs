@@ -4,7 +4,7 @@ use super::*;
 
 /// Each flag must still resolve directly to its original native accessor.
 /// Otherwise the JS getter reads them in order, including any side effects.
-fn original_flags(re: &JsRegExp, heap: &Heap, wk: &WellKnownStrings, realm: &Realm) -> bool {
+pub(crate) fn original_flags(re: &JsRegExp, heap: &Heap, wk: &WellKnownStrings, realm: &Realm) -> bool {
     if re.proto != Some(realm.regexp_proto) || re.props.as_ref().is_none_or(|p| p.len() != 1) {
         return false;
     }

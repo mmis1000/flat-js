@@ -79,6 +79,7 @@ impl Vm {
             staging_extra_neg_zero: Vec::new(),
             stdlib_prog_count: 0,
             builtin_loops: Default::default(),
+            regexp_methods: None,
             prog_id: 0,
             is_eval: false,
             next_eval_is_script: false,
@@ -183,6 +184,7 @@ impl Vm {
         self.scope = boot_env;
         self.is_top_level = true;
         self.run_boot();
+        self.regexp_methods = fast_paths::RegExpMethods::from_builtins(self);
         self.reset_execution();
     }
 

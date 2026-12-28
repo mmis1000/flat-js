@@ -52,6 +52,8 @@ pub struct WellKnownStrings {
     pub return_: StrRef,
     pub synthetic_scope: StrRef,
     pub regexp_flags: [StrRef; 8],
+    pub regexp_exec: StrRef,
+    pub regexp_flags_key: StrRef,
 }
 
 impl WellKnownStrings {
@@ -103,6 +105,8 @@ impl WellKnownStrings {
             add: strings.intern_str("add"),
             callee: strings.intern_str("callee"),
             synthetic_scope: strings.intern_str("[syntheticScope]"),
+            regexp_exec: strings.intern_str("exec"),
+            regexp_flags_key: strings.intern_str("flags"),
             regexp_flags: ["hasIndices", "global", "ignoreCase", "multiline", "dotAll", "unicode", "unicodeSets", "sticky"]
                 .map(|s| strings.intern_str(s)),
         }

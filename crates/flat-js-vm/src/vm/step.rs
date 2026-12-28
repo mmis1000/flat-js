@@ -864,7 +864,8 @@ impl Vm {
                     };
                     let mut callee = self.stack[arg_start - 1];
                     let mut resolved = op == op::CALL_RESOLVED;
-                    if let Some(HeapObj::NativeFn(f)) = callee.as_obj().map(|r| self.heap.get(r)) {
+                    let target = callee.as_obj().map(|r| self.heap.get(r));
+                    if let Some(HeapObj::NativeFn(f)) = target {
                         if f.realm_id == self.cur_realm_id && self.pending_new_target.is_none() && self.native_depth < MAX_NATIVE_DEPTH {
                             if f.id == B_VM_CALL && count >= 2 {
                                 // The built-ins pass the function and receiver before the arguments.
@@ -884,6 +885,22 @@ impl Vm {
                                 }
                                 continue;
                             }
+                        }
+                    } else if count != 0 && matches!(target, Some(HeapObj::Fn(f)) if f.is_builtin)
+                        && (this_val.is_str() && self.stack[arg_start].is_obj()
+                            || matches!(this_val.as_obj().map(|r| self.heap.get(r)), Some(HeapObj::RegExp(_))))
+                    {
+                        if let Some(value) = self.regexp_call(callee, this_val, self.stack[arg_start]) {
+                            self.new_target = JsValue::UNDEFINED;
+                            self.stack[ret_dst] = value;
+                            sp = ret_dst + 1;
+                            if counters.slice_is_over() {
+                                sync_to_self!();
+                                return self.end_slice();
+                            }
+                            maybe_gc!();
+                            program = active_program!(self);
+                            continue;
                         }
                     }
                     if !watch_pc {
