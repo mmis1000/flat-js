@@ -434,7 +434,11 @@ mod tests {
         for c in 0x41..=0x5A {
             assert_eq!(fold(c), c + 0x20);
         }
-        assert_eq!(fold(0xB5), 0x3BC);
+        // The generated table uses the first lowercase member of each
+        // equivalence class. The micro sign precedes both Greek letters.
+        assert_eq!(fold(0xB5), 0xB5);
+        assert_eq!(fold(0x39C), 0xB5);
+        assert_eq!(fold(0x3BC), 0xB5);
         assert_eq!(fold(0xC0), 0xE0);
 
         assert_eq!(fold(0x1B8), 0x1B9);
@@ -573,7 +577,7 @@ mod tests {
                     }
                 }
                 let mut cps = CodePointSet::default();
-                fold_interval(Interval { first, last }, &mut cps);
+                fold_interval(&FOLDS, Interval { first, last }, &mut cps);
                 assert_eq!(cps.intervals(), expected.intervals());
 
                 from = last;

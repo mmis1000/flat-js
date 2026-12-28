@@ -1112,16 +1112,25 @@ describe('AbortSignal', () => {
     })
 
     test.each([
-        ['a loop', loop], ['a host call', 'host__wait()'], ['a promise', 'new Promise(() => {})'],
+        ['a loop', 'let first = true; while (true) { if (first) { first = false; host__started() } }'],
+        ['a host call', 'host__wait()'],
+        ['a promise', 'new Promise(() => host__started())'],
     ])('during %s the session ends', async (_, source) => {
         for (const run of ['evaluate', 'evaluateModule'] as const) {
             const session = start()
+            let started = false
+            session.injectHostFunction('started')
             session.injectHostFunction('wait')
-            session.onHostCall(() => {})
+            session.onHostCall(({ name, callId }) => {
+                started = true
+                if (name === 'started') session.resolveHostCall(callId)
+            })
             const controller = new AbortController()
             const code = run === 'evaluate' ? source : source.replace('new', 'await new')
             const result = failure(() => session[run](code, { signal: controller.signal }))
-            await sleep(30)
+            // Cancelling a queued job has different semantics. Each case
+            // signals from inside the operation that will be interrupted.
+            await until(() => started)
             controller.abort(reason)
             expect(await result).toMatchObject({ name: 'SessionError', code: 'aborted', cause: reason })
             expect(session.closed).toBe(true)
