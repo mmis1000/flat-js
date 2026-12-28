@@ -580,6 +580,67 @@ test('short calls read live parameters, captures and own data or fall back befor
     expectSameAsNode(source)
 })
 
+test('nested reads in short functions recheck fields, array entries and the receiver on each call', () => {
+    const source = `
+        const seen = []
+        class List {
+            constructor(values) { this.values = values }
+            size() { return this.values.length }
+            at(i) { return this.values[i] }
+        }
+        const list = new List([1, 2, 3])
+        for (let i = 0; i < 8; i++) seen.push(list.at(i % 3), list.size())
+        Object.defineProperty(list.values, 1, { configurable: true, get() { seen.push("own"); return 7 } })
+        seen.push(list.at(1))
+        delete list.values[1]
+        Object.setPrototypeOf(list.values, { get 1() { seen.push("inherited"); return 8 } })
+        seen.push(list.at(1), list.at({ toString() { seen.push("key"); return "0" } }))
+        list.values.length = 2 ** 32 - 1
+        seen.push(list.size())
+        list.values = new Proxy([4, 5], { get(t, k) { seen.push(k); return t[k] } })
+        seen.push(list.at(1), list.size())
+        const items = Array.from({length: 18}, (_, i) => ({ p: { n: i } }))
+        Object.defineProperty(items[12].p, "n", { get() {
+            seen.push("nested")
+            items[17].p.n = 31
+            return 12
+        } })
+        seen.push(items.map(item => item.p.n))
+        seen.join("|")
+    `
+    compareSlices(source, runInNewContext(source))
+    expectSameAsNode(source)
+})
+
+test('short getters use the live receiver, preserve method context and fall back before side effects', () => {
+    const source = `
+        const out = []
+        const proto = {
+            get x() { return this.n + 1 },
+            get run() { return this.handler }
+        }
+        const obj = Object.create(proto)
+        obj.handler = function(v) { return this.n + v }
+        for (let i = 0; i < 12; ++i) {
+            obj.n = i
+            out.push(obj.x, obj.run(2))
+        }
+        Object.defineProperty(obj, "n", {
+            configurable: true, get() { out.push("n"); return { valueOf() { out.push("value"); return 5 } } }
+        })
+        out.push(obj.x)
+        Object.defineProperty(obj, "n", { get() { out.push("throw"); throw 7 } })
+        try { obj.x } catch (e) { out.push(e) }
+        Object.setPrototypeOf(obj, { get x() { return 100 } })
+        out.push(obj.x)
+        const proxied = new Proxy(obj, { get(t, k, r) { out.push(k); return Reflect.get(t, k, r) } })
+        out.push(proxied.x)
+        out.join("|")
+    `
+    compareSlices(source, runInNewContext(source))
+    expectSameAsNode(source)
+})
+
 test('numeric guards return early only on the selected branch with all fuel accounted for', () => {
     const source = `
         const out = []

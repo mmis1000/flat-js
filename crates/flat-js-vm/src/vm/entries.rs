@@ -144,6 +144,28 @@ impl Vm {
         hints[start] = Hint::Entry;
     }
 
+    /// A property read can also call a short function. Only look for a
+    /// getter on ordinary objects, retaining the original receiver.
+    #[inline(never)]
+    pub(super) fn try_short_getter(&mut self, receiver: JsValue, key: JsValue, fuel: u32) -> Option<(JsValue, u32)> {
+        let name = key.as_str()?;
+        let mut current = receiver.as_obj()?;
+        for _ in 0..8 {
+            let HeapObj::Object(o) = self.heap.get(current) else { return None };
+            if o.mapped_args.is_some() || o.module_ns.is_some() || o.primitive.is_some() || o.props.len() >= crate::limits::LONG {
+                return None;
+            }
+            match o.props.kind(name) {
+                None => current = o.proto?,
+                Some(PropKind::Accessor { get: Some(get), .. }) => {
+                    return self.try_leaf(JsValue::from_obj(get), receiver, 0, 0, fuel, None);
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
     /// An uninterrupted expression has no need for a new environment or caller frame.
     /// Read the current function's capture and receiver, never those of a previous invocation.
     #[inline(never)]

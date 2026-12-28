@@ -89,12 +89,19 @@ impl Fields {
 }
 
 #[derive(Clone, Copy)]
+enum Member {
+    Value,
+    Field(StrRef),
+    Length,
+    Element(u8),
+}
+
+#[derive(Clone, Copy)]
 enum Operand {
     Parameter(u8),
-    Property(u8, StrRef),
+    Property(Option<u8>, StrRef, Member),
     Outer(u32, u32),
     Number(JsValue),
-    ThisProperty(StrRef),
 }
 
 #[derive(Clone, Copy)]
@@ -120,6 +127,23 @@ impl Leaf {
     /// rest and parameter expressions. Every accepted instruction is accounted for.
     pub(super) fn recognize(vm: &Vm, entry: usize, body: usize, slots: &[u8], binds_this: bool) -> Option<Self> {
         let (code, hints, literal) = function_code(vm);
+        // A field of the receiver or an argument may lead to one more
+        // data read, as in this.items.length or object.items[index].
+        let member = |arg: Option<u8>, name: StrRef, pc: usize| {
+            let (member, end, cost) = match code[pc..] {
+                [op::LITERAL, key, op::GET, ..] if key < 0 => {
+                    let key = literal(key).as_str()?;
+                    let field = if key == vm.wk.length { Member::Length } else { Member::Field(key) };
+                    (field, pc + 3, 7)
+                }
+                [op::LITERAL, 0, op::LITERAL, index, op::GET_STATIC | op::GET_STATIC_UNCHECKED, op::GET, ..] => {
+                    let i = slots.iter().rposition(|&s| s as i32 == index)?;
+                    (Member::Element(i as u8), pc + 6, 9)
+                }
+                _ => (Member::Value, pc, 5),
+            };
+            Some((Operand::Property(arg, name, member), end, cost))
+        };
         let operand = |pc| match code[pc..] {
             [op::LITERAL, depth, op::LITERAL, slot, op::GET_STATIC | op::GET_STATIC_UNCHECKED, ..]
                 if depth >= 0 && slot >= 0 =>
@@ -133,7 +157,7 @@ impl Leaf {
                 };
                 if let (Operand::Parameter(i), [op::LITERAL, key, op::GET, ..]) = (input, &code[pc + 5..]) {
                     if *key < 0 {
-                        return Some((Operand::Property(i, literal(*key).as_str()?), pc + 8, 5));
+                        return member(Some(i), literal(*key).as_str()?, pc + 8);
                     }
                 }
                 Some((input, pc + 5, 3))
@@ -141,7 +165,7 @@ impl Leaf {
             [op::GET_RECORD, op::LITERAL, name, op::GET, op::LITERAL, key, op::GET, ..]
                 if binds_this && name < 0 && key < 0 && literal(name).as_str() == Some(vm.wk.special_this) =>
             {
-                Some((Operand::ThisProperty(literal(key).as_str()?), pc + 7, 5))
+                member(None, literal(key).as_str()?, pc + 7)
             }
             [op::LITERAL, w, ..] => {
                 let value = if w < 0 { literal(w) }
@@ -208,14 +232,27 @@ impl Leaf {
         };
         let read = |operand| match operand {
             Operand::Parameter(i) => Some(args.get(i as usize).copied().unwrap_or(JsValue::UNDEFINED)),
-            Operand::Property(i, name) => property(*args.get(i as usize)?, name),
+            Operand::Property(arg, name, member) => {
+                let base = match arg { Some(i) => *args.get(i as usize)?, None => receiver };
+                let value = property(base, name)?;
+                match member {
+                    Member::Value => Some(value),
+                    Member::Field(key) => property(value, key),
+                    Member::Length | Member::Element(_) => {
+                        let HeapObj::Array(a) = heap.get(value.as_obj()?) else { return None };
+                        let Member::Element(i) = member else { return Some(JsValue::from_number(a.len() as f64)) };
+                        let key = args.get(i as usize)?;
+                        if !key.is_int32() { return None; }
+                        a.get_present(usize::try_from(key.as_i32_unchecked()).ok()?)
+                    }
+                }
+            }
             Operand::Number(value) => Some(value),
             Operand::Outer(depth, slot) => {
                 let env = heap.get_env(heap.env_outer(capture, depth));
                 let value = env.get_slot(slot as usize);
                 (env.get_flag(slot as usize) & SLOT_TDZ == 0 && !value.is_empty()).then_some(value)
             }
-            Operand::ThisProperty(name) => property(receiver, name),
         };
         let value = match self.expression {
             Expression::Value => read(self.left)?,

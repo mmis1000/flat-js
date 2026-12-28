@@ -808,13 +808,26 @@ impl Vm {
                     }
                 }
                 op::GET | op::GET_KEEP_CTX => {
-                    if let Some(val) = self.fast_get(self.stack[sp - 2], self.stack[sp - 1], op_pc) {
+                    let target = self.stack[sp - 2];
+                    let key = self.stack[sp - 1];
+                    if let Some(val) = self.fast_get(target, key, op_pc) {
                         program = active_program!(self);
                         if op == op::GET {
                             sp -= 2;
                         }
                         push!(val);
                         continue;
+                    }
+                    if !watch_pc && !self.debug_enabled && fuel != 0 {
+                        if let Some((value, rest)) = self.try_short_getter(target, key, fuel) {
+                            if op == op::GET { sp -= 2; }
+                            push!(value);
+                            fuel = rest;
+                            self.new_target = JsValue::UNDEFINED;
+                            maybe_gc!();
+                            program = active_program!(self);
+                            continue;
+                        }
                     }
                 }
                 op::RETURN => {
