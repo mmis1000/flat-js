@@ -762,8 +762,9 @@ fn compound_operator(op: i32) -> Option<i32> {
     })
 }
 
-/// Binary operator `op`, except equality and `**`, on two numbers. `None` means the operands need
-/// conversion, which `step_slow` does.
+/// Numeric operations on numbers, booleans, null and undefined. All take
+/// the same numeric path after conversion. Strings and objects still need
+/// the general algorithms, including concatenation and ToPrimitive.
 #[inline(always)]
 fn fast_number_binop(op: i32, a: JsValue, b: JsValue) -> Option<JsValue> {
     if JsValue::both_int32(a, b) {
@@ -785,7 +786,7 @@ fn fast_number_binop(op: i32, a: JsValue, b: JsValue) -> Option<JsValue> {
         if let Some(v) = exact {
             return Some(JsValue::from_i32(v));
         }
-    } else if !a.is_number() || !b.is_number() {
+    } else if !a.is_number_bool_or_nullish() || !b.is_number_bool_or_nullish() {
         return None;
     }
     let (x, y) = (a.to_f64(), b.to_f64());

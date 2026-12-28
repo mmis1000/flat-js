@@ -368,12 +368,40 @@ test('RegExp calls recheck exec, flags and symbol methods without changing publi
     debug.dispose()
 })
 
+test('numeric operations convert booleans and nullish operands and preserve observable conversions', () => {
+    const source = `
+        (function() {
+            const log = []
+            function add(x, y) { return x + y }
+            function product(x, y) { return x * y }
+            function less(x, y) { return x < y }
+            const a = [true, null, false, true]
+            for (let i = 0; i < 6; i++) {
+                let s = null
+                for (const v of a) s += v
+                log.push(a.reduce(add, 0), s, less(null, true), less(undefined, false),
+                    Object.is(product(-4, false), -0), 1 / null, -1 / false, add(true, undefined),
+                    true << true, undefined | true, null >>> false, add(true, "0"))
+            }
+            const left = {valueOf() {log.push("left"); return true}}
+            const right = {[Symbol.toPrimitive](hint) {log.push(hint); return 5}}
+            log.push(add(left, right), product(null, right), less("2", "10"))
+            for (const v of [1n, Symbol()]) {
+                try {log.push(add(false, v))} catch (e) {log.push(e.name)}
+            }
+            return log.join("|")
+        })()
+    `
+    compareSlices(source, runInNewContext(source))
+})
+
 test('numeric loops and postfix updates preserve result bits and the depth limit of apply', () => {
     const cases = [
         ['let s = 0, half = .5; for (let i = 0; i < 4; i++) s += half', '4 / 2'],
         ['let s = 0; for (const v of [.5, .5, .5, .5]) s += v', '4 / 2'],
         ['let s = 2147483647; for (const v of [1, -2147483646]) s += v', '4 / 2'],
         ['let s = 32, d = 2; for (let i = 0; i < 4; i++) s /= d', '4 / 2'],
+        ['let s = true; s += true', '4 / 2'],
         ['let o = {v: 4 / 2}; let s = o.v++', '2'],
         ['let a = [4 / 2]; let s = a[0]--', '2'],
         ['globalThis.v = 4 / 2; let s = v++', '2'],

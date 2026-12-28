@@ -47,6 +47,19 @@ const SYM_PREFIX: u64 = QNAN_TAG_BASE | ((TAG_SYM as u64) << 32);
 const BIGINT_PREFIX: u64 = QNAN_TAG_BASE | ((TAG_BIGINT as u64) << 32);
 const HOST_PREFIX: u64 = QNAN_TAG_BASE | ((TAG_HOST as u64) << 32);
 
+#[test]
+fn numeric_tag_ranges() {
+    for v in [
+        JsValue::from_f64(f64::NEG_INFINITY), JsValue::from_f64(-0.0), JsValue::NAN,
+        JsValue::ZERO, JsValue::from_i32(-1), JsValue::FALSE, JsValue::TRUE,
+        JsValue::NULL, JsValue::UNDEFINED, JsValue::EMPTY, JsValue::from_obj(GcRef(0)),
+        JsValue::from_str(StrRef(0)), JsValue::from_sym(0), JsValue::from_bigint(GcRef(0)), JsValue::from_host(0),
+    ] {
+        assert_eq!(v.is_number(), v.is_f64() || v.is_int32());
+        assert_eq!(v.is_number_bool_or_nullish(), v.is_number() || v.is_bool() || v.is_nullish());
+    }
+}
+
 impl JsValue {
     pub const NULL: Self = Self(NULL_BITS);
     pub const UNDEFINED: Self = Self(UNDEFINED_BITS);
@@ -129,7 +142,14 @@ impl JsValue {
 
     #[inline(always)]
     pub const fn is_number(self) -> bool {
-        self.is_f64() || self.is_int32()
+        self.0 < BOOL_PREFIX
+    }
+
+    /// These consecutive tags use to_f64 directly in numeric operators.
+    /// EMPTY and all values needing a lookup or conversion follow them.
+    #[inline(always)]
+    pub(crate) const fn is_number_bool_or_nullish(self) -> bool {
+        self.0 <= UNDEFINED_BITS
     }
 
     #[inline(always)]
