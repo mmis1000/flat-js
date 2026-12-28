@@ -1,6 +1,16 @@
 //! The numbers that the compiler and the VM share. They must equal those in `src/compiler/shared.ts`, which
 //! `src/__tests__/rust-bytecode.test.ts` checks.
 
+/// Matches JS rounding when `i * 0x9e3779b9 >= 2^53`.
+#[inline(always)]
+pub(crate) fn literal_pool_word_mask(i: usize) -> u32 {
+    let prod_f64 = (i as f64) * (0x9e37_79b9_u32 as f64);
+    let prod_u32 = (prod_f64 as i64) as u32;
+    let iu = i as u32;
+    let x = prod_u32 ^ (iu >> 1) ^ (iu << 3);
+    x ^ (x >> 15) ^ (x << 15)
+}
+
 /// What an instruction does. The stack before and after each one is described in `shared.ts`.
 #[allow(dead_code)]
 pub mod op {

@@ -38,7 +38,7 @@ export function restoreRustSession(wasmModule: WebAssembly.Module, { functions }
 
 /** Create a VM whose only additional globals are the ones that `setup` publishes. Only a `saveable` one has snapshots. */
 export function createRustSession(wasmModule: WebAssembly.Module, { functions, setup }: RustHostApi, saveable = false): RustVmSession {
-    const session = newSession(saveable ? boot(wasmModule) : new WebAssembly.Instance(wasmModule))
+    const session = newSession(saveable ? boot(wasmModule) : wasmModule)
     try {
         for (const [name, handler] of Object.entries(functions)) session.registerHostFunction(name, handler)
 

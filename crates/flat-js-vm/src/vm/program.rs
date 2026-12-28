@@ -1,6 +1,7 @@
 //! Loading bytecode, and `eval`
 
 use super::*;
+use crate::bytecode::literal_pool_word_mask;
 
 /// One byte per code word. The original instructions remain addressable, including in the
 /// middle of a sequence, for jumps, small fuel budgets, debugging and snapshots.
@@ -75,7 +76,7 @@ impl PoolIndex {
 pub(super) fn analyze(code: &[i32], negative_zero: &[bool]) -> (Vec<Hint>, PoolIndex, Vec<JsValue>) {
     let mut hints = vec![Hint::None; code.len()];
     let mut unknown = false;
-    let word = |i: usize| (code[i] as u32 ^ Vm::literal_pool_word_mask(i)) as i32;
+    let word = |i: usize| (code[i] as u32 ^ literal_pool_word_mask(i)) as i32;
     let pool_str_is = |pos: usize, want: &[u8]| {
         pos + 2 + want.len() <= code.len()
             && word(pos) == literal_kind::STRING
@@ -323,16 +324,6 @@ impl Vm {
         self.prepare(words.len())
     }
 
-    #[inline(always)]
-    pub(super) fn literal_pool_word_mask(i: usize) -> u32 {
-        // Matches JS `(i * 0x9e3779b9 | 0) ^ (i >>> 1) ^ (i << 3)` including f64 rounding when `i * 0x9e3779b9 >= 2^53`.
-        let prod_f64 = (i as f64) * (0x9e37_79b9_u32 as f64);
-        let prod_u32 = (prod_f64 as i64) as u32;
-        let iu = i as u32;
-        let x = prod_u32 ^ (iu >> 1) ^ (iu << 3);
-        x ^ (x >> 15) ^ (x << 15)
-    }
-
     #[cold]
     pub(super) fn decode_pool_literal(&mut self, prog_id: usize, pos: usize, slot: usize) -> JsValue {
         let (code, pool, refs) = if prog_id == 0 {
@@ -341,7 +332,7 @@ impl Vm {
             let ep = &mut self.extra_programs[prog_id - 1];
             (&ep.code, &mut ep.pool, &mut ep.pool_refs)
         };
-        let word = |i: usize| (code[i] as u32 ^ Self::literal_pool_word_mask(i)) as i32;
+        let word = |i: usize| (code[i] as u32 ^ literal_pool_word_mask(i)) as i32;
         let len = word(pos + 1) as usize;
         let val = match word(pos) {
             literal_kind::BOOLEAN => JsValue::from_bool(word(pos + 2) != 0),

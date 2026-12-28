@@ -8,6 +8,28 @@ import { linkAndLoadRustModules, VM_STATUS, type VmStepStatus } from '../../web/
 
 const wasm = new WebAssembly.Module(readFileSync(join(__dirname, '../../lib/wasm-lab/core-rust-linear.wasm')))
 
+test('bare arena sessions retain their own memory and host setup', () => {
+    const make = (n: number) => createRustSession(wasm, {
+        functions: { value(ctx) { ctx.returnNumber(n) } },
+        setup: '(host, publish) => publish("answer", host.value)',
+    })
+    const a = make(2)
+    const b = make(3)
+    try {
+        expect(a.exp.memory.buffer).not.toBe(b.exp.memory.buffer)
+        expect(() => b.snapshot(wasm, true)).toThrow('This VM has no snapshots')
+        const [words] = compile('answer()', { evalMode: true })
+        for (const [vm, n] of [[a, 2], [b, 3]] as const) {
+            expect(vm.loadExtraProgram(words)).toBe(VM_STATUS.DONE)
+            expect(vm.step(50000)).toBe(VM_STATUS.DONE)
+            expect(vm.exp.vm_result_f64(vm.handle)).toBe(n)
+        }
+    } finally {
+        a.dispose()
+        b.dispose()
+    }
+})
+
 function project() {
     const files = [
         sourceFile('main.js', `import { double } from './lib.js'

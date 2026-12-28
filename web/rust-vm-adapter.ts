@@ -5,7 +5,7 @@
 
 import type { CompileOptions, DebugInfo } from '../src/compiler'
 import { EvalFlag, getProgramFunctionSpans, getProgramSource } from '../src/compiler/shared'
-import { decodeSource, Program, VM, writeWords, type VmExports } from '../src/embed/image'
+import { decodeSource, instantiate, Program, VM, writeWords, type VmExports } from '../src/embed/image'
 import { loadPortable, savePortable } from '../src/embed/portable'
 import { boot } from '../src/embed/session'
 import { compileModule, type CompiledModule, type ModuleRequest } from '../src/modules'
@@ -194,14 +194,23 @@ export class RustVmSession {
     private readonly compileFn?: (src: string, flags: number, hasPrivate: (name: string) => boolean) => number[]
     private hostYieldCheck: (() => boolean) | null = null
     private readonly stops = new SourceStops()
+    private readonly snapshotVm?: VmExports
 
-    /** `vm` is an instance without a VM, or the exports of one that `boot` of the embedding API made. */
+    /** A module reuses the initial image. An empty instance creates its own VM.
+     * Only the embedding API's booted exports support portable snapshots. */
     constructor(
-        private readonly vm: WebAssembly.Instance | VmExports,
+        vm: WebAssembly.Module | WebAssembly.Instance | VmExports,
         compileFn?: (src: string, flags: number, hasPrivate: (name: string) => boolean) => number[]
     ) {
-        this.exp = (vm instanceof WebAssembly.Instance ? vm.exports : vm) as unknown as RustVmExports
-        this.handle = vm instanceof WebAssembly.Instance ? this.exp.vm_new() : VM
+        if (vm instanceof WebAssembly.Instance) {
+            this.exp = vm.exports as unknown as RustVmExports
+            this.handle = this.exp.vm_new()
+        } else {
+            if (vm instanceof WebAssembly.Module) vm = instantiate(vm)
+            else this.snapshotVm = vm
+            this.exp = vm as unknown as RustVmExports
+            this.handle = VM
+        }
         this.compileFn = compileFn
         this.exp.vm_seed_random(this.handle, crypto.getRandomValues(new BigUint64Array(1))[0])
     }
@@ -217,14 +226,14 @@ export class RustVmSession {
 
     /** Save the VM, if it was made by `boot`. `isIdle` means that no code is paused. */
     snapshot(module: WebAssembly.Module, isIdle: boolean): Uint8Array {
-        if (this.vm instanceof WebAssembly.Instance) throw new Error('This VM has no snapshots')
-        return savePortable(module, this.vm, isIdle, '', () => boot(module))
+        if (!this.snapshotVm) throw new Error('This VM has no snapshots')
+        return savePortable(module, this.snapshotVm, isIdle, '', () => boot(module))
     }
 
     /** Continue from a snapshot, in a VM that did nothing yet. Host functions need the same order as in the saved one. */
     restore(image: Uint8Array, hostFunctions: RustHostHandler[]): void {
-        if (this.vm instanceof WebAssembly.Instance) throw new Error('This VM has no snapshots')
-        loadPortable(this.vm, image)
+        if (!this.snapshotVm) throw new Error('This VM has no snapshots')
+        loadPortable(this.snapshotVm, image)
         for (const handler of hostFunctions) this.hostHandlers.set(this.nextHostId++, handler)
     }
 

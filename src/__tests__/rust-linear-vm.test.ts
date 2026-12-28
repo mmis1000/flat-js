@@ -20,6 +20,26 @@ function expectSameAsNode(source: string) {
     }
 }
 
+test('fresh instances of a cached module isolate globals, prototypes, host functions and random state', () => {
+    const make = () => new RustVmSession(undefined, { randomSeed: 25n })
+    const a = make()
+    a.defineHostCapability('readHost', () => 42)
+    a.loadSource('globalThis.changed = readHost(); Array.prototype.tag = "first"; Math.random()')
+    const sample = a.runToCompletion()
+    const b = make()
+    expect(a.exp.memory.buffer).not.toBe(b.exp.memory.buffer)
+    b.loadSource('typeof changed === "undefined" && typeof readHost === "undefined" && !("tag" in []) && Math.random()')
+    expect(b.runToCompletion()).toBe(sample)
+    b.loadSource('Array.prototype.tag = "second"; globalThis.changed = -1')
+    b.runToCompletion()
+    const copy = RustVmSession.restore(b.snapshot())
+    for (const [vm, value] of [[a, 'first42'], [b, 'second-1'], [copy, 'second-1']] as const) {
+        vm.loadSource('[].tag + changed')
+        expect(vm.runToCompletion()).toBe(value)
+        vm.dispose()
+    }
+})
+
 test('several scripts, strings and host errors', () => {
     const session = new RustVmSession()
     session.defineHostCapability('shout', text => String(text).toUpperCase())

@@ -1154,7 +1154,8 @@ const booted = new WeakMap<WebAssembly.Module, Prepared>()
 export function boot(module: WebAssembly.Module): VmExports {
     const known = booted.get(module)
     if (known) return instantiateFrom(module, known)
-    const vm = instantiate(module)
+    // This path remembers the image after installing the bridge.
+    const vm = instantiate(module, false)
     vm.vm_define_host_global(VM, writeText(vm, '__flatjs_host'), HOST_FUNCTION)
     vm.vm_define_htmldda_marker(VM, writeText(vm, '__flatjs_mark_htmldda'))
     vm.vm_define_unchecked_proxy(VM, writeText(vm, '__flatjs_unchecked_proxy'))

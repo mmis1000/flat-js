@@ -2,6 +2,51 @@
 
 use super::*;
 
+/// Expand the trusted image from build.rs directly into its program allocation.
+#[cfg(any(target_arch = "wasm32", test))]
+fn unpack_builtins() -> Vec<i32> {
+    let data = include_bytes!(concat!(env!("OUT_DIR"), "/builtins.pack"));
+    let count = u32::from_le_bytes(data[..4].try_into().unwrap()) as usize;
+    let pool = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
+    let first = pool as u32 | 1 << 31;
+    let mut code = Vec::with_capacity(count);
+    let mut at = 8;
+    while at < data.len() {
+        let tag = data[at];
+        at += 1;
+        let word = match tag {
+            253 | 254 => {
+                let n = u16::from_le_bytes([data[at], data[at + 1]]) as u32;
+                at += 2;
+                if tag == 253 { n } else { first + n }
+            }
+            255 => {
+                let n = u32::from_le_bytes(data[at..at + 4].try_into().unwrap());
+                at += 4;
+                n
+            }
+            n => n as u32,
+        };
+        code.push(word as i32);
+    }
+    assert_eq!(code.len(), count);
+    for (i, word) in code[pool..].iter_mut().enumerate() {
+        *word ^= crate::bytecode::literal_pool_word_mask(pool + i) as i32;
+    }
+    code
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn builtin_words() -> Vec<i32> {
+    let (words, _) = include_bytes!("../precompiled_builtins.bin").as_chunks::<4>();
+    words.iter().map(|w| i32::from_le_bytes(*w)).collect()
+}
+
+#[test]
+fn wasm_image_matches_all_builtin_words() {
+    assert!(unpack_builtins() == builtin_words());
+}
+
 impl Vm {
     pub fn new() -> Self {
         let mut strings = StringPool::new();
@@ -112,9 +157,10 @@ impl Vm {
     }
 
     pub(super) fn boot_precompiled_builtins(&mut self) {
-        // Written by `scripts/build-vm-builtins.cjs`
-        let (words, _) = include_bytes!("../precompiled_builtins.bin").as_chunks::<4>();
-        let code: Vec<i32> = words.iter().map(|w| i32::from_le_bytes(*w)).collect();
+        #[cfg(target_arch = "wasm32")]
+        let code = unpack_builtins();
+        #[cfg(not(target_arch = "wasm32"))]
+        let code = builtin_words();
         let internals = crate::builtins::make_stdlib_internals(
             &mut self.heap,
             &mut self.strings,

@@ -87,9 +87,15 @@ export const VM = 0
 const encoder = new TextEncoder()
 const decoder = new TextDecoder('utf-8', { ignoreBOM: true })
 
-export function instantiate(module: WebAssembly.Module): VmExports {
+/** Only vm_new has run. The memory of a caller's instance is never shared. */
+const initial = new WeakMap<WebAssembly.Module, Prepared>()
+
+export function instantiate(module: WebAssembly.Module, remember = true): VmExports {
+    const known = initial.get(module)
+    if (known) return instantiateFrom(module, known)
     const vm = new WebAssembly.Instance(module).exports as unknown as VmExports
     if (vm.vm_new() !== VM) throw new Error('Unexpected VM handle')
+    if (remember) initial.set(module, prepare(module, vm))
     return vm
 }
 
@@ -200,7 +206,7 @@ const VERSION = 2
 const HEADER_WORDS = 8
 
 /** Memory right after `vm_new`. It is the same for every instance of a module, so images leave it out. */
-const pristine = new WeakMap<WebAssembly.Module, { memory: Uint32Array; prepared: Prepared; hash: [number, number] }>()
+const pristine = new WeakMap<WebAssembly.Module, { memory: Uint32Array; hash: [number, number] }>()
 
 function pristineMemory(module: WebAssembly.Module) {
     let known = pristine.get(module)
@@ -210,7 +216,7 @@ function pristineMemory(module: WebAssembly.Module) {
         // Other code can have the same memory at the start, so the build counts as well
         const build = WebAssembly.Module.customSections(module, 'flat-js-build')[0]
         const id = build ? new Uint32Array(build) : []
-        known = { memory, prepared: prepare(module, vm), hash: checksum(Uint32Array.of(...checksum(memory), ...id)) }
+        known = { memory, hash: checksum(Uint32Array.of(...checksum(memory), ...id)) }
         pristine.set(module, known)
     }
     return known
@@ -336,7 +342,7 @@ export function loadImage(module: WebAssembly.Module, image: Uint8Array, host = 
     let at = pagesAt + pageCount
     if (words.length < at) throw damaged()
 
-    const vm = instantiateFrom(module, base.prepared)
+    const vm = instantiate(module)
     growTo(vm, memoryPages * PAGE)
     const memory = new Uint32Array(vm.memory.buffer)
     for (const page of words.subarray(pagesAt, pagesAt + pageCount)) {
