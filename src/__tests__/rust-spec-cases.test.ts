@@ -19,6 +19,8 @@ interface Case {
     /** Other modules */
     files?: Record<string, string>
     out?: boolean
+    /** Frame budget for realm tests of proper tail calls. */
+    maxDepth?: number
     timeZone?: string
     /** As `show` writes it, or `throws` and the name of the error */
     expected: string
@@ -57,9 +59,10 @@ async function run({ kind, code, files = {}, timeZone }: Case): Promise<string> 
 }
 
 /** Sessions have one realm, so this runs the VM itself */
-function runInRealms({ code, out }: Case): string {
+function runInRealms({ code, out, maxDepth }: Case): string {
     const HOST_ID = 2136
     const vm = boot(loadWasm()) as ReturnType<typeof boot> & { vm_host_return_new_realm_global(vm: number): number }
+    if (maxDepth !== undefined) vm.vm_set_limits(0, maxDepth, 500_000_000, 400_000_000)
     const start = (source: string) => {
         const { words } = compiler.script(source, 'test')
         writeWords(vm, Program.Extra, words)

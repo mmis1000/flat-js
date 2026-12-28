@@ -818,9 +818,14 @@ impl Vm {
     pub(super) fn resume_proxy_call_trap(&mut self, pc: ProxyCallTrapCont, tv: JsValue) {
         self.restore_caller(pc.caller);
         self.pc = pc.caller_pc;
+        let tail = self.resumed_tail_call(pc.invoke_type);
+        let (depth, generators) = (self.frames.len(), self.gen_callers.len());
         let outcome = self.finish_proxy_call_trap(
             pc.p_target, pc.handler, pc.invoke_type, pc.this_val, pc.args, pc.new_target, pc.ret_dst, tv,
         );
+        if tail {
+            self.finish_tail_dispatch(&outcome, depth, generators, pc.ret_dst);
+        }
         if let CallOutcome::Throw(err) = outcome {
             if !self.throw_value(err) {
                 self.last_error = err;

@@ -6,6 +6,10 @@ use super::*;
 /// How many jumps can be between a call and the `return` that it is the value of
 const MAX_JUMPS: usize = 16;
 
+fn plain(frame: &CallFrame) -> bool {
+    matches!(frame.kind, FrameType::Normal) && frame.pc != usize::MAX && frame.restore_sp == 0
+}
+
 impl Vm {
     /// Whether all that is left to do at `pc` is to return the value on the stack
     pub(super) fn returns_next(&self, mut pc: usize) -> bool {
@@ -64,23 +68,60 @@ impl Vm {
         true
     }
 
-    /// The same for what calls a function in another way: leave the running function, and call from its caller.
-    pub(super) fn try_tail_call(&mut self, callee: JsValue, this_val: JsValue, arg_start: usize, arg_count: usize) -> Option<CallOutcome> {
+    /// The apply lookup may have suspended in a getter. Check the restored
+    /// call site again, including the current debugger mode and try frames.
+    pub(super) fn resumed_tail_call(&self, invoke_type: u8) -> bool {
+        if invoke_type != INVOKE_APPLY || !self.frames.last().is_some_and(|f| plain(f) && f.realm_id != self.cur_realm_id) {
+            return false;
+        }
+        let code = if self.prog_id == 0 { &self.code } else { &self.extra_programs[self.prog_id - 1].code };
+        matches!(code.get(self.pc.wrapping_sub(1)), Some(&op::CALL_VALUE | &op::CALL_RESOLVED | &op::CALL
+            | &op::CALL_AS_EVAL | &op::CALL_AS_EVAL_RESOLVED)) && self.is_tail_call()
+    }
+
+    /// Only a newly entered plain function can return straight through.
+    /// A getter or suspended operation still needs its continuation.
+    pub(super) fn finish_tail_dispatch(&mut self, outcome: &CallOutcome, depth: usize, generators: usize, ret_dst: usize) {
+        if matches!(outcome, CallOutcome::EnteredFrame) && self.frames.len() == depth + 1
+            && self.gen_callers.len() == generators && self.invoke_type == INVOKE_APPLY && !self.is_eval
+            && self.frames.last().is_some_and(|f| plain(f) && f.ret_dst == ret_dst)
+            && self.sp == self.arg_base + self.arg_count
+        {
+            let replaced = self.frames.pop().unwrap();
+            self.stack.copy_within(self.arg_base..self.sp, replaced.arg_base);
+            self.arg_base = replaced.arg_base;
+            self.sp = self.arg_base + self.arg_count;
+            self.try_frames.truncate(replaced.try_base);
+            self.try_base = replaced.try_base;
+        }
+    }
+
+    /// Enter an indirect callee in place of the running function.
+    pub(super) fn try_tail_call(&mut self, callee: JsValue, this_val: JsValue, arg_start: usize, arg_count: usize, ret_dst: usize) -> Option<CallOutcome> {
         if self.try_replace_function(callee, this_val, arg_start, arg_count) {
             return Some(CallOutcome::EnteredFrame);
         }
         // Other built-ins have to return to something before the program can go on, so their caller may stay
-        let is_indirect = match self.heap.get(callee.as_obj()?) {
+        let target = self.heap.get(callee.as_obj()?);
+        let is_indirect = match target {
             HeapObj::Fn(f) => matches!(f.fn_type, fn_type::FUNCTION_DECLARATION..=fn_type::SET_ACCESSOR),
             HeapObj::NativeFn(f) => matches!(f.id, B_FN_CALL | B_FN_APPLY | B_REFLECT_APPLY),
             HeapObj::BoundFn(_) => true,
-            // The error for a revoked one belongs to the realm of the running function
-            HeapObj::Proxy(p) => p.handler.is_some(),
+            HeapObj::Proxy(p) => p.handler.is_some() && self.is_callable_ref(p.target),
             _ => false,
         };
-        let is_plain = |f: &CallFrame| matches!(f.kind, FrameType::Normal) && f.pc != usize::MAX && f.restore_sp == 0;
-        if !is_indirect || !self.is_tail_call() || !self.frames.last().is_some_and(is_plain) {
+        if !is_indirect || !self.is_tail_call() || !self.frames.last().is_some_and(plain) {
             return None;
+        }
+        // A proxy, possibly behind a bound function, looks up its trap,
+        // creates the arguments array and reports errors in the running
+        // realm. Finish that dispatch before discarding the current frame.
+        if self.frames.last()?.realm_id != self.cur_realm_id && matches!(target, HeapObj::Proxy(_) | HeapObj::BoundFn(_)) {
+            let depth = self.frames.len();
+            let generators = self.gen_callers.len();
+            let outcome = self.invoke_callable(callee, this_val, arg_start, arg_count, ret_dst, INVOKE_APPLY, false);
+            self.finish_tail_dispatch(&outcome, depth, generators, ret_dst);
+            return Some(outcome);
         }
         let caller = self.frames.pop()?;
         self.try_frames.truncate(self.try_base);

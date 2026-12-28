@@ -202,6 +202,14 @@
         {"kind": "body", "code": "let o=Object(\"XY\");o.z=5;o[7]=7;o[\"+1\"]=8;return Reflect.ownKeys(o)", "expected": "[\"0\",\"1\",\"7\",\"length\",\"z\",\"+1\"]"},
         {"kind": "body", "code": "let o=Object(\"XY\");o[\"+1\"]=8;return [o[\"+1\"],Object.getOwnPropertyDescriptor(o,\"+1\").value]", "expected": "[8,8]"}
     ],
+    "Proxy tail calls validate the target and create the trap arguments in the calling realm": [
+        {"kind": "realm", "maxDepth": 22, "code": "let r=otherGlobal(),src='(function hop(a,b,n){\"use strict\";if(!n)return 11;return a(b,a,n-1)})',seen=0,h={get apply(){seen++;return undefined}},g=r.eval(src);return [g(new Proxy(eval(src),h),new Proxy(g,h),75),seen]", "expected": "[11,75]"},
+        {"kind": "realm", "maxDepth": 22, "code": "let r=otherGlobal(),src='(function hop(a,b,n){\"use strict\";if(!n)return 11;return a(b,a,n-1)+1})',h={get apply(){return undefined}},g=r.eval(src);try{return g(new Proxy(eval(src),h),new Proxy(g,h),75)}catch(e){return e.name}", "expected": "\"RangeError\""},
+        {"kind": "realm", "code": "let r=otherGlobal(), f=r.eval('(function(x){\"use strict\";return x(1)})');try{f(new Proxy({},{}))}catch(e){return [e instanceof r.TypeError,e instanceof TypeError]}", "expected": "[true,false]"},
+        {"kind": "realm", "code": "let r=otherGlobal(), f=r.eval('(function(x){\"use strict\";return (0,x)(2)})');let p=new Proxy(function(){},{apply:42});try{f(p.bind(null))}catch(e){return [e instanceof r.TypeError,e instanceof TypeError]}", "expected": "[true,false]"},
+        {"kind": "realm", "code": "let r=otherGlobal(), f=r.eval('(function(o){\"use strict\";return o.x(3)})');let o={x:new Proxy(function(){},{apply(t,self,args){return [args instanceof r.Array,args instanceof Array,self===o,args[0]]}})};return f(o)", "expected": "[true,false,true,3]"},
+        {"kind": "realm", "code": "let r=otherGlobal(), f=r.eval('(function(x){\"use strict\";return x(4)})');let p=new Proxy(function(){},{get apply(){return (t,s,a)=>[a instanceof r.Array,s===undefined,a[0]]}});return f(p)", "expected": "[true,true,4]"}
+    ],
     "Explicit class constructors create the call error in the caller\u2019s realm": [
         {"kind": "realm", "code": "let T=TypeError,g=otherGlobal(),U=g.TypeError,F=g.eval('(class C{constructor(){}})');try{F()}catch(e){return [Object.getPrototypeOf(e)===U.prototype,Object.getPrototypeOf(e)===T.prototype,e.name]}", "expected": "[true,false,\"TypeError\"]"}
     ],

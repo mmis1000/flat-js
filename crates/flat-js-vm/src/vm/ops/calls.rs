@@ -163,7 +163,7 @@ impl Vm {
                     };
                     let this_for_call = self.call_receiver(target);
                     sync_to_self!();
-                    if let Some(outcome) = self.try_tail_call(callee, this_for_call, arg_start, count) {
+                    if let Some(outcome) = self.try_tail_call(callee, this_for_call, arg_start, count, ret_dst) {
                         match outcome {
                             CallOutcome::EnteredFrame | CallOutcome::Returned => sync_from_self!(),
                             CallOutcome::HostCall(id) => return StepResult::HostCall(id),
@@ -210,7 +210,7 @@ impl Vm {
                         (self.call_receiver(self.stack[arg_start - 3]), arg_start - 3)
                     };
                     sync_to_self!();
-                    if let Some(outcome) = self.try_tail_call(callee, this_for_call, arg_start, count) {
+                    if let Some(outcome) = self.try_tail_call(callee, this_for_call, arg_start, count, ret_dst) {
                         match outcome {
                             CallOutcome::EnteredFrame | CallOutcome::Returned => sync_from_self!(),
                             CallOutcome::HostCall(id) => return StepResult::HostCall(id),
