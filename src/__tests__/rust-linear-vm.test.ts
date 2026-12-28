@@ -64,7 +64,7 @@ function compareSlices(source: string, expected: unknown) {
         return [exp.vm_current_prog_id(0), exp.vm_current_pc(0)]
     }
     let status: number = RUST_VM_STATUS_YIELD_FUEL
-    for (let i = 0; i < 5000; ++i) {
+    for (let i = 0; i < 10_000; ++i) {
         const fuel = [7, 1, 2, 37, 11, 3, 16, 67, 8, 19, 29, 173][i % 12]
         for (let j = 0; j < fuel && status === RUST_VM_STATUS_YIELD_FUEL; j++) status = a.step(1)
         expect(b.step(fuel)).toBe(status)
@@ -195,6 +195,93 @@ test('typeof and loose equality keep TDZ checks and observable coercions', () =>
         try { (function() { "use strict"; re.lastIndex = 4 })() } catch (e) { out.push(e.name) }
         Object.defineProperty(re, "exec", {get() { out.push(this === re); return 9 }})
         out.push(re.lastIndex, re.exec)
+        out.join("|")
+    `
+    compareSlices(source, runInNewContext(source))
+    expectSameAsNode(source)
+})
+
+test('global writes check the live property and keep lexical bindings separate', () => {
+    const source = `
+        const out = []
+        var mirrored = 2
+        let lexical = 4
+        globalThis.lexical = 19
+        function assign(n) {
+            "use strict"
+            mirrored = n
+            lexical = n + 1
+            out.push(mirrored, globalThis.mirrored, lexical, globalThis.lexical)
+            globalThis.mirrored = n + 2
+            out.push(mirrored, ++mirrored, globalThis.mirrored)
+        }
+        for (let i = 0; i < 3; i++) assign(i)
+        globalThis.dynamic = 1
+        function change() {
+            Object.defineProperty(globalThis, "dynamic", {
+                get() { out.push("read"); return 8 },
+                set(x) { out.push("write", x, this === globalThis) },
+                configurable: true
+            })
+            return 7
+        }
+        dynamic = change()
+        out.push(dynamic++)
+        delete globalThis.dynamic
+        globalThis.dynamic = 15
+        const shadow = {dynamic: 5, [Symbol.unscopables]: {dynamic: false}}
+        with (shadow) {
+            dynamic = 6
+            shadow[Symbol.unscopables].dynamic = true
+            dynamic = 7
+        }
+        out.push(shadow.dynamic, dynamic)
+        Object.defineProperty(globalThis, "dynamic", {writable: false})
+        try { (function() { "use strict"; dynamic = 20 })() } catch (e) { out.push(e.name) }
+        out.push(dynamic)
+        try { (function() { "use strict"; missingGlobal = (globalThis.missingGlobal = 9) })() }
+        catch (e) { out.push(e.name) }
+        out.push(missingGlobal)
+        out.join("|")
+    `
+    // GetIdentifierReference fixes the strict reference before the RHS
+    // creates missingGlobal. PutValue then throws and the new property remains.
+    const expected = [
+        '0|0|1|19|2|3|3', '1|1|2|19|3|4|4', '2|2|3|19|4|5|5',
+        'write|7|true|read|write|9|true|8', '6|7|TypeError|7|ReferenceError|9',
+    ].join('|')
+    compareSlices(source, expected)
+    expect(evalRustVm(source)).toBe(expected)
+    expectSameAsNode(`
+        var x = 1
+        function shadow() { eval("var x = 8"); ++x; return x }
+        let a = shadow()
+        eval("x = 12")
+        a + ":" + x + ":" + globalThis.x
+    `)
+})
+
+test('dynamic updates preserve conversion, inherited access and prefix and postfix results', () => {
+    const source = `
+        const out = []
+        function update(o, k) {
+            try { const old = o[k]++; out.push(old, Object.is(old, -0), ++o[k], o[k]--, --o[k], o[k]) }
+            catch (e) { out.push(e.name) }
+        }
+        for (const x of [-0, 7, 1.5, NaN, 2147483647, "3", 12n, Symbol()]) update({x}, "x")
+        update(Object.create({x: 5}), "x")
+        update(Object.freeze({x: 7}), "x")
+        update({x: { valueOf() { out.push("value"); return 2 } }}, "x")
+        const proto = {get x() { out.push("get"); return 3 }, set x(n) { out.push("set", n) }}
+        update(Object.create(proto), "x")
+        update(new Proxy({x: 9}, {
+            get(t, k) { out.push("proxy get"); return t[k] },
+            set(t, k, n) { out.push("proxy set", n); t[k] = n; return true }
+        }), "x")
+        update([4, 9], 1)
+        update(new Uint8Array([255]), 0)
+        update(new Float32Array([-0]), 0)
+        update(/z/g, "lastIndex")
         out.join("|")
     `
     compareSlices(source, runInNewContext(source))

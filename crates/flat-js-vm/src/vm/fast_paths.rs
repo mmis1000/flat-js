@@ -2,6 +2,26 @@
 
 use super::*;
 
+impl GlobalHint {
+    /// Validate a cached slot by the live binding name. Deletions clear that
+    /// name and new bindings are appended, even after a deletion.
+    #[inline]
+    fn binding(&mut self, root: GcRef, env: &JsEnv, name: StrRef) -> Option<usize> {
+        if env.names().get(self.slot as usize) == Some(&name) {
+            Some(self.slot as usize)
+        } else if self.absent == Some((root, name, env.len())) {
+            None
+        } else {
+            let found = env.resolve_index(name);
+            match found {
+                Some(i) => self.slot = i as u32,
+                None => self.absent = Some((root, name, env.len())),
+            }
+            found
+        }
+    }
+}
+
 impl Vm {
     /// An ordinary function with no own @@hasInstance inherits the fixed
     /// Function.prototype method. Only walk ordinary objects, and bound the
@@ -119,20 +139,7 @@ impl Vm {
     pub(super) fn fast_get_global(&mut self, name: StrRef) -> Option<JsValue> {
         let hint = &mut self.global_cache[name.0 as usize % GLOBAL_CACHE_LEN];
         let env = self.heap.get_env(self.root_env);
-        let slot = if env.names().get(hint.slot as usize) == Some(&name) {
-            Some(hint.slot as usize)
-        } else if hint.absent == Some((self.root_env, name, env.len())) {
-            // Bindings are only ever appended, so an unchanged length keeps the name absent.
-            None
-        } else {
-            let found = env.resolve_index(name);
-            match found {
-                Some(i) => hint.slot = i as u32,
-                None => hint.absent = Some((self.root_env, name, env.len())),
-            }
-            found
-        };
-        if let Some(slot) = slot {
+        if let Some(slot) = hint.binding(self.root_env, env, name) {
             let flag = env.get_flag(slot);
             if (flag & SLOT_VAR) == 0 {
                 let v = env.get_slot(slot);
@@ -140,19 +147,78 @@ impl Vm {
             }
         }
         let HeapObj::Object(global) = self.heap.get(self.realm.global_obj) else { return None };
-        let key = PropKey::Str(name);
-        let desc = match global.props.at(hint.prop as usize) {
-            Some((k, d)) if *k == key => d,
-            _ => {
-                let i = global.props.position(key)?;
-                hint.prop = i as u32;
-                &global.props.at(i)?.1
-            }
-        };
+        let desc = global.props.get_hinted(name, &mut hint.prop)?;
         match desc.kind {
             PropKind::Data { value, .. } => Some(value),
             PropKind::Accessor { .. } => None,
         }
+    }
+
+    /// Resolve the base of an assignment before evaluating its right-hand
+    /// side. The slow resolver handles object environments and strict
+    /// references with no lexical or variable binding.
+    #[inline(never)]
+    pub(super) fn fast_resolve(&mut self, target: JsValue, key: JsValue) -> Option<JsValue> {
+        let mut cur = target.as_obj()?;
+        let name = key.as_str()?;
+        loop {
+            let HeapObj::Env(env) = self.heap.get(cur) else { return None };
+            if env.with_obj.is_some() || env.indirect.is_some() { return None; }
+            if cur == self.root_env {
+                if self.strict {
+                    self.global_cache[name.0 as usize % GLOBAL_CACHE_LEN].binding(cur, env, name)?;
+                }
+                return Some(JsValue::from_obj(cur));
+            }
+            if env.resolve_index(name).is_some() { return Some(JsValue::from_obj(cur)); }
+            cur = env.parent?;
+        }
+    }
+
+    /// Ordinary writable globals have both a property and, for a global
+    /// `var`, a binding. Resolve again after the right-hand side has run.
+    #[inline(never)]
+    fn fast_set_global(&mut self, binding: bool, name: StrRef, value: JsValue) -> bool {
+        let hint = &mut self.global_cache[name.0 as usize % GLOBAL_CACHE_LEN];
+        let env = self.heap.get_env(self.root_env);
+        if env.indirect.is_some() || env.with_obj.is_some() { return false; }
+        let slot = hint.binding(self.root_env, env, name);
+        if binding {
+            if let Some(i) = slot {
+                let flags = env.get_flag(i);
+                if flags & (SLOT_TDZ | SLOT_FN_NAME | SLOT_FROZEN) != 0 { return false; }
+                if flags & SLOT_VAR == 0 {
+                    self.heap.get_env_mut(self.root_env).set_slot(i, value);
+                    return true;
+                }
+            } else if !self.strict && env.has_deleted() {
+                return false;
+            }
+        }
+        let mirror = slot.filter(|&i| env.get_flag(i) & SLOT_VAR != 0);
+        let HeapObj::Object(global) = self.heap.get_mut(self.realm.global_obj) else { return false };
+        match global.props.get_hinted_mut(name, &mut hint.prop) {
+            Some(PropDesc { kind: PropKind::Data { value: v, writable: true }, .. }) => *v = value,
+            _ => return false,
+        }
+        if let Some(i) = mirror { self.heap.get_env_mut(self.root_env).set_slot(i, value); }
+        true
+    }
+
+    /// Numeric updates can use the same guarded reads and writes as GET/SET.
+    /// An accessor, conversion or failed write resumes at the untouched opcode.
+    #[inline(never)]
+    pub(super) fn fast_update(&mut self, target: JsValue, key: JsValue, op: i32, pc: usize) -> Option<JsValue> {
+        let target = match self.heap.get(target.as_obj()?) {
+            HeapObj::Env(_) => self.fast_resolve(target, key)?,
+            HeapObj::Object(_) | HeapObj::Array(_) | HeapObj::RegExp(_) | HeapObj::TypedArray(_) => target,
+            _ => return None,
+        };
+        let old = self.fast_get(target, key, pc)?;
+        if !old.is_number() { return None; }
+        let delta = if op::is_increment(op) { 1.0 } else { -1.0 };
+        let next = JsValue::from_number(old.to_f64() + delta);
+        self.fast_set(target, key, next, pc).then_some(if op::is_postfix(op) { old } else { next })
     }
 
     /// Data property found on a chain of non-exotic objects; `None` means "take the slow path".
@@ -253,7 +319,7 @@ impl Vm {
     pub(super) fn fast_set(&mut self, target: JsValue, key: JsValue, val: JsValue, pc: usize) -> bool {
         let Some(r) = target.as_obj() else { return false };
         if r == self.realm.global_obj {
-            return false;
+            return key.as_str().is_some_and(|name| self.fast_set_global(false, name, val));
         }
         if key.is_int32() {
             let Ok(idx) = usize::try_from(key.as_i32_unchecked()) else { return false };
@@ -283,7 +349,8 @@ impl Vm {
         }
         let Some(name) = key.as_str() else { return false };
         match self.heap.get_mut(r) {
-            HeapObj::Env(env) if r != self.root_env && env.with_obj.is_none() && env.indirect.is_none() => {
+            HeapObj::Env(_) if r == self.root_env => self.fast_set_global(true, name, val),
+            HeapObj::Env(env) if env.with_obj.is_none() && env.indirect.is_none() => {
                 let Some(i) = env.resolve_index(name) else { return false };
                 if env.get_flag(i) & (SLOT_TDZ | SLOT_FROZEN | SLOT_FN_NAME) != 0 {
                     return false;

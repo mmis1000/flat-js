@@ -618,6 +618,13 @@ impl Vm {
                     push!(JsValue::from_obj(scope));
                     continue;
                 }
+                op::RESOLVE_SCOPE => {
+                    if let Some(base) = self.fast_resolve(self.stack[sp - 2], self.stack[sp - 1]) {
+                        program = active_program!(self);
+                        self.stack[sp - 2] = base;
+                        continue;
+                    }
+                }
                 op::GET_STATIC..=op::GET_STATIC_UNCHECKED_KEEP_CTX => {
                     let idx = self.stack[sp - 1].to_i32_fast() as usize;
                     let depth = self.stack[sp - 2].to_i32_fast() as u32;
@@ -931,6 +938,14 @@ impl Vm {
                             self.stack[sp - 1] = res;
                             continue;
                         }
+                    }
+                }
+                op::POST_FIX_MINUS_MINUS | op::POST_FIX_PLUS_PLUS | op::PREFIX_PLUS_PLUS | op::PREFIX_MINUS_MINUS => {
+                    if let Some(result) = self.fast_update(self.stack[sp - 2], self.stack[sp - 1], op, op_pc) {
+                        program = active_program!(self);
+                        sp -= 1;
+                        self.stack[sp - 1] = result;
+                        continue;
                     }
                 }
                 // Static ++ / -- (postfix & prefix)
