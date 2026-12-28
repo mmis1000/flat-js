@@ -438,16 +438,13 @@ impl Vm {
         };
         if let Some(message) = mismatch {
             self.switch_realm(caller.realm_id);
-            let mut proto = self.realm.type_error_proto;
-            if matches!(caller.kind, FrameType::ProxyConstructCheck) {
-                // Older portable snapshots did not save the dispatching
-                // realm's TypeError prototype in the pending result slot.
-                if let Some(saved) = self.stack[caller.ret_dst].as_obj()
-                    .filter(|p| self.realms.iter().any(|r| r.type_error_proto == *p))
-                {
-                    proto = saved;
-                }
-            }
+            // An older snapshot with an implicit stack length can have
+            // any receiver here, even a different realm's error prototype.
+            let proto = match caller.kind {
+                FrameType::ProxyConstructCheck if caller.restore_sp == caller.ret_dst + 1 =>
+                    self.stack[caller.ret_dst].as_obj().unwrap_or(self.realm.type_error_proto),
+                _ => self.realm.type_error_proto,
+            };
             let err = make_error_obj(
                 &mut self.heap, &mut self.strings, &self.wk,
                 proto, "TypeError",

@@ -772,6 +772,10 @@ impl Vm {
                         if let Some(f) = self.frames.get_mut(before_flen) {
                             if matches!(f.kind, FrameType::Normal) {
                                 f.kind = FrameType::ProxyConstructCheck;
+                                // Explicitly reserve the result slot. Older
+                                // frames used the implicit stack length and
+                                // left the original receiver in that slot.
+                                f.restore_sp = f.ret_dst + 1;
                             }
                         }
                     }

@@ -2,6 +2,27 @@
 
 use super::*;
 
+#[test]
+fn proxy_construct_checks_distinguish_a_saved_prototype_from_an_old_receiver() {
+    let mut vm = Vm::new();
+    vm.create_realm();
+    let local = vm.realm.type_error_proto;
+    let foreign = vm.realms[1].type_error_proto;
+    assert_ne!(local, foreign);
+    for (restore_sp, expected) in [(0, local), (1, foreign)] {
+        vm.reset_execution();
+        // Both images have the same value in slot zero. Only the frame
+        // that reserved it saved a prototype there for the result check.
+        vm.stack[0] = JsValue::from_obj(foreign);
+        vm.enter_plain_frame((0, 0, vm.root_env), JsValue::UNDEFINED, JsValue::UNDEFINED, 1, 0, 0, INVOKE_APPLY);
+        let frame = vm.frames.last_mut().unwrap();
+        frame.kind = FrameType::ProxyConstructCheck;
+        frame.restore_sp = restore_sp;
+        assert!(vm.execute_return(JsValue::NULL).is_some());
+        assert_eq!(vm.heap.proto_of(vm.last_error.as_obj().unwrap()), Some(expected));
+    }
+}
+
 impl Vm {
     pub(super) fn call_depth_error(&mut self) -> JsValue {
         make_error_obj(
