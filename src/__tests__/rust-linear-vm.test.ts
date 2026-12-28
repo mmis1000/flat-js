@@ -580,6 +580,60 @@ test('short calls read live parameters, captures and own data or fall back befor
     expectSameAsNode(source)
 })
 
+test('numeric guards return early only on the selected branch with all fuel accounted for', () => {
+    const source = `
+        const out = []
+        function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2) }
+        function guarded(a, x) { if (x <= 4) return a.p; return 0 }
+        function last(x, x) { return x >= 2 ? x : -1 }
+        const p = { p: 7 }
+        out.push(fib(9), [1, 2, 3, 0, 8, 9, 4, 1].map(x => x < 5 ? x : 22))
+        for (let i = 0; i < 12; ++i) {
+            if (i === 7) Object.defineProperty(p, "p", { get() { out.push("read"); return i } })
+            out.push(guarded(p, i % 6), last(0, i % 4))
+        }
+        out.push(guarded(p, {valueOf() { out.push("convert"); return 3 }}), guarded(p, NaN))
+        try { guarded(p, Symbol()) } catch (e) { out.push(e.name) }
+        out.join("|")
+    `
+    compareSlices(source, runInNewContext(source))
+    expectSameAsNode(source)
+})
+
+test('strict local and computed tail calls release frames while the debugger retains them', () => {
+    for (const fuel of [1, 41, 100_000]) {
+        for (const debug of [false, true]) {
+            const vm = new RustVmSession()
+            vm.exp.vm_set_limits(0, 16, 500_000_000, 400_000_000)
+            const exp = vm.exp as typeof vm.exp & { vm_set_debug_enabled(handle: number, enabled: number): void }
+            exp.vm_set_debug_enabled(0, +debug)
+            vm.loadSource(`
+                (function() {
+                    "use strict"
+                    function f(n, v) {
+                        if (!n) return this === undefined && v
+                        return n % 2 ? f(n - 1, v + 1) : (0, g)(n - 1, v + 1)
+                    }
+                    const g = (n, v) => (n % 3 ? f : forward)(n, v)
+                    function forward(n, v) { return f(n, v) }
+                    function nested(n) { return n > 0 ? nested(n - 1) + 1 : 0 }
+                    function cleanup(n) { if (n) try { return cleanup(n - 1) } finally { ++count } }
+                    let count = 0
+                    const out = []
+                    for (const fn of [f, f.bind(null), new Proxy(f, {}), nested, cleanup]) {
+                        try { out.push(fn(120, 3)) } catch (e) { out.push(e.name) }
+                    }
+                    out.push(count > 0)
+                    return out.join()
+                })()
+            `)
+            const value = debug ? 'RangeError' : '123'
+            expect(vm.runToCompletion(fuel)).toBe([value, value, value, 'RangeError', 'RangeError', true].join())
+            vm.dispose()
+        }
+    }
+})
+
 test('a short call still observes the depth limit after warming up', () => {
     for (const fuel of [1, 100_000]) {
         const vm = new RustVmSession()

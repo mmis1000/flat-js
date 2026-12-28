@@ -863,7 +863,9 @@ impl Vm {
                         (JsValue::UNDEFINED, arg_start - 1)
                     };
                     let mut callee = self.stack[arg_start - 1];
-                    let mut resolved = op == op::CALL_RESOLVED;
+                    // Locally bound and computed calls can be in tail position
+                    // just like calls through a property reference.
+                    let mut allow_tail = true;
                     let target = callee.as_obj().map(|r| self.heap.get(r));
                     if let Some(HeapObj::NativeFn(f)) = target {
                         if f.realm_id == self.cur_realm_id && self.pending_new_target.is_none() && self.native_depth < MAX_NATIVE_DEPTH {
@@ -874,7 +876,7 @@ impl Vm {
                                 this_val = self.stack[arg_start + 1];
                                 arg_start += 2;
                                 count -= 2;
-                                resolved = false;
+                                allow_tail = false;
                             } else if let Some(result) = self.fast_leaf_call(callee, this_val, arg_start, count) {
                                 program = active_program!(self);
                                 sp = ret_dst + 1;
@@ -904,7 +906,7 @@ impl Vm {
                         }
                     }
                     if !watch_pc {
-                        if let Some((v, rest)) = self.try_leaf(callee, this_val, arg_start, count, fuel, resolved.then_some(pc)) {
+                        if let Some((v, rest)) = self.try_leaf(callee, this_val, arg_start, count, fuel, allow_tail.then_some(pc)) {
                             fuel = rest;
                             sp = ret_dst + 1;
                             self.stack[ret_dst] = v;
@@ -918,7 +920,7 @@ impl Vm {
                     self.pc = pc;
                     self.sp = sp - 1;
                     self.scope = scope;
-                    if (resolved && self.try_replace_function(callee, this_val, arg_start, count))
+                    if (allow_tail && self.try_replace_function(callee, this_val, arg_start, count))
                         || self.try_enter_plain_function(callee, this_val, arg_start, count, ret_dst)
                     {
                         sync_from_self!();

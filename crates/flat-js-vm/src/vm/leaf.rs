@@ -98,9 +98,16 @@ enum Operand {
 }
 
 #[derive(Clone, Copy)]
+enum Expression {
+    Value,
+    Binary(Operand, i32),
+    EarlyReturn { parameter: u8, comparison: i32, limit: i32 },
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct Leaf {
     left: Operand,
-    right: Option<(Operand, i32)>,
+    expression: Expression,
     assignment: bool,
     discard: bool,
     fuel: u32,
@@ -144,6 +151,21 @@ impl Leaf {
             }
             _ => None,
         };
+        let prologue = ((body - entry) / 2) as u32 + 1;
+        if hints.get(body) == Some(&program::Hint::CompareBranch) && code[body + 3] == 0 && code[body + 10] == op::JUMP_IF_NOT {
+            // A guard can lead directly to a return, or jump to the shared
+            // return at the end of a conditional expression. Only the first
+            // arm is known. A false comparison leaves the whole call intact.
+            let parameter = slots.iter().rposition(|&slot| slot as i32 == code[body + 5])? as u8;
+            let (left, pc, read) = operand(body + 11)?;
+            let jump = match code[pc..] {
+                [op::RETURN, ..] => 0,
+                [op::LITERAL, end, op::JUMP, ..] if end > pc as i32 && code.get(end as usize) == Some(&op::RETURN) => 2,
+                _ => return None,
+            };
+            let expression = Expression::EarlyReturn { parameter, comparison: code[body + 9], limit: code[body + 8] };
+            return Some(Self { left, expression, assignment: false, discard: false, fuel: prologue + 7 + read + jump + 1 });
+        }
         let assignment = matches!(code.get(body + 4), Some(&op::GET_STATIC_KEEP_CTX | &op::GET_STATIC_UNCHECKED_KEEP_CTX))
             && matches!(code[body..], [op::LITERAL, d, op::LITERAL, i, ..] if d > 0 && i >= 0);
         let (left, pc, count) = if assignment {
@@ -151,10 +173,10 @@ impl Leaf {
         } else {
             operand(body)?
         };
-        let mut fuel = ((body - entry) / 2) as u32 + 1 + count;
+        let mut fuel = prologue + count;
         let mut discard = false;
-        let right = if !assignment && code.get(pc) == Some(&op::RETURN) {
-            None
+        let expression = if !assignment && code.get(pc) == Some(&op::RETURN) {
+            Expression::Value
         } else {
             let (rhs, pc, count) = operand(pc)?;
             let op = match code[pc..] {
@@ -168,9 +190,9 @@ impl Leaf {
                 _ => return None,
             };
             fuel += count + 1;
-            Some((rhs, op))
+            Expression::Binary(rhs, op)
         };
-        Some(Self { left, right, assignment, discard, fuel: fuel + 1 })
+        Some(Self { left, expression, assignment, discard, fuel: fuel + 1 })
     }
 
     #[inline(always)]
@@ -195,10 +217,14 @@ impl Leaf {
             }
             Operand::ThisProperty(name) => property(receiver, name),
         };
-        let left = read(self.left)?;
-        let value = match self.right {
-            Some((rhs, op)) => fast_number_binop(op, left, read(rhs)?)?,
-            None => left,
+        let value = match self.expression {
+            Expression::Value => read(self.left)?,
+            Expression::Binary(rhs, op) => fast_number_binop(op, read(self.left)?, read(rhs)?)?,
+            Expression::EarlyReturn { parameter, comparison, limit } => {
+                let arg = *args.get(parameter as usize)?;
+                if !fast_number_binop(comparison, arg, JsValue::from_i32(limit))?.as_bool_unchecked() { return None; }
+                read(self.left)?
+            }
         };
         if self.assignment {
             let Operand::Outer(depth, slot) = self.left else { return None };

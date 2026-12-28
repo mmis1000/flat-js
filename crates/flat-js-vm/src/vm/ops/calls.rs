@@ -179,7 +179,7 @@ impl Vm {
                         CallOutcome::Throw(err) => retry_or_throw!(err, callee, count),
                     }
                 }
-                op::CALL_RESOLVED | op::CALL_AS_EVAL_RESOLVED => {
+                op::CALL_VALUE | op::CALL_RESOLVED | op::CALL_AS_EVAL_RESOLVED => {
                     let count = self.stack[sp - 1].to_i32_fast() as usize;
                     let arg_start = sp - 1 - count;
                     let callee = self.stack[arg_start - 1];
@@ -204,9 +204,11 @@ impl Vm {
                         }
                     }
                     sp -= 1;
-                    let target = self.stack[arg_start - 3];
-                    let ret_dst = arg_start - 3;
-                    let this_for_call = self.call_receiver(target);
+                    let (this_for_call, ret_dst) = if op == op::CALL_VALUE {
+                        (JsValue::UNDEFINED, arg_start - 1)
+                    } else {
+                        (self.call_receiver(self.stack[arg_start - 3]), arg_start - 3)
+                    };
                     sync_to_self!();
                     if let Some(outcome) = self.try_tail_call(callee, this_for_call, arg_start, count) {
                         match outcome {
@@ -252,40 +254,6 @@ impl Vm {
                     let ret_dst = arg_start - 1;
                     sync_to_self!();
                     match self.invoke_callable(callee, JsValue::UNDEFINED, arg_start, count, ret_dst, INVOKE_CONSTRUCT, false) {
-                        CallOutcome::EnteredFrame | CallOutcome::Returned => sync_from_self!(),
-                        CallOutcome::HostCall(id) => return StepResult::HostCall(id),
-                        CallOutcome::CompileRequest => return StepResult::CompileRequest,
-                        CallOutcome::Throw(err) => retry_or_throw!(err, callee, count),
-                    }
-                }
-                op::CALL_VALUE => {
-                    let count = self.stack[sp - 1].to_i32_fast() as usize;
-                    let arg_start = sp - 1 - count;
-                    let callee = self.stack[arg_start - 1];
-                    if count > 0 && self.stack[arg_start].is_obj() {
-                        if let Some(cr) = callee.as_obj() {
-                            if let HeapObj::NativeFn(nf) = self.heap.get(cr) {
-                                let hint = match nf.id {
-                                    B_NUMBER_CTOR | B_BIGINT_CTOR => Some("number"),
-                                    _ => None,
-                                };
-                                if let Some(h) = hint {
-                                    sync_to_self!();
-                                    match self.coerce_object_at(arg_start, h, op_pc) {
-                                        CoerceOutcome::Ready => {}
-                                        CoerceOutcome::Called => { sync_from_self!(); continue; }
-                                        CoerceOutcome::HostCall(id) => return StepResult::HostCall(id),
-                                        CoerceOutcome::CompileRequest => return StepResult::CompileRequest,
-                                        CoerceOutcome::Throw(err) => { sync_from_self!(); handle_throw!(err); }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    sp -= 1;
-                    let ret_dst = arg_start - 1;
-                    sync_to_self!();
-                    match self.invoke_callable(callee, JsValue::UNDEFINED, arg_start, count, ret_dst, INVOKE_APPLY, false) {
                         CallOutcome::EnteredFrame | CallOutcome::Returned => sync_from_self!(),
                         CallOutcome::HostCall(id) => return StepResult::HostCall(id),
                         CallOutcome::CompileRequest => return StepResult::CompileRequest,
