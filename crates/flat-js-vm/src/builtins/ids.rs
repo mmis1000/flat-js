@@ -500,6 +500,10 @@ pub const B_VM_REPLACE_TEXT: u16 = 410;
 pub const B_VM_SLOT_OF: u16 = 467;
 /// `regexpPattern(R)`: the pattern as it was given, or undefined
 pub const B_VM_REGEXP_PATTERN: u16 = 503;
+/// `mergeNext(state, items, scratch, order)` advances the stable sort between calls of the comparator.
+pub const B_VM_MERGE_NEXT: u16 = 506;
+/// `sortCopy(list, array, mode)` collects or installs a complete list of plain elements.
+pub const B_VM_SORT_COPY: u16 = 507;
 pub const B_SAB_GROWABLE_GET: u16 = 468;
 pub const B_SAB_MAX_BYTE_LENGTH_GET: u16 = 469;
 pub const B_AB_TRANSFER_FIXED: u16 = 470;

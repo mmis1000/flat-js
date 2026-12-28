@@ -204,7 +204,7 @@ if (taProto && taProto !== Object.prototype) {
         }
         let items = rawList();
         for (let i = 0; i < len; i++) items[i] = this[i];
-        items = mergeSort(items, len, (a, b) => +comparefn(a, b));
+        items = mergeSort(items, len, comparefn);
         for (let i = 0; i < len; i++) this[i] = items[i];
         return this;
     }, 1);

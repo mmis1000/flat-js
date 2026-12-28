@@ -13,7 +13,7 @@ impl Vm {
         let id = f.id;
         let args = &self.stack[start..start + count];
         match id {
-            B_VM_NEXT_PRESENT_INDEX | B_VM_PREV_PRESENT_INDEX | B_VM_CREATE_DATA
+            B_VM_NEXT_PRESENT_INDEX | B_VM_PREV_PRESENT_INDEX | B_VM_CREATE_DATA | B_VM_MERGE_NEXT
             | B_VM_IS_OBJ | B_VM_IS_CALLABLE | B_VM_RECORD_OF
             | B_NUMBER_IS_NAN | B_NUMBER_IS_FINITE | B_NUMBER_IS_INTEGER | B_NUMBER_IS_SAFE_INTEGER => {}
             B_MAP_GET..=B_MAP_CLEAR if matches!(receiver.as_obj().map(|r| self.heap.get(r)), Some(HeapObj::Map(_))) => {}

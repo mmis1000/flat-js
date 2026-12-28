@@ -82,6 +82,9 @@ const vmNextPresentIndex = __vm__.nextPresentIndex;
 const vmPrevPresentIndex = __vm__.prevPresentIndex;
 const vmSortTypedArray = __vm__.sortTypedArray;
 const vmSortPrimitives = __vm__.sortPrimitives;
+const vmMergeNext = __vm__.mergeNext;
+const vmSortCopy = __vm__.sortCopy;
+const SORT_COLLECT = 0, SORT_SET = 1, SORT_CREATE = 2;
 
 function def(obj, name, fn, len) {
     vmDefineBuiltin(obj, name, fn, len, false);
@@ -170,7 +173,10 @@ function toBigInt(v) {
 const vmCreateData = __vm__.createData;
 const nativeIsEnumerable = Object.prototype.propertyIsEnumerable;
 function createData(O, k, value) {
-    if (!vmCreateData(O, k, value)) full.defineProperty(O, k, { __proto__: null, value, writable: true, enumerable: true, configurable: true });
+    if (!vmCreateData(O, k, value)) return defineData(O, k, value);
+}
+function defineData(O, k, value) {
+    full.defineProperty(O, k, { __proto__: null, value, writable: true, enumerable: true, configurable: true });
 }
 // GetPrototypeFromConstructor
 function protoFor(newTarget, defaultProto) {
@@ -235,29 +241,16 @@ const rawSetProto = Object.setPrototypeOf;
 function rawList() {
     return rawSetProto([], null);
 }
-// Sort the first `n` entries of a raw list; returns the list with the result
+// Only the comparison and ToNumber can run script. Keep both calls on the VM stack.
 function mergeSort(arr, n, cmp) {
-    let from = arr;
-    let to = rawList();
-    for (let width = 1; width < n; width *= 2) {
-        for (let left = 0; left < n; left += 2 * width) {
-            const mid = left + width < n ? left + width : n;
-            const right = left + 2 * width < n ? left + 2 * width : n;
-            let i = left;
-            let j = mid;
-            let k = left;
-            while (i < mid && j < right) {
-                if (cmp(from[i], from[j]) > 0) to[k++] = from[j++];
-                else to[k++] = from[i++];
-            }
-            while (i < mid) to[k++] = from[i++];
-            while (j < right) to[k++] = from[j++];
-        }
-        const swap = from;
-        from = to;
-        to = swap;
+    if (n < 2) return arr;
+    const state = rawList();
+    const scratch = rawList();
+    let order = 0;
+    while (vmMergeNext(state, arr, scratch, order)) {
+        order = +cmp(state[0], state[1]);
     }
-    return from;
+    return state[0];
 }
 // Sorts the values of `obj`; `undefined` goes last and holes are left out or read as undefined
 function sortedValues(obj, len, comparefn, skipHoles) {
@@ -265,16 +258,21 @@ function sortedValues(obj, len, comparefn, skipHoles) {
     const isDefault = comparefn === undefined;
     let n = 0;
     let undefCount = 0;
-    for (let i = 0; i < len; i++) {
-        if (skipHoles && !(i in obj)) continue;
-        const v = obj[i];
-        if (v === undefined) undefCount++;
-        else items[n++] = v;
+    if (vmSortCopy(items, obj, SORT_COLLECT)) {
+        n = len;
+    } else {
+        let i = 0, v;
+        for (; i < len; i++) {
+            if (skipHoles && !(i in obj)) continue;
+            v = obj[i];
+            if (v === undefined) undefCount++;
+            else items[n++] = v;
+        }
     }
     // Only objects and symbols need the comparison function here: their text is up to the program
     const list = isDefault && vmSortPrimitives(items, n)
         ? items
-        : mergeSort(items, n, isDefault ? defaultCompare : (a, b) => +comparefn(a, b));
+        : mergeSort(items, n, isDefault ? defaultCompare : comparefn);
     for (let i = 0; i < undefCount; i++) list[n++] = undefined;
     list.length = n;
     return list;

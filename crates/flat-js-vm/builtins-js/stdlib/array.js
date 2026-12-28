@@ -9,6 +9,7 @@ def(arrProto, "sort", function sort(comparefn) {
     const len = toLength(obj.length);
     const list = sortedValues(obj, len, comparefn, true);
     const n = list.length;
+    if (n === len && vmSortCopy(list, obj, SORT_SET)) return obj;
     for (let i = 0; i < n; i++) obj[i] = list[i];
     for (let i = n; i < len; i++) delete obj[i];
     return obj;
@@ -22,7 +23,11 @@ def(arrProto, "toSorted", function toSorted(comparefn) {
     const len = toLength(obj.length);
     const out = arrayCreate(len);
     const list = sortedValues(obj, len, comparefn, false);
-    for (let i = 0; i < len; i++) createData(out, i, list[i]);
+    if (vmSortCopy(list, out, SORT_CREATE)) return out;
+    let i = 0;
+    for (; i < len; i++) {
+        if (!vmCreateData(out, i, list[i])) defineData(out, i, list[i]);
+    }
     return out;
 });
 
@@ -369,10 +374,10 @@ def(arrProto, "forEach", function forEach(callbackfn) {
     const len = toLength(O.length);
     if (!isCallable(callbackfn)) throw new TypeErrorCtor("Callback is not a function");
     const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
-    for (let k = 0; k < len; k++) {
-        k = vmNextPresentIndex(O, k, len);
-        if (k >= len) break;
+    let k = 0;
+    for (; k < len; k++) {
         if (k in O) vmCall(callbackfn, thisArg, O[k], k, O);
+        else k = vmNextPresentIndex(O, k + 1, len) - 1;
     }
 }, 1);
 
@@ -410,13 +415,14 @@ def(arrProto, "map", function map(callbackfn) {
     if (!isCallable(callbackfn)) throw new TypeErrorCtor("Callback is not a function");
     const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
     const A = arraySpeciesCreate(O, len);
-    for (let k = 0; k < len; k++) {
-        k = vmNextPresentIndex(O, k, len);
-        if (k >= len) break;
+    // A callback can delete or replace any element. Check its presence on
+    // each visit and only search for a run of holes after seeing the first.
+    let k = 0, v;
+    for (; k < len; k++) {
         if (k in O) {
-            const v = vmCall(callbackfn, thisArg, O[k], k, O);
-            createData(A, k, v);
-        }
+            v = vmCall(callbackfn, thisArg, O[k], k, O);
+            if (!vmCreateData(A, k, v)) defineData(A, k, v);
+        } else k = vmNextPresentIndex(O, k + 1, len) - 1;
     }
     return A;
 }, 1);
@@ -428,17 +434,15 @@ def(arrProto, "filter", function filter(callbackfn) {
     if (!isCallable(callbackfn)) throw new TypeErrorCtor("Callback is not a function");
     const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
     const A = arraySpeciesCreate(O, 0);
-    let to = 0;
-    for (let k = 0; k < len; k++) {
-        k = vmNextPresentIndex(O, k, len);
-        if (k >= len) break;
+    let to = 0, k = 0, v;
+    for (; k < len; k++) {
         if (k in O) {
-            const v = O[k];
+            v = O[k];
             if (vmCall(callbackfn, thisArg, v, k, O)) {
-                createData(A, to, v);
+                if (!vmCreateData(A, to, v)) defineData(A, to, v);
                 to++;
             }
-        }
+        } else k = vmNextPresentIndex(O, k + 1, len) - 1;
     }
     return A;
 }, 1);
@@ -449,10 +453,10 @@ def(arrProto, "every", function every(callbackfn) {
     const len = toLength(O.length);
     if (!isCallable(callbackfn)) throw new TypeErrorCtor("Callback is not a function");
     const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
-    for (let k = 0; k < len; k++) {
-        k = vmNextPresentIndex(O, k, len);
-        if (k >= len) break;
-        if (k in O && !vmCall(callbackfn, thisArg, O[k], k, O)) return false;
+    let k = 0;
+    for (; k < len; k++) {
+        if (!(k in O)) k = vmNextPresentIndex(O, k + 1, len) - 1;
+        else if (!vmCall(callbackfn, thisArg, O[k], k, O)) return false;
     }
     return true;
 }, 1);
@@ -463,10 +467,10 @@ def(arrProto, "some", function some(callbackfn) {
     const len = toLength(O.length);
     if (!isCallable(callbackfn)) throw new TypeErrorCtor("Callback is not a function");
     const thisArg = arguments.length >= 2 ? arguments[1] : undefined;
-    for (let k = 0; k < len; k++) {
-        k = vmNextPresentIndex(O, k, len);
-        if (k >= len) break;
-        if (k in O && vmCall(callbackfn, thisArg, O[k], k, O)) return true;
+    let k = 0;
+    for (; k < len; k++) {
+        if (!(k in O)) k = vmNextPresentIndex(O, k + 1, len) - 1;
+        else if (vmCall(callbackfn, thisArg, O[k], k, O)) return true;
     }
     return false;
 }, 1);
@@ -516,9 +520,8 @@ def(arrProto, "reduce", function reduce(callbackfn) {
         if (!found) throw new TypeErrorCtor("Reduce of empty array with no initial value");
     }
     for (; k < len; k++) {
-        k = vmNextPresentIndex(O, k, len);
-        if (k >= len) break;
         if (k in O) acc = callbackfn(acc, O[k], k, O);
+        else k = vmNextPresentIndex(O, k + 1, len) - 1;
     }
     return acc;
 }, 1);

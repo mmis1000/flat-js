@@ -15,6 +15,16 @@ pub(super) fn call_internal(
 ) -> Result<JsValue, JsValue> {
     let arg = |i: usize| args.get(i).copied().unwrap_or(JsValue::UNDEFINED);
     match id {
+        B_VM_SORT_COPY => Ok(JsValue::from_bool(match (arg(0).as_obj(), arg(1).as_obj()) {
+            (Some(list), Some(array)) => crate::sort::copy_elements(heap, list, array, arg(2).to_i32_fast()),
+            _ => false,
+        })),
+        B_VM_MERGE_NEXT => {
+            let mut merge = || crate::sort::merge_next(heap, arg(0).as_obj()?, arg(1).as_obj()?, arg(2).as_obj()?, arg(3));
+            merge().map(JsValue::from_bool).ok_or_else(|| make_error_obj(
+                heap, strings, wk, realm.type_error_proto, "TypeError", "Invalid merge state",
+            ))
+        }
         B_VM_BUILTIN_TAG => {
             let Some(r) = arg(0).as_obj() else { return Ok(JsValue::UNDEFINED) };
             let tag = if array_through_proxies(r, heap, strings, wk, realm)? {
@@ -446,6 +456,8 @@ pub fn make_stdlib_internals(
     def_method(heap, strings, function_proto, obj, "prevPresentIndex", B_VM_PREV_PRESENT_INDEX, 2);
     def_method(heap, strings, function_proto, obj, "sortTypedArray", B_VM_SORT_TYPED_ARRAY, 1);
     def_method(heap, strings, function_proto, obj, "sortPrimitives", B_VM_SORT_PRIMITIVES, 2);
+    def_method(heap, strings, function_proto, obj, "mergeNext", B_VM_MERGE_NEXT, 4);
+    def_method(heap, strings, function_proto, obj, "sortCopy", B_VM_SORT_COPY, 3);
     def_method(heap, strings, function_proto, obj, "boundTarget", B_VM_BOUND_TARGET, 1);
     def_method(heap, strings, function_proto, obj, "setFallback", B_VM_SET_FALLBACK, 3);
     def_method(heap, strings, function_proto, obj, "realmProto", B_VM_REALM_PROTO, 2);

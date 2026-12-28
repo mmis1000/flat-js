@@ -251,6 +251,33 @@ test('warm constructor calls observe changes of prototype and new.target and res
     expectSameAsNode(source)
 })
 
+test('merge comparisons can reenter sorting and throw during conversion', () => {
+    const source = `
+        const out = []
+        for (const n of [0, 1, 2, 3, 4, 7, 9, 13, 16, 17]) {
+            const a = Array.from({length:n}, (_, i) => ({k: (i * 7) % 4, i}))
+            const sorted = a.toSorted((x, y) => ({ valueOf() { return x.k - y.k } }))
+            out.push(sorted.map(o => o.i).join())
+        }
+        const a = [3, , 1, undefined, 2, 1]
+        let once = true
+        a.sort((x, y) => {
+            if (once) {
+                once = false
+                a[0] = 77
+                out.push(new Int16Array([4, 0, 3]).sort((x, y) => y - x).join())
+            }
+            return x - y
+        })
+        out.push(a.join(), 4 in a, 5 in a)
+        try { a.sort(() => 1n) } catch (e) { out.push(e.name) }
+        out.push(a.toSorted(() => NaN).join(), a.join())
+        out.join("/")
+    `
+    compareSlices(source, runInNewContext(source))
+    expectSameAsNode(source)
+})
+
 test('single steps read fresh and cached literals across eval and generator calls', () => {
     const source = `
         function values() {
@@ -380,6 +407,61 @@ test.each([
             if (i === 3) { delete a[4]; Object.defineProperty(proto, "4", { get() { return 14 } }) }
         })
         out.join()
+    `],
+    ['callbacks preserve hole checks, mutation order and species hooks', `
+        const log = []
+        class A extends Array {
+            static get [Symbol.species]() {
+                return function(n) {
+                    log.push("created:" + n)
+                    return new Proxy([], {defineProperty(o, k, d) {
+                        log.push("set:" + k)
+                        return Reflect.defineProperty(o, k, d)
+                    }})
+                }
+            }
+        }
+        for (const name of ["map", "filter", "forEach", "some", "every", "reduce"]) {
+            const a = new A(1, 2, 3, 4, 5)
+            delete a[1]
+            const target = new Proxy(a, {has(o,k){log.push("has:" + k);return k in o}})
+            function cb(v, i) {
+                log.push(v)
+                if (i === 0) { delete a[2]; a[0] = 8; a[3] = 14; a.push(6) }
+                return name !== "some"
+            }
+            const result = name === "reduce" ? target.reduce((s,v,i)=>s+cb(v,i),0) : target[name](cb)
+            log.push(String(result))
+        }
+        log.join("/")
+    `],
+    ['sort checks the destination again after comparison', `
+        "use strict"
+        const log = []
+        for (const mode of ["getter", "setter", "frozen", "shorter", "longer"]) {
+            const a = [3, 2, 1]
+            let changed = false
+            try {
+                a.sort((x, y) => {
+                    if (!changed) {
+                        changed = true
+                        if (mode === "getter") Object.defineProperty(a, 1, {get() {return 42}})
+                        if (mode === "setter") {
+                            delete a[1]
+                            Object.setPrototypeOf(a, Object.create(Array.prototype, {1:{set(x){log.push("setter",x)}}}))
+                        }
+                        if (mode === "frozen") Object.freeze(a)
+                        if (mode === "shorter") a.length = 1
+                        if (mode === "longer") a.push(77)
+                    }
+                    return x - y
+                })
+            } catch (e) { log.push(e.name) }
+            log.push(a.join(), Object.hasOwn(a, 1))
+        }
+        const pairs = [{id:1}, {id:2}, {id:3}, {id:4}, {id:5}]
+        log.push(pairs.toSorted(() => -0).map(v=>v.id).join())
+        log.join("/")
     `],
     ['resizable and detached views, conversions and numeric kinds', `
         const buf = new ArrayBuffer(8, {maxByteLength:16})

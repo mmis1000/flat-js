@@ -1,4 +1,4 @@
-//! `sort` without a comparison function, where no code of the script can run.
+//! The parts of sorting that cannot call the script.
 
 use core::cmp::Ordering;
 
@@ -6,6 +6,104 @@ use crate::builtins::{f16_bits_to_f64, value_to_string, WellKnownStrings};
 use crate::heap::{Heap, HeapObj, JsString, StringPool, TypedArrayKind};
 use crate::limits::{self, Exceeded};
 use crate::value::{js_number_to_string, GcRef, JsValue, StrRef};
+
+/// The list is private to sortedValues. Collect before calling the comparator,
+/// then check the destination again after the last conversion of its result.
+pub(crate) fn copy_elements(heap: &mut Heap, list: GcRef, array: GcRef, mode: i32) -> bool {
+    let (HeapObj::Array(raw), HeapObj::Array(a)) = (heap.get(list), heap.get(array)) else { return false };
+    if list == array || raw.proto.is_some() || raw.props.is_some() || raw.sparse.is_some()
+        || a.props.is_some() || a.sparse.is_some()
+    {
+        return false;
+    }
+    if mode == 0 {
+        // Undefined values are counted separately from the values being sorted.
+        if !raw.elements.is_empty() || !limits::fits(a.elements.len() * size_of::<JsValue>())
+            || limits::scanned(&a.elements).iter().any(|v| v.is_empty() || v.is_undefined())
+        {
+            return false;
+        }
+        limits::copied(a.elements.len());
+        let elements = a.elements.clone();
+        let HeapObj::Array(raw) = heap.get_mut(list) else { unreachable!() };
+        raw.elements = elements;
+    } else {
+        // sort writes through [[Set]] and must not skip an inherited setter.
+        // toSorted creates own data properties on its fresh result.
+        if !a.extensible || raw.elements.len() != a.elements.len()
+            || mode == 1 && limits::scanned(&a.elements).iter().any(|v| v.is_empty())
+        {
+            return false;
+        }
+        let HeapObj::Array(raw) = heap.get_mut(list) else { unreachable!() };
+        let elements = core::mem::take(&mut raw.elements);
+        let HeapObj::Array(a) = heap.get_mut(array) else { unreachable!() };
+        a.elements = elements;
+    }
+    true
+}
+
+/// Resume a bottom-up merge at the last comparison. The two lists and the
+/// cursor live on the JS heap so a callback may suspend or save the VM.
+/// On true the first slots hold the next pair. On false slot zero is the result.
+pub(crate) fn merge_next(heap: &mut Heap, state: GcRef, items: GcRef, scratch: GcRef, order: JsValue) -> Option<bool> {
+    let [cursor, a, b] = heap.raw_lists_mut([state, items, scratch])?;
+    let n = a.len();
+    if n < 2 || !order.is_number() { return None; }
+    let mut compared = !cursor.is_empty();
+    let (mut width, mut left, mut i, mut j) = if compared {
+        if cursor.len() != 6 || b.len() != n { return None; }
+        let index = |k: usize| cursor[k].to_f64() as usize;
+        (index(2), index(3), index(4), index(5))
+    } else {
+        if !limits::fits(n * size_of::<JsValue>()) {
+            limits::exceed(Exceeded::Memory);
+            return Some(false);
+        }
+        limits::copied(n);
+        b.resize(n, JsValue::UNDEFINED);
+        cursor.resize(6, JsValue::UNDEFINED);
+        (1, 0, 0, 1)
+    };
+    if !width.is_power_of_two() || left >= n { return None; }
+    loop {
+        let even = width.trailing_zeros() % 2 == 0;
+        if width >= n {
+            cursor[0] = JsValue::from_obj(if even { items } else { scratch });
+            return Some(false);
+        }
+        let (src, dst) = if even { (&*a, &mut *b) } else { (&*b, &mut *a) };
+        let mid = (left + width).min(n);
+        let right = (mid + width).min(n);
+        if compared {
+            if i < left || i >= mid || j < mid || j >= right { return None; }
+            let k = i + (j - mid);
+            // A tie, including NaN, picks the earlier item.
+            let next = if order.to_f64() > 0.0 { &mut j } else { &mut i };
+            dst[k] = src[*next];
+            *next += 1;
+            compared = false;
+        }
+        if i < mid && j < right {
+            cursor[0] = src[i];
+            cursor[1] = src[j];
+            for (slot, value) in cursor[2..].iter_mut().zip([width, left, i, j]) {
+                *slot = JsValue::from_number(value as f64);
+            }
+            return Some(true);
+        }
+        let tail = if i < mid { &src[i..mid] } else { &src[j..right] };
+        limits::copied(tail.len());
+        dst[right - tail.len()..right].copy_from_slice(tail);
+        left = right;
+        if left == n {
+            width *= 2;
+            left = 0;
+        }
+        i = left;
+        j = (left + width).min(n);
+    }
+}
 
 /// Count the work before it starts, since a sort cannot stop half way. False means that the run is over.
 fn allowed(len: usize, unit: u64, bytes: usize) -> bool {

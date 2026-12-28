@@ -2667,6 +2667,22 @@ impl Heap {
         self.writable_slot(r).obj = Some(obj);
     }
 
+    /// Private arrays used by a built-in. As with get_mut, an old array
+    /// receiving a new value needs tracing on the next young collection.
+    pub(crate) fn raw_lists_mut<const N: usize>(&mut self, lists: [GcRef; N]) -> Option<[&mut Vec<JsValue>; N]> {
+        let slots = self.slots.get_disjoint_mut(lists.map(|r| r.0 as usize)).ok()?;
+        if !slots.iter().all(|s| matches!(s.obj.as_ref(), Some(HeapObj::Array(a))
+            if a.proto.is_none() && a.props.is_none() && a.sparse.is_none() && a.extensible))
+        {
+            return None;
+        }
+        Some(slots.map(|slot| {
+            slot.changed = true;
+            let Some(HeapObj::Array(a)) = slot.obj.as_mut() else { unreachable!() };
+            &mut a.elements
+        }))
+    }
+
     /// Borrow both sides of a copy only when the backing stores are distinct. Two
     /// SharedArrayBuffer objects can refer to the same bytes even in different slots.
     pub(crate) fn distinct_buffers(&mut self, from: GcRef, to: GcRef) -> Option<(&[u8], &mut [u8])> {

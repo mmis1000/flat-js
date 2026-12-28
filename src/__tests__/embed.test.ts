@@ -1272,6 +1272,28 @@ describe('the time zone', () => {
 })
 
 describe('snapshots', () => {
+    test.each(kinds)('a merge can pause in a comparator and resume without replay (%s)', async (_, portable) => {
+        const session = start()
+        session.injectHostFunction('order')
+        session.onHostCall(() => {})
+        session.evaluate(`
+            let n = 0
+            const compare = (a, b) => ++n === 4 ? host__order(a.k, b.k) : a.k - b.k
+            const items = [3,1,3,0,2,1,0].map((k, i) => ({ k, i }))
+            items.sort(compare).map(o => o.i)
+        `).catch(() => {})
+        await until(() => session.pendingHostCalls.length === 1)
+        const image = session.snapshot({ portable })
+        session.close()
+        const copy = restoreSession(image)
+        open.push(copy)
+        const [{ callId, args }] = copy.pendingHostCalls
+        const [a, b] = args as number[]
+        copy.resolveHostCall(callId, a - b)
+        await expect(copy.unfinished[0]).resolves.toEqual([3, 6, 1, 5, 4, 0, 2])
+        expect(copy.pendingHostCalls).toHaveLength(0)
+    })
+
     test.each(kinds)('keep pending calls, timers, modules and evaluations (%s)', async (_, portable) => {
         jest.useFakeTimers()
         const options: NodeOptions = { globals: true, modules: { load: () => 'export const m = { n: 1 }' } }
