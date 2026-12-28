@@ -747,6 +747,10 @@ impl Vm {
             self.ensure_stack(stage_base + 4);
             self.stack[stage_base] = JsValue::from_obj(p_target);
             if invoke_type == INVOKE_CONSTRUCT {
+                // ProxyConstructCheck owns the result slot until the trap
+                // returns. Keep its error prototype there across pauses.
+                // Reflect.construct can return to a different realm.
+                self.stack[ret_dst] = JsValue::from_obj(self.realm.type_error_proto);
                 self.stack[stage_base + 1] = JsValue::from_obj(args_arr);
                 self.stack[stage_base + 2] = eff_new_target;
             } else {

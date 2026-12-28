@@ -2369,6 +2369,28 @@ describe('Rust linear-memory Wasm VM conformance', () => {
             }
         })
 
+        test.each([1, 100_000])('proxy dispatch finishes after a native getter or construct trap pauses with fuel %i', fuel => {
+            let reads = 0
+            const vm = new RustVmSession(undefined, { now: () => ++reads })
+            vm.loadSource(`
+                const Target = function() {return 99}
+                const getter = (name, get) => Object.defineProperty({}, name, {get})
+                const attempt = f => {try {return String(f())} catch (e) {return e.name}}
+                const out = [
+                    attempt(() => new Proxy(Target, getter("apply", Date.now))(1)),
+                    attempt(() => new (new Proxy(Target, getter("construct", Date.now)))()),
+                    attempt(() => new (new Proxy(Target, {construct: Date.now}))()),
+                    attempt(() => new (new Proxy(Target, {get construct() {return Date.now}}))()),
+                    attempt(() => new Proxy(Target, getter("apply", Function))(2)),
+                    attempt(() => new (new Proxy(Target, getter("construct", Function)))()),
+                ]
+                out.join()
+            `)
+            expect(vm.runToCompletion(fuel)).toBe('TypeError,TypeError,TypeError,TypeError,undefined,TypeError')
+            expect(reads).toBe(4)
+            vm.dispose()
+        })
+
         test('the clock can be read from a microtask', () => {
             const sess = new RustVmSession(undefined, { now: () => 42 })
             try {

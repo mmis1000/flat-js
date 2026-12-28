@@ -124,8 +124,13 @@ impl Vm {
                 fn_type::ASYNC_FUNCTION_DECLARATION | fn_type::ASYNC_FUNCTION_EXPRESSION | fn_type::ASYNC_ARROW_FUNCTION | fn_type::ASYNC_METHOD => false,
                 _ => true,
             },
+            // A host or compiler request has no return frame of its own.
+            // Use the same JS trampoline as for forwarding built-ins so the
+            // operation that needs the result can attach its continuation.
             Some(HeapObj::NativeFn(f)) => !matches!(f.id, B_ARRAY_MAP | B_ARRAY_FILTER | B_ARRAY_REDUCE | B_ARRAY_FOR_EACH
-                | B_ARRAY_SOME | B_ARRAY_EVERY | B_ARRAY_FIND | B_ARRAY_FIND_INDEX | B_FN_CALL | B_FN_APPLY | B_REFLECT_APPLY),
+                | B_ARRAY_SOME | B_ARRAY_EVERY | B_ARRAY_FIND | B_ARRAY_FIND_INDEX | B_FN_CALL | B_FN_APPLY | B_REFLECT_APPLY
+                | B_REFLECT_CONSTRUCT | B_VM_CALL | B_DATE_NOW | B_VM_ATOMICS_WAIT | B_GLOBAL_EVAL | B_FUNCTION_CTOR
+                | B_GENERATOR_FUNCTION_CTOR | B_ASYNC_FUNCTION_CTOR | B_ASYNC_GENERATOR_FUNCTION_CTOR),
             Some(HeapObj::BoundFn(_) | HeapObj::Proxy(_)) => false,
             _ => true,
         };

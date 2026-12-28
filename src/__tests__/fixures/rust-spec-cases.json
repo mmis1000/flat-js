@@ -202,6 +202,11 @@
         {"kind": "body", "code": "let o=Object(\"XY\");o.z=5;o[7]=7;o[\"+1\"]=8;return Reflect.ownKeys(o)", "expected": "[\"0\",\"1\",\"7\",\"length\",\"z\",\"+1\"]"},
         {"kind": "body", "code": "let o=Object(\"XY\");o[\"+1\"]=8;return [o[\"+1\"],Object.getOwnPropertyDescriptor(o,\"+1\").value]", "expected": "[8,8]"}
     ],
+    "The construct trap result check belongs to the realm that dispatched the proxy": [
+        {"kind": "realm", "code": "const g=otherGlobal(), p=new Proxy(function(){},{construct(){return 42}});try{g.Reflect.construct(p,[])}catch(e){return [e instanceof g.TypeError,e instanceof TypeError,[] instanceof Array]}", "expected": "[true,false,true]"},
+        {"kind": "realm", "code": "const g=otherGlobal(), p=new Proxy(function(){},{get construct(){return () => null}});try{Reflect.apply(g.Reflect.construct,null,[p,[]])}catch(e){return [e instanceof g.TypeError,e instanceof TypeError]}", "expected": "[true,false]"},
+        {"kind": "realm", "code": "const g=otherGlobal(), fn=g.eval('(function(){return false})'), p=new Proxy(function(){},{construct:fn});try{Reflect.construct(p,[])}catch(e){return [e instanceof g.TypeError,e instanceof TypeError]}", "expected": "[false,true]"}
+    ],
     "A suspended proxy trap lookup uses the dispatching built-in's realm and returns to its caller": [
         {"kind": "realm", "code": "let r=otherGlobal(),f=r.eval('(function(p){const value=Reflect.apply(p,null,[\"[7]\"]);return [value,[]]})');let [a,b]=f(new Proxy(eval,{get apply(){return undefined}}));return [a instanceof Array,a[0],b instanceof r.Array]", "expected": "[true,7,true]"},
         {"kind": "realm", "code": "let r=otherGlobal(),f=r.eval('(function(p){\"use strict\";const apply=Reflect.apply;return apply(p,null,[7])})');let p=new Proxy(function(){},{get apply(){return (t,s,a)=>[a instanceof r.Array,a instanceof Array,s,a[0]]}});return f(p)", "expected": "[true,false,null,7]"},

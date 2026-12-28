@@ -438,9 +438,19 @@ impl Vm {
         };
         if let Some(message) = mismatch {
             self.switch_realm(caller.realm_id);
+            let mut proto = self.realm.type_error_proto;
+            if matches!(caller.kind, FrameType::ProxyConstructCheck) {
+                // Older portable snapshots did not save the dispatching
+                // realm's TypeError prototype in the pending result slot.
+                if let Some(saved) = self.stack[caller.ret_dst].as_obj()
+                    .filter(|p| self.realms.iter().any(|r| r.type_error_proto == *p))
+                {
+                    proto = saved;
+                }
+            }
             let err = make_error_obj(
                 &mut self.heap, &mut self.strings, &self.wk,
-                self.realm.type_error_proto, "TypeError",
+                proto, "TypeError",
                 message,
             );
             // Restore caller state first so throw_value unwinds from caller
