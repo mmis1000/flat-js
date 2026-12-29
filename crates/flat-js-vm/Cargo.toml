@@ -12,6 +12,7 @@ regress = { path = "../regress", default-features = false, features = ["std", "u
 unicode-normalization = "0.1"
 
 [features]
+parallel = []
 default = []
 unicode-full = ["regress/utf16"]
 # Test-only: collect at every 32nd GC safepoint and trap on any use of a freed string.

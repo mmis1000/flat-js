@@ -83,18 +83,19 @@
 
     const MAX_DEPTH = 200
 
-    /** 'Map', 'Set', 'Date', 'RegExp', 'ArrayBuffer', 'DataView', the name of a typed array, 'Error', or 'Object' */
+    /** 'Map', 'Set', 'Date', 'RegExp', 'ArrayBuffer', 'SharedArrayBuffer', 'DataView', the name of a typed array, 'Error', or 'Object' */
     function kindOf(value) {
-        const proto = getPrototypeOf(value)
-        if (proto === ObjectProto || proto === null) return 'Object'
         const tag = viewTag(value)
         if (tag !== undefined) return tag
+        try { bufferLength(value); return 'ArrayBuffer' } catch (_) {}
+        try { sharedLength(value); return 'SharedArrayBuffer' } catch (_) {}
+        try { dataViewBuffer(value); return 'DataView' } catch (_) {}
+        const proto = getPrototypeOf(value)
+        if (proto === ObjectProto || proto === null) return 'Object'
         if (isPrototypeOf(ErrorProto, value)) return 'Error'
         try { mapSize(value); return 'Map' } catch (_) {}
         try { setSize(value); return 'Set' } catch (_) {}
         try { dateValue(value); return 'Date' } catch (_) {}
-        try { bufferLength(value); return 'ArrayBuffer' } catch (_) {}
-        try { dataViewBuffer(value); return 'DataView' } catch (_) {}
         try { if (proto !== RegExpCtor.prototype) return 'Object'; regexpFlags(value); return 'RegExp' } catch (_) {}
         return 'Object'
     }
@@ -164,7 +165,7 @@
         const kind = kindOf(value)
         const parts = []
         switch (kind) {
-            case 'Object': {
+            case 'Object': case 'SharedArrayBuffer': {
                 const keys = ownKeys(value)
                 for (let i = 0; i < keys.length; i++) {
                     const key = keys[i]
@@ -518,8 +519,6 @@
         const kind = isArray(value) ? 'Array' : kindOf(value)
         switch (kind) {
             case 'Array': case 'Object': {
-                // Both sides see the same memory
-                if (kind === 'Object' && getPrototypeOf(value) !== ObjectProto && isShared(value)) return value
                 const out = keep(kind === 'Array' ? new ArrayCtor(value.length) : {})
                 const keys = ownKeys(value)
                 for (let i = 0; i < keys.length; i++) {
@@ -549,8 +548,19 @@
                 return out
             }
             case 'ArrayBuffer': return keep(copyBuffer(value))
-            case 'DataView': return keep(new DataViewCtor(each(dataViewBuffer(value)), dataViewOffset(value), dataViewLength(value)))
-            default: return keep(new typedArrays[kind](each(viewBuffer(value)), viewOffset(value), viewLength(value)))
+            case 'SharedArrayBuffer': return keep(clonePlain(value, 1))
+            case 'DataView': {
+                const buf = each(dataViewBuffer(value))
+                return keep(clonePlain(value, 2)
+                    ? new DataViewCtor(buf, dataViewOffset(value))
+                    : new DataViewCtor(buf, dataViewOffset(value), dataViewLength(value)))
+            }
+            default: {
+                const buf = each(viewBuffer(value))
+                return keep(clonePlain(value, 2)
+                    ? new typedArrays[kind](buf, viewOffset(value))
+                    : new typedArrays[kind](buf, viewOffset(value), viewLength(value)))
+            }
         }
     }
 
@@ -871,8 +881,17 @@
             let bytes
             if (input === undefined) bytes = new Bytes(0)
             else if (viewTag(input) !== undefined) bytes = new Bytes(viewBuffer(input), viewOffset(input), viewBytes(input))
-            else if (isPrototypeOf(DataViewCtor.prototype, input)) bytes = new Bytes(input.buffer, input.byteOffset, input.byteLength)
-            else bytes = new Bytes(input, 0, bufferLength(input))
+            else {
+                let dvBuf
+                try { dvBuf = dataViewBuffer(input) } catch (_) {}
+                if (dvBuf !== undefined) {
+                    bytes = new Bytes(dvBuf, dataViewOffset(input), dataViewLength(input))
+                } else {
+                    let len
+                    try { len = bufferLength(input) } catch (_) { len = sharedLength(input) }
+                    bytes = new Bytes(input, 0, len)
+                }
+            }
             if (this.#rest !== undefined) {
                 const restLength = viewBytes(this.#rest), joined = new Bytes(restLength + viewBytes(bytes))
                 setBytes(joined, this.#rest)

@@ -1,6 +1,12 @@
 //! Linear-memory WebAssembly / Rust execution backend for `flat-js`.
 
 pub mod agents;
+#[cfg(feature="parallel")]
+mod arena;
+#[cfg(feature="parallel")]
+mod mem1;
+#[cfg(feature="parallel")]
+mod parallel;
 pub mod bigint;
 mod bridge;
 mod text;
@@ -65,6 +71,8 @@ unsafe fn get_slot_mut(handle: u32) -> Option<&'static mut VmSlot> {
 #[no_mangle]
 pub extern "C" fn vm_new() -> u32 {
     unsafe {
+        #[cfg(all(feature="parallel",target_arch="wasm32"))]
+        if !parallel::active() || get_slot_mut(0).is_some() { return u32::MAX; }
         // Another VM of this instance may have left work behind
         limits::start_slice();
         let table = &mut *VM_TABLE.0.get();
@@ -145,7 +153,16 @@ pub extern "C" fn vm_host_call_arg_shared(handle: u32, idx: u32) -> i32 {
 #[no_mangle]
 pub extern "C" fn vm_host_return_shared(handle: u32, id: u32) -> i32 {
     unsafe {
-        let (Some(slot), Some((data, max))) = (get_slot_mut(handle), agents::receive(id)) else { return -1; };
+        let Some(slot) = get_slot_mut(handle) else { return -1; };
+        #[cfg(feature = "parallel")]
+        let received = if parallel::active() {
+            parallel::receive_with_gc(id, || slot.vm.collect_garbage())
+        } else {
+            agents::receive(id)
+        };
+        #[cfg(not(feature = "parallel"))]
+        let received = agents::receive(id);
+        let Some((data, max)) = received else { return -1; };
         let buffer = slot.vm.shared_buffer(data, max);
         slot.vm.resume_host_return(buffer).map_or(-1, |_| 0)
     }
@@ -603,7 +620,7 @@ pub extern "C" fn vm_host_call_arg_bytes(handle: u32, idx: u32) -> u32 {
         slot.io_buf.clear();
         let value = slot.vm.pending_host_call().and_then(|hc| hc.args.get(idx as usize).copied());
         if let Some(bytes) = value.and_then(|v| builtins::bytes_of(v, &slot.vm.heap)) {
-            slot.io_buf.extend_from_slice(bytes);
+            slot.io_buf.extend_from_slice(&bytes);
         }
         slot.io_buf.len() as u32
     }
@@ -793,6 +810,11 @@ pub extern "C" fn vm_portable(handle: u32, what: u32) -> i32 {
     unsafe {
         let Some(slot) = get_slot_mut(handle) else { return -1 };
         let inputs = core::mem::take(&mut slot.inputs);
+        #[cfg(feature="parallel")]
+        if parallel::active() {
+            slot.io_buf = b"Parallel sessions cannot be snapshotted or restored".to_vec();
+            return -1 - slot.io_buf.len() as i32;
+        }
         let input = |i: usize| inputs.get(i).map_or(&[][..], |input| &input[..]);
         let text = |i: usize| core::str::from_utf8(input(i)).unwrap_or_default();
         let host = |i| portable::Host { kernel_functions: text(i) };

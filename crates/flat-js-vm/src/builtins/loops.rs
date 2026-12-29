@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::heap::{JsString, MAX_STRING_LEN};
-use crate::limits::{self, Exceeded};
+use crate::limits;
 
 // Modes of `typedArrayFind`, as in `stdlib/typed-array.js`
 const FIND_FIRST: i32 = 0;
@@ -16,7 +16,7 @@ pub(super) fn call_loop(
     heap: &mut Heap,
     strings: &mut StringPool,
     _symbols: &mut SymbolTable,
-    _wk: &WellKnownStrings,
+    wk: &WellKnownStrings,
     realm: &Realm,
 ) -> Result<JsValue, JsValue> {
     let arg = |i: usize| args.get(i).copied().unwrap_or(JsValue::UNDEFINED);
@@ -31,7 +31,10 @@ pub(super) fn call_loop(
         },
         B_VM_TYPED_ARRAY_COPY => {
             let (Some(to), Some(from)) = (object, arg(2).as_obj()) else { return Ok(JsValue::FALSE) };
-            JsValue::from_bool(copy(to, number(1), from, number(3), number(4), arg(5) == JsValue::TRUE, heap))
+            let Ok(copied) = copy(to, number(1), from, number(3), number(4), arg(5), heap) else {
+                return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Cannot allocate the typed array copy"));
+            };
+            JsValue::from_bool(copied)
         }
         B_VM_SHARES_MEMORY => {
             JsValue::from_bool(matches!((object, arg(1).as_obj()), (Some(a), Some(b)) if shares_memory(a, b, heap)))
@@ -43,6 +46,11 @@ pub(super) fn call_loop(
                 let (from, to) = (number(2).min(len), number(3).min(len));
                 if from < to && limits::spend((to - from) as u64 / 4) {
                     if let HeapObj::ArrayBuffer(b) = heap.get_mut(buffer) {
+                        if b.data.is_parallel() {
+                            let bits = u64::from_le_bytes(item);
+                            for i in from..to { b.data.write(start + i * size, size, bits); }
+                            return Ok(JsValue::UNDEFINED);
+                        }
                         let data = &mut b.data[start + from * size..start + to * size];
                         match size {
                             1 => data.fill(item[0]),
@@ -61,10 +69,30 @@ pub(super) fn call_loop(
             JsValue::from_i32(found.map_or(-1, |i| i as i32))
         }
         B_VM_TYPED_ARRAY_REVERSE => {
-            if let Some(View { buffer, kind, start, len }) = object.and_then(|r| view(r, heap)) {
+            let len = number(1);
+            if let Some(View { buffer, kind, start, .. }) = object.and_then(|r| view(r, heap)).filter(|v| v.len >= len) {
                 let size = kind.elem_size();
                 if limits::spend(len as u64 / 2) {
-                    if let HeapObj::ArrayBuffer(b) = heap.get_mut(buffer) {
+                    if let Some(out) = arg(2).as_obj().and_then(|r| view(r, heap)) {
+                        // toReversed observes the source last-to-first, even if another agent writes to it.
+                        if out.len < len || out.kind != kind { return Ok(JsValue::UNDEFINED); }
+                        let Some((src, dst)) = heap.distinct_buffers(buffer, out.buffer) else { return Ok(JsValue::UNDEFINED) };
+                        for i in 0..len {
+                            let bits = src.read(start + (len - 1 - i) * size, size);
+                            dst.write(out.start + i * size, size, bits);
+                        }
+                    } else if let HeapObj::ArrayBuffer(b) = heap.get_mut(buffer) {
+                        if b.data.is_parallel() {
+                            for i in 0..len / 2 {
+                                let lo = start + i * size;
+                                let hi = start + (len - 1 - i) * size;
+                                let left = b.data.read(lo, size);
+                                let right = b.data.read(hi, size);
+                                b.data.write(lo, size, right);
+                                b.data.write(hi, size, left);
+                            }
+                            return Ok(JsValue::UNDEFINED);
+                        }
                         let data = &mut b.data[start..start + len * size];
                         match size {
                             1 => data.reverse(),
@@ -80,7 +108,7 @@ pub(super) fn call_loop(
         }
         B_VM_TYPED_ARRAY_JOIN => object
             .zip(arg(1).as_str())
-            .and_then(|(r, separator)| join(r, separator, heap, strings))
+            .and_then(|(r, separator)| join(r, separator, number(2), heap, strings))
             .map_or(JsValue::UNDEFINED, |text| JsValue::from_str(strings.intern_js(text))),
         _ => unreachable!(),
     })
@@ -163,28 +191,57 @@ pub(super) fn shares_memory(a: GcRef, b: GcRef, heap: &Heap) -> bool {
     a == b || matches!((heap.get(a), heap.get(b)), (HeapObj::ArrayBuffer(a), HeapObj::ArrayBuffer(b)) if a.data.is_same(&b.data))
 }
 
-/// Copies `count` elements. With `forward`, elements that were written are read again.
-/// False means that the caller has to copy them one by one.
-fn copy(to: GcRef, to_index: usize, from: GcRef, from_index: usize, count: usize, forward: bool, heap: &mut Heap) -> bool {
-    let (Some(target), Some(source)) = (view(to, heap), view(from, heap)) else { return true };
+/// Slice (true) copies forward, copyWithin (false) chooses a direction,
+/// set (undefined) snapshots a shared source when the target aliases it.
+/// False means that the caller has to copy them one by one. Err means the source snapshot did not fit.
+fn copy(to: GcRef, to_index: usize, from: GcRef, from_index: usize, count: usize, mode: JsValue, heap: &mut Heap) -> Result<bool, ()> {
+    let forward = mode == JsValue::TRUE;
+    let (Some(target), Some(source)) = (view(to, heap), view(from, heap)) else { return Ok(true) };
     let count = count.min(target.len.saturating_sub(to_index)).min(source.len.saturating_sub(from_index));
     if count == 0 {
-        return true;
+        return Ok(true);
     }
     let is_same_memory = shares_memory(target.buffer, source.buffer, heap);
     if (forward && is_same_memory && target.kind != source.kind) || is_big(target.kind) != is_big(source.kind) {
-        return false;
+        return Ok(false);
     }
     let (to_size, from_size) = (target.kind.elem_size(), source.kind.elem_size());
     let to_start = target.start + to_index * to_size;
     let from_start = source.start + from_index * from_size;
     let raw = target.kind == source.kind || is_big(target.kind);
     if !limits::spend(if raw { count as u64 * to_size as u64 / 16 } else { count as u64 / 2 }) {
-        return true;
+        return Ok(true);
     }
     let bytes = count * from_size;
+    let copy_elements = |src: &Bytes, offset: usize, dst: &mut Bytes| {
+        for i in 0..count {
+            let bits = src.read(offset + i * from_size, from_size);
+            let dest = to_start + i * to_size;
+            if raw {
+                dst.write(dest, to_size, bits);
+            } else {
+                dst.write_number(dest, target.kind, number_at(&bits.to_le_bytes(), 0, source.kind));
+            }
+        }
+    };
+    if is_same_memory && matches!(heap.get(target.buffer), HeapObj::ArrayBuffer(b) if b.data.is_parallel()) {
+        let HeapObj::ArrayBuffer(b) = heap.get_mut(target.buffer) else { unreachable!() };
+        if mode.is_undefined() {
+            if !limits::has_memory(bytes) { return Err(()); }
+            let snapshot = Bytes::Own(b.data.elements(from_start, count, from_size));
+            copy_elements(&snapshot, 0, &mut b.data);
+        } else {
+            let backwards = !forward && from_start < to_start && to_start < from_start + bytes;
+            for i in 0..count {
+                let index = if backwards { count - 1 - i } else { i };
+                let bits = b.data.read(from_start + index * from_size, from_size);
+                b.data.write(to_start + index * to_size, to_size, bits);
+            }
+        }
+        return Ok(true);
+    }
     if is_same_memory && raw {
-        let HeapObj::ArrayBuffer(b) = heap.get_mut(target.buffer) else { return true };
+        let HeapObj::ArrayBuffer(b) = heap.get_mut(target.buffer) else { return Ok(true) };
         if forward && from_start < to_start && to_start < from_start + bytes {
             // A forward copy that overlaps its source repeats the prefix already written.
             let mut copied = 0;
@@ -196,7 +253,7 @@ fn copy(to: GcRef, to_index: usize, from: GcRef, from_index: usize, count: usize
         } else {
             b.data.copy_within(from_start..from_start + bytes, to_start);
         }
-        return true;
+        return Ok(true);
     }
     let convert = |src: &[u8], dst: &mut [u8]| {
         for i in 0..count {
@@ -205,15 +262,16 @@ fn copy(to: GcRef, to_index: usize, from: GcRef, from_index: usize, count: usize
     };
     if is_same_memory {
         // Different element types can overlap at any byte, so convert a snapshot of the source.
-        if !limits::fits(bytes) {
-            limits::exceed(Exceeded::Memory);
-            return true;
-        }
-        let HeapObj::ArrayBuffer(b) = heap.get_mut(target.buffer) else { return true };
+        if !limits::has_memory(bytes) { return Err(()); }
+        let HeapObj::ArrayBuffer(b) = heap.get_mut(target.buffer) else { return Ok(true) };
         let src = b.data[from_start..from_start + bytes].to_vec();
         convert(&src, &mut b.data[to_start..to_start + count * to_size]);
     } else {
-        let Some((src, dst)) = heap.distinct_buffers(source.buffer, target.buffer) else { return false };
+        let Some((src, dst)) = heap.distinct_buffers(source.buffer, target.buffer) else { return Ok(false) };
+        if src.is_parallel() || dst.is_parallel() {
+            copy_elements(src, from_start, dst);
+            return Ok(true);
+        }
         let src = &src[from_start..from_start + bytes];
         let dst = &mut dst[to_start..to_start + count * to_size];
         if raw {
@@ -222,7 +280,7 @@ fn copy(to: GcRef, to_index: usize, from: GcRef, from_index: usize, count: usize
             convert(src, dst);
         }
     }
-    true
+    Ok(true)
 }
 
 /// The first index from `from` to before `to` with this value, or the last one that is not after `from`
@@ -230,13 +288,13 @@ fn find(array: GcRef, value: JsValue, from: usize, to: usize, mode: i32, heap: &
     let View { buffer, kind, start, len } = view(array, heap)?;
     let HeapObj::ArrayBuffer(b) = heap.get(buffer) else { return None };
     let size = kind.elem_size();
-    let data = &b.data[start..start + len * size];
     let range = if mode == FIND_LAST { 0..from.saturating_add(1).min(len) } else { from..to.min(len) };
     limits::scan(range.len() * 4);
     if range.is_empty() {
         return None;
     }
 
+    let read = |i| number_at(&b.data.read(start + i * size, size).to_le_bytes(), 0, kind);
     // Compare fixed-width representations after checking that conversion is exact.
     // Floating-point zero and NaN can each have more than one representation.
     let item = if is_big(kind) {
@@ -256,10 +314,10 @@ fn find(array: GcRef, value: JsValue, from: usize, to: usize, mode: i32, heap: &
             if mode == FIND_FIRST || mode == FIND_LAST {
                 return None;
             }
-            return range.into_iter().find(|&i| number_at(data, i * size, kind).is_nan());
+            return range.into_iter().find(|&i| read(i).is_nan());
         }
         if wanted == 0.0 && matches!(kind, TypedArrayKind::Float16 | TypedArrayKind::Float32 | TypedArrayKind::Float64) {
-            let is_zero = |&i: &usize| number_at(data, i * size, kind) == 0.0;
+            let is_zero = |&i: &usize| read(i) == 0.0;
             return if mode == FIND_LAST { range.rev().find(is_zero) } else { range.into_iter().find(is_zero) };
         }
         let item = encode(value, kind, heap);
@@ -284,7 +342,12 @@ fn find(array: GcRef, value: JsValue, from: usize, to: usize, mode: i32, heap: &
             chunks[skip..].iter().position(|v| v == key).map(|i| skip + i)
         }
     }
-    let bytes = &data[range.start * size..range.end * size];
+    if b.data.is_parallel() {
+        let bits = u64::from_le_bytes(item);
+        let equal = |&i: &usize| b.data.read(start + i * size, size) == bits;
+        return if mode == FIND_LAST { range.rev().find(equal) } else { range.into_iter().find(equal) };
+    }
+    let bytes = &b.data[start + range.start * size..start + range.end * size];
     let offset = match size {
         1 => search::<1>(bytes, &item, mode),
         2 => search::<2>(bytes, &item, mode),
@@ -295,8 +358,9 @@ fn find(array: GcRef, value: JsValue, from: usize, to: usize, mode: i32, heap: &
     offset.map(|i| range.start + i)
 }
 
-fn join(array: GcRef, separator: StrRef, heap: &Heap, strings: &StringPool) -> Option<JsString> {
-    let View { buffer, kind, start, len } = view(array, heap)?;
+fn join(array: GcRef, separator: StrRef, len: usize, heap: &Heap, strings: &StringPool) -> Option<JsString> {
+    // Use the original length after separator coercion. A shorter view needs the guest's undefined handling.
+    let View { buffer, kind, start, .. } = view(array, heap).filter(|v| v.len >= len)?;
     let HeapObj::ArrayBuffer(b) = heap.get(buffer) else { return None };
     let separator = strings.get(separator);
     // No number takes more than 26 characters
@@ -305,14 +369,13 @@ fn join(array: GcRef, separator: StrRef, heap: &Heap, strings: &StringPool) -> O
         return None;
     }
     let size = kind.elem_size();
-    let data = &b.data[start..start + len * size];
     let mut out = JsString::Latin1(Vec::with_capacity(len));
     for i in 0..len {
         if i > 0 {
             out.push_string(separator);
         }
+        let bytes = b.data.read(start + i * size, size).to_le_bytes();
         if is_big(kind) {
-            let bytes = data[i * 8..i * 8 + 8].try_into().unwrap();
             let text = if kind == TypedArrayKind::BigInt64 {
                 i64::from_le_bytes(bytes).to_string()
             } else {
@@ -320,7 +383,7 @@ fn join(array: GcRef, separator: StrRef, heap: &Heap, strings: &StringPool) -> O
             };
             out.push_latin1(text.as_bytes());
         } else {
-            let n = number_at(data, i * size, kind);
+            let n = number_at(&bytes, 0, kind);
             let int = n as i32;
             if int as f64 == n {
                 out.push_latin1(crate::value::decimal_i32(int, &mut [0; 11]));

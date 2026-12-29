@@ -61,6 +61,8 @@ The 20 failures are `%AbstractModuleSource%`, which does not exist (16), the plu
 - `Intl` has the data of 45 languages. Others fall back to English.
 - `import source` is not supported.
 
+The [parallel Rust VM](docs/parallel.md) passed **99,895 of 99,915** scenarios across those same folders. The runner now includes four previously skipped `CanBlockIsFalse` scenarios. The same 20 module and Intl failures reproduced on the ordinary VM. To run the broad parallel check, build both the TypeScript code and the parallel VM, then run `node scripts/test262-rust.cjs --parallel test/language test/annexB test/built-ins test/intl402`.
+
 ### TypeScript runtime
 
 **Test262 language suite — 44,342 of 44,354 scenarios passed (99.97%).**
@@ -207,12 +209,15 @@ npm run test262:language        # full language tree with isolated worker timeou
 npm run test262:class-elements  # class elements and static initialization
 npm run test262:modules   # module and import language scenarios
 npm run test262:rust      # the Rust VM; add folders after `--`, such as test/built-ins/Map
+npm run build:parallel    # build the experimental worker VM
+npm run test:parallel     # run the Node worker integration tests
+npm run test262:parallel  # run the shared memory and typed array suites with real agents
 npm run test262:smoke     # one small Test262 smoke case
 npm run test262           # broad Test262 harness run
 (cd crates/flat-js-vm && cargo test)   # unit tests of the Rust VM
 ```
 
-Jest covers both VMs and needs `npm run build:rust-vm`. The Test262 scripts test the TypeScript runtime, except for `test262:rust`. To reproduce its result above, pass `test/language test/annexB test/built-ins test/intl402`, which takes about 20 minutes.
+Jest covers both VMs and needs `npm run build:rust-vm`. The Rust VM has two Test262 runners, `test262:rust` for cooperative execution and `test262:parallel` for [parallel sessions](docs/parallel.md). To reproduce the cooperative result above, pass `test/language test/annexB test/built-ins test/intl402`, which takes about 20 minutes.
 
 The module suite needs `node --js-immutable-arraybuffer scripts/test262-modules.js` on Node 26 to include its five byte-import cases. Add a folder such as `test/language/module-code` to run a part.
 

@@ -239,6 +239,7 @@ impl Portable for crate::agents::Bytes {
     fn save(&self, w: &mut Writer) {
         if self.is_used_elsewhere() {
             w.refuse("The session shares memory with others, or waits for a change of shared memory");
+            return;
         }
         w.byte(matches!(self, crate::agents::Bytes::Shared(_)) as u8);
         w.bytes(self);

@@ -3,6 +3,7 @@
 use super::*;
 use crate::heap::{JsString, MAX_STRING_LEN};
 use crate::limits::scan;
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -60,7 +61,7 @@ fn encode_into(text: &JsString, dst: &mut [u8]) -> (usize, usize) {
 }
 
 /// The bytes of a typed array, `DataView` or `ArrayBuffer`
-pub(crate) fn bytes_of(v: JsValue, heap: &Heap) -> Option<&[u8]> {
+pub(crate) fn bytes_of(v: JsValue, heap: &Heap) -> Option<Cow<'_, [u8]>> {
     let (buffer, view) = match heap.get(v.as_obj()?) {
         HeapObj::TypedArray(ta) => (ta.buffer, Some((ta.byte_offset, ta.effective_length(heap)? * ta.kind.elem_size()))),
         HeapObj::DataView(view) => (view.buffer, Some((view.byte_offset, view.effective_byte_length(heap)?))),
@@ -68,9 +69,17 @@ pub(crate) fn bytes_of(v: JsValue, heap: &Heap) -> Option<&[u8]> {
         _ => return None,
     };
     let HeapObj::ArrayBuffer(ab) = heap.get(buffer) else { return None };
-    match view {
-        Some((start, len)) => ab.data.get(start..start + len),
-        None => ab.data.get(..),
+    let (start, len) = view.unwrap_or_else(|| (0, ab.data.len()));
+    if ab.data.is_parallel() {
+        if !crate::limits::fits(len) {
+            crate::limits::exceed(crate::limits::Exceeded::Memory);
+            return None;
+        }
+        let mut copy = vec![0; len];
+        ab.data.copy_out(start, &mut copy);
+        Some(Cow::Owned(copy))
+    } else {
+        Some(Cow::Borrowed(ab.data.get(start..start + len)?))
     }
 }
 
@@ -209,7 +218,18 @@ pub(super) fn call_encoding(
                 if let Some(len) = ta.effective_length(heap) {
                     let (buffer, at) = (ta.buffer, ta.byte_offset);
                     if let HeapObj::ArrayBuffer(ab) = heap.get_mut(buffer) {
-                        counts = encode_into(strings.get(s), &mut ab.data[at..at + len]);
+                        if ab.data.is_parallel() {
+                            let capacity = len.min(strings.len_of(s).saturating_mul(3));
+                            if !crate::limits::fits(capacity) {
+                                crate::limits::exceed(crate::limits::Exceeded::Memory);
+                                return Ok(JsValue::UNDEFINED);
+                            }
+                            let mut bytes = vec![0; capacity];
+                            counts = encode_into(strings.get(s), &mut bytes);
+                            ab.data.copy_in(at, &bytes[..counts.1]);
+                        } else {
+                            counts = encode_into(strings.get(s), &mut ab.data[at..at + len]);
+                        }
                     }
                 }
             }
@@ -223,9 +243,9 @@ pub(super) fn call_encoding(
             let bytes = bytes_of(arg(0), heap).unwrap_or_default();
             scan(bytes.len());
             let (value, rest) = if bytes.is_ascii() {
-                (latin1_result(bytes, strings), 0)
+                (latin1_result(&bytes, strings), 0)
             } else {
-                let Some((text, rest)) = decode_utf8(bytes, arg(1) == JsValue::TRUE, arg(2) == JsValue::TRUE) else {
+                let Some((text, rest)) = decode_utf8(&bytes, arg(1) == JsValue::TRUE, arg(2) == JsValue::TRUE) else {
                     return Ok(JsValue::NULL);
                 };
                 (text_result(text, strings), rest)
@@ -262,7 +282,7 @@ pub(super) fn call_encoding(
         (B_BYTES_TO_TEXT, _) => {
             let bytes = bytes_of(arg(0), heap).unwrap_or_default();
             scan(bytes.len());
-            latin1_result(bytes, strings)
+            latin1_result(&bytes, strings)
         }
         // received(index): a `Uint8Array` that came with the last message of the host. It can be taken once.
         (B_BYTES_RECEIVED, _) => {
@@ -274,8 +294,41 @@ pub(super) fn call_encoding(
             heap.kept_for_modules.push((strings.get(s).to_rust_string(), arg(1)));
             JsValue::UNDEFINED
         }
-        // clonePlain(value): a copy of a value that has only plain objects, arrays and primitives, or undefined
+        // clonePlain(value): a copy of a value that has only plain objects, arrays and primitives, or undefined.
+        // Optional mode 1: clone a SharedArrayBuffer wrapper over the same shared bytes.
+        // Optional mode 2: whether a TypedArray or DataView is length-tracking.
         (B_CLONE_PLAIN, _) => {
+            if args.len() >= 2 {
+                match arg(1).to_f64() as i32 {
+                    1 => {
+                        let Some(r) = arg(0).as_obj() else { return Ok(JsValue::UNDEFINED) };
+                        let (data, max_byte_length) = match heap.get(r) {
+                            HeapObj::ArrayBuffer(ab) if ab.shared => {
+                                let Some(data) = ab.data.clone_shared() else { return Ok(JsValue::UNDEFINED) };
+                                (data, ab.max_byte_length)
+                            }
+                            _ => return Ok(JsValue::UNDEFINED),
+                        };
+                        return Ok(JsValue::from_obj(heap.alloc(HeapObj::ArrayBuffer(JsArrayBuffer {
+                            data,
+                            max_byte_length,
+                            shared: true,
+                            detached: false,
+                            immutable: false,
+                            proto: Some(realm.sab_proto),
+                        }))));
+                    }
+                    2 => {
+                        let tracking = arg(0).as_obj().map_or(false, |r| match heap.get(r) {
+                            HeapObj::TypedArray(ta) => ta.length_tracking,
+                            HeapObj::DataView(dv) => dv.length_tracking,
+                            _ => false,
+                        });
+                        return Ok(JsValue::from_bool(tracking));
+                    }
+                    _ => {}
+                }
+            }
             let mut cloner = Cloner { heap, object_proto: realm.object_proto, array_proto: realm.array_proto, copies: HashMap::new() };
             cloner.value(arg(0), 0).unwrap_or(JsValue::UNDEFINED)
         }

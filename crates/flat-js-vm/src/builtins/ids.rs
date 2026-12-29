@@ -440,8 +440,6 @@ pub const B_VM_ATOMICS_WAIT: u16 = 372;
 pub const B_VM_ATOMICS_WAIT_ASYNC: u16 = 373;
 /// `atomicsNotify(buffer, byte, count)`: how many wake up, then the functions that settle the promises of this VM
 pub const B_VM_ATOMICS_NOTIFY: u16 = 374;
-/// `atomicsSwap(typedArray, index, old, expected, replacement)`: false if the element is not `old`. If that is `expected` too, it changes.
-pub const B_VM_ATOMICS_SWAP: u16 = 375;
 pub const B_AB_TRANSFER_IMMUTABLE: u16 = 484;
 pub const B_AB_IMMUTABLE_GET: u16 = 485;
 pub const B_VM_NEW_REALM: u16 = 486;
@@ -491,9 +489,9 @@ pub const B_VM_TYPED_ARRAY_COPY: u16 = 405;
 pub const B_VM_TYPED_ARRAY_FILL: u16 = 406;
 /// `typedArrayFind(array, value, from, to, mode)` with one of the modes `FIND_*`
 pub const B_VM_TYPED_ARRAY_FIND: u16 = 407;
-/// `typedArrayReverse(array)`
+/// `typedArrayReverse(array, length, optionalDestination)`
 pub const B_VM_TYPED_ARRAY_REVERSE: u16 = 408;
-/// `typedArrayJoin(array, separator)`: undefined if the text is too long for here
+/// `typedArrayJoin(array, separator, length)`: undefined if the text is too long for here
 pub const B_VM_TYPED_ARRAY_JOIN: u16 = 409;
 /// `replaceText(string, search, replacement, all)`: undefined if the result is too large
 pub const B_VM_REPLACE_TEXT: u16 = 410;

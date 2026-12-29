@@ -461,7 +461,7 @@ pub fn make_stdlib_internals(
     def_method(heap, strings, function_proto, obj, "markError", B_VM_MARK_ERROR, 1);
     def_method(heap, strings, function_proto, obj, "nextPresentIndex", B_VM_NEXT_PRESENT_INDEX, 3);
     def_method(heap, strings, function_proto, obj, "prevPresentIndex", B_VM_PREV_PRESENT_INDEX, 2);
-    def_method(heap, strings, function_proto, obj, "sortTypedArray", B_VM_SORT_TYPED_ARRAY, 1);
+    def_method(heap, strings, function_proto, obj, "sortTypedArray", B_VM_SORT_TYPED_ARRAY, 2);
     def_method(heap, strings, function_proto, obj, "sortPrimitives", B_VM_SORT_PRIMITIVES, 2);
     def_method(heap, strings, function_proto, obj, "mergeNext", B_VM_MERGE_NEXT, 4);
     def_method(heap, strings, function_proto, obj, "sortCopy", B_VM_SORT_COPY, 3);
@@ -487,7 +487,6 @@ pub fn make_stdlib_internals(
     def_method(heap, strings, function_proto, obj, "collate", B_VM_COLLATE, 4);
     def_method(heap, strings, function_proto, obj, "segments", B_VM_SEGMENTS, 2);
     def_method(heap, strings, function_proto, obj, "localeCase", B_VM_LOCALE_CASE, 3);
-    def_method(heap, strings, function_proto, obj, "atomicsSwap", B_VM_ATOMICS_SWAP, 5);
     def_method(heap, strings, function_proto, obj, "atomicsWait", B_VM_ATOMICS_WAIT, 4);
     def_method(heap, strings, function_proto, obj, "atomicsWaitAsync", B_VM_ATOMICS_WAIT_ASYNC, 5);
     def_method(heap, strings, function_proto, obj, "atomicsNotify", B_VM_ATOMICS_NOTIFY, 3);
@@ -501,8 +500,8 @@ pub fn make_stdlib_internals(
     def_method(heap, strings, function_proto, obj, "typedArrayCopy", B_VM_TYPED_ARRAY_COPY, 6);
     def_method(heap, strings, function_proto, obj, "typedArrayFill", B_VM_TYPED_ARRAY_FILL, 4);
     def_method(heap, strings, function_proto, obj, "typedArrayFind", B_VM_TYPED_ARRAY_FIND, 5);
-    def_method(heap, strings, function_proto, obj, "typedArrayReverse", B_VM_TYPED_ARRAY_REVERSE, 1);
-    def_method(heap, strings, function_proto, obj, "typedArrayJoin", B_VM_TYPED_ARRAY_JOIN, 2);
+    def_method(heap, strings, function_proto, obj, "typedArrayReverse", B_VM_TYPED_ARRAY_REVERSE, 3);
+    def_method(heap, strings, function_proto, obj, "typedArrayJoin", B_VM_TYPED_ARRAY_JOIN, 3);
     def_method(heap, strings, function_proto, obj, "sharesMemory", B_VM_SHARES_MEMORY, 2);
     def_method(heap, strings, function_proto, obj, "replaceText", B_VM_REPLACE_TEXT, 4);
     def_method(heap, strings, function_proto, obj, "isConstructor", B_VM_IS_CONSTRUCTOR, 1);

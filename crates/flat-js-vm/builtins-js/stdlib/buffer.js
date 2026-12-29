@@ -185,12 +185,12 @@ if (typeof Atomics === "object" && Atomics !== null) {
         return i;
     };
 
-    // Another agent can run between two instructions, but not during a read or write of an element
-    const { atomicsSwap } = __vm__;
+    // Perform observable coercions before entering the non-reentrant native operation.
+    const { load: atomicLoad, store: atomicStore, compareExchange: atomicCompareExchange } = AtomicsObj;
     const revalidate = function (ta, i) {
         const len = vmTaInfo(ta, TA_LENGTH);
         if (len < 0) throw new TypeErrorCtor("TypedArray buffer is detached");
-        if (i >= len) throw new RangeErrorCtor("Atomics index out of range");
+        if (i >= len) throw new TypeErrorCtor("TypedArray is out of bounds");
     };
     const toElement = function (ta, v) {
         return isBigIntTA(ta) ? toBigInt(v) : toIntOrInf(v);
@@ -198,51 +198,42 @@ if (typeof Atomics === "object" && Atomics !== null) {
     def(Atomics, "load", function load(typedArray, index) {
         const i = validateAtomic(typedArray, index, false);
         revalidate(typedArray, i);
-        return typedArray[i];
+        return atomicLoad(typedArray, i);
     }, 2);
     def(Atomics, "store", function store(typedArray, index, value) {
         const i = validateAtomic(typedArray, index, false, true);
         const v = toElement(typedArray, value);
         revalidate(typedArray, i);
-        typedArray[i] = v;
-        return v;
+        return atomicStore(typedArray, i, v);
     }, 3);
-    const defineOp = function (name, op) {
+    const defineOp = function (name) {
+        const op = AtomicsObj[name];
         def(AtomicsObj, name, function (typedArray, index, value) {
             const i = validateAtomic(typedArray, index, false, true);
             const v = toElement(typedArray, value);
             revalidate(typedArray, i);
-            let old;
-            do old = typedArray[i];
-            while (!atomicsSwap(typedArray, i, old, old, op(old, typeof v === "number" ? v | 0 : v)));
-            return old;
+            return op(typedArray, i, v);
         }, 3);
         __vm__.setMeta(AtomicsObj[name], name, 3, false);
     };
-    defineOp("add", (a, b) => a + b);
-    defineOp("sub", (a, b) => a - b);
-    defineOp("and", (a, b) => a & b);
-    defineOp("or", (a, b) => a | b);
-    defineOp("xor", (a, b) => a ^ b);
-    defineOp("exchange", (a, b) => b);
+    defineOp("add");
+    defineOp("sub");
+    defineOp("and");
+    defineOp("or");
+    defineOp("xor");
+    defineOp("exchange");
     def(Atomics, "compareExchange", function compareExchange(typedArray, index, expectedValue, replacementValue) {
         const i = validateAtomic(typedArray, index, false, true);
         const expected = toElement(typedArray, expectedValue);
         const replacement = toElement(typedArray, replacementValue);
         revalidate(typedArray, i);
-        let old;
-        do old = typedArray[i];
-        while (!atomicsSwap(typedArray, i, old, expected, replacement));
-        return old;
+        return atomicCompareExchange(typedArray, i, expected, replacement);
     }, 4);
-    const bigIntAsIntN = BigInt.asIntN;
     const taBufferOf = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), "buffer").get;
     const byteOffsetOf = function (ta, i) {
         return vmTaInfo(ta, TA_BYTE_OFFSET) + i * (isBigIntTA(ta) ? 8 : 4);
     };
     const { atomicsWait, atomicsWaitAsync, atomicsNotify } = __vm__;
-    const dateNow = Date.now;
-    // Returns "not-equal", "timed-out", or where the caller has to wait
     const startWait = function (ta, index, value, timeout, isSync) {
         if (!isValidAtomicTA(ta, true)) {
             throw new TypeErrorCtor("Atomics.wait requires an Int32Array or BigInt64Array");
@@ -253,21 +244,19 @@ if (typeof Atomics === "object" && Atomics !== null) {
         const v = isBigIntTA(ta) ? toBigInt(value) : value | 0;
         const t = +timeout;
         if (isSync && !atomicsWait()) throw new TypeErrorCtor("Atomics.wait cannot be called in this context");
-        // Reading the clock can stop this agent, so that comes before looking at the value
-        const deadline = t > 0 && t < Infinity ? dateNow() + t : Infinity;
-        if (ta[i] !== (typeof v === "bigint" ? bigIntAsIntN(64, v) : v)) return "not-equal";
-        return t <= 0 ? "timed-out" : { __proto__: null, buffer, at: byteOffsetOf(ta, i), deadline, v };
+        // The native wait compares and enqueues while holding the same queue lock.
+        const deadline = t <= 0 ? -Infinity : t < Infinity ? atomicsWait(0) + t : Infinity;
+        return { __proto__: null, buffer, at: byteOffsetOf(ta, i), deadline, v };
     };
     def(Atomics, "wait", function wait(typedArray, index, value, timeout) {
         const res = startWait(typedArray, index, value, timeout, true);
-        return typeof res === "string" ? res : atomicsWait(res.buffer, res.at, res.deadline, res.v);
+        return atomicsWait(res.buffer, res.at, res.deadline, res.v);
     }, 4);
     def(Atomics, "waitAsync", function waitAsync(typedArray, index, value, timeout) {
         const res = startWait(typedArray, index, value, timeout, false);
-        if (typeof res === "string") return { async: false, value: res };
         let waits;
         const promise = new PromiseCtor((resolve) => { waits = atomicsWaitAsync(res.buffer, res.at, res.deadline, res.v, resolve); });
-        if (!waits) return { async: false, value: "not-equal" };
+        if (!waits) return { async: false, value: waits === false ? "not-equal" : "timed-out" };
         return { async: true, value: promise };
     }, 4);
     def(Atomics, "notify", function notify(typedArray, index, count) {

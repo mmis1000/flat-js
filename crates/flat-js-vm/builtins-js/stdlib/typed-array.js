@@ -199,7 +199,7 @@ if (taProto && taProto !== Object.prototype) {
         }
         const len = validateTypedArray(this, true);
         if (comparefn === undefined) {
-            vmSortTypedArray(this);
+            vmSortTypedArray(this, len);
             return this;
         }
         let items = rawList();
@@ -225,8 +225,7 @@ if (taProto && taProto !== Object.prototype) {
         const len = validateTypedArray(this);
         const C = taDefaultCtor(this);
         const copy = new C(len);
-        copyElements(copy, 0, this, 0, len);
-        reverseElements(copy);
+        reverseElements(this, len, copy);
         return copy;
     }, 0);
     def(taProto, "at", function at(index) {
@@ -282,10 +281,8 @@ if (taProto && taProto !== Object.prototype) {
     def(taProto, "join", function join(separator) {
         const len = validateTypedArray(this);
         const sep = separator === undefined ? "," : toStr(separator);
-        if (liveLength(this) === len) {
-            const text = joinElements(this, sep);
-            if (text !== undefined) return text;
-        }
+        const text = joinElements(this, sep, len);
+        if (text !== undefined) return text;
         let out = "";
         for (let i = 0; i < len; i++) {
             if (i > 0) out += sep;
@@ -295,8 +292,8 @@ if (taProto && taProto !== Object.prototype) {
         return out;
     }, 1);
     def(taProto, "reverse", function reverse() {
-        validateTypedArray(this, true);
-        reverseElements(this);
+        const len = validateTypedArray(this, true);
+        reverseElements(this, len);
         return this;
     }, 0);
     def(taProto, "fill", function fill(value, start, end) {
@@ -324,7 +321,7 @@ if (taProto && taProto !== Object.prototype) {
             const curLen = validateTypedArray(this);
             if (from + count > curLen) count = curLen - from;
             if (to + count > curLen) count = curLen - to;
-            if (count > 0) copyElements(this, to, this, from, count);
+            if (count > 0) copyElements(this, to, this, from, count, false);
         }
         return this;
     }, 2);

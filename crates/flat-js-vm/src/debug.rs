@@ -349,7 +349,7 @@ impl Vm {
                     };
                     ("object", format!("Promise {{<{st}>}}"), true)
                 }
-                HeapObj::TypedArray(t) => ("object", format!("TypedArray({})", t.length), true),
+                HeapObj::TypedArray(t) => ("object", format!("TypedArray({})", t.effective_length(&self.heap).unwrap_or(0)), true),
                 HeapObj::ArrayBuffer(ab) => ("object", format!("ArrayBuffer({})", ab.data.len()), false),
                 HeapObj::Proxy(_) => ("object", "Proxy".to_string(), true),
                 HeapObj::Env(_) => ("object", "[Scope]".to_string(), false),

@@ -193,7 +193,7 @@ pub fn call_leaf_builtin(
         | B_SET_SIZE_GET => {
             call_collection(id, this_val, args, heap, strings, symbols, wk, realm)
         }
-        B_VM_ATOMICS_WAIT | B_VM_ATOMICS_SWAP | B_VM_ATOMICS_WAIT_ASYNC | B_VM_ATOMICS_NOTIFY
+        B_VM_ATOMICS_WAIT | B_VM_ATOMICS_WAIT_ASYNC | B_VM_ATOMICS_NOTIFY
         | B_ATOMICS_IS_LOCK_FREE | B_ATOMICS_PAUSE | B_ATOMICS_WAIT | B_ATOMICS_NOTIFY | B_ATOMICS_LOAD
         | B_ATOMICS_STORE | B_ATOMICS_ADD | B_ATOMICS_SUB | B_ATOMICS_AND | B_ATOMICS_OR | B_ATOMICS_XOR
         | B_ATOMICS_EXCHANGE | B_ATOMICS_CMP_EXCHANGE => {

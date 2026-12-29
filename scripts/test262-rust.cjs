@@ -4,7 +4,6 @@ const fs = require('node:fs')
 const path = require('node:path')
 const os = require('node:os')
 const { Worker, parentPort, workerData } = require('node:worker_threads')
-const TestStream = require('test262-stream')
 
 const TEST262_DIR = path.resolve(__dirname, '../node_modules/test262')
 const WASM_PATH = path.resolve(__dirname, '../lib/wasm-lab/core-rust-linear.wasm')
@@ -13,9 +12,8 @@ if (parentPort) {
     const { compile } = require('../lib/compiler')
     const { getProgramFunctionSpans, getProgramSource } = require('../lib/compiler/shared')
     const { compileModule } = require('../lib/modules')
-    const wasmBytes = fs.readFileSync(WASM_PATH)
-    const mod = new WebAssembly.Module(wasmBytes)
-    const exp = new WebAssembly.Instance(mod).exports
+    const parallel = workerData?.module && require('./test262-parallel.cjs')
+    let exp = parallel ? undefined : new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(WASM_PATH))).exports
     const dec = new TextDecoder('utf-8', { ignoreBOM: true })
     const { decodeSource, Program, writeWords } = require('../lib/embed/image.js')
     const enc = new TextEncoder()
@@ -51,18 +49,21 @@ function __t262_import(spec, kind, attrType) {
     return { __vmModId: Number(payload.slice(4)) };
 }
 `
-    // The rest of $262.agent. All agents are VMs of one instance, which take turns, and time is virtual.
+    // Keep the optional broadcast argument separate from the shared backing store.
     const agentPrelude = `
 if (typeof $262 === 'undefined') globalThis.$262 = {};
 $262.agent = {
     start: function (s) { __t262_agent(0, s) },
-    broadcast: function (sab) { __t262_agent(1, sab) },
-    receiveBroadcast: function (f) { f(__t262_agent(2)) },
+    broadcast: function (sab, id) { __t262_agent(1, sab, typeof id === 'bigint' ? 'n' + id : String(id | 0)) },
+    receiveBroadcast: function (f) {
+        var sab = __t262_agent(2), id = __t262_agent(7);
+        f(sab, id[0] === 'n' ? BigInt(id.slice(1)) : +id);
+    },
     report: function (s) { __t262_agent(3, String(s)) },
     getReport: function () { return __t262_agent(4) },
     sleep: function (ms) { __t262_agent(5, ms) },
-    monotonicNow: function () { return Date.now() },
-    leaving: function () {},
+    monotonicNow: function () { return __t262_agent(6) },
+    leaving: function () { __t262_agent(8) },
 };
 `
     const UNDEFINED_BITS = 0xfff8_0003_0000_0000n
@@ -75,13 +76,7 @@ $262.agent = {
         new Uint8Array(exp.memory.buffer, ptr, bytes.length).set(bytes)
         exp.vm_define_host_global(h, bytes.length, 6)
     }
-    function createCluster(mainHandle) {
-        let clock = Date.now()
-        // `resume` is what an agent waits for: it answers the pending host call and returns true once it can
-        const main = { h: mainHandle, seen: 0, resume: undefined }
-        const agents = [main]
-        const parcels = []
-        const reports = []
+    function createCluster(mainHandle, group) {
         const text = (h, i) => {
             const length = exp.vm_host_call_arg_string(h, i)
             return decodeSource(new Uint8Array(exp.memory.buffer, exp.vm_io_buf_ptr(h), length))
@@ -93,6 +88,13 @@ $262.agent = {
             new Uint8Array(exp.memory.buffer, ptr, bytes.length).set(bytes)
             exp.vm_host_return_string(h, bytes.length)
         }
+        if (parallel) return parallel.createCluster(group, mainHandle, text, reply, workerData)
+        // Cooperative mode runs all VMs in turns with virtual time.
+        let clock = Date.now()
+        const main = { h: mainHandle, seen: 0, resume: undefined }
+        const agents = [main]
+        const parcels = []
+        const reports = []
         const start = (source) => {
             const h = exp.vm_new()
             const agent = { h, seen: parcels.length, resume: undefined, draining: false }
@@ -110,12 +112,12 @@ $262.agent = {
             if (op === 0) {
                 start(text(h, 1))
             } else if (op === 1) {
-                parcels.push(exp.vm_host_call_arg_shared(h, 1))
+                parcels.push({ id: exp.vm_host_call_arg_shared(h, 1), value: text(h, 2) })
                 const count = parcels.length
                 agent.resume = () => agents.every(a => a === agent || a.isDone || a.seen >= count) && (reply(h), true)
                 return
             } else if (op === 2) {
-                agent.resume = () => agent.seen < parcels.length && (exp.vm_host_return_shared(h, parcels[agent.seen++]), true)
+                agent.resume = () => agent.seen < parcels.length && (exp.vm_host_return_shared(h, parcels[agent.seen++].id), true)
                 return
             } else if (op === 3) {
                 reports.push(text(h, 1))
@@ -125,6 +127,10 @@ $262.agent = {
                 agent.until = clock + Number(text(h, 1))
                 agent.resume = () => clock >= agent.until && (agent.until = undefined, reply(h), true)
                 return
+            } else if (op === 6) {
+                return exp.vm_host_return_f64(h, ++clock)
+            } else if (op === 7) {
+                return reply(h, parcels[agent.seen - 1].value)
             }
             reply(h)
         }
@@ -181,7 +187,7 @@ $262.agent = {
             },
             dispose() {
                 for (const agent of agents) if (agent !== main) exp.vm_free(agent.h)
-                for (const id of parcels) exp.vm_release_shared(id)
+                for (const { id } of parcels) exp.vm_release_shared(id)
             },
         }
     }
@@ -288,7 +294,7 @@ $262.agent = {
         return rec.compiled.requests.flatMap(req => asyncDependencies(rec.deps.get(req), seen))
     }
 
-    function runOne(test) {
+    function runOne(test, closing) {
         const { attrs, contents, scenario, file } = test
         const testAbsPath = file ? path.resolve(TEST262_DIR, file) : path.join(TEST262_DIR, 'test', 'unknown.js')
         const isAsync = !!attrs.flags.async
@@ -296,11 +302,13 @@ $262.agent = {
         const isModule = !!attrs.flags.module
         const isStrict = scenario === 'strict mode'
 
+        const usesAgents = !isRaw && (workerData?.agent || attrs.flags.CanBlockIsTrue || contents.includes('$262.agent') ||
+            attrs.includes?.includes('atomicsHelper.js') || attrs.features?.some(f => f.startsWith('Atomics')))
         let preludeSrc = ''
         if (!isRaw) {
             if (isStrict && !isModule) preludeSrc += '"use strict";\n'
             preludeSrc += baseHarness
-            if (contents.includes('$262.agent')) preludeSrc += agentPrelude
+            if (usesAgents) preludeSrc += agentPrelude
             if (contents.includes('IsHTMLDDA')) preludeSrc += '\n$262.IsHTMLDDA = __t262_mark_htmldda(() => null);\n'
             if (isAsync) {
                 preludeSrc += `var $DONE = globalThis.$DONE = function $DONE(err) { if (err) { __t262_done(1, err); } else { __t262_done(0); } };\n`
@@ -332,9 +340,10 @@ $262.agent = {
             return { ok: false, phase: 'parse', error: `${e.name || 'SyntaxError'}: ${e.message}` }
         }
 
-        const usesAgents = !isRaw && contents.includes('$262.agent')
+        const group = parallel && parallel.attach(workerData, closing)
+        if (parallel) exp = group.exp
         const h = exp.vm_new()
-        const cluster = usesAgents ? createCluster(h) : undefined
+        const cluster = usesAgents ? createCluster(h, group) : undefined
         try {
             if (typeof exp.vm_define_host_global === 'function') {
                 if (isAsync) {
@@ -365,7 +374,7 @@ $262.agent = {
                     new Uint8Array(exp.memory.buffer, dPtr, dBytes.length).set(dBytes)
                     exp.vm_define_htmldda_marker(h, dBytes.length)
                     if (usesAgents) {
-                        exp.vm_set_can_block(h, 1)
+                        exp.vm_set_can_block(h, attrs.flags.CanBlockIsFalse ? 0 : 1)
                         defineAgentCall(h)
                     }
                 }
@@ -569,9 +578,10 @@ $262.agent = {
             let asyncDoneCalled = false
             let asyncFailed = false
             let asyncErrorMsg = 'AsyncTestFailure'
-            const fuel = cluster ? TURN : 500_000
+            const fuel = usesAgents ? TURN : 500_000
             let draining = false
             let rootState = 'ModuleDidNotFinish'
+            cluster?.ready?.()
             while (true) {
                 if (cluster?.blocked) {
                     if (!cluster.runOthers()) return { ok: false, phase: 'runtime', error: 'All agents wait for ever' }
@@ -583,17 +593,17 @@ $262.agent = {
                 totalFuel += fuel
                 if (st === 6) {
                     exp.vm_host_return_f64(h, cluster ? cluster.readClock() : Date.now())
-                    cluster?.runOthers()
+                    cluster?.runOthers(draining ? 'tick' : undefined)
                     continue
                 }
                 if (st === 7) {
-                    if (!cluster.runOthers()) return { ok: false, phase: 'runtime', error: 'All agents wait for ever' }
+                    if (!cluster.runOthers('wait')) return { ok: false, phase: 'runtime', error: 'All agents wait for ever' }
                     continue
                 }
                 if (st === 0) {
                     // A promise of `Atomics.waitAsync` can still settle
-                    if (draining && cluster && !asyncDoneCalled && cluster.runOthers()) continue
-                    if ((isAsync || linkedModules) && !draining && typeof exp.vm_drain_microtasks === 'function') {
+                    if (draining && cluster && !asyncDoneCalled && cluster.runOthers('drain')) continue
+                    if ((isAsync || linkedModules || workerData?.agent) && !draining && typeof exp.vm_drain_microtasks === 'function') {
                         draining = true
                         continue
                     }
@@ -610,7 +620,7 @@ $262.agent = {
                     }
                     if (cluster) {
                         cluster.readClock()
-                        cluster.runOthers()
+                        cluster.runOthers(draining ? 'tick' : undefined)
                     }
                     continue
                 }
@@ -719,13 +729,17 @@ $262.agent = {
                 return { ok: false, phase: 'runtime', error: dec.decode(new Uint8Array(exp.memory.buffer, eptr, elen)) }
             }
         } finally {
-            cluster?.dispose()
-            exp.vm_free(h)
+            // Never kill a worker while its parent's cleanup can still need an arena lock.
+            try { exp.vm_free(h) } finally { cluster?.dispose() }
         }
     }
 
-    parentPort.on('message', (test) => {
-        const res = runOne(test)
+    if (workerData?.agent) {
+        parallel.runAgent(workerData, runOne)
+    } else parentPort.on('message', async (test) => {
+        const closing = []
+        const res = runOne(test, closing)
+        if (closing.length) await Promise.all(closing)
         let ok = false
         if (test.attrs.negative) {
             if (!res.ok) {
@@ -745,7 +759,12 @@ $262.agent = {
 }
 
 async function main() {
-    const paths = process.argv.slice(2)
+    const TestStream = require('test262-stream')
+    const parallel = process.argv.includes('--parallel')
+    const paths = process.argv.slice(2).filter(arg => arg !== '--parallel')
+    const options = parallel ? { workerData: {
+        module: new WebAssembly.Module(fs.readFileSync(path.join(path.dirname(WASM_PATH), 'core-rust-parallel.wasm'))),
+    } } : undefined
     if (!paths.length) {
         paths.push('test/harness', 'test/language', 'test/built-ins', 'test/staging', 'test/intl402')
     }
@@ -765,11 +784,9 @@ async function main() {
             while (true) {
                 const { done, value: test } = await iterator.next()
                 if (done) break
-                // `Atomics.wait` works here, so these tests do not apply
-                if (test.attrs.flags.CanBlockIsFalse) continue
-                if (!worker) worker = new Worker(__filename)
+                if (!worker) worker = new Worker(__filename, options)
                 const result = await new Promise((resolve) => {
-                    const timer = setTimeout(() => resolve({ ok: false, error: 'WorkerTimeout', timedOut: true }), 120_000)
+                    const timer = setTimeout(() => resolve({ ok: false, error: 'WorkerTimeout', timedOut: true }), parallel ? 30_000 : 120_000)
                     const onMsg = (msg) => {
                         clearTimeout(timer)
                         worker.removeListener('error', onErr)
@@ -815,7 +832,7 @@ async function main() {
     await Promise.all(Array.from({ length: numWorkers }, workerLoop))
     const total = passed + failed
     const dt = ((Date.now() - t0) / 1000).toFixed(1)
-    console.log(`\nFULL TEST262 [${paths.join(', ')}] in ${dt}s: ${passed}/${total} passed (${((passed / Math.max(1, total)) * 100).toFixed(2)}%), ${failed} failed`)
+    console.log(`\nFULL TEST262 (${parallel ? 'parallel' : 'cooperative'}) [${paths.join(', ')}] in ${dt}s: ${passed}/${total} passed (${((passed / Math.max(1, total)) * 100).toFixed(2)}%), ${failed} failed`)
     const top = [...reasons.entries()].sort((a, b) => b[1] - a[1]).slice(0, 25)
     if (top.length > 0) {
         console.log('Top 25 failure reasons:')

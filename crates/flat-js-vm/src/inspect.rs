@@ -396,7 +396,7 @@ impl Inspector<'_> {
     fn typed_elements(&mut self, t: &JsTypedArray) -> Vec<String> {
         let heap = &self.vm.heap;
         let (Some(len), HeapObj::ArrayBuffer(buffer)) = (t.effective_length(heap), heap.get(t.buffer)) else { return Vec::new() };
-        let bytes = buffer.data.iter().copied().skip(t.byte_offset).take(len.min(MAX_ITEMS) * t.kind.elem_size()).collect::<Vec<u8>>();
+        let bytes = buffer.data.elements(t.byte_offset, len.min(MAX_ITEMS), t.kind.elem_size());
         let mut items: Vec<String> = bytes.chunks_exact(t.kind.elem_size()).map(|bytes| typed_element(bytes, t.kind)).collect();
         push_rest(&mut items, len.saturating_sub(MAX_ITEMS));
         items

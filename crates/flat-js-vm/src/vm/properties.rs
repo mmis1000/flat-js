@@ -405,9 +405,16 @@ impl Vm {
         let HeapObj::TypedArray(t) = self.heap.get(ta_ref) else { return JsValue::UNDEFINED };
         let Some((ab, len)) = t.view(&self.heap) else { return JsValue::UNDEFINED };
         if idx >= len { return JsValue::UNDEFINED; }
-        let data = &ab.data;
         let kind = t.kind;
-        let off = t.byte_offset + idx * kind.elem_size();
+        let width = kind.elem_size();
+        let off = t.byte_offset + idx * width;
+        let bytes;
+        let (data, off): (&[u8], _) = if ab.data.is_parallel() {
+            bytes = ab.data.read(off, width).to_le_bytes();
+            (&bytes, 0)
+        } else {
+            (&ab.data, off)
+        };
         match kind {
             TypedArrayKind::Int8 => JsValue::from_i32(data[off] as i8 as i32),
             TypedArrayKind::Uint8 | TypedArrayKind::Uint8Clamped => JsValue::from_i32(data[off] as i32),
@@ -471,9 +478,9 @@ impl Vm {
         if let HeapObj::ArrayBuffer(ab) = self.heap.get_mut(buf_ref) {
             match (kind, bi_i64) {
                 (TypedArrayKind::BigInt64 | TypedArrayKind::BigUint64, Some(v)) => {
-                    ab.data[off..off + 8].copy_from_slice(&v.to_le_bytes());
+                    ab.data.write(off, 8, v as u64);
                 }
-                _ => write_ta_elem_f64(&mut ab.data, off, kind, f),
+                _ => ab.data.write_number(off, kind, f),
             }
         }
     }

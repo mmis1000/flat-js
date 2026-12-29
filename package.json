@@ -12,6 +12,7 @@
     },
     "./embed/runtime": "./lib/embed/runtime.js",
     "./wasm": "./lib/wasm-lab/core-rust-linear.wasm",
+    "./wasm/parallel": "./lib/wasm-lab/core-rust-parallel.wasm",
     "./package.json": "./package.json"
   },
   "files": [
@@ -30,6 +31,8 @@
     "lib/runtime/**/*.js",
     "lib/runtime/**/*.d.ts",
     "lib/wasm-lab/core-rust-linear.wasm",
+    "lib/wasm-lab/core-rust-parallel.wasm",
+    "example/parallel-agents.cjs",
     "docs",
     "crates/regress/LICENSE-*"
   ],
@@ -37,8 +40,11 @@
     "build": "node ./scripts/build-runtime-inline.js",
     "build:tsc": "tsc --project ./src/tsconfig.json",
     "build:rust-vm": "node ./scripts/build-rust-vm.js",
+    "build:parallel": "node ./scripts/build-rust-vm.js --parallel",
+    "test:parallel": "node --test scripts/test-parallel.cjs",
+    "test262:parallel": "node scripts/test262-rust.cjs --parallel test/built-ins/Atomics test/built-ins/SharedArrayBuffer test/built-ins/ArrayBuffer test/built-ins/DataView test/built-ins/TypedArray test/built-ins/TypedArrayConstructors",
     "build:embed-prelude": "npm run build && node ./scripts/build-embed-prelude.cjs && npm run build",
-    "prepack": "npm run build && npm run build:rust-vm",
+    "prepack": "npm run build && npm run build:rust-vm && npm run build:parallel",
     "build:compiler-bundle": "npm run build && webpack --config webpack.config-compiler-bundle.js",
     "check:selfhost-compiler": "npm run build:compiler-bundle && node ./scripts/check-selfhost-compiler.js",
     "watch": "node ./scripts/build-runtime-inline.js --watch",

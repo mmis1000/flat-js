@@ -119,30 +119,44 @@ fn allowed(len: usize, unit: u64, bytes: usize) -> bool {
 }
 
 /// Sort the elements of a typed array: -0 comes before +0, and NaN last.
-pub fn typed_array(heap: &mut Heap, array: GcRef) {
+pub fn typed_array(heap: &mut Heap, array: GcRef, len: usize) {
     let HeapObj::TypedArray(t) = heap.get(array) else { return };
-    let Some(len) = t.effective_length(heap) else { return };
+    if !t.effective_length(heap).is_some_and(|n| n >= len) { return; }
     let (buffer, kind, start) = (t.buffer, t.kind, t.byte_offset);
     let size = len * kind.elem_size();
     if !allowed(len, 1, size) {
         return;
     }
     let HeapObj::ArrayBuffer(b) = heap.get_mut(buffer) else { return };
-    let data = &mut b.data[start..start + size];
 
     macro_rules! sort {
         ($t:ty, $compare:expr) => {{
-            let (chunks, _) = data.as_chunks_mut::<{ size_of::<$t>() }>();
-            let mut items: Vec<$t> = chunks.iter().map(|c| <$t>::from_le_bytes(*c)).collect();
-            items.sort_unstable_by($compare);
-            for (chunk, item) in chunks.iter_mut().zip(items) {
-                *chunk = item.to_le_bytes();
+            const WIDTH: usize = size_of::<$t>();
+            if b.data.is_parallel() {
+                let mut items: Vec<$t> = (0..len).map(|i| {
+                    let bits = b.data.read(start + i * WIDTH, WIDTH).to_le_bytes();
+                    <$t>::from_le_bytes(bits[..WIDTH].try_into().unwrap())
+                }).collect();
+                items.sort_unstable_by($compare);
+                for (i, item) in items.into_iter().enumerate() {
+                    let mut bits = [0; 8];
+                    bits[..WIDTH].copy_from_slice(&item.to_le_bytes());
+                    b.data.write(start + i * WIDTH, WIDTH, u64::from_le_bytes(bits));
+                }
+            } else {
+                let (chunks, _) = b.data[start..start + size].as_chunks_mut::<WIDTH>();
+                let mut items: Vec<$t> = chunks.iter().map(|c| <$t>::from_le_bytes(*c)).collect();
+                items.sort_unstable_by($compare);
+                for (chunk, item) in chunks.iter_mut().zip(items) {
+                    *chunk = item.to_le_bytes();
+                }
             }
         }};
     }
     match kind {
         TypedArrayKind::Int8 => sort!(i8, Ord::cmp),
-        TypedArrayKind::Uint8 | TypedArrayKind::Uint8Clamped => data.sort_unstable(),
+        TypedArrayKind::Uint8 | TypedArrayKind::Uint8Clamped if !b.data.is_parallel() => b.data[start..start + size].sort_unstable(),
+        TypedArrayKind::Uint8 | TypedArrayKind::Uint8Clamped => sort!(u8, Ord::cmp),
         TypedArrayKind::Int16 => sort!(i16, Ord::cmp),
         TypedArrayKind::Uint16 => sort!(u16, Ord::cmp),
         TypedArrayKind::Int32 => sort!(i32, Ord::cmp),

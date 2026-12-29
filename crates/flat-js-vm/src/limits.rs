@@ -215,7 +215,13 @@ pub fn has_memory(bytes: usize) -> bool {
     has
 }
 
-/// Whether a built-in asked `has_memory` in vain since the last call of this
+/// The arena can run out of descriptors or contiguous extents before the private heap reaches its limit.
+#[cfg(feature = "parallel")]
+pub fn request_collection() {
+    IS_SHORT.set(true);
+}
+
+/// Whether a built-in ran short of memory since the last call of this
 #[inline(always)]
 pub fn take_shortage() -> bool {
     IS_SHORT.replace(false)
@@ -245,7 +251,7 @@ mod memory {
     #[inline]
     fn reserve(bytes: usize) -> bool {
         let live = LIVE.get().saturating_add(bytes);
-        if live > MEMORY_LIMIT.get() {
+        if live.saturating_add(super::external()) > MEMORY_LIMIT.get() {
             FAILED.set(true);
             return false;
         }
@@ -287,7 +293,7 @@ mod memory {
 
     #[inline(always)]
     pub fn live() -> usize {
-        LIVE.get()
+        LIVE.get().saturating_add(super::external())
     }
 
     /// Overwrite freed memory with zeros, for snapshots.
@@ -355,3 +361,11 @@ mod memory {
 }
 
 pub use memory::{allocation_failed, clear_free_memory, live};
+
+#[cfg(target_arch = "wasm32")]
+fn external() -> usize {
+    #[cfg(feature = "parallel")]
+    return crate::parallel::charged();
+    #[cfg(not(feature = "parallel"))]
+    0
+}

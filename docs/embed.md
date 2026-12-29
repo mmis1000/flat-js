@@ -32,6 +32,7 @@ session.close()
 | Option | Default | |
 |---|---|---|
 | `wasm` | in Node.js, the VM of the package | The compiled VM. [Browsers](#browsers) have to pass it. |
+| `parallel` | none | [Worker attachment](parallel.md) from `ParallelGroup.add` for shared guest memory. |
 | `compiler` | the one of the package | See [the compiler](compiler.md#the-compiler-of-the-embedding-api). Without one the session runs only bytecode. |
 | `allowEval` | `true` | Whether scripts may use `eval` and `new Function` |
 | `globals` | none | Web APIs to add: `true` for all, or a list of [names](#globals) |

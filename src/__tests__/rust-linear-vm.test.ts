@@ -783,6 +783,37 @@ test('indexing uses the current buffer length for fixed and tracking typed array
     expectSameAsNode(source)
 })
 
+test('typed array methods keep the witnessed length across shared growth and honor offset views', () => {
+    const source = `
+        const memory = new SharedArrayBuffer(8, { maxByteLength: 12 })
+        const tracking = new Int16Array(memory, 2)
+        const fixed = new Int16Array(memory, 2, 3)
+        tracking.set([4, 2, 6])
+        const joined = tracking.join({ toString() {
+            memory.grow(12)
+            tracking.set([8, 9], 3)
+            return ':'
+        } })
+        const reversed = tracking.toReversed()
+        const log = [joined, reversed.join(), fixed.toReversed().join(), tracking.join()]
+        fixed.reverse()
+        log.push(tracking.join())
+        fixed.sort()
+        log.push(tracking.join())
+        tracking.reverse()
+        log.push(tracking.join(), reversed.join())
+        tracking.sort()
+        log.push(tracking.join())
+        const privateMemory = new ArrayBuffer(4, { maxByteLength: 8 })
+        const shrinking = new Uint8Array(privateMemory)
+        shrinking.set([1, 2, 3, 4])
+        log.push(shrinking.join({ toString() { privateMemory.resize(2); return '-' } }))
+        log.join('|')
+    `
+    compareSlices(source, runInNewContext(source))
+    expectSameAsNode(source)
+})
+
 test('compound properties write to the live destination after the right hand side', () => {
     const source = `
         const out = []
@@ -3045,6 +3076,43 @@ describe('Rust linear-memory Wasm VM conformance', () => {
              Atomics.exchange(b64, 0, -1n), Atomics.store(i16, 0, 65536.7), Atomics.load(i16, 0), error(() => Atomics.add(b64, 0, 1)),
              error(() => Atomics.load(new Float64Array(1), 0)), Atomics.waitAsync(i32, 0, 1).value, Atomics.waitAsync(i32, 0, 0).async,
              Atomics.notify(i32, 1), Atomics.notify(i32, 0)].join("|")
+        `)
+    })
+
+    test('Atomics truncate operands, preserve store results and return the old signed or unsigned element', () => {
+        expectSameAsNode(`
+            const log = []
+            for (const C of [Int8Array, Uint8Array, Int16Array, Uint16Array, Int32Array, Uint32Array, BigInt64Array, BigUint64Array]) {
+                const big = C.BYTES_PER_ELEMENT === 8
+                const all = big ? 18446744073709551615n : 4294967295.75
+                const one = big ? 1n : 1
+                for (const B of [ArrayBuffer, SharedArrayBuffer]) {
+                    const buffer = new B(8, { maxByteLength: 24 })
+                    const a = new C(buffer, 8)
+                    if (B === ArrayBuffer) buffer.resize(24)
+                    else buffer.grow(24)
+                    log.push(Atomics.store(a, 1, all), Atomics.load(a, 1), Atomics.add(a, 1, one),
+                        Atomics.sub(a, 1, one), Atomics.and(a, 1, one), Atomics.or(a, 1, all),
+                        Atomics.xor(a, 1, one), Atomics.exchange(a, 1, all),
+                        Atomics.compareExchange(a, 1, all, one), Atomics.compareExchange(a, 1, all, all), a[1])
+                }
+            }
+            log.join('|')
+        `)
+    })
+
+    test('Atomics.waitAsync checks the expected bits before timing out and uses byte offsets', () => {
+        expectSameAsNode(`
+            const memory = new SharedArrayBuffer(16)
+            const wide = new BigInt64Array(memory, 8)
+            const narrow = new Int32Array(memory)
+            wide[0] = -1n
+            const wrap = 18446744073709551615n
+            const timeout = Atomics.waitAsync(wide, 0, wrap, 0)
+            const mismatch = Atomics.waitAsync(wide, 0, 0n, -1)
+            const wait = Atomics.waitAsync(wide, 0, wrap)
+            ;[timeout.async, timeout.value, mismatch.async, mismatch.value, wait.async,
+                Atomics.notify(narrow, 0), Atomics.notify(narrow, 2), Atomics.notify(wide, 0)].join('|')
         `)
     })
 

@@ -34,7 +34,7 @@ impl Vm {
     /// Resume after `StepResult::HostCall` with a return value from the host.
     pub fn resume_host_return(&mut self, val: JsValue) -> Result<(), VmError> {
         let pending = self.pending_host_call.take().ok_or(VmError::TypeError)?;
-        let val = if pending.host_id == HOST_ID_TIME {
+        let val = if pending.host_id == HOST_ID_TIME && pending.args.is_empty() {
             JsValue::from_number(crate::builtins::time_clip(val.to_f64()))
         } else {
             val

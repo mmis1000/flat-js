@@ -584,6 +584,7 @@ mod tests {
         let parts = texts.flat_map(|text| ["impl Portable for", "impl Adapter<", "impl<", "impl Vm {"].into_iter().flat_map(move |start| blocks(text, start)));
         let relevant = parts.filter(|part| part.contains("Portable for") || part.contains("Adapter<") || part.contains("save_portable"));
         let hash = relevant.flat_map(str::split_whitespace).fold(0, |hash, word| mix(hash, hash_text(word)));
-        assert_eq!(hash, 4331687306157896607);
+        // Rejected shared buffers stop before reading the payload. Supported images have the same bytes.
+        assert_eq!(hash, 12329700294383093886);
     }
 }

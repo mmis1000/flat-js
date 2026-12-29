@@ -8,6 +8,7 @@ import {
 import { facade, ModuleRegistry, type Graph, type ModuleHooks, type ModuleRecord, type ValueModule } from './modules'
 import { isPortable, loadPortable, savePortable } from './portable'
 import { prelude } from './prelude'
+import { ParallelRuntime, type ParallelAgent, type SharedParcel } from './parallel'
 
 export type GlobalName =
     'console' | 'timers' | 'queueMicrotask' | 'structuredClone' | 'encoding' | 'url' | 'events' | 'performance' | 'crypto'
@@ -50,6 +51,8 @@ export interface ModuleLoader {
 export interface SessionOptions {
     /** The compiled `flat-js-vm.wasm` */
     wasm: WebAssembly.Module
+    /** Worker attachment issued by ParallelGroup.add. */
+    parallel?: ParallelAgent
     /** Turns source into bytecode. Without it the session runs only bytecode, and has no `eval`. */
     compiler?: Compiler
     /** Whether guest code may use `eval` and `new Function`. Default: true */
@@ -180,6 +183,11 @@ const nextTurn = () => new Promise<void>(resolve => { setTimeout(resolve, 0) })
 
 export class Session {
     #vm: VmExports | undefined
+    #parallel?: ParallelRuntime
+    readonly #sharedCalls = new Map<number, () => void>()
+    #parked = false
+    /** A sync pump may first run an older asynchronous job with its own AbortSignal. */
+    #syncJob?: Job
     #dead: SessionError | undefined
     readonly #options: SessionOptions
     readonly #limits: Required<Limits>
@@ -214,6 +222,10 @@ export class Session {
     readonly unfinished: Promise<unknown>[] = []
 
     constructor(options: SessionOptions, image?: Uint8Array) {
+        if (image && options.parallel) throw new Error('Cannot restore a snapshot into a parallel session')
+        if (!options.parallel && WebAssembly.Module.customSections(options.wasm, 'flat-js-pages').length) {
+            throw new TypeError('The parallel Wasm module requires a worker attachment')
+        }
         this.#options = options
         this.#onHostCall = options.onHostCall
         this.#limits = {
@@ -237,15 +249,25 @@ export class Session {
             if (options.randomSeed !== undefined) vm.vm_seed_random(VM, options.randomSeed)
             this.#resume(state)
         } else {
-            this.#vm = boot(options.wasm)
-            this.#applyLimits(this.#vm)
-            this.#vm.vm_seed_random(VM, options.randomSeed ?? crypto.getRandomValues(new BigUint64Array(1))[0])
-            const { globals, timeZone } = options
-            if (timeZone !== undefined && this.#vm.vm_set_time_zone(VM, writeText(this.#vm, timeZone)) !== 0) {
-                throw new RangeError(`Unknown time zone: ${timeZone}`)
+            if (options.parallel) {
+                this.#parallel = new ParallelRuntime(options.wasm, options.parallel, () => this.#cancelParallel())
             }
-            const names = globals === true ? ALL_GLOBALS : globals || []
-            if (names.length > 0) this.#send(['globals', ...names])
+            try {
+                this.#vm = boot(options.wasm, this.#parallel?.vm)
+                this.#applyLimits(this.#vm)
+                this.#vm.vm_seed_random(VM, options.randomSeed ?? crypto.getRandomValues(new BigUint64Array(1))[0])
+                const { globals, timeZone } = options
+                if (timeZone !== undefined && this.#vm.vm_set_time_zone(VM, writeText(this.#vm, timeZone)) !== 0) {
+                    throw new RangeError(`Unknown time zone: ${timeZone}`)
+                }
+                const names = globals === true ? ALL_GLOBALS : globals || []
+                if (names.length > 0) this.#send(['globals', ...names])
+            } catch (error) {
+                this.#parallel?.close(error instanceof WebAssembly.RuntimeError)
+                this.#parallel = undefined
+                this.#vm = undefined
+                throw error
+            }
         }
     }
 
@@ -340,7 +362,7 @@ export class Session {
     evaluateSync(source: string | Bytecode, options: EvaluateOptions = {}): unknown {
         this.#assertAlive()
         const isNested = this.#waiting?.kind === 'call'
-        if (!isNested && (this.#running || this.#waiting)) throw new Error('The session is busy; use evaluate()')
+        if (!isNested && (this.#running || this.#waiting || this.#parked)) throw new Error('The session is busy; use evaluate()')
         if (this.#nesting >= MAX_NESTING) throw new RangeError('Too many nested calls between the host and the guest')
         const bindings = bindingsOf(options)
         let code: Bytecode | Promise<Bytecode>
@@ -364,7 +386,8 @@ export class Session {
             this.#runNested(job)
         } else {
             this.#queue.push(job)
-            this.#run(Infinity)
+            this.#syncJob = job
+            try { this.#run(Infinity) } finally { this.#syncJob = undefined }
         }
         if (this.#queue.includes(job)) {
             this.#queue = this.#queue.filter(other => other !== job)
@@ -389,18 +412,22 @@ export class Session {
             signal?.throwIfAborted()
             const url = options.url ?? (typeof source === 'string' ? `flat-js:main/${this.#nextId++}` : source.name)
             if (this.#hostModules.has(url)) throw new Error(`${url} is a module of the host`)
+            const id = this.#nextId++
+            const result = this.#outcome(id)
             try {
                 const load = async () => this.#modulesOf(0).load(url, '', await this.#compileModule(source, url))
-                const { root, graph } = await untilAborted(load(), signal)
+                const { root, graph } = await Promise.race([
+                    untilAborted(load(), signal),
+                    result as Promise<never>,
+                ])
                 this.#assertAlive()
-                const id = this.#nextId++
-                const result = this.#outcome(id)
                 const job: Job = { kind: 'link', id, spent: 0, root, graph }
                 this.#queue.push(job)
                 this.#schedule()
                 this.#watchSignal(signal, job, result)
                 await result
             } catch (error) {
+                this.#results.delete(id)
                 if (signal?.aborted && error === signal.reason) throw error
                 throw error instanceof SessionError ? error : asGuestError(error)
             }
@@ -489,6 +516,44 @@ export class Session {
 
     // --- Host functions ---
 
+    /** Expose host__<name>(sab). Delivery must dispatch synchronously or throw to release the parcel. */
+    injectSharedSender(name: string, recipient: number, send: (parcel: SharedParcel) => void): void {
+        if (!Number.isInteger(recipient) || recipient < 1 || recipient > 4096) throw new RangeError('Invalid recipient')
+        this.#injectShared(name, () => {
+            const { vm, agent } = this.#parallel!
+            const id = vm.vm_send_shared(VM, 0, recipient)
+            if (id <= 0) throw new TypeError('Cannot send this SharedArrayBuffer to the requested agent')
+            try {
+                send({ group: agent.group, recipient, id })
+            } catch (error) {
+                vm.vm_release_shared(id)
+                throw error
+            }
+            if (!this.#dead) this.#reply()
+        })
+    }
+
+    /** Expose host__<name>() to consume a parcel and construct a guest SharedArrayBuffer. */
+    injectSharedReceiver(name: string, receive: () => SharedParcel | undefined): void {
+        this.#injectShared(name, () => {
+            const { vm, agent } = this.#parallel!
+            const parcel = receive()
+            if (this.#dead) return
+            if (!parcel || parcel.group !== agent.group || parcel.recipient !== agent.agent ||
+                !Number.isInteger(parcel.id) || parcel.id <= 0 || parcel.id > 0x7fff_ffff ||
+                vm.vm_host_return_shared(VM, parcel.id) !== 0) {
+                throw new TypeError('Cannot receive this shared parcel')
+            }
+        })
+    }
+
+    #injectShared(name: string, handler: () => void) {
+        if (!this.#parallel) throw new Error('Sharing requires a parallel session')
+        const id = HOST_FUNCTION + 1 + this.#sharedCalls.size
+        this.#guard(vm => vm.vm_define_host_global(VM, writeText(vm, 'host__' + name), id))
+        this.#sharedCalls.set(id, handler)
+    }
+
     /**
      * Give the guest `globalThis.host__<name>`. Calls arrive in `onHostCall`. A sync function pauses the guest
      * until the call is answered. A deferred one returns a promise at once.
@@ -564,6 +629,17 @@ export class Session {
     }
 
     #receiveCall(vm: VmExports) {
+        if (this.#parallel) {
+            const handler = this.#sharedCalls.get(vm.vm_host_call_id(VM))
+            if (handler) {
+                try { handler() } catch (error) {
+                    if (this.#dead) return
+                    if (error instanceof WebAssembly.RuntimeError) throw error
+                    this.#throwIntoCall(vm, 'TypeError', error instanceof Error ? error.message : String(error))
+                }
+                return
+            }
+        }
         const length = vm.vm_host_call_arg_string(VM, 0)
         let total = length
         const text = total > this.#limits.messageBytes ? '' : readText(vm, length)
@@ -575,12 +651,7 @@ export class Session {
         }
         if (total > this.#limits.messageBytes) {
             const { name: errorName, message: text } = tooLong()
-            const [name, message] = [errorName, text].map(s => new TextEncoder().encode(s))
-            const bytes = new Uint8Array([...name, ...message])
-            new Uint8Array(vm.memory.buffer, vm.vm_io_buf_alloc(VM, bytes.length), bytes.length).set(bytes)
-            const status = vm.vm_host_throw(VM, name.length, message.length)
-            if (status !== VmStatus.Yielded) this.#status = status
-            return
+            return this.#throwIntoCall(vm, errorName, text)
         }
         const message = JSON.parse(text) as any[]
         switch (message[0]) {
@@ -660,6 +731,17 @@ export class Session {
         }
     }
 
+    #throwIntoCall(vm: VmExports, errorName: string, text: string) {
+        const [name, message] = [errorName, text].map(s => new TextEncoder().encode(s))
+        const bytes = new Uint8Array(name.length + message.length)
+        bytes.set(name)
+        bytes.set(message, name.length)
+        const at = vm.vm_io_buf_alloc(VM, bytes.length)
+        new Uint8Array(vm.memory.buffer, at, bytes.length).set(bytes)
+        const status = vm.vm_host_throw(VM, name.length, message.length)
+        if (status !== VmStatus.Yielded) this.#status = status
+    }
+
     /** Whether the guest has too many things pending. If so, its message was answered with an error. */
     #isFull(): boolean {
         const pending = this.#timers.size + this.#imports.size + this.#calls.size
@@ -671,8 +753,6 @@ export class Session {
     #startTimer(id: number, ms: number, every?: number) {
         const fire = () => {
             const timer = this.#timers.get(id)!
-            // The clock of the VM can be another one, but this much time has passed
-            if (id === WAIT_TIMER) this.#guard(vm => vm.vm_expire_waits(VM, vm.vm_wait_deadline(VM)))
             if (every === undefined) {
                 this.#timers.delete(id)
             } else {
@@ -730,6 +810,8 @@ export class Session {
             if (this.#dead) throw this.#dead
             // The engine throws a RangeError if the native stack overflows
             if (error instanceof WebAssembly.RuntimeError || error instanceof RangeError) {
+                // Never re-enter a trapped worker for teardown. It may still own a shared lock.
+                this.#parallel?.close(true)
                 if (vm.vm_allocation_failed()) this.#end('memory', 'The script used too much memory')
                 if (vm.vm_work_exceeded()) this.#end('work', 'A single operation did too much work')
                 this.#end('crash', `The VM crashed: ${error.message}`)
@@ -745,6 +827,9 @@ export class Session {
 
     #stop(error: SessionError) {
         this.#dead = error
+        this.#parallel?.close(error.code === 'crash')
+        this.#parallel = undefined
+        this.#sharedCalls.clear()
         this.#vm = undefined
         for (const id of [...this.#timers.keys()]) this.#stopTimer(id)
         this.#queue = []
@@ -815,7 +900,7 @@ export class Session {
         const end = performance.now() + budgetMs
         try {
             while (!this.#dead) {
-                if (this.#waiting) return 'blocked'
+                if (this.#waiting || this.#parked) return 'blocked'
                 if (!this.#current) {
                     const next = this.#queue[0]
                     if (!next) return 'idle'
@@ -902,7 +987,12 @@ export class Session {
                 this.#imports.delete(job.importId)
                 return this.#dispatch(vm, job, ['settle', job.importId, true, id])
             }
-            if (job.kind === 'message') return this.#dispatch(vm, job, job)
+            if (job.kind === 'message') {
+                if (job.text === '["fire",-1]') {
+                    vm.vm_expire_waits(VM, this.#parallel ? performance.now() : vm.vm_wait_deadline(VM))
+                }
+                return this.#dispatch(vm, job, job)
+            }
             if (!job.bindings) return this.#start(vm, job, job.code!)
             this.#stage = 'bindings'
             this.#dispatch(vm, job, job.bindings)
@@ -931,6 +1021,10 @@ export class Session {
 
     #slice(job: Job): number {
         return this.#guard(vm => {
+            if (this.#parallel) {
+                this.#parallel.beat()
+                if (this.#parallel.vm.vm_arena_cancelled()) this.#end('aborted', 'The parallel agent was cancelled')
+            }
             const start = performance.now()
             const status = this.#stage === 'drain' ? vm.vm_drain_microtasks(VM, FUEL) : vm.vm_step(VM, FUEL)
             const spent = performance.now() - start
@@ -957,8 +1051,10 @@ export class Session {
                 case VmStatus.DebuggerPause:
                     return
                 case VmStatus.TimeRequest:
-                    vm.vm_host_return_f64(VM, (this.#options.now ?? Date.now)())
+                    vm.vm_host_return_f64(VM, this.#parallel && vm.vm_host_call_argc(VM) ? performance.now() : (this.#options.now ?? Date.now)())
                     return
+                case VmStatus.Waiting:
+                    return this.#park(job)
                 case VmStatus.HostCall:
                     return this.#receiveCall(vm)
                 case VmStatus.CompileRequest:
@@ -1017,12 +1113,56 @@ export class Session {
         }
     }
 
+    #cancelParallel() {
+        if (!this.#dead) this.#stop(new SessionError('aborted', 'The parallel agent was cancelled'))
+    }
+
+    /** Suspend only this agent. Asynchronous evaluations keep the worker event loop responsive to cancellation. */
+    #park(job: Job) {
+        const runtime = this.#parallel!
+        const { vm, words, agent } = runtime
+        const address = vm.vm_sync_address()
+        if (address < 0) this.#end('crash', 'Missing synchronous waiter')
+        const start = performance.now()
+        const left = Math.min(this.#limits.timeMs - job.spent, this.#limits.totalMs - this.#spent)
+        const syncDeadline = vm.vm_sync_deadline()
+        const timeout = Math.max(0, Math.min(syncDeadline >= 0 ? syncDeadline - start : Infinity, left, agent.heartbeatMs))
+        const resume = () => {
+            const now = performance.now()
+            job.spent += now - start
+            this.#spent += now - start
+            if (this.#dead) return
+            this.#parked = false
+            if (vm.vm_arena_cancelled()) return this.#cancelParallel()
+            if (now - start >= left) return this.#stop(new SessionError('time', 'The script ran too long'))
+            this.#guard(() => vm.vm_expire_sync_wait(now))
+            this.#schedule()
+        }
+        if (job === this.#syncJob || this.#nesting) {
+            Atomics.wait(words, address / 4, 1, timeout)
+        } else {
+            const result = Atomics.waitAsync(words, address / 4, 1, timeout)
+            if (result.async) {
+                this.#parked = true
+                void result.value.then(resume)
+                return
+            }
+        }
+        resume()
+    }
+
     /** Come back when a promise of `Atomics.waitAsync` times out */
     #watchWaits(vm: VmExports) {
+        this.#parallel?.watch(() => {
+            if (this.#dead) return
+            if (this.#parallel!.vm.vm_arena_cancelled()) return this.#cancelParallel()
+            const text = JSON.stringify(['fire', WAIT_TIMER])
+            if (!this.#queue.some(job => job.kind === 'message' && job.text === text)) this.#send(['fire', WAIT_TIMER])
+        })
         const deadline = vm.vm_wait_deadline(VM)
         this.#stopTimer(WAIT_TIMER)
         if (deadline < 0 || deadline === Infinity) return
-        const left = Math.max(0, deadline - (this.#options.now ?? Date.now)())
+        const left = Math.max(0, deadline - (this.#parallel ? performance.now() : (this.#options.now ?? Date.now)()))
         if (left <= LONGEST_TIMEOUT) {
             this.#startTimer(WAIT_TIMER, left)
         } else {
@@ -1095,6 +1235,7 @@ export class Session {
      */
     snapshot({ portable = false }: { portable?: boolean } = {}): Uint8Array {
         const vm = this.#assertAlive()
+        if (this.#parallel) throw new Error('Parallel sessions cannot be snapshotted')
         if (this.#running) throw new Error('The session is running')
         if (this.#stage === 'bindings' && this.#current) throw new Error('The session still has scripts to run')
         const messages = this.#queue.flatMap(job => {
@@ -1151,11 +1292,11 @@ export function kernelId(): number {
 /** The memory of a session that ran nothing yet. All sessions of a module start from a copy. */
 const booted = new WeakMap<WebAssembly.Module, Prepared>()
 
-export function boot(module: WebAssembly.Module): VmExports {
-    const known = booted.get(module)
+export function boot(module: WebAssembly.Module, fresh?: VmExports): VmExports {
+    const known = !fresh && booted.get(module)
     if (known) return instantiateFrom(module, known)
     // This path remembers the image after installing the bridge.
-    const vm = instantiate(module, false)
+    const vm = fresh ?? instantiate(module, false)
     vm.vm_define_host_global(VM, writeText(vm, '__flatjs_host'), HOST_FUNCTION)
     vm.vm_define_htmldda_marker(VM, writeText(vm, '__flatjs_mark_htmldda'))
     vm.vm_define_unchecked_proxy(VM, writeText(vm, '__flatjs_unchecked_proxy'))
@@ -1175,7 +1316,7 @@ export function boot(module: WebAssembly.Module): VmExports {
     vm.vm_track_errors(VM, 1)
     vm.vm_compact(VM)
     vm.vm_mark_boot(VM)
-    booted.set(module, prepare(module, vm))
+    if (!fresh) booted.set(module, prepare(module, vm))
     return vm
 }
 

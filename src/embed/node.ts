@@ -11,6 +11,13 @@ export { createWorkerCompiler, type WorkerCompiler, type WorkerCompilerOptions }
 export type NodeOptions = Omit<CreateOptions, 'wasm'> & { wasm?: WebAssembly.Module }
 
 let cached: WebAssembly.Module | undefined
+let parallel: WebAssembly.Module | undefined
+
+/** Compiled worker VM with an imported shared arena. */
+export function loadParallelWasm(): WebAssembly.Module {
+    parallel ??= new WebAssembly.Module(readFileSync(resolve(__dirname, '../../lib/wasm-lab/core-rust-parallel.wasm')))
+    return parallel
+}
 
 /** The VM of this package. It is compiled once. */
 export function loadWasm(): WebAssembly.Module {
@@ -20,7 +27,7 @@ export function loadWasm(): WebAssembly.Module {
 }
 
 export function createSession(options: NodeOptions = {}): Session {
-    return create({ wasm: loadWasm(), ...options })
+    return create({ ...options, wasm: options.wasm ?? (options.parallel ? loadParallelWasm() : loadWasm()) })
 }
 
 export function restoreSession(image: Uint8Array, options: NodeOptions = {}): Session {

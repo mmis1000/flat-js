@@ -2787,7 +2787,7 @@ impl Heap {
 
     /// Borrow both sides of a copy only when the backing stores are distinct. Two
     /// SharedArrayBuffer objects can refer to the same bytes even in different slots.
-    pub(crate) fn distinct_buffers(&mut self, from: GcRef, to: GcRef) -> Option<(&[u8], &mut [u8])> {
+    pub(crate) fn distinct_buffers(&mut self, from: GcRef, to: GcRef) -> Option<(&crate::agents::Bytes, &mut crate::agents::Bytes)> {
         let [a, b] = self.slots.get_disjoint_mut([from.0 as usize, to.0 as usize]).ok()?;
         let (HeapObj::ArrayBuffer(src), HeapObj::ArrayBuffer(dst)) = (a.obj.as_ref()?, b.obj.as_mut()?) else { return None };
         if src.data.is_same(&dst.data) {

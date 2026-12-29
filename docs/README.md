@@ -4,6 +4,7 @@
 |---|---|
 | [Compiler](compiler.md) | Turn source into bytecode: `compile`, `compileModule`, the compiler of the embedding API, worker compilers, stored bytecode, the CLI |
 | [Embedding API](embed.md) | Run scripts in the Rust VM: sessions, host functions, limits, modules, snapshots |
+| [Parallel sessions](parallel.md) | Share guest buffers and use Atomics across dedicated workers |
 | [Rust VM performance](rust-vm-performance.md) | How optimizations interact with stepping and snapshots, how to reproduce performance measurements |
 | [TypeScript runtime](typescript-runtime.md) | Run bytecode with the objects of the host: `run`, stepping, module loader, snapshots |
 
@@ -23,10 +24,11 @@
 | Import | Contents | Loads TypeScript |
 |---|---|---|
 | `flat-js-next` | `compile`, `compileModule`, `run`, `getExecution`, `compileAndRun`, `createModuleLoader`, `ModuleLoader` | yes |
-| `flat-js-next/embed` in Node.js | `createSession`, `restoreSession`, `Session`, `SessionError`, `GuestError`, `compiler`, `createWorkerCompiler`, `loadWasm`, `serializeBytecode`, `deserializeBytecode` | yes |
-| `flat-js-next/embed` elsewhere | the same without `createWorkerCompiler` and `loadWasm`; the option `wasm` is required | yes |
-| `flat-js-next/embed/runtime` | `Session`, `SessionError`, `GuestError`, `serializeBytecode`, `deserializeBytecode` | no |
+| `flat-js-next/embed` in Node.js | `createSession`, `restoreSession`, `Session`, `ParallelGroup`, `SessionError`, `GuestError`, `compiler`, `createWorkerCompiler`, `loadWasm`, `loadParallelWasm`, `serializeBytecode`, `deserializeBytecode` | yes |
+| `flat-js-next/embed` elsewhere | Supply `wasm`. The compiler worker and both Wasm loaders are Node-only. | yes |
+| `flat-js-next/embed/runtime` | `Session`, `ParallelGroup`, `SessionError`, `GuestError`, `serializeBytecode`, `deserializeBytecode` | no |
 | `flat-js-next/wasm` | the file of the Rust VM | |
+| `flat-js-next/wasm/parallel` | the Rust VM with an imported shared arena | |
 
 The package is CommonJS with TypeScript declarations. Anything else is internal. In a checkout, `lib/compiler`, `lib/runtime` and `lib/serialization` have more functions for debuggers and snapshots, which these pages mark as **repository only**.
 

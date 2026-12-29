@@ -78,6 +78,7 @@ export const VmStatus = {
     CompileRequest: 4,
     DebuggerPause: 5,
     TimeRequest: 6,
+    Waiting: 7,
     Error: -1,
 } as const
 

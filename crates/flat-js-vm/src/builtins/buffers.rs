@@ -47,9 +47,17 @@ pub(super) fn call_array_buffer(
                 return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Array buffer allocation failed"));
             }
             let shared = id == B_SAB_CTOR;
+            let data = if shared {
+                let Some(data) = Bytes::shared(len, max_byte_length) else {
+                    return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Shared array buffer allocation failed"));
+                };
+                data
+            } else {
+                Bytes::Own(vec![0; len])
+            };
             let proto = if shared { realm.sab_proto } else { realm.array_buffer_proto };
             Ok(JsValue::from_obj(heap.alloc(HeapObj::ArrayBuffer(JsArrayBuffer {
-                data: Bytes::new(vec![0u8; len], shared),
+                data,
                 max_byte_length,
                 shared,
                 detached: false,
@@ -89,12 +97,24 @@ pub(super) fn call_array_buffer(
             if detached {
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Cannot resize a detached ArrayBuffer"));
             }
-            let is_shrunk_shared = matches!(heap.get(r), HeapObj::ArrayBuffer(ab) if ab.shared && n < ab.data.len() as f64);
+            if let HeapObj::ArrayBuffer(ab) = heap.get_mut(r) {
+                if ab.data.is_parallel() {
+                    // The reservation was charged on allocation. The length can race another grower.
+                    if !(0.0..=max_len as f64).contains(&n) || !ab.data.grow(n as usize) {
+                        return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Invalid resize length"));
+                    }
+                    return Ok(JsValue::UNDEFINED);
+                }
+            }
+            let (is_shrunk_shared, current_len) = match heap.get(r) {
+                HeapObj::ArrayBuffer(ab) => (ab.shared && n < ab.data.len() as f64, ab.data.len()),
+                _ => (false, 0),
+            };
             if !(0.0..=max_len as f64).contains(&n) || is_shrunk_shared {
                 return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Invalid resize length"));
             }
             let new_len = n as usize;
-            if !crate::limits::has_memory(new_len * 2) {
+            if new_len > current_len && !crate::limits::has_memory(new_len * 2) {
                 return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Array buffer allocation failed"));
             }
             if let HeapObj::ArrayBuffer(ab) = heap.get_mut(r) {
@@ -194,7 +214,18 @@ pub(super) fn call_array_buffer(
                 return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Array buffer allocation failed"));
             }
             let HeapObj::ArrayBuffer(ab) = heap.get(r) else { unreachable!() };
-            let data = if end > start { ab.data[start..end].to_vec() } else { Vec::new() };
+            let size = end.saturating_sub(start);
+            let data = if is_sab {
+                let Some(mut result) = Bytes::shared(size, None) else {
+                    return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Shared array buffer allocation failed"));
+                };
+                for i in 0..size {
+                    result.write(i, 1, ab.data.read(start + i, 1));
+                }
+                result
+            } else {
+                Bytes::Own(ab.data[start..start + size].to_vec())
+            };
             let default_proto = if is_sab { realm.sab_proto } else { realm.array_buffer_proto };
             let out_proto = lookup_data_prop_chain(heap, r, PropKey::Str(wk.constructor))
                 .and_then(|c| c.as_obj())
@@ -205,7 +236,7 @@ pub(super) fn call_array_buffer(
                     lookup_data_prop_chain(heap, sp, PropKey::Str(wk.prototype)).and_then(|p| p.as_obj())
                 })
                 .unwrap_or(default_proto);
-            Ok(JsValue::from_obj(heap.alloc(HeapObj::ArrayBuffer(JsArrayBuffer { data: Bytes::new(data, is_sab), max_byte_length: None, shared: is_sab, detached: false, immutable: false, proto: Some(out_proto) }))))
+            Ok(JsValue::from_obj(heap.alloc(HeapObj::ArrayBuffer(JsArrayBuffer { data, max_byte_length: None, shared: is_sab, detached: false, immutable: false, proto: Some(out_proto) }))))
         }
         _ => unreachable!(),
     }
@@ -228,31 +259,20 @@ pub(super) fn call_atomics(
         B_VM_ATOMICS_WAIT if args.is_empty() => Ok(JsValue::from_bool(heap.can_block)),
         // The value is not the expected one, or the VM would have stopped
         B_VM_ATOMICS_WAIT => Ok(JsValue::from_str(strings.intern_str(if is_wait_value(heap, args) { "timed-out" } else { "not-equal" }))),
-        B_VM_ATOMICS_SWAP => {
-            let Some(HeapObj::TypedArray(t)) = arg(0).as_obj().map(|r| heap.get(r)) else { return Ok(JsValue::TRUE) };
-            let (kind, size, buffer) = (t.kind, t.kind.elem_size(), t.buffer);
-            let at = t.byte_offset + arg(1).to_f64() as usize * size;
-            let [old, expected, replacement] = [2, 3, 4].map(|i| elem_bytes(heap, kind, arg(i)));
-            let HeapObj::ArrayBuffer(b) = heap.get_mut(buffer) else { return Ok(JsValue::TRUE) };
-            let Some(element) = b.data.get_mut(at..at + size) else { return Ok(JsValue::TRUE) };
-            if *element != old[..size] {
-                return Ok(JsValue::FALSE);
-            }
-            if old == expected {
-                element.copy_from_slice(&replacement[..size]);
-            }
-            Ok(JsValue::TRUE)
-        }
         B_VM_ATOMICS_WAIT_ASYNC => {
-            if !is_wait_value(heap, args) {
+            let Some(HeapObj::ArrayBuffer(b)) = arg(0).as_obj().map(|r| heap.get(r)) else { return Ok(JsValue::FALSE) };
+            let at = arg(1).to_f64() as usize;
+            let deadline = arg(2).to_f64();
+            let (expected, width) = wait_expected(heap, args);
+            let id = heap.last_wait + 1;
+            if deadline == f64::NEG_INFINITY {
+                return Ok(if b.data.matches(at, width, expected) { JsValue::UNDEFINED } else { JsValue::FALSE });
+            }
+            if !crate::agents::wait_async(&b.data, at, heap.agent, id, deadline, expected, width) {
                 return Ok(JsValue::FALSE);
             }
-            heap.last_wait += 1;
-            let id = heap.last_wait;
+            heap.last_wait = id;
             heap.wait_resolvers.push((id, arg(4)));
-            if let Some(HeapObj::ArrayBuffer(b)) = arg(0).as_obj().map(|r| heap.get(r)) {
-                crate::agents::wait(&b.data, arg(1).to_f64() as usize, heap.agent, id, arg(2).to_f64());
-            }
             Ok(JsValue::TRUE)
         }
         B_VM_ATOMICS_NOTIFY => {
@@ -338,55 +358,67 @@ pub(super) fn call_atomics(
             let HeapObj::TypedArray(t) = heap.get(tr) else {
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Atomics requires an integer TypedArray"));
             };
-            let (buf, kind, bo, len) = (t.buffer, t.kind, t.byte_offset, t.length);
+            let (buf, kind, bo) = (t.buffer, t.kind, t.byte_offset);
             if matches!(kind, TypedArrayKind::Float16 | TypedArrayKind::Float32 | TypedArrayKind::Float64 | TypedArrayKind::Uint8Clamped) {
                 return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "Atomics requires an integer TypedArray"));
             }
-            if let HeapObj::ArrayBuffer(ab) = heap.get(buf) {
-                if ab.detached {
-                    return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "TypedArray buffer is detached"));
-                }
-            }
-            let idx_f = value_to_f64(arg(1), strings);
-            if idx_f < 0.0 || idx_f as usize >= len {
+            let Some(len) = t.effective_length(heap) else {
+                return Err(make_error_obj(heap, strings, wk, realm.type_error_proto, "TypeError", "TypedArray buffer is detached or out of bounds"));
+            };
+            let idx = value_to_f64(arg(1), strings).trunc();
+            if idx < 0.0 || idx as usize >= len {
                 return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Index out of bounds"));
             }
-            let idx = idx_f as usize;
-            let esize = kind.elem_size();
-            let off = bo + idx * esize;
-            let old_i32 = match heap.get(buf) {
-                HeapObj::ArrayBuffer(ab) => match kind {
-                    TypedArrayKind::Int8 => ab.data[off] as i8 as i32,
-                    TypedArrayKind::Uint8 => ab.data[off] as i32,
-                    TypedArrayKind::Int16 => i16::from_le_bytes(ab.data[off..off + 2].try_into().unwrap()) as i32,
-                    TypedArrayKind::Uint16 => u16::from_le_bytes(ab.data[off..off + 2].try_into().unwrap()) as i32,
-                    TypedArrayKind::Int32 => i32::from_le_bytes(ab.data[off..off + 4].try_into().unwrap()),
-                    TypedArrayKind::Uint32 => u32::from_le_bytes(ab.data[off..off + 4].try_into().unwrap()) as i32,
-                    _ => 0,
-                },
-                _ => 0,
-            };
-            if id == B_ATOMICS_LOAD {
-                return Ok(JsValue::from_i32(old_i32));
-            }
-            let v = to_int32_f64(value_to_f64(arg(2), strings));
-            let new_val = match id {
-                B_ATOMICS_STORE | B_ATOMICS_EXCHANGE => v,
-                B_ATOMICS_ADD => old_i32.wrapping_add(v),
-                B_ATOMICS_SUB => old_i32.wrapping_sub(v),
-                B_ATOMICS_AND => old_i32 & v,
-                B_ATOMICS_OR => old_i32 | v,
-                B_ATOMICS_XOR => old_i32 ^ v,
-                B_ATOMICS_CMP_EXCHANGE => {
-                    let rep = to_int32_f64(value_to_f64(arg(3), strings));
-                    if old_i32 == v { rep } else { old_i32 }
+            let width = kind.elem_size();
+            let off = bo + idx as usize * width;
+            let [value, replacement] = [2, 3].map(|i| args.get(i).map_or(0, |&v| u64::from_le_bytes(elem_bytes(heap, kind, v))));
+            let HeapObj::ArrayBuffer(ab) = heap.get_mut(buf) else { unreachable!() };
+            let data = &mut ab.data;
+            let bits = match id {
+                B_ATOMICS_LOAD => data.read(off, width),
+                B_ATOMICS_STORE => {
+                    data.write(off, width, value);
+                    return Ok(arg(2));
                 }
-                _ => old_i32,
+                B_ATOMICS_CMP_EXCHANGE => data.compare_exchange(off, width, value, replacement),
+                #[cfg(all(feature = "parallel", target_arch = "wasm32"))]
+                op if data.is_parallel() => {
+                    let Bytes::Parallel(b) = data else { unreachable!() };
+                    // effective_length above proved the bounds. A shared buffer can only grow.
+                    let addr = b.base + off;
+                    match op {
+                        B_ATOMICS_ADD => crate::mem1::add(addr, width, value),
+                        B_ATOMICS_SUB => crate::mem1::sub(addr, width, value),
+                        B_ATOMICS_AND => crate::mem1::and(addr, width, value),
+                        B_ATOMICS_OR => crate::mem1::or(addr, width, value),
+                        B_ATOMICS_XOR => crate::mem1::xor(addr, width, value),
+                        B_ATOMICS_EXCHANGE => crate::mem1::xchg(addr, width, value),
+                        _ => unreachable!(),
+                    }
+                }
+                _ => {
+                    let mut old = data.read(off, width);
+                    loop {
+                        let next = match id {
+                            B_ATOMICS_EXCHANGE => value,
+                            B_ATOMICS_ADD => old.wrapping_add(value),
+                            B_ATOMICS_SUB => old.wrapping_sub(value),
+                            B_ATOMICS_AND => old & value,
+                            B_ATOMICS_OR => old | value,
+                            B_ATOMICS_XOR => old ^ value,
+                            _ => unreachable!(),
+                        };
+                        let seen = data.compare_exchange(off, width, old, next);
+                        if seen == old { break old; }
+                        old = seen;
+                    }
+                }
             };
-            if let HeapObj::ArrayBuffer(ab) = heap.get_mut(buf) {
-                write_ta_elem_f64(&mut ab.data, off, kind, new_val as f64);
-            }
-            Ok(JsValue::from_i32(if id == B_ATOMICS_STORE { v } else { old_i32 }))
+            Ok(match kind {
+                TypedArrayKind::BigInt64 => JsValue::from_bigint(heap.alloc(HeapObj::BigInt(JsBigInt::from_i64(bits as i64)))),
+                TypedArrayKind::BigUint64 => JsValue::from_bigint(heap.alloc(HeapObj::BigInt(JsBigInt::from_u64(bits)))),
+                _ => JsValue::from_number(number_at(&bits.to_le_bytes(), 0, kind)),
+            })
         }
         _ => unreachable!(),
     }
@@ -402,11 +434,17 @@ pub(super) fn elem_bytes(heap: &Heap, kind: TypedArrayKind, value: JsValue) -> [
     bytes
 }
 
-/// Whether the element that `atomicsWait` or `atomicsWaitAsync` got still has the value
+/// Normalize the expected value to the same unsigned bits as the memory operation.
+pub fn wait_expected(heap: &Heap, args: &[JsValue]) -> (u64, usize) {
+    let value = args[3];
+    let kind = if value.is_bigint() { TypedArrayKind::BigInt64 } else { TypedArrayKind::Int32 };
+    (u64::from_le_bytes(elem_bytes(heap, kind, value)), kind.elem_size())
+}
+
 pub fn is_wait_value(heap: &Heap, args: &[JsValue]) -> bool {
-    let [buffer, at, _, value, ..] = *args else { return false };
+    let [buffer, at, _, _, ..] = *args else { return false };
     let Some(HeapObj::ArrayBuffer(b)) = buffer.as_obj().map(|r| heap.get(r)) else { return false };
-    let (kind, size) = if value.is_bigint() { (TypedArrayKind::BigInt64, 8) } else { (TypedArrayKind::Int32, 4) };
+    let (expected, width) = wait_expected(heap, args);
     let at = at.to_f64() as usize;
-    b.data.get(at..at + size) == Some(&elem_bytes(heap, kind, value)[..size])
+    at.checked_add(width).is_some_and(|end| end <= b.data.len()) && b.data.matches(at, width, expected)
 }

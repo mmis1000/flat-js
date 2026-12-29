@@ -118,7 +118,7 @@ pub(super) fn call_data_view(
             let bytes: [u8; 8] = {
                 let HeapObj::ArrayBuffer(ab) = heap.get(buf) else { return Ok(JsValue::UNDEFINED); };
                 let mut tmp = [0u8; 8];
-                tmp[..esize].copy_from_slice(&ab.data[off..off + esize]);
+                ab.data.copy_out(off, &mut tmp[..esize]);
                 tmp
             };
             let v = match id {
@@ -219,43 +219,17 @@ pub(super) fn call_data_view(
             }
             let off = bo + off_u;
             if let HeapObj::ArrayBuffer(ab) = heap.get_mut(buf) {
-                match id {
-                    B_DV_SET_I8 => ab.data[off] = to_int32_f64(f) as i8 as u8,
-                    B_DV_SET_U8 => ab.data[off] = to_int32_f64(f) as u8,
-                    B_DV_SET_I16 => {
-                        let v = to_int32_f64(f) as i16;
-                        ab.data[off..off + 2].copy_from_slice(&if le { v.to_le_bytes() } else { v.to_be_bytes() });
-                    }
-                    B_DV_SET_U16 => {
-                        let v = to_int32_f64(f) as u16;
-                        ab.data[off..off + 2].copy_from_slice(&if le { v.to_le_bytes() } else { v.to_be_bytes() });
-                    }
-                    B_DV_SET_F16 => {
-                        let v = f64_to_f16_bits(f);
-                        ab.data[off..off + 2].copy_from_slice(&if le { v.to_le_bytes() } else { v.to_be_bytes() });
-                    }
-                    B_DV_SET_I32 => {
-                        let v = to_int32_f64(f);
-                        ab.data[off..off + 4].copy_from_slice(&if le { v.to_le_bytes() } else { v.to_be_bytes() });
-                    }
-                    B_DV_SET_U32 => {
-                        let v = to_int32_f64(f) as u32;
-                        ab.data[off..off + 4].copy_from_slice(&if le { v.to_le_bytes() } else { v.to_be_bytes() });
-                    }
-                    B_DV_SET_F32 => {
-                        let v = f as f32;
-                        ab.data[off..off + 4].copy_from_slice(&if le { v.to_le_bytes() } else { v.to_be_bytes() });
-                    }
-                    B_DV_SET_BI64 => {
-                        ab.data[off..off + 8].copy_from_slice(&if le { bi_i64.to_le_bytes() } else { bi_i64.to_be_bytes() });
-                    }
-                    B_DV_SET_BU64 => {
-                        ab.data[off..off + 8].copy_from_slice(&if le { bi_u64.to_le_bytes() } else { bi_u64.to_be_bytes() });
-                    }
-                    _ => {
-                        ab.data[off..off + 8].copy_from_slice(&if le { f.to_le_bytes() } else { f.to_be_bytes() });
-                    }
-                }
+                let bits = match id {
+                    B_DV_SET_I8 | B_DV_SET_U8 | B_DV_SET_I16 | B_DV_SET_U16 | B_DV_SET_I32 | B_DV_SET_U32 => to_int32_f64(f) as u64,
+                    B_DV_SET_F16 => f64_to_f16_bits(f) as u64,
+                    B_DV_SET_F32 => (f as f32).to_bits() as u64,
+                    B_DV_SET_BI64 => bi_i64 as u64,
+                    B_DV_SET_BU64 => bi_u64,
+                    _ => f.to_bits(),
+                };
+                let mut bytes = bits.to_le_bytes();
+                if !le { bytes[..esize].reverse(); }
+                ab.data.copy_in(off, &bytes[..esize]);
             }
             Ok(JsValue::UNDEFINED)
         }
@@ -367,21 +341,21 @@ pub(super) fn call_typed_array_constructor(
                         let slen = src.effective_length(heap).unwrap_or(0);
                         let sesize = skind.elem_size();
                         // The source is copied too
-                        if crate::limits::buffer_size(sbo + slen * sesize + slen.saturating_mul(esize), 1).is_none() {
+                        if crate::limits::buffer_size(slen * sesize + slen.saturating_mul(esize), 1).is_none() {
                             return Err(make_error_obj(heap, strings, wk, realm.range_error_proto, "RangeError", "Array buffer allocation failed"));
                         }
                         let sdata = match heap.get(sbuf) {
-                            HeapObj::ArrayBuffer(ab) if !ab.detached => ab.data[..ab.data.len().min(sbo + slen * sesize)].to_vec(),
+                            HeapObj::ArrayBuffer(ab) if !ab.detached => ab.data.elements(sbo, slen, sesize),
                             _ => Vec::new(),
                         };
                         let mut data = vec![0u8; slen * esize];
                         let is_big = |k: TypedArrayKind| matches!(k, TypedArrayKind::BigInt64 | TypedArrayKind::BigUint64);
                         let same_bytes = kind as u8 == skind as u8 || (is_big(kind) && is_big(skind));
-                        if same_bytes && sbo + slen * esize <= sdata.len() {
-                            data.copy_from_slice(&sdata[sbo..sbo + slen * esize]);
+                        if same_bytes && slen * esize <= sdata.len() {
+                            data.copy_from_slice(&sdata);
                         }
                         for i in 0..if same_bytes { 0 } else { slen } {
-                            let soff = sbo + i * sesize;
+                            let soff = i * sesize;
                             if soff + sesize > sdata.len() { break; }
                             write_ta_elem_f64(&mut data, i * esize, kind, number_at(&sdata, soff, skind));
                         }
@@ -503,7 +477,7 @@ pub(super) fn call_typed_array(
         }
         B_VM_SORT_TYPED_ARRAY => {
             if let Some(r) = arg(0).as_obj() {
-                crate::sort::typed_array(heap, r);
+                crate::sort::typed_array(heap, r, arg(1).to_f64() as usize);
             }
             Ok(JsValue::UNDEFINED)
         }
@@ -540,8 +514,7 @@ pub(super) fn call_typed_array(
                 let bytes = match heap.get(buf) {
                     HeapObj::ArrayBuffer(ab) => {
                         let b0 = bo + start * esize;
-                        let b1 = (b0 + new_len * esize).min(ab.data.len());
-                        ab.data[b0..b1].to_vec()
+                        ab.data.elements(b0, new_len.min(ab.data.len().saturating_sub(b0) / esize), esize)
                     }
                     _ => vec![0u8; new_len * esize],
                 };
@@ -572,7 +545,7 @@ pub(super) fn call_typed_array(
                         for i in start..end {
                             let off = bo + i * esize;
                             if off + esize <= ab.data.len() {
-                                write_ta_elem_f64(&mut ab.data, off, kind, f);
+                                ab.data.write_number(off, kind, f);
                             }
                         }
                     }
@@ -600,7 +573,7 @@ pub(super) fn call_typed_array(
                         for (i, f) in src_vals.into_iter().enumerate() {
                             let off = bo + (offset + i) * esize;
                             if off + esize <= ab.data.len() {
-                                write_ta_elem_f64(&mut ab.data, off, kind, f);
+                                ab.data.write_number(off, kind, f);
                             }
                         }
                     }
@@ -632,6 +605,30 @@ pub(super) fn call_typed_array(
             Ok(JsValue::UNDEFINED)
         }
         _ => unreachable!(),
+    }
+}
+
+impl Bytes {
+    /// Snapshot full elements, including NaN payloads. A shared read is one operation per element.
+    pub(crate) fn elements(&self, start: usize, count: usize, width: usize) -> Vec<u8> {
+        if count == 0 { return Vec::new(); }
+        if !self.is_parallel() { return self[start..start + count * width].to_vec(); }
+        let mut out = Vec::with_capacity(count * width);
+        for i in 0..count {
+            out.extend_from_slice(&self.read(start + i * width, width).to_le_bytes()[..width]);
+        }
+        out
+    }
+
+    #[inline]
+    pub(crate) fn write_number(&mut self, off: usize, kind: TypedArrayKind, value: f64) {
+        if !self.is_parallel() {
+            write_ta_elem_f64(self, off, kind, value);
+            return;
+        }
+        let mut bytes = [0; 8];
+        write_ta_elem_f64(&mut bytes, 0, kind, value);
+        self.write(off, kind.elem_size(), u64::from_le_bytes(bytes));
     }
 }
 

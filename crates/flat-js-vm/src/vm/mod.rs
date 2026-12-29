@@ -39,7 +39,7 @@ use crate::bytecode::{
     eval_flag, fn_type, literal_kind, op, resolve_type, set_flag, var_type, PROGRAM_EVAL, PROGRAM_EXTRA, PROGRAM_MAIN,
 };
 use crate::builtins::{
-    advance_builtin_iterator, call_leaf_builtin, f16_bits_to_f64, write_ta_elem_f64, init_realm, is_native_constructor, make_error_obj,
+    advance_builtin_iterator, call_leaf_builtin, f16_bits_to_f64, init_realm, is_native_constructor, make_error_obj,
     value_to_f64, value_to_string, Realm, WellKnownStrings, B_ARRAY_EVERY, B_ARRAY_FILTER, B_ARRAY_FIND,
     B_ARRAY_FIND_INDEX, B_ARRAY_FOR_EACH, B_ARRAY_MAP, B_ARRAY_REDUCE, B_ARRAY_SOME,
     B_BIGINT_CTOR, B_BOOLEAN_CTOR, B_DEFAULT_CLASS_CTOR, B_VM_COMPILE_INFO, B_VM_NEW_REALM, B_VM_REALM_HOOK, B_FN_APPLY, B_FN_CALL, B_FN_PROTO_TO_STRING, B_FUNCTION_CTOR,

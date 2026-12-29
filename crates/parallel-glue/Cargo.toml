@@ -1,0 +1,8 @@
+[package]
+name = "parallel-glue"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+wasm-encoder = "0.264.0"
+wasmparser = "0.264.0"

@@ -702,15 +702,30 @@ impl Vm {
                         "Value is not a constructor",
                     ));
                 }
-                if id == crate::builtins::B_DATE_NOW {
-                    self.pending_host_call = Some(PendingHostCall { host_id: HOST_ID_TIME, this_val: JsValue::UNDEFINED, args: Vec::new(), ret_dst });
+                // A wait deadline uses the host's monotonic clock even when Date.now is virtual.
+                let wait_clock = id == crate::builtins::B_VM_ATOMICS_WAIT && arg_count == 1;
+                if id == crate::builtins::B_DATE_NOW || wait_clock {
+                    let args = if wait_clock { vec![JsValue::UNDEFINED] } else { Vec::new() };
+                    self.pending_host_call = Some(PendingHostCall { host_id: HOST_ID_TIME, this_val: JsValue::UNDEFINED, args, ret_dst });
                     return CallOutcome::HostCall(HOST_ID_TIME);
                 }
-                if id == crate::builtins::B_VM_ATOMICS_WAIT && self.heap.can_block && arg_count > 0
-                    && crate::builtins::is_wait_value(&self.heap, &self.stack[arg_start..arg_start + arg_count]) {
-                    let args = &self.stack[arg_start..arg_start + 3];
+                if id == crate::builtins::B_VM_ATOMICS_WAIT && self.heap.can_block && arg_count >= 4 {
+                    let args = &self.stack[arg_start..arg_start + arg_count];
                     if let Some(HeapObj::ArrayBuffer(b)) = args[0].as_obj().map(|r| self.heap.get(r)) {
-                        crate::agents::wait(&b.data, args[1].to_f64() as usize, self.heap.agent, 0, args[2].to_f64());
+                        let (expected, width) = crate::builtins::wait_expected(&self.heap, args);
+                        let at = args[1].to_f64() as usize;
+                        let deadline = args[2].to_f64();
+                        if deadline == f64::NEG_INFINITY {
+                            let result = if b.data.matches(at, width, expected) { "timed-out" } else { "not-equal" };
+                            self.stack[ret_dst] = JsValue::from_str(self.strings.intern_str(result));
+                            self.sp = ret_dst + 1;
+                            return CallOutcome::Returned;
+                        }
+                        if !crate::agents::wait_async(&b.data, at, self.heap.agent, 0, deadline, expected, width) {
+                            self.stack[ret_dst] = JsValue::from_str(self.strings.intern_str("not-equal"));
+                            self.sp = ret_dst + 1;
+                            return CallOutcome::Returned;
+                        }
                     }
                     self.pending_host_call = Some(PendingHostCall { host_id: HOST_ID_WAIT, this_val: JsValue::UNDEFINED, args: Vec::new(), ret_dst });
                     return CallOutcome::HostCall(HOST_ID_WAIT);
