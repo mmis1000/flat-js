@@ -98,6 +98,68 @@ test('sliced and single-instruction execution stop at the same original program 
     `, 35)
 })
 
+test('a short slice inside a warm prologue resumes at the original literal', () => {
+    const source = `
+        const values = [1, 2, 3]
+        let sum = 0
+        for (const x of values) {
+            sum += x || 0
+            if (x === 1) { delete values[1]; values.push(4) }
+        }
+        sum
+    `
+    const vm = new RustVmSession()
+    try {
+        vm.loadSource(source)
+        expect(vm.runToCompletion(2)).toBe(8)
+    } finally {
+        vm.dispose()
+    }
+    compareSlices(source, 8)
+})
+
+test('combined receiver reads keep the active binding, method receiver and accessor order', () => {
+    const source = `
+        const log = []
+        class Parent {
+            constructor(x) { this.x = x }
+            f(y) { return this.x + y }
+        }
+        class Child extends Parent {
+            constructor(x) {
+                const read = () => this.x
+                try { read() } catch (e) { log.push(e.name) }
+                super(x)
+                this.read = read
+            }
+            sum(y) { const left = this.x; return left + this.f(y) + super.f(this.x) }
+        }
+        const a = new Child(2), b = new Child(5)
+        const sum = a.sum
+        for (let i = 0; i < 8; i++) {
+            if (i === 4) Object.defineProperty(a, "x", {
+                get() { log.push(this === a); return i }
+            })
+            log.push(sum.call(i % 2 ? b : a, i), a.read.call(b))
+        }
+        function sloppy() { return typeof this + this.valueOf() }
+        function strict() { "use strict"; return typeof this + this.valueOf() }
+        for (const x of [2, false, "text"]) log.push(sloppy.call(x), strict.call(x))
+        log.join("|")
+    `
+    compareSlices(source, runInNewContext(source))
+    expectSameAsNode(source)
+})
+
+test('eval reads the receiver from its lexical environment after repeated method calls', () => {
+    expectSameAsNode(`
+        const out = []
+        function read() { const f = () => this.x; out.push(f(), eval("this.x"), eval("(() => this.x)()")) }
+        for (let i = 0; i < 8; ++i) read.call({ x: i })
+        out.join("|")
+    `)
+})
+
 test('apply and construct observe only the requested argument indices, in order', () => {
     const source = `
         const out = []

@@ -118,6 +118,54 @@ impl Vm {
         heap.alloc(HeapObj::Env(local.take().unwrap()))
     }
 
+    /// Loops with a checked body or iterator. A failed guard leaves the
+    /// original literal pending. Only completed iterations consume fuel.
+    #[inline(never)]
+    fn loop_hint(
+        &mut self, hint: Hint, pc: usize, scope: GcRef, local: Option<&mut JsEnv>,
+        reusable: bool, fuel: u32, counters: &crate::limits::Counters<'_>,
+    ) -> Option<(usize, u32)> {
+        match hint {
+            Hint::ArrayLoop | Hint::MergeLoop if local.is_none() && !self.debug_enabled => {
+                self.run_array_loop(scope, pc, hint, fuel, counters)
+            }
+            Hint::IteratorBinding if fuel >= 16 && local.is_none() && reusable => {
+                let p = active_program!(self);
+                let env = self.heap.get_env_mut(scope);
+                Self::next_iterator_binding(env, p.cached(pc + 15), p.cached(pc + 11), p.cached(pc + 7))
+                    .then_some((pc + 27, fuel - 16))
+            }
+            Hint::FoldConstant | Hint::FoldLocals | Hint::FoldArray
+                if !self.debug_enabled && fuel >= 21 && !counters.slice_is_over() && !counters.collection_is_due()
+                    && !self.heap.should_collect() && !self.strings.should_collect() =>
+            {
+                let mut env = folds::Scope { heap: &mut self.heap, root: self.root_env, scope, local, reusable };
+                let remaining = active_program!(self).fold(&mut env, pc, hint, fuel)?;
+                Some((pc, remaining))
+            }
+            _ => None,
+        }
+    }
+
+    /// Ordinary functions append the receiver just before new.target and
+    /// possibly a home object. Verify the binding in this activation. An
+    /// arrow, eval, nested block or derived constructor can need full lookup.
+    #[inline(always)]
+    fn current_receiver(&self, scope: GcRef, local: Option<&JsEnv>) -> Option<JsValue> {
+        let env = match local {
+            Some(env) => env,
+            None if scope != self.root_env => self.heap.get_env(scope),
+            None => return None,
+        };
+        if env.with_obj.is_some() || env.indirect.is_some() || env.len() >= crate::limits::LONG { return None; }
+        let i = match env.names() {
+            [.., k, _] if *k == self.wk.special_this => env.len() - 2,
+            [.., k, _, _] if *k == self.wk.special_this => env.len() - 3,
+            _ => return None,
+        };
+        read_static_slot(env, i, false)
+    }
+
     /// Execute up to `fuel` VM instructions in a flat non-reentrant dispatch loop.
     #[inline]
     pub fn step(&mut self, fuel: u32) -> StepResult {
@@ -271,6 +319,20 @@ impl Vm {
             }};
         }
 
+        macro_rules! push_literal {
+            ($at:expr) => {{
+                let value = match program.literal($at) {
+                    Ok(value) => value,
+                    Err((pos, slot)) => {
+                        let value = self.decode_pool_literal(self.prog_id, pos, slot);
+                        program = active_program!(self);
+                        value
+                    }
+                };
+                push!(value);
+            }};
+        }
+
         // GC safepoint. Only use it where every live value is reachable from `self` (as the
         // first thing in an opcode, or once its operands are consumed): a `StrRef` or `GcRef`
         // held in a Rust local is not a root.
@@ -366,208 +428,218 @@ impl Vm {
             // and the slow path sees exactly the operands and pc it would see after single steps.
             if op == op::LITERAL {
                 let word = code[pc];
-                let mut hint = program.hints[op_pc];
+                // Handle common literals before the longer loop and prologue
+                // checks. A rejected hint executes just the original literal.
+                let mut hint = if watch_pc || fuel == 0 { Hint::None } else { program.hints[op_pc] };
                 pc += 1;
-                if matches!(hint, Hint::Static | Hint::NextIteration | Hint::ReadProperty) && fuel >= 2 && !watch_pc {
-                    if hint == Hint::NextIteration && fuel >= 11 {
-                        if self.next_iteration(&mut scope, &mut local, program.cached(op_pc + 7), unescaped) {
-                            pc = op_pc + 19;
-                            fuel -= 11;
-                            maybe_gc!();
-                            program = active_program!(self);
-                            if fuel >= 6 && program.hints.get(pc) == Some(&Hint::StepBack) {
-                                step_back!(pc, 6);
+                match hint {
+                    Hint::Static | Hint::NextIteration | Hint::ReadProperty if fuel >= 2 => {
+                        if hint == Hint::NextIteration && fuel >= 11 {
+                            if self.next_iteration(&mut scope, &mut local, program.cached(op_pc + 7), unescaped) {
+                                pc = op_pc + 19;
+                                fuel -= 11;
+                                maybe_gc!();
+                                program = active_program!(self);
+                                if fuel >= 6 && program.hints.get(pc) == Some(&Hint::StepBack) {
+                                    step_back!(pc, 6);
+                                }
+                                continue;
                             }
-                            continue;
+                        }
+                        let read = matches!(code[pc + 2], op::GET_STATIC | op::GET_STATIC_UNCHECKED);
+                        if let Some(value) = read.then(|| static_value!(code, op_pc)).flatten() {
+                            push!(value);
+                            pc += 3;
+                            fuel -= 2;
+                            if hint != Hint::ReadProperty || fuel < 2 { continue; }
+                            let Ok(key) = program.literal(pc) else { continue };
+                            push!(key);
+                            op_pc = pc + 2;
+                            op = code[op_pc];
+                            pc = op_pc + 1;
+                            fuel -= 2;
+                        } else {
+                            push!(JsValue::from_i32(word));
+                            push!(JsValue::from_i32(code[pc + 1]));
+                            fuel -= 2;
+                            op_pc = pc + 2;
+                            op = code[op_pc];
+                            pc = op_pc + 1;
                         }
                     }
-                    let read = matches!(code[pc + 2], op::GET_STATIC | op::GET_STATIC_UNCHECKED);
-                    if let Some(value) = read.then(|| static_value!(code, op_pc)).flatten() {
-                        push!(value);
-                        pc += 3;
-                        fuel -= 2;
-                        if hint != Hint::ReadProperty || fuel < 2 { continue; }
-                        let Ok(key) = program.literal(pc) else { continue };
-                        push!(key);
-                        op_pc = pc + 2;
-                        op = code[op_pc];
-                        pc = op_pc + 1;
-                        fuel -= 2;
-                    } else {
+                    Hint::Immediate => {
+                        fuel -= 1;
+                        op_pc = pc;
+                        op = code[pc];
+                        pc += 1;
+                        if op == op::JUMP {
+                            jump_to!(word as usize, op_pc);
+                            continue;
+                        }
                         push!(JsValue::from_i32(word));
-                        push!(JsValue::from_i32(code[pc + 1]));
-                        fuel -= 2;
-                        op_pc = pc + 2;
-                        op = code[op_pc];
-                        pc = op_pc + 1;
                     }
-                } else if hint == Hint::Immediate && fuel != 0 && !watch_pc {
-                    fuel -= 1;
-                    op_pc = pc;
-                    op = code[pc];
-                    pc += 1;
-                    if op == op::JUMP {
-                        jump_to!(word as usize, op_pc);
+                    Hint::Integer => {
+                        push!(JsValue::from_i32(word));
                         continue;
                     }
-                    push!(JsValue::from_i32(word));
-                } else {
-                    if matches!(hint, Hint::FoldConstant | Hint::FoldLocals | Hint::FoldArray) {
-                        if !watch_pc && !self.debug_enabled && fuel >= 20 && !counters.slice_is_over() && !counters.collection_is_due()
-                            && !self.heap.should_collect() && !self.strings.should_collect()
+                    Hint::Property | Hint::SetProperty | Hint::SetLiteral | Hint::Pool => {
+                        push_literal!(op_pc);
+                        match hint {
+                            Hint::Property => {}
+                            Hint::SetProperty if fuel >= 4 => {
+                                let Some(rhs) = static_value!(program.code, pc) else { continue };
+                                push!(rhs);
+                                pc += 5;
+                                fuel -= 3;
+                            }
+                            Hint::SetLiteral if fuel >= 2 => {
+                                let Ok(rhs) = program.literal(pc) else { continue };
+                                push!(rhs);
+                                pc += 2;
+                                fuel -= 1;
+                            }
+                            _ => continue,
+                        }
+                        fuel -= 1;
+                        op_pc = pc;
+                        op = program.code[pc];
+                        pc += 1;
+                    }
+                    _ => {
+                        if matches!(hint, Hint::FoldConstant | Hint::FoldLocals | Hint::FoldArray
+                            | Hint::ArrayLoop | Hint::MergeLoop | Hint::IteratorBinding)
                         {
-                            let mut env = folds::Scope { heap: &mut self.heap, root: self.root_env, scope, local: local.as_mut(), reusable: unescaped == Some(scope) };
-                            if let Some(left) = program.fold(&mut env, op_pc, hint, fuel + 1) {
-                                fuel = left;
-                                pc = op_pc;
+                            let result = self.loop_hint(hint, op_pc, scope, local.as_mut(), unescaped == Some(scope), fuel + 1, &counters);
+                            program = active_program!(self);
+                            if let Some((next, rest)) = result {
+                                pc = next;
+                                fuel = rest;
                                 maybe_gc!();
                                 program = active_program!(self);
                                 continue;
                             }
+                            // A full iteration can fail to fit while its first
+                            // comparison or iterator step still fits.
+                            hint = match hint {
+                                Hint::FoldArray => Hint::ArrayNext,
+                                Hint::FoldConstant => Hint::CompareBranch,
+                                Hint::FoldLocals | Hint::ArrayLoop => Hint::CompareLocals,
+                                _ => Hint::None,
+                            };
                         }
-                        hint = match hint {
-                            Hint::FoldArray => Hint::ArrayNext,
-                            Hint::FoldConstant => Hint::CompareBranch,
-                            _ => Hint::CompareLocals,
-                        };
-                    }
-                    if hint == Hint::StepBack && fuel >= 5 && !watch_pc {
-                        step_back!(op_pc, 5);
-                    }
-                    if hint == Hint::IteratorBinding && fuel >= 15 && !watch_pc && local.is_none() && unescaped == Some(scope) {
-                        let env = self.heap.get_env_mut(scope);
-                        if Self::next_iterator_binding(env, program.cached(op_pc + 15), program.cached(op_pc + 11), program.cached(op_pc + 7)) {
-                            pc = op_pc + 27;
-                            fuel -= 15;
-                            maybe_gc!();
-                            program = active_program!(self);
-                            continue;
-                        }
-                    }
-                    if hint == Hint::InitializeConst && fuel >= 6 && !watch_pc {
-                        let (env, global) = binding_env!(word as u32);
-                        if !global {
-                            let i = code[op_pc + 3] as usize;
-                            env.set_flag(i, env.get_flag(i) & !SLOT_TDZ | SLOT_FROZEN);
-                            sp -= 1;
-                            env.set_slot(i, self.stack[sp]);
-                            pc = op_pc + 11;
-                            fuel -= 6;
-                            continue;
-                        }
-                    }
-                    if !watch_pc && fuel >= 6 && matches!(hint, Hint::LocalPair | Hint::LocalUpdate) {
-                        let update = hint == Hint::LocalUpdate;
-                        if let Some(result) = self.local_pair(code, op_pc, scope, local.as_ref(), update) {
-                            if update {
-                                let (env, _) = binding_env!(word as u32);
-                                env.set_slot(code[op_pc + 3] as usize, result);
+                        let code = program.code;
+                        match hint {
+                            Hint::Entry => {
+                                keep_parent!();
+                                if let Some((end, env, strict)) = self.cached_entry(op_pc, scope, fuel) {
+                                    // The current program roots the names, the callee roots its home and
+                                    // all arguments and the receiver are still in the current frame.
+                                    maybe_gc!();
+                                    program = active_program!(self);
+                                    self.strict = strict;
+                                    local = Some(env);
+                                    fuel -= ((end - op_pc) / 2) as u32;
+                                    pc = end;
+                                    continue;
+                                }
                             }
-                            fuel -= 6;
-                            pc = op_pc + 11;
-                            if fuel != 0 && code.get(pc) == Some(&op::POP) {
-                                fuel -= 1;
-                                pc += 1;
-                            } else {
-                                push!(result);
+                            Hint::StepBack if fuel >= 5 => {
+                                step_back!(op_pc, 5);
                             }
-                            continue;
-                        }
-                    }
-                    if matches!(hint, Hint::ArrayLoop | Hint::MergeLoop) && !watch_pc && !self.debug_enabled && local.is_none() && fuel != 0 {
-                        let result = self.run_array_loop(scope, op_pc, hint, fuel + 1, &counters);
-                        program = active_program!(self);
-                        if let Some((next, rest)) = result {
-                            pc = next;
-                            fuel = rest;
-                            maybe_gc!();
-                            program = active_program!(self);
-                            continue;
-                        }
-                    }
-                    let code = program.code;
-                    if matches!(hint, Hint::CompareLocals | Hint::ArrayLoop) && fuel >= 8 && !watch_pc {
-                        if let Some(result) = self.local_pair(code, op_pc + 2, scope, local.as_ref(), false) {
-                            fuel -= 8;
-                            if result.as_bool_unchecked() == (code[op_pc + 13] == op::JUMP_IF) {
-                                jump_to!(word as usize, op_pc + 13);
-                            } else {
-                                pc = op_pc + 14;
+                            Hint::InitializeConst if fuel >= 6 => {
+                                let (env, global) = binding_env!(word as u32);
+                                if !global {
+                                    let i = code[op_pc + 3] as usize;
+                                    env.set_flag(i, env.get_flag(i) & !SLOT_TDZ | SLOT_FROZEN);
+                                    sp -= 1;
+                                    env.set_slot(i, self.stack[sp]);
+                                    pc = op_pc + 11;
+                                    fuel -= 6;
+                                    continue;
+                                }
                             }
-                            continue;
-                        }
-                    }
-                    if hint == Hint::CompareBranch && fuel >= 6 && !watch_pc {
-                        let env = read_env!(code[op_pc + 3] as u32);
-                        let slot = code[op_pc + 5] as usize;
-                        let lhs = env.get_slot(slot);
-                        if lhs.is_number() && (code[op_pc + 6] == op::GET_STATIC_UNCHECKED || env.get_flag(slot) & SLOT_TDZ == 0) {
-                            let rhs = JsValue::from_i32(code[op_pc + 8]);
-                            let result = fast_number_binop(code[op_pc + 9], lhs, rhs).unwrap();
-                            fuel -= 6;
-                            if result.as_bool_unchecked() == (code[op_pc + 10] == op::JUMP_IF) {
-                                jump_to!(word as usize, op_pc + 10);
-                            } else {
-                                pc = op_pc + 11;
+                            Hint::LocalPair | Hint::LocalUpdate if fuel >= 6 => {
+                                let update = hint == Hint::LocalUpdate;
+                                if let Some(result) = self.local_pair(code, op_pc, scope, local.as_ref(), update) {
+                                    if update {
+                                        let (env, _) = binding_env!(word as u32);
+                                        env.set_slot(code[op_pc + 3] as usize, result);
+                                    }
+                                    fuel -= 6;
+                                    pc = op_pc + 11;
+                                    if fuel != 0 && code.get(pc) == Some(&op::POP) {
+                                        fuel -= 1;
+                                        pc += 1;
+                                    } else {
+                                        push!(result);
+                                    }
+                                    continue;
+                                }
                             }
-                            continue;
+                            Hint::CompareBranch if fuel >= 6 => {
+                                let env = read_env!(code[op_pc + 3] as u32);
+                                let slot = code[op_pc + 5] as usize;
+                                let lhs = env.get_slot(slot);
+                                if lhs.is_number() && (code[op_pc + 6] == op::GET_STATIC_UNCHECKED || env.get_flag(slot) & SLOT_TDZ == 0) {
+                                    let rhs = JsValue::from_i32(code[op_pc + 8]);
+                                    let result = fast_number_binop(code[op_pc + 9], lhs, rhs).unwrap();
+                                    fuel -= 6;
+                                    if result.as_bool_unchecked() == (code[op_pc + 10] == op::JUMP_IF) {
+                                        jump_to!(word as usize, op_pc + 10);
+                                    } else {
+                                        pc = op_pc + 11;
+                                    }
+                                    continue;
+                                }
+                            }
+                            Hint::ArrayNext if fuel >= 18 && !self.debug_enabled && !counters.slice_is_over() => {
+                                let entry = program.cached(op_pc + 4);
+                                let iter = program.cached(op_pc + 7);
+                                if Self::next_array_element(&mut self.heap, scope, local.as_mut(), entry, iter).is_some() {
+                                    pc = op_pc + 25;
+                                    fuel -= 18;
+                                    continue;
+                                }
+                            }
+                            Hint::CompareLocals if fuel >= 8 => {
+                                if let Some(result) = self.local_pair(code, op_pc + 2, scope, local.as_ref(), false) {
+                                    fuel -= 8;
+                                    if result.as_bool_unchecked() == (code[op_pc + 13] == op::JUMP_IF) {
+                                        jump_to!(word as usize, op_pc + 13);
+                                    } else {
+                                        pc = op_pc + 14;
+                                    }
+                                    continue;
+                                }
+                            }
+                            _ => {}
                         }
-                    }
-                    if hint == Hint::ArrayNext && fuel >= 18 && !watch_pc && !self.debug_enabled && !counters.slice_is_over() {
-                        let entry = program.cached(op_pc + 4);
-                        let iter = program.cached(op_pc + 7);
-                        if Self::next_array_element(&mut self.heap, scope, local.as_mut(), entry, iter).is_some() {
-                            pc = op_pc + 25;
-                            fuel -= 18;
-                            continue;
-                        }
-                    }
-                    if hint == Hint::Entry && !watch_pc {
-                        keep_parent!();
-                        if let Some((end, env, strict)) = self.cached_entry(op_pc, scope, fuel) {
-                            // The current program roots the names, the callee roots its home and
-                            // all arguments and the receiver are still in the current frame.
-                            maybe_gc!();
-                            program = active_program!(self);
-                            self.strict = strict;
-                            local = Some(env);
-                            fuel -= ((end - op_pc) / 2) as u32;
-                            pc = end;
-                            continue;
-                        }
-                    }
-                    let value = match program.literal(op_pc) {
-                        Ok(value) => value,
-                        Err((pos, slot)) => {
-                            let value = self.decode_pool_literal(self.prog_id, pos, slot);
-                            program = active_program!(self);
-                            value
-                        }
-                    };
-                    push!(value);
-                    if fuel == 0 || watch_pc {
+                        push_literal!(op_pc);
                         continue;
                     }
-                    match hint {
-                        Hint::Property => {}
-                        Hint::SetProperty if fuel >= 4 => {
-                            let Some(rhs) = static_value!(program.code, pc) else { continue };
-                            push!(rhs);
-                            pc += 5;
-                            fuel -= 3;
-                        }
-                        Hint::SetLiteral if fuel >= 2 => {
-                            let Ok(rhs) = program.literal(pc) else { continue };
-                            push!(rhs);
-                            pc += 2;
-                            fuel -= 1;
-                        }
-                        _ => continue,
-                    }
-                    fuel -= 1;
-                    op_pc = pc;
-                    op = program.code[pc];
-                    pc += 1;
+                }
+            } else if op == op::GET_RECORD && !watch_pc && fuel >= 2 {
+                // A plain read consumes the reference immediately. A following
+                // property access still runs at its own PC with its own receiver.
+                let value = match program.hints[op_pc] {
+                    Hint::ReadThis => self.current_receiver(scope, local.as_ref())
+                        .or_else(|| self.fast_get_name(scope, self.wk.special_this, local.as_ref())),
+                    Hint::ReadName => program.cached(op_pc + 2).as_str()
+                        .and_then(|name| self.fast_get_name(scope, name, local.as_ref())),
+                    _ => None,
+                };
+                program = active_program!(self);
+                if let Some(value) = value {
+                    push!(value);
+                    pc = op_pc + 4;
+                    fuel -= 2;
+                    if fuel < 2 || program.hints.get(pc) != Some(&Hint::Property) { continue; }
+                    let Ok(key) = program.literal(pc) else { continue };
+                    push!(key);
+                    op_pc = pc + 2;
+                    op = program.code[op_pc];
+                    pc = op_pc + 1;
+                    fuel -= 2;
                 }
             }
 
@@ -663,21 +735,6 @@ impl Vm {
                     continue;
                 }
                 op::GET_RECORD => {
-                    // A plain name read consumes the reference immediately. Keep the
-                    // current scope local even when this resolves an outer binding.
-                    if !watch_pc && fuel >= 2 && program.hints[op_pc] == Hint::ReadName {
-                        let key = program.cached(op_pc + 2);
-                        if let Some(name) = key.as_str() {
-                            let value = self.fast_get_name(scope, name, local.as_ref());
-                            program = active_program!(self);
-                            if let Some(value) = value {
-                                push!(value);
-                                pc = op_pc + 4;
-                                fuel -= 2;
-                                continue;
-                            }
-                        }
-                    }
                     materialize!();
                     push!(JsValue::from_obj(scope));
                     continue;

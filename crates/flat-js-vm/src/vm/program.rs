@@ -15,6 +15,7 @@ pub(super) enum Hint {
     SetProperty,
     SetLiteral,
     ReadName,
+    ReadThis,
     Static,
     ReadProperty,
     NextIteration,
@@ -121,7 +122,11 @@ pub(super) fn analyze(code: &[i32], negative_zero: &[bool]) -> (Vec<Hint>, PoolI
         }
         match op {
             op::GET_RECORD if matches!(code[pc..], [_, op::LITERAL, name, op::GET, ..] if name < 0) => {
-                hints[pc] = Hint::ReadName;
+                hints[pc] = if pool_str_is((code[pc + 2] & i32::MAX) as usize, b"[this]") {
+                    Hint::ReadThis
+                } else {
+                    Hint::ReadName
+                };
             }
             op::ITERATOR_NEXT => {
                 // The built-in iterator result is first stored in a temporary, then

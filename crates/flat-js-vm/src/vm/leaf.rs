@@ -37,8 +37,8 @@ impl Fields {
         let mut sources = Vec::new();
         let mut pc = body;
         let mut cost = ((body - entry) / 2) as u32 + 1;
-        while let [op::GET_RECORD, op::LITERAL, this, op::GET, op::LITERAL, key, ..] = code[pc..] {
-            if names.len() == FieldLayout::MAX || this >= 0 || key >= 0 || literal(this).as_str() != Some(vm.wk.special_this) { return None; }
+        while let [op::GET_RECORD, op::LITERAL, _, op::GET, op::LITERAL, key, ..] = code[pc..] {
+            if names.len() == FieldLayout::MAX || key >= 0 || hints[pc] != program::Hint::ReadThis { return None; }
             let name = literal(key).as_str()?;
             pc += 6;
             cost += 4;
@@ -162,8 +162,8 @@ impl Leaf {
                 }
                 Some((input, pc + 5, 3))
             }
-            [op::GET_RECORD, op::LITERAL, name, op::GET, op::LITERAL, key, op::GET, ..]
-                if binds_this && name < 0 && key < 0 && literal(name).as_str() == Some(vm.wk.special_this) =>
+            [op::GET_RECORD, op::LITERAL, _, op::GET, op::LITERAL, key, op::GET, ..]
+                if binds_this && key < 0 && hints[pc] == program::Hint::ReadThis =>
             {
                 member(None, literal(key).as_str()?, pc + 7)
             }
