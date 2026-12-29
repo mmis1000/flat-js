@@ -1,6 +1,6 @@
 /** The embedding API without a compiler, for sessions that run bytecode or bring their own compiler. */
 export { Session, SessionError } from './session'
-export { ParallelGroup, type ParallelAgent, type ParallelOptions, type SharedParcel } from './parallel'
+export { ParallelGroup, type ParallelAgent, type ParallelOptions, type ParallelSnapshot, type SharedParcel } from './parallel'
 export type {
     AsyncOptions, ConsoleLevel, EvaluateOptions, GlobalName, HostCall, HostFunctionOptions, Limits, ModuleLoader, SessionErrorCode, SessionOptions,
 } from './session'

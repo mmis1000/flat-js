@@ -165,6 +165,19 @@ type SavedState = {
     waiting?: Waiting
 }
 type Waiting = { kind: 'call'; callId: number } | { kind: 'compile' }
+
+/** Captured at a fuel boundary. Queued bytecode and bindings are structured-cloned. */
+type GroupState = {
+    kernel: number
+    state: SavedState
+    queue: Job[]
+    binding?: Job
+    shared: [number, string][]
+    limits: Required<Limits>
+    allowEval: boolean
+    waitClock: number
+    status?: number
+}
 type Outcome = { resolve(value: unknown): void; reject(error: unknown): void }
 
 const HOST_FUNCTION = 1
@@ -185,6 +198,10 @@ export class Session {
     #vm: VmExports | undefined
     #parallel?: ParallelRuntime
     readonly #sharedCalls = new Map<number, () => void>()
+    readonly #sharedNames = new Map<number, string>()
+    #loadingModules = 0
+    #parkStart?: number
+    #waitOffset = 0
     #parked = false
     /** A sync pump may first run an older asynchronous job with its own AbortSignal. */
     #syncJob?: Job
@@ -226,7 +243,7 @@ export class Session {
         if (!options.parallel && WebAssembly.Module.customSections(options.wasm, 'flat-js-pages').length) {
             throw new TypeError('The parallel Wasm module requires a worker attachment')
         }
-        this.#options = options
+        this.#options = options.parallel?.resume ? { ...options, parallel: { ...options.parallel, resume: undefined } } : options
         this.#onHostCall = options.onHostCall
         this.#limits = {
             timeMs: Infinity,
@@ -241,18 +258,32 @@ export class Session {
         }
         if (image) {
             const { vm, state } = load(options.wasm, image)
-            if (state.version !== STATE_VERSION) throw new Error('The snapshot was made by another version of the embedding API')
-            this.#vm = vm
-            for (const [url, members] of state.hostModules) this.#hostModules.set(url, new Map(members))
-            state.records.forEach((records, realm) => { if (records) this.#modules[realm] = new ModuleRegistry(this.#hooksOf(realm), records) })
-            this.#applyLimits(vm)
-            if (options.randomSeed !== undefined) vm.vm_seed_random(VM, options.randomSeed)
-            this.#resume(state)
+            this.#restoreState(vm, state)
+            this.#restart(state)
         } else {
             if (options.parallel) {
                 this.#parallel = new ParallelRuntime(options.wasm, options.parallel, () => this.#cancelParallel())
             }
             try {
+                if (options.parallel?.resume) {
+                    const saved = options.parallel.resume.host as GroupState
+                    if (saved.kernel !== kernelId() || saved.state.version !== STATE_VERSION) throw new Error('Incompatible group snapshot')
+                    const runtime = this.#parallel!
+                    Object.assign(this.#limits, saved.limits, options.limits)
+                    this.#options.allowEval ??= saved.allowEval
+                    for (const [id, name] of saved.shared) this.#sharedNames.set(id, name)
+                    this.#restoreState(runtime.vm, saved.state)
+                    this.#queue = saved.queue
+                    if (saved.binding) this.#current = saved.binding
+                    if (saved.status !== undefined) this.#status = saved.status
+                    runtime.enableSnapshots(() => this.#checkpoint(), true)
+                    // A wait may have read the clock but not yet enqueued. Restore the
+                    // clock origin so even deadlines on the guest stack stay relative.
+                    this.#waitOffset = saved.waitClock - performance.now()
+                    this.#restart(saved.state)
+                    this.#watchWaits(runtime.vm)
+                    return
+                }
                 this.#vm = boot(options.wasm, this.#parallel?.vm)
                 this.#applyLimits(this.#vm)
                 this.#vm.vm_seed_random(VM, options.randomSeed ?? crypto.getRandomValues(new BigUint64Array(1))[0])
@@ -262,6 +293,7 @@ export class Session {
                 }
                 const names = globals === true ? ALL_GLOBALS : globals || []
                 if (names.length > 0) this.#send(['globals', ...names])
+                this.#parallel?.enableSnapshots(() => this.#checkpoint())
             } catch (error) {
                 this.#parallel?.close(error instanceof WebAssembly.RuntimeError)
                 this.#parallel = undefined
@@ -278,12 +310,13 @@ export class Session {
 
     // --- Setup ---
 
-    #applyLimits(vm: VmExports) {
-        const { callDepth, memoryBytes, operationUnits } = this.#limits
-        vm.vm_set_limits(VM, callDepth, Math.min(memoryBytes, 0xffff_ffff), operationUnits)
-    }
-
-    #resume(state: SavedState) {
+    #restoreState(vm: VmExports, state: SavedState) {
+        if (state.version !== STATE_VERSION) throw new Error('The snapshot was made by another version of the embedding API')
+        this.#vm = vm
+        for (const [url, members] of state.hostModules) this.#hostModules.set(url, new Map(members))
+        state.records.forEach((records, realm) => { if (records) this.#modules[realm] = new ModuleRegistry(this.#hooksOf(realm), records) })
+        this.#applyLimits(vm)
+        if (this.#options.randomSeed !== undefined) vm.vm_seed_random(VM, this.#options.randomSeed)
         this.#nextId = state.nextId
         this.#spent = state.spent
         this.#calls = new Map(state.calls.map(([id, { args, bytes, ...call }]) =>
@@ -298,8 +331,22 @@ export class Session {
         if (state.current) this.#current = { kind: 'message', text: '', bytes: [], ...state.current }
         if (state.waiting?.kind === 'compile') this.#status = VmStatus.CompileRequest
         else this.#waiting = state.waiting
-        for (const [id, { left, every }] of state.timers) this.#startTimer(id, left, every)
-        for (const [id, request] of state.imports) this.#import(id, ...request)
+    }
+
+    #applyLimits(vm: VmExports) {
+        const { callDepth, memoryBytes, operationUnits } = this.#limits
+        vm.vm_set_limits(VM, callDepth, Math.min(memoryBytes, 0xffff_ffff), operationUnits)
+    }
+
+    #restart(state: SavedState) {
+        for (const [id, { left, every }] of state.timers) {
+            if (!this.#parallel || id !== WAIT_TIMER) this.#startTimer(id, left, every)
+        }
+        const queued = new Set(this.#queue.flatMap(job => job.kind === 'link' ? [job.importId] : []))
+        for (const [id, request] of state.imports) {
+            if (queued.has(id)) this.#imports.set(id, request)
+            else this.#import(id, ...request)
+        }
         this.#schedule()
     }
 
@@ -416,10 +463,11 @@ export class Session {
             const result = this.#outcome(id)
             try {
                 const load = async () => this.#modulesOf(0).load(url, '', await this.#compileModule(source, url))
+                this.#loadingModules++
                 const { root, graph } = await Promise.race([
                     untilAborted(load(), signal),
                     result as Promise<never>,
-                ])
+                ]).finally(() => { this.#loadingModules-- })
                 this.#assertAlive()
                 const job: Job = { kind: 'link', id, spent: 0, root, graph }
                 this.#queue.push(job)
@@ -549,8 +597,15 @@ export class Session {
 
     #injectShared(name: string, handler: () => void) {
         if (!this.#parallel) throw new Error('Sharing requires a parallel session')
-        const id = HOST_FUNCTION + 1 + this.#sharedCalls.size
+        for (const [id, saved] of this.#sharedNames) {
+            if (saved === name && !this.#sharedCalls.has(id)) {
+                this.#sharedCalls.set(id, handler)
+                return
+            }
+        }
+        const id = HOST_FUNCTION + 1 + this.#sharedNames.size
         this.#guard(vm => vm.vm_define_host_global(VM, writeText(vm, 'host__' + name), id))
+        this.#sharedNames.set(id, name)
         this.#sharedCalls.set(id, handler)
     }
 
@@ -630,7 +685,11 @@ export class Session {
 
     #receiveCall(vm: VmExports) {
         if (this.#parallel) {
-            const handler = this.#sharedCalls.get(vm.vm_host_call_id(VM))
+            const id = vm.vm_host_call_id(VM)
+            const handler = this.#sharedCalls.get(id)
+            if (!handler && this.#sharedNames.has(id)) {
+                return this.#throwIntoCall(vm, 'TypeError', 'The host has not rebound ' + this.#sharedNames.get(id))
+            }
             if (handler) {
                 try { handler() } catch (error) {
                     if (this.#dead) return
@@ -826,6 +885,7 @@ export class Session {
     }
 
     #stop(error: SessionError) {
+        this.#chargePark()
         this.#dead = error
         this.#parallel?.close(error.code === 'crash')
         this.#parallel = undefined
@@ -853,7 +913,7 @@ export class Session {
 
     /** Milliseconds that the session ran so far, as counted by `totalMs` */
     get timeUsed(): number {
-        return this.#spent
+        return this.#spent + (this.#parkStart === undefined ? 0 : performance.now() - this.#parkStart)
     }
 
     /** Memory in use in bytes */
@@ -900,6 +960,7 @@ export class Session {
         const end = performance.now() + budgetMs
         try {
             while (!this.#dead) {
+                this.#parallel?.checkpoint()
                 if (this.#waiting || this.#parked) return 'blocked'
                 if (!this.#current) {
                     const next = this.#queue[0]
@@ -937,6 +998,7 @@ export class Session {
             this.#begin(job)
             // The promise jobs are left to the outer code
             while (!this.#dead && this.#current && this.#stage !== 'drain') {
+                this.#parallel?.checkpoint()
                 const paused = this.#waiting as Waiting | undefined
                 if (paused?.kind === 'call') {
                     const { name } = this.#calls.get(paused.callId)!
@@ -989,7 +1051,7 @@ export class Session {
             }
             if (job.kind === 'message') {
                 if (job.text === '["fire",-1]') {
-                    vm.vm_expire_waits(VM, this.#parallel ? performance.now() : vm.vm_wait_deadline(VM))
+                    vm.vm_expire_waits(VM, this.#parallel ? this.#waitClock() : vm.vm_wait_deadline(VM))
                 }
                 return this.#dispatch(vm, job, job)
             }
@@ -1051,7 +1113,7 @@ export class Session {
                 case VmStatus.DebuggerPause:
                     return
                 case VmStatus.TimeRequest:
-                    vm.vm_host_return_f64(VM, this.#parallel && vm.vm_host_call_argc(VM) ? performance.now() : (this.#options.now ?? Date.now)())
+                    vm.vm_host_return_f64(VM, this.#parallel && vm.vm_host_call_argc(VM) ? this.#waitClock() : (this.#options.now ?? Date.now)())
                     return
                 case VmStatus.Waiting:
                     return this.#park(job)
@@ -1117,6 +1179,18 @@ export class Session {
         if (!this.#dead) this.#stop(new SessionError('aborted', 'The parallel agent was cancelled'))
     }
 
+    #waitClock() {
+        return performance.now() + this.#waitOffset
+    }
+
+    #chargePark() {
+        if (this.#parkStart === undefined) return
+        const duration = performance.now() - this.#parkStart
+        this.#parkStart = undefined
+        this.#spent += duration
+        if (this.#current) this.#current.spent += duration
+    }
+
     /** Suspend only this agent. Asynchronous evaluations keep the worker event loop responsive to cancellation. */
     #park(job: Job) {
         const runtime = this.#parallel!
@@ -1126,19 +1200,20 @@ export class Session {
         const start = performance.now()
         const left = Math.min(this.#limits.timeMs - job.spent, this.#limits.totalMs - this.#spent)
         const syncDeadline = vm.vm_sync_deadline()
-        const timeout = Math.max(0, Math.min(syncDeadline >= 0 ? syncDeadline - start : Infinity, left, agent.heartbeatMs))
+        const blocking = job === this.#syncJob || this.#nesting > 0
+        const timeout = Math.max(0, Math.min(syncDeadline - this.#waitClock(), left, blocking ? agent.heartbeatMs : Infinity))
+        this.#parkStart = start
         const resume = () => {
             const now = performance.now()
-            job.spent += now - start
-            this.#spent += now - start
+            this.#chargePark()
             if (this.#dead) return
             this.#parked = false
             if (vm.vm_arena_cancelled()) return this.#cancelParallel()
             if (now - start >= left) return this.#stop(new SessionError('time', 'The script ran too long'))
-            this.#guard(() => vm.vm_expire_sync_wait(now))
+            this.#guard(() => vm.vm_expire_sync_wait(now + this.#waitOffset))
             this.#schedule()
         }
-        if (job === this.#syncJob || this.#nesting) {
+        if (blocking) {
             Atomics.wait(words, address / 4, 1, timeout)
         } else {
             const result = Atomics.waitAsync(words, address / 4, 1, timeout)
@@ -1162,7 +1237,7 @@ export class Session {
         const deadline = vm.vm_wait_deadline(VM)
         this.#stopTimer(WAIT_TIMER)
         if (deadline < 0 || deadline === Infinity) return
-        const left = Math.max(0, deadline - (this.#parallel ? performance.now() : (this.#options.now ?? Date.now)()))
+        const left = Math.max(0, deadline - (this.#parallel ? this.#waitClock() : (this.#options.now ?? Date.now)()))
         if (left <= LONGEST_TIMEOUT) {
             this.#startTimer(WAIT_TIMER, left)
         } else {
@@ -1244,7 +1319,30 @@ export class Session {
             if (job.kind !== 'message') throw new Error('The session still has scripts to run')
             return { id: job.id, text: job.text, bytes: job.bytes.map(bytesToText) }
         })
-        const state: SavedState = {
+        const state = this.#saveState(messages)
+        const { wasm } = this.#options
+        const extra = JSON.stringify(state)
+        if (!portable) return saveImage(wasm, vm, extra, kernelId())
+        return savePortable(wasm, vm, !this.#current && this.#nesting === 0, extra, () => boot(wasm))
+    }
+
+    #checkpoint(): GroupState {
+        if (this.#nesting || this.#loadingModules || this.#queue.some(job => job.kind === 'script' && !job.code)) {
+            throw new Error('A nested host call, compilation or module load is still in progress')
+        }
+        const state = this.#saveState([])
+        const parked = this.timeUsed - this.#spent
+        if (state.current) state.current.spent += parked
+        state.spent += parked
+        return {
+            kernel: kernelId(), state, shared: [...this.#sharedNames], limits: this.#limits, status: this.#status,
+            queue: this.#queue, waitClock: this.#waitClock(), allowEval: this.#options.allowEval !== false,
+            binding: this.#stage === 'bindings' ? this.#current : undefined,
+        }
+    }
+
+    #saveState(messages: SavedState['messages']): SavedState {
+        return {
             version: STATE_VERSION,
             calls: [...this.#calls].map(([id, { args, ...call }]) => [id, { ...call, args: args.node, bytes: args.bytes.map(bytesToText) }]),
             timers: [...this.#timers].map(([id, { due, every }]) => [id, { left: Math.max(0, due - Date.now()), every }]),
@@ -1259,10 +1357,6 @@ export class Session {
             stage: this.#stage,
             waiting: this.#status === VmStatus.CompileRequest ? { kind: 'compile' } : this.#waiting,
         }
-        const { wasm } = this.#options
-        const extra = JSON.stringify(state)
-        if (!portable) return saveImage(wasm, vm, extra, kernelId())
-        return savePortable(wasm, vm, !this.#current && this.#nesting === 0, extra, () => boot(wasm))
     }
 }
 

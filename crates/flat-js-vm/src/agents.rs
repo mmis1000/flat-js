@@ -358,6 +358,11 @@ pub(crate) fn finish(id: u32, timeout: bool) {
     with(|a| a.ended.push((0, id, timeout)))
 }
 
+#[cfg(feature = "parallel")]
+pub(crate) fn clear_fork_completions() {
+    with(|a| a.ended.clear());
+}
+
 pub fn wait_async(memory: &Bytes, at: usize, agent: u32, id: u32, deadline: f64, expected: u64, width: usize) -> bool {
     #[cfg(feature = "parallel")]
     if let Bytes::Parallel(b) = memory {

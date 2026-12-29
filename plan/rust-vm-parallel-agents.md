@@ -8,7 +8,7 @@ Implemented as the opt-in parallel Rust VM. See the [host API](../docs/parallel.
 - [The arena](../crates/flat-js-vm/src/arena.rs) finds free space between reserved extents. Removing a reservation coalesces adjacent gaps. The high-water mark skips zeroing first-use bytes. [The owner table](../crates/flat-js-vm/src/parallel.rs) deduplicates aliases and charges capacity while a wait retains the buffer. Descriptor or extent exhaustion triggers the existing GC retry.
 - Aligned typed-array accesses use atomic instructions for all widths, including floating point. This is stronger than the [ECMAScript no-tear requirement](https://tc39.es/ecma262/multipage/structured-data.html#sec-isnotearconfiguration), which covers unclamped integers and sequentially consistent BigInt accesses. DataView supports bytewise unaligned access. Shared copies preserve element width.
 - [The worker runtime](../src/embed/parallel.ts) checks for a dedicated worker and probes blocking support. [Session](../src/embed/session.ts) parks synchronous evaluations with host Atomics.wait and suspends asynchronous evaluations with host Atomics.waitAsync, allowing cancellation. Waiter generations guard delayed callbacks. Local notify resolves immediately and remote notify queues work on the owner.
-- The coordinator checks progress and uses nonblocking cancellation. An abrupt exit may leave a lock held, so the coordinator terminates peers and discards the arena. Both snapshot formats and restore into parallel mode are refused.
+- The coordinator checks progress and uses nonblocking cancellation. An abrupt exit may leave a lock held, so the coordinator terminates peers and discards the arena. Parallel sessions require a [whole-group snapshot](../docs/parallel.md#group-snapshots). Both single-session formats remain disabled for them.
 - [Test262 agents](../scripts/test262-parallel.cjs) run in independent Node workers. The cooperative runner remains available. [Browser tests](../scripts/test-parallel-browser.cjs) use actual Chromium workers and check rejection without isolation.
 
 ## Outcome and decisions
@@ -21,7 +21,7 @@ The implemented public behavior follows these choices.
 
 - One bounded shared arena per group, one parallel session per dedicated worker and a coordinator outside those workers. Fix physical capacity at startup. Reserve each growable SAB's maximum extent immediately. This costs capacity but keeps all addresses stable. Report reserved and live bytes separately.
 - Use allocator and waiter locks for metadata only. Guest data operations bypass those locks. An abrupt worker loss ends the group because an interrupted critical section can leave inconsistent metadata. Graceful departure leaves the other workers running.
-- Reject public snapshots and restores in parallel mode initially. A future group checkpoint needs a consistent view of all heaps, bytes, messages and waits.
+- Capture a parallel group together so heaps, shared bytes, pending parcels and waiter queues describe the same execution point.
 - Use a separate threaded artifact and explicit host operations for passing SABs. Compiling a module once must never implicitly join unrelated sessions.
 
 ## 1. Build and instantiation
@@ -113,7 +113,9 @@ Node integration passed 19 tests, including abrupt exit while holding either sha
 
 ## 6. Post-release extension plan
 
-Planned follow-ups built on top of the verified parallel architecture above (separate from the initial experimental release).
+Both extensions are implemented. The original review and release gates above describe the initial experimental release. The extension checks below cover the new APIs and demo.
+
+The extension run passed 39 Node integration tests, 48 native tests with the parallel feature and 38 in the default release build. Both VM modes passed 6,820 targeted Test262 scenarios. The source Jest run passed 2,037 tests with six skipped. Chromium passed the group restore and fork demo tests using the production web build for the demo.
 
 ### 6.1 Quiescent (stop-the-world) group snapshots
 
@@ -129,6 +131,10 @@ Enable snapshotting and restoring an entire parallel group consistently (single-
 
 **Gate** Snapshot and restore a multi-worker group while one worker is blocked in `Atomics.wait`, one has a pending `Atomics.waitAsync`, and one holds an undelivered SAB parcel; verify FIFO wake order, remaining timeout, and shared payload identity after restore.
 
+**Implemented and verified.** [ParallelGroup](../src/embed/parallel.ts) uses two barrier phases. Every worker acknowledges a pause before any private heap is copied. The checkpoint preserves each worker's monotonic wait clock, including a deadline calculated on the stack before its waiter is enqueued. [Session](../src/embed/session.ts) saves queued jobs, loaded module graphs, limits, pending calls and relative timers. A fresh group identity separates restored parcels from their original tokens. The restore callback gets each worker's inbox in send order.
+
+This implements the same-build image option. The arena is saved once through its high-water mark. The host supplies worker creation, hooks and application message routing. See [group snapshots](../docs/parallel.md#group-snapshots) for the API and unsupported capture states. [Node tests](../scripts/test-parallel-snapshot.cjs) cover the three-worker gate, delayed restore, serialized images, repeated pauses, a full waiter table and failure paths. [Chromium tests](../scripts/test-parallel-browser.cjs) continue the original and restored groups independently.
+
 ### 6.2 Fork demo (`web/fork-demo.vue`) with real `SharedArrayBuffer` (`MAP_SHARED`)
 
 Upgrade [fork-demo.vue](../web/fork-demo.vue) so parent and child panes forked via `fork()` share any pre-fork `SharedArrayBuffer` (POSIX `fork()` + `mmap(MAP_SHARED)` semantics) while keeping private `memory 0` heaps isolated.
@@ -141,3 +147,5 @@ Upgrade [fork-demo.vue](../web/fork-demo.vue) so parent and child panes forked v
 - **GitHub Pages cross-origin isolation:** Add a `coi-serviceworker` setup (injecting `COOP: same-origin` and `COEP: require-corp` or `credentialless`) for the GitHub Pages build so `window.crossOriginIsolated` enables `SharedArrayBuffer`, with graceful fallback to the existing single-threaded non-shared fork mode when `!window.crossOriginIsolated` (e.g. private browsing where Service Workers are disabled).
 
 **Gate** In an isolated browser page, fork a pane that allocated a `SharedArrayBuffer` before `fork()`, verify private JS variables diverge while `Atomics.add`/`wait`/`notify` synchronize across parent and child workers, close the parent while the child continues using the SAB, and verify fallback mode still works without isolation.
+
+**Implemented and verified.** The [pane driver](../web/fork-pane.ts) suspends the parent until [vm_post_fork](../crates/flat-js-vm/src/parallel.rs) has rebound the worker and pinned the copied owner table. Agent IDs are never reused within the arena generation. The child drops copied asynchronous registrations without unlinking the parent's waits. The [production demo test](../scripts/test-fork-demo.cjs) checks a real synchronous wake, parent-only async resolution, independent private values, shared mutations after parent exit and a separate allocation in the child. It also exercises debugger stops, the pane limit, server-supplied headers, static hosting under a repository path and the private fallback.

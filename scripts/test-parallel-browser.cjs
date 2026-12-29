@@ -14,12 +14,19 @@ const output = path.resolve(__dirname, '../.temp_cache/parallel-browser')
 
 const worker = `
 importScripts('/runtime.js')
+let session
 onmessage = async ({ data: { init, parcel, recipient } }) => {
-    const session = new flat.Session(init)
+    if (init) {
+        session = new flat.Session(init)
+        if (!recipient) return postMessage({ ready: true })
+        session.injectSharedSender('send', recipient, parcel => postMessage({ parcel }))
+    }
     if (parcel) session.injectSharedReceiver('take', () => parcel)
-    else session.injectSharedSender('send', recipient, parcel => postMessage({ parcel }))
-    const bytes = new Uint8Array(await (await fetch(parcel ? '/receiver' : '/sender')).arrayBuffer())
-    const result = await session.evaluate(flat.deserializeBytecode(bytes))
+    const run = async () => {
+        const bytes = new Uint8Array(await (await fetch(parcel ? '/receiver' : '/sender')).arrayBuffer())
+        return session.evaluate(flat.deserializeBytecode(bytes))
+    }
+    const result = await (session.unfinished[0] ?? run())
     session.close()
     postMessage({ result })
     close()
@@ -44,7 +51,7 @@ async function main() {
         '/parallel.wasm': ['application/wasm', fs.readFileSync(require.resolve('flat-js-next/wasm/parallel'))],
         '/sender': ['application/octet-stream', code(`
             const a = new Int32Array(new SharedArrayBuffer(8, {maxByteLength: 16}))
-            const ready = Atomics.waitAsync(a, 0, 0, 5000)
+            const ready = Atomics.waitAsync(a, 0, 0, 15000)
             host__send(a.buffer)
             ready.value.then(status => [status, a.length, a[1]])
         `)],
@@ -86,31 +93,48 @@ async function main() {
             const sender = new Worker('/worker.js'), receiver = new Worker('/worker.js')
             const init = group.add(sender), target = group.add(receiver)
             const results = []
-            const timer = setTimeout(() => reject(Error('No worker result')), 15000)
+            const ready = Promise.withResolvers(), sent = Promise.withResolvers()
+            const timer = setTimeout(() => reject(Error('No worker result')), 20000)
+            let restored
             try {
                 let mainError
                 try { new flat.Session(init) } catch (e) { mainError = e.message }
-                sender.onmessage = receiver.onmessage = ({ data }) => {
-                    if (data.parcel) receiver.postMessage({ init: target, parcel: data.parcel })
-                    else {
-                        results.push(data.result)
-                        if (results.length === 2) resolve()
-                    }
+                const receive = ({ data }) => {
+                    if (data.ready) return ready.resolve()
+                    if (data.parcel) return sent.resolve(data.parcel)
+                    results.push(data.result)
+                    if (results.length === 4) resolve()
                 }
+                sender.onmessage = receiver.onmessage = receive
+                receiver.postMessage({ init: target })
                 sender.postMessage({ init, recipient: target.parallel.agent })
+                await Promise.race([promise, Promise.all([ready.promise, sent.promise])])
+                const image = await group.snapshot()
+                const copies = {}
+                restored = await flat.ParallelGroup.restore(wasm, structuredClone(image), (id, init) => {
+                    const worker = copies[id] = new Worker('/worker.js')
+                    worker.onmessage = receive
+                    worker.postMessage({ init, recipient: id === 1 ? 2 : undefined })
+                    return worker
+                }, { onFailure: reject, watchdogMs: 10000 })
+                receiver.postMessage({ parcel: await sent.promise })
+                copies[2].postMessage({ parcel: restored.restoredParcels[0] })
                 await promise
-                return { mainError, value: results.find(Array.isArray), count: results.find(Number.isInteger), stats: await group.stats() }
+                return { mainError, values: results.filter(Array.isArray), counts: results.filter(Number.isInteger),
+                    stats: await group.stats(), copy: await restored.stats() }
             } finally {
                 clearTimeout(timer)
+                restored?.close()
                 group.close()
             }
         })
         assert.match(result.mainError, /dedicated worker/)
-        assert.deepEqual(result.value, ['ok', 4, 42])
-        assert.equal(result.count, 1)
+        assert.deepEqual(result.values, [['ok', 4, 42], ['ok', 4, 42]])
+        assert.deepEqual(result.counts, [1, 1])
         assert.equal(result.stats.reserved, 0)
+        assert.equal(result.copy.reserved, 0)
         assert.deepEqual(errors, [])
-        console.log('Chromium', browser.version(), 'passed worker transfer, growth, waitAsync, notify, cleanup and isolation checks')
+        console.log('Chromium', browser.version(), 'passed group restore, transfer, growth, waitAsync, notify, cleanup and isolation checks')
     } finally {
         await browser?.close()
         server.close()

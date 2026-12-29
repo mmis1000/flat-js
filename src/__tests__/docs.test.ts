@@ -78,7 +78,7 @@ test.each([
     ...['Session', 'SessionOptions', 'Limits', 'EvaluateOptions', 'AsyncOptions', 'HostFunctionOptions', 'HostCall', 'ModuleLoader']
         .map(name => [name, membersOf('src/embed/session.ts', name)]),
     ['WorkerCompilerOptions', membersOf('src/embed/worker-compiler.ts', 'WorkerCompilerOptions')],
-    ...['ParallelGroup', 'ParallelAgent', 'ParallelOptions', 'SharedParcel'].map(name => [name, membersOf('src/embed/parallel.ts', name)]),
+    ...['ParallelGroup', 'ParallelAgent', 'ParallelOptions', 'ParallelSnapshot', 'SharedParcel'].map(name => [name, membersOf('src/embed/parallel.ts', name)]),
 ] as [string, string[]][])('everything of %s is documented', (_, names) => {
     expect(names.length).toBeGreaterThan(0)
     expect(names.filter(name => !new RegExp(`\\b${name}\\b`).test(documentation))).toEqual([])

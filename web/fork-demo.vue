@@ -20,6 +20,7 @@
             </label>
         </div>
         <div class="controls">
+            <span class="badge">{{ sharedMode ? 'Shared workers' : 'Private copies' }}</span>
             <button type="button" @click="resetAll">Reset</button>
         </div>
     </div>
@@ -70,7 +71,10 @@
                             <button type="button" @click="stepPane(pane, true)">Step in</button>
                             <button type="button" class="danger" @click="killPane(pane)">Kill</button>
                         </template>
-                        <template v-if="pane.state === 'running'">
+                        <template v-if="pane.state === 'blocked'">
+                            <button type="button" class="danger" @click="killPane(pane)">Kill</button>
+                        </template>
+                        <template v-if="pane.state === 'running' && !pane.handoff">
                             <button type="button" @click="pausePane(pane)">Pause</button>
                             <button type="button" class="danger" @click="killPane(pane)">Kill</button>
                         </template>
@@ -82,7 +86,8 @@
                             {{ pane.showDebug ? 'Hide debug' : 'Show debug' }}
                         </button>
                         <button
-                            v-if="pane.parentPid !== null"
+                            v-if="panes.length > 1"
+                            :disabled="pane.handoff"
                             type="button"
                             class="danger"
                             @click="closePane(pane.pid)"
@@ -104,7 +109,7 @@
                             :readonly="pane.state !== 'idle' || pane.parentPid !== null"
                             :highlights="pane.highlights"
                             :breakpoints="pane.file.breakpoints"
-                            @toggle-breakpoint="(line: number) => toggleBreakpoint(pane, line)"
+                            @toggle-breakpoint="toggleBreakpoint(pane, $event)"
                         />
                     </div>
 
@@ -119,9 +124,9 @@
                                 v-model:expansion="pane.debugExpansion"
                                 :scopes="pane.debugScopes"
                                 :active-frame-index="pane.selectedFrameIndex"
-                                :load-object-props="refId => loadObjectProps(pane, refId)"
+                                :load-object-props="objectReader(pane)"
                                 :refresh-key="pane.refreshKey"
-                                @select-frame="index => selectFrame(pane, index)"
+                                @select-frame="selectFrame(pane, $event)"
                             />
                         </div>
                     </div>
@@ -156,9 +161,10 @@
                                 autocomplete="off"
                             >
                             <div class="controls">
-                                <button type="submit" class="primary">Submit</button>
+                                <button type="submit" class="primary" :disabled="pane.handoff">Submit</button>
                                 <button
                                     type="button"
+                                    :disabled="pane.handoff"
                                     title="Clone this suspended VM side by side before answering"
                                     @click="forkWhileWaiting(pane)"
                                 >
@@ -179,25 +185,16 @@ import SiteHeader from './components/site-header.vue'
 import Monaco from './components/monaco.vue'
 import RustDebugger from './components/rust-debugger.vue'
 import type { Expansion } from './components/rust-debugger-expansion'
-import { Breakpoints } from './breakpoints'
-import { listFrames, type ListedFrame } from './rust-debug-frames'
+import type { ListedFrame } from './rust-debug-frames'
 import { entryName, sourceFile, type SourceFile } from './module-project'
-import { compile } from '../src'
-import type { DebugInfo } from '../src/compiler'
-import { getProgramFunctionSpans, getProgramSource } from '../src/compiler/shared'
-import { cloneRustSession, createRustSession, type RustHostApi } from './rust-host'
-import {
-    loadRustVmModule,
-    type RustDebugBinding,
-    type RustDebugScope,
-    type RustHostHandler,
-    RustVmSession,
-    VM_STATUS,
-} from './rust-vm-adapter'
+import { loadRustVmModule, type RustDebugBinding, type RustDebugScope } from './rust-vm-adapter'
+import { ForkPane, type ForkImage, type PaneCommand, type PaneEvent, type PaneState } from './fork-pane'
+import { paneWorker } from './fork-browser'
+import { ParallelGroup } from '../src/embed/parallel'
 import wasmUrl from '../lib/wasm-lab/core-rust-linear.wasm'
+import parallelUrl from '../lib/wasm-lab/core-rust-parallel.wasm'
 
-type PaneState = 'idle' | 'running' | 'waiting' | 'paused' | 'done' | 'error'
-type Section = { name: string; info: DebugInfo }
+type Driver = { send(command: PaneCommand): void }
 type EditorInstance = ComponentPublicInstance & { revealHighlight?: () => void }
 
 interface PendingQuestion {
@@ -219,17 +216,44 @@ interface VmPane {
     selectedFrameIndex: number
     refreshKey: number
     pendingQuestion: PendingQuestion | null
-    pendingHostAction: 'question' | 'fork' | null
     snapshotKb: number | null
-    progId: number
-    progMap: Raw<Map<number, Section>>
-    breakpoints: Raw<Breakpoints>
-    session: Raw<RustVmSession> | null
-    rafId: number
+    driver: Raw<Driver> | null
+    handoff: boolean
+    props: Map<number, RustDebugBinding[]>
 }
 
 const MAX_PANES = 8
-const FUEL_PER_SLICE = 5000
+const sharedPreset = {
+    id: 'shared-fork',
+    label: 'Shared memory + fork()',
+    code: `const shared = new Int32Array(new SharedArrayBuffer(12))
+let privateValue = 10
+let role = "parent"
+Atomics.waitAsync(shared, 2, 0).value.then(() => console.log("Async resolved in", role))
+const pid = fork()
+
+if (pid === 0) {
+    role = "child"
+    privateValue += 2
+    Atomics.add(shared, 0, 1)
+    console.log("Async notifications", Atomics.notify(shared, 2))
+    console.log("Child wake", Atomics.wait(shared, 1, 0))
+    console.log("Child private", privateValue)
+    console.log("Shared count", Atomics.load(shared, 0))
+    question("Close the parent pane and submit to increment again.")
+    const fresh = new Int32Array(new SharedArrayBuffer(12))
+    fresh[0] = 100
+    console.log("Child continued", Atomics.add(shared, 0, 1) + 1)
+    console.log("Fresh count", fresh[0])
+} else {
+    privateValue += 1
+    Atomics.add(shared, 0, 1)
+    console.log("Parent private", privateValue)
+    question("When the child shows Waiting on Atomics, submit to wake it.")
+    Atomics.store(shared, 1, 1)
+    console.log("Woken", Atomics.notify(shared, 1))
+}`,
+}
 
 const PRESETS = [
     {
@@ -274,38 +298,6 @@ debugger`,
     },
 ]
 
-const HOST_SETUP = `(host, publish) => {
-    publish('question', (prompt = '') => host.__question(String(prompt)))
-    publish('fork', () => host.__fork())
-    publish('console', {
-        log: (...args) => host.__log(...args),
-        warn: (...args) => host.__warn(...args),
-        error: (...args) => host.__error(...args),
-    })
-}`
-
-function sameSourceLoc(
-    progA: number,
-    posA: [number, number, number, number] | undefined,
-    progB: number,
-    posB: [number, number, number, number] | undefined
-): boolean {
-    if (progA !== progB) return false
-    if (!posA || !posB) return posA === posB
-    return posA[0] === posB[0] && posA[1] === posB[1] && posA[2] === posB[2] && posA[3] === posB[3]
-}
-
-function unquoteInspect(raw: string): string {
-    if (raw.length >= 2 && ((raw[0] === '"' && raw[raw.length - 1] === '"') || (raw[0] === "'" && raw[raw.length - 1] === "'"))) {
-        try {
-            return JSON.parse(raw)
-        } catch {
-            return raw.slice(1, -1)
-        }
-    }
-    return raw
-}
-
 export default defineComponent({
     name: 'ForkDemo',
     components: {
@@ -314,9 +306,17 @@ export default defineComponent({
         RustDebugger,
     },
     data() {
+        const sharedMode =
+            globalThis.crossOriginIsolated === true &&
+            typeof SharedArrayBuffer !== 'undefined' &&
+            typeof Atomics.waitAsync === 'function' &&
+            typeof BroadcastChannel !== 'undefined'
+        const presets = sharedMode ? [sharedPreset, ...PRESETS] : PRESETS
         return {
-            presets: PRESETS,
-            selectedPresetId: PRESETS[0].id,
+            sharedMode,
+            group: null as Raw<ParallelGroup> | null,
+            presets,
+            selectedPresetId: presets[0].id,
             wasmModule: null as WebAssembly.Module | null,
             loadingWasm: false,
             nextPid: 2,
@@ -328,7 +328,7 @@ export default defineComponent({
         }
     },
     created() {
-        this.panes = [this.createPane(1, null, PRESETS[0].code)]
+        this.panes = [this.createPane(1, null, this.presets[0].code)]
     },
     beforeUnmount() {
         this.disposeAllPanes()
@@ -378,27 +378,32 @@ export default defineComponent({
                 selectedFrameIndex: 0,
                 refreshKey: 0,
                 pendingQuestion: null,
-                pendingHostAction: null,
                 snapshotKb: null,
-                progId: 0,
-                progMap: markRaw(new Map<number, Section>()),
-                breakpoints: markRaw(new Breakpoints()),
-                session: null,
-                rafId: 0,
+                driver: null,
+                handoff: false,
+                props: new Map(),
             })
         },
         statusLabel(state: PaneState): string {
             switch (state) {
-                case 'idle': return 'Idle'
-                case 'running': return 'Running'
-                case 'waiting': return 'Waiting'
-                case 'paused': return 'Paused'
-                case 'done': return 'Done'
-                case 'error': return 'Error'
+                case 'idle':
+                    return 'Idle'
+                case 'running':
+                    return 'Running'
+                case 'waiting':
+                    return 'Waiting'
+                case 'blocked':
+                    return 'Waiting on Atomics'
+                case 'paused':
+                    return 'Paused'
+                case 'done':
+                    return 'Done'
+                case 'error':
+                    return 'Error'
             }
         },
         applyPreset() {
-            const preset = PRESETS.find(p => p.id === this.selectedPresetId)
+            const preset = this.presets.find(p => p.id === this.selectedPresetId)
             if (!preset) return
             this.disposeAllPanes()
             this.nextPid = 2
@@ -412,474 +417,214 @@ export default defineComponent({
             this.panes = [this.createPane(1, null, code, bp)]
         },
         disposePane(pane: VmPane) {
-            if (pane.rafId) {
-                cancelAnimationFrame(pane.rafId)
-                pane.rafId = 0
-            }
-            if (pane.session) {
-                try {
-                    pane.session.dispose()
-                } catch {
-                    // ignore
-                }
-                pane.session = null
-            }
+            pane.driver?.send({ type: 'close' })
+            pane.driver = null
         },
         disposeAllPanes() {
             for (const p of this.panes) this.disposePane(p)
+            this.group?.close()
+            this.group = null
         },
         closePane(pid: number) {
             const idx = this.panes.findIndex(p => p.pid === pid)
-            if (idx === -1) return
+            if (idx === -1 || this.panes[idx].handoff) return
             this.disposePane(this.panes[idx])
             this.panes.splice(idx, 1)
         },
         toggleBreakpoint(pane: VmPane, lineNumber: number) {
-            const points = new Set(pane.file.breakpoints)
-            if (points.has(lineNumber)) points.delete(lineNumber)
-            else points.add(lineNumber)
-            pane.file.breakpoints = [...points].sort((a, b) => a - b)
-            if (pane.session && pane.progMap.size > 0) {
-                pane.session.setDebugStops([pane.file], pane.progMap)
-            }
+            const lines = new Set(pane.file.breakpoints)
+            if (lines.has(lineNumber)) lines.delete(lineNumber)
+            else lines.add(lineNumber)
+            pane.file.breakpoints = [...lines].sort((a, b) => a - b)
+            pane.driver?.send({ type: 'breakpoints', lines: [...pane.file.breakpoints] })
         },
-        getPosAtPc(pane: VmPane, progId: number, pc: number): [number, number, number, number] | undefined {
-            return pane.progMap.get(progId)?.info.sourceMap[pc]
+        objectReader(pane: VmPane) {
+            return (ref: number) => this.loadObjectProps(pane, ref)
         },
-        isInternalAtPc(pane: VmPane, progId: number, pc: number): boolean {
-            const section = pane.progMap.get(progId)
-            if (!section) return true
-            return section.info.internals[pc] ?? true
-        },
-        resolveVisiblePos(pane: VmPane, progId: number, pc: number): [number, number, number, number] | undefined {
-            const section = pane.progMap.get(progId)
-            if (!section) return undefined
-            const exact = section.info.sourceMap[pc]
-            if (exact && !section.info.internals[pc]) return exact
-            for (let i = Math.min(pc, section.info.sourceMap.length - 1); i >= 0; i--) {
-                if (section.info.sourceMap[i] && !section.info.internals[i]) {
-                    return section.info.sourceMap[i]
-                }
+        loadObjectProps(pane: VmPane, ref: number): RustDebugBinding[] {
+            if (!pane.props.has(ref)) {
+                pane.props.set(ref, [])
+                pane.driver?.send({ type: 'inspect', ref, revision: pane.refreshKey })
             }
-            for (let i = Math.max(0, pc); i < section.info.sourceMap.length; i++) {
-                if (section.info.sourceMap[i] && !section.info.internals[i]) {
-                    return section.info.sourceMap[i]
-                }
-            }
-            return undefined
-        },
-        syncDebuggerPanels(pane: VmPane) {
-            const session = pane.session
-            if (!session) {
-                pane.debugFrames = []
-                pane.debugScopes = []
-                pane.highlights = []
-                return
-            }
-            if (pane.state === 'idle' || pane.state === 'done') {
-                pane.debugFrames = []
-                pane.debugScopes = session.getGlobalScopes()
-                pane.highlights = []
-                pane.refreshKey = Math.random()
-                return
-            }
-            pane.debugFrames = listFrames(session.getFrames(), pane.progMap)
-            const userFrames = pane.debugFrames.filter(f => !f.isBuiltin)
-            let activeFrame = userFrames.find(f => f.index === pane.selectedFrameIndex)
-            if (!activeFrame) {
-                activeFrame = userFrames[0]
-                pane.selectedFrameIndex = activeFrame ? activeFrame.index : 0
-            }
-            pane.debugScopes = session.getScopes(pane.selectedFrameIndex)
-            const progId = activeFrame ? activeFrame.progId : session.getCurrentProgId()
-            const pc = activeFrame ? activeFrame.pc : session.getCurrentPc()
-            const pos = this.resolveVisiblePos(pane, progId, pc)
-            if (pos) {
-                const [r1, c1, r2, c2] = pos
-                pane.highlights = [[r1 + 1, c1 + 1, r2 + 1, c2 + 1]]
-                nextTick(() => this.editorRefs.get(pane.pid)?.revealHighlight?.())
-            } else {
-                pane.highlights = []
-            }
-            pane.refreshKey = Math.random()
-        },
-        loadObjectProps(pane: VmPane, refId: number): RustDebugBinding[] {
-            return pane.session ? pane.session.getObjectProps(refId) : []
+            return pane.props.get(ref) ?? []
         },
         selectFrame(pane: VmPane, index: number) {
-            pane.selectedFrameIndex = index
-            this.syncDebuggerPanels(pane)
+            pane.driver?.send({ type: 'frame', index })
         },
         async ensureWasm(): Promise<WebAssembly.Module> {
             if (this.wasmModule) return this.wasmModule
             this.loadingWasm = true
             try {
-                this.wasmModule = await loadRustVmModule(wasmUrl)
+                if (this.sharedMode) {
+                    try {
+                        this.wasmModule = markRaw(await WebAssembly.compileStreaming(fetch(parallelUrl)))
+                        return this.wasmModule
+                    } catch {
+                        this.sharedMode = false
+                        this.presets = PRESETS
+                        if (this.selectedPresetId === sharedPreset.id) {
+                            this.selectedPresetId = PRESETS[0].id
+                            if (this.panes[0]?.file.code === sharedPreset.code) {
+                                this.panes[0].file.code = PRESETS[0].code
+                                this.panes[0].file.breakpoints = []
+                            }
+                        }
+                    }
+                }
+                this.wasmModule = markRaw(await loadRustVmModule(wasmUrl))
                 return this.wasmModule
             } finally {
                 this.loadingWasm = false
             }
         },
-        makeHostApi(pane: VmPane): RustHostApi {
-            const emitLog = (prefix: string): RustHostHandler => ctx => {
-                const parts = Array.from({ length: ctx.argc }, (_, i) => unquoteInspect(ctx.argInspect(i)))
-                pane.output += prefix + parts.join(' ') + '\n'
-                this.scrollOutput(pane.pid)
-            }
-            return {
-                functions: {
-                    __log: emitLog(''),
-                    __warn: emitLog('[warn] '),
-                    __error: emitLog('[error] '),
-                    __question: ctx => {
-                        const prompt = ctx.argc > 0 ? ctx.argString(0) : ''
-                        pane.pendingQuestion = { prompt, draft: '' }
-                        pane.pendingHostAction = 'question'
-                        ctx.suspend()
-                    },
-                    __fork: ctx => {
-                        pane.pendingHostAction = 'fork'
-                        ctx.suspend()
-                    },
-                },
-                setup: HOST_SETUP,
-            }
-        },
-        async startPane(pane: VmPane, startPaused: boolean) {
-            this.disposePane(pane)
+        async startPane(pane: VmPane, paused: boolean) {
+            this.killPane(pane)
             pane.output = ''
-            pane.highlights = []
-            pane.debugFrames = []
-            pane.debugScopes = []
-            pane.selectedFrameIndex = 0
-            pane.pendingQuestion = null
-            pane.pendingHostAction = null
             pane.snapshotKb = null
-            pane.progMap = markRaw(new Map<number, Section>())
-            pane.breakpoints = markRaw(new Breakpoints())
             pane.state = 'running'
-
             try {
-                const wasm = await this.ensureWasm()
-                const [words, debugInfo] = compile(pane.file.code, {
-                    evalMode: true,
-                    range: true,
-                    preserveRuntimeBindingNames: true,
-                })
-                const session = createRustSession(wasm, this.makeHostApi(pane), true)
-                session.setDebugEnabled(true)
-                const st = session.loadExtraProgram(words, getProgramSource(words), getProgramFunctionSpans(words))
-                if (st !== VM_STATUS.DONE) {
-                    throw new Error('Failed to load bytecode into Rust VM')
-                }
-                pane.progId = session.getCurrentProgId()
-                pane.progMap.set(pane.progId, {
-                    name: pane.file.name,
-                    info: debugInfo,
-                })
-                session.setDebugStops([pane.file], pane.progMap)
-                pane.session = markRaw(session)
-
-                if (startPaused) {
-                    if (this.advanceToNextVisibleUserCode(pane)) {
-                        pane.state = 'paused'
-                        pane.showDebug = true
-                        this.syncDebuggerPanels(pane)
-                    }
-                    return
-                }
-                this.scheduleStep(pane)
+                await this.ensureWasm()
+                if (this.panes.includes(pane) && pane.state === 'running') this.connect(pane, paused)
             } catch (err) {
-                pane.state = 'error'
-                pane.output += (err instanceof Error ? err.message : String(err)) + '\n'
-                this.scrollOutput(pane.pid)
+                this.paneError(pane, String(err))
             }
         },
-        advanceToNextVisibleUserCode(pane: VmPane): boolean {
-            const session = pane.session
-            if (!session) return false
-            while (true) {
-                const progId = session.getCurrentProgId()
-                const pc = session.getCurrentPc()
-                if (this.getPosAtPc(pane, progId, pc) && !this.isInternalAtPc(pane, progId, pc)) return true
-                const st = session.step(1)
-                if (st !== VM_STATUS.YIELD_FUEL) {
-                    this.handleStepStatus(pane, st)
-                    return false
-                }
-            }
-        },
-        scheduleStep(pane: VmPane, leaving?: [number, number]) {
-            if (pane.rafId) cancelAnimationFrame(pane.rafId)
-            pane.rafId = requestAnimationFrame(() => {
-                pane.rafId = 0
-                this.tickPane(pane, leaving)
-            })
-        },
-        tickPane(pane: VmPane, leaving?: [number, number]) {
-            const session = pane.session
-            if (!session || pane.state !== 'running') return
-
-            if (pane.file.breakpoints.length > 0) {
-                session.setDebugStops([pane.file], pane.progMap)
-                let st: number = VM_STATUS.YIELD_FUEL
-                for (let i = 0; i < FUEL_PER_SLICE; i++) {
-                    const progId = session.getCurrentProgId()
-                    const pc = session.getCurrentPc()
-                    if (leaving && (progId !== leaving[0] || pc !== leaving[1])) leaving = undefined
-                    if (!leaving && pane.breakpoints.has([pane.file], pane.progMap.get(progId), pc)) {
-                        pane.state = 'paused'
-                        pane.showDebug = true
-                        this.syncDebuggerPanels(pane)
-                        return
-                    }
-                    st = session.step(1)
-                    if (st !== VM_STATUS.YIELD_FUEL) {
-                        this.handleStepStatus(pane, st)
-                        return
-                    }
-                }
-                this.syncDebuggerPanels(pane)
-                this.scheduleStep(pane, leaving)
-                return
-            }
-
-            const st = session.step(FUEL_PER_SLICE)
-            this.handleStepStatus(pane, st)
-        },
-        handleStepStatus(pane: VmPane, st: number) {
-            const session = pane.session
-            if (!session) return
-
-            if (st === VM_STATUS.YIELD_FUEL) {
-                this.syncDebuggerPanels(pane)
-                this.scheduleStep(pane)
-                return
-            }
-
-            if (st === VM_STATUS.HOST_CALL) {
-                const action = pane.pendingHostAction
-                pane.pendingHostAction = null
-                this.syncDebuggerPanels(pane)
-
-                if (action === 'question') {
-                    pane.state = 'waiting'
-                    this.focusQuestionInput(pane.pid)
-                    return
-                }
-
-                if (action === 'fork') {
-                    this.performFork(pane)
-                    return
-                }
-
-                session.resumeHostUndefined()
-                this.scheduleStep(pane)
-                return
-            }
-
-            if (st === VM_STATUS.DEBUGGER_PAUSE) {
-                pane.state = 'paused'
-                pane.showDebug = true
-                this.syncDebuggerPanels(pane)
-                return
-            }
-
-            if (st === VM_STATUS.DONE) {
-                const drain = session.drainMicrotasks(FUEL_PER_SLICE)
-                if (drain === VM_STATUS.YIELD_FUEL) {
-                    this.scheduleStep(pane)
-                    return
-                }
-                if (drain === VM_STATUS.HOST_CALL || drain === VM_STATUS.DEBUGGER_PAUSE) {
-                    this.handleStepStatus(pane, drain)
-                    return
-                }
-                pane.state = 'done'
-                this.syncDebuggerPanels(pane)
-                return
-            }
-
-            if (st === VM_STATUS.THROWN) {
-                pane.state = 'error'
-                pane.output += `Uncaught: ${session.inspectError()}\n`
-                this.scrollOutput(pane.pid)
-                this.syncDebuggerPanels(pane)
-                return
-            }
-
+        paneError(pane: VmPane, text: string) {
             pane.state = 'error'
-            pane.output += `VM Error: ${session.formatVmError()}\n`
+            pane.output += text + '\n'
+            pane.pendingQuestion = null
+            pane.handoff = false
             this.scrollOutput(pane.pid)
-            this.syncDebuggerPanels(pane)
         },
-        clonePane(parent: VmPane, image: Uint8Array, nextState: PaneState): VmPane {
+        connect(pane: VmPane, paused: boolean, image?: ForkImage, acknowledge?: (pid: number) => void) {
             const wasm = this.wasmModule!
-            const kb = Math.max(1, Math.round(image.byteLength / 1024))
-            const childPid = this.nextPid++
-
-            const child = this.createPane(childPid, parent.pid, parent.file.code, parent.file.breakpoints)
-            child.output = parent.output
-            child.progId = parent.progId
-            const childProgMap = new Map<number, Section>()
-            for (const [id, sec] of parent.progMap) {
-                childProgMap.set(id, { name: child.file.name, info: sec.info })
-            }
-            child.progMap = markRaw(childProgMap)
-            child.snapshotKb = kb
-            child.showDebug = parent.showDebug
-            child.state = nextState
-
-            const childSession = cloneRustSession(wasm, this.makeHostApi(child), image)
-            childSession.setDebugEnabled(true)
-            childSession.setDebugStops([child.file], child.progMap)
-            child.session = markRaw(childSession)
-            return child
-        },
-        performFork(
-            parent: VmPane,
-            startPaused = false,
-            stepContext?: {
-                startProgId: number
-                startPos: [number, number, number, number] | undefined
-                startDepth: number
-                stepIn: boolean
-            }
-        ) {
-            const session = parent.session
-            const wasm = this.wasmModule
-            if (!session || !wasm) return
-
-            if (this.panes.length >= MAX_PANES) {
-                session.resumeHostThrow('Error', `Fork limit reached (max ${MAX_PANES} VMs)`)
-                if (!startPaused) this.scheduleStep(parent)
-                return
-            }
-
-            const image = session.snapshotImage(wasm)
-            const child = this.clonePane(parent, image, startPaused ? 'paused' : 'running')
-
-            const parentIdx = this.panes.findIndex(p => p.pid === parent.pid)
-            this.panes.splice(parentIdx + 1, 0, child)
-
-            session.resumeHostNumber(child.pid)
-            child.session!.resumeHostNumber(0)
-
-            if (startPaused) {
-                child.showDebug = true
-                if (stepContext) {
-                    this.finishStepFrom(child, stepContext.startProgId, stepContext.startPos, stepContext.startDepth, stepContext.stepIn)
-                } else {
-                    this.syncDebuggerPanels(child)
+            let driver: Driver
+            const receive = (event: PaneEvent) => {
+                if (pane.driver !== driver) return
+                if (acknowledge && (event.type === 'ready' || event.type === 'error')) {
+                    acknowledge(event.type === 'ready' ? pane.pid : -1)
+                    acknowledge = undefined
                 }
-                return
+                switch (event.type) {
+                    case 'ready':
+                        pane.handoff = false
+                        return
+                    case 'state':
+                        pane.state = event.state
+                        if (event.state === 'paused') pane.showDebug = true
+                        if (event.prompt !== undefined) {
+                            pane.pendingQuestion = { prompt: event.prompt, draft: '' }
+                            this.focusQuestionInput(pane.pid)
+                        }
+                        return
+                    case 'output':
+                        pane.output += event.text
+                        this.scrollOutput(pane.pid)
+                        return
+                    case 'error':
+                        return this.paneError(pane, event.text)
+                    case 'closed':
+                        pane.driver = null
+                        return
+                    case 'fork':
+                        return this.spawnChild(pane, event.image)
+                    case 'props':
+                        if (pane.refreshKey === event.revision) pane.props.set(event.ref, event.bindings)
+                        return
+                    case 'debug':
+                        pane.debugFrames = event.frames
+                        pane.debugScopes = event.scopes
+                        pane.selectedFrameIndex = event.selected
+                        pane.highlights = event.highlight ? [event.highlight] : []
+                        pane.props.clear()
+                        pane.refreshKey++
+                        if (event.highlight) nextTick(() => this.editorRefs.get(pane.pid)?.revealHighlight?.())
+                }
             }
-
-            this.scheduleStep(parent)
-            this.scheduleStep(child)
+            const file = { name: pane.file.name, code: pane.file.code, breakpoints: [...pane.file.breakpoints] }
+            if (this.sharedMode) {
+                if (!this.group)
+                    this.group = markRaw(
+                        new ParallelGroup(wasm, {
+                            onFailure: error => {
+                                for (const p of this.panes) {
+                                    if (p.driver) this.paneError(p, error.message)
+                                    p.driver = null
+                                }
+                                this.group = null
+                            },
+                        })
+                    )
+                const worker = paneWorker()
+                worker.onmessage = ({ data }) => receive(data)
+                driver = markRaw({ send: (command: PaneCommand) => worker.postMessage(command) })
+                pane.driver = driver
+                const init = this.group.add(worker)
+                const command: PaneCommand = { type: 'start', ...init, file, paused, image }
+                worker.postMessage(command, image ? [image.bytes.buffer] : [])
+            } else {
+                const local = new ForkPane(event => queueMicrotask(() => receive(event)))
+                driver = markRaw({ send: (command: PaneCommand) => local.dispatch(command) })
+                pane.driver = driver
+                driver.send({ type: 'start', wasm, file, paused, image })
+            }
         },
-        forkWhileWaiting(parent: VmPane) {
-            const session = parent.session
-            const wasm = this.wasmModule
-            if (!session || !wasm || !parent.pendingQuestion) return
-            if (this.panes.length >= MAX_PANES) return
-
-            const image = session.snapshotImage(wasm)
-            const child = this.clonePane(parent, image, 'waiting')
-            child.pendingQuestion = {
-                prompt: parent.pendingQuestion.prompt,
-                draft: '',
+        spawnChild(parent: VmPane, image: ForkImage) {
+            const driver = parent.driver!
+            if (this.panes.length >= MAX_PANES) {
+                parent.handoff = false
+                return driver.send({ type: 'forked', pid: -1 })
             }
-            this.syncDebuggerPanels(child)
-
-            const parentIdx = this.panes.findIndex(p => p.pid === parent.pid)
-            this.panes.splice(parentIdx + 1, 0, child)
-            this.focusQuestionInput(child.pid)
+            // The parent must retain its pins until vm_post_fork has acquired the child's.
+            parent.handoff = true
+            const child = this.createPane(this.nextPid++, parent.pid, parent.file.code, parent.file.breakpoints)
+            child.output = parent.output
+            child.showDebug = parent.showDebug
+            child.snapshotKb = Math.ceil(image.bytes.byteLength / 1024)
+            child.state = 'running'
+            child.handoff = true
+            this.panes.splice(this.panes.indexOf(parent) + 1, 0, child)
+            const acknowledge = (pid: number) => {
+                if (parent.driver !== driver) return
+                parent.handoff = false
+                driver.send({ type: 'forked', pid })
+            }
+            try {
+                this.connect(child, false, image, acknowledge)
+            } catch (error) {
+                acknowledge(-1)
+                this.paneError(child, String(error))
+            }
+        },
+        forkWhileWaiting(pane: VmPane) {
+            if (pane.handoff || !pane.pendingQuestion) return
+            pane.handoff = true
+            pane.driver?.send({ type: 'clone' })
         },
         submitQuestion(pane: VmPane) {
-            const session = pane.session
-            const pending = pane.pendingQuestion
-            if (!session || !pending) return
-
-            const answer = pending.draft
+            if (!pane.pendingQuestion || pane.handoff) return
+            const answer = pane.pendingQuestion.draft
             pane.pendingQuestion = null
-            pane.state = 'running'
-            session.resumeHostString(answer)
-            this.scheduleStep(pane)
+            pane.driver?.send({ type: 'answer', answer })
         },
         pausePane(pane: VmPane) {
-            if (pane.rafId) {
-                cancelAnimationFrame(pane.rafId)
-                pane.rafId = 0
-            }
-            pane.state = 'paused'
-            pane.showDebug = true
-            this.syncDebuggerPanels(pane)
+            pane.driver?.send({ type: 'pause' })
         },
         resumePane(pane: VmPane) {
-            const session = pane.session
-            if (!session || pane.state !== 'paused') return
-            const leaving: [number, number] = [session.getCurrentProgId(), session.getCurrentPc()]
-            pane.state = 'running'
-            this.scheduleStep(pane, leaving)
+            pane.driver?.send({ type: 'resume' })
+        },
+        stepPane(pane: VmPane, into: boolean) {
+            pane.driver?.send({ type: 'step', into })
         },
         killPane(pane: VmPane) {
+            if (pane.handoff) return
             this.disposePane(pane)
             pane.state = 'idle'
             pane.pendingQuestion = null
-            pane.pendingHostAction = null
             pane.highlights = []
             pane.debugFrames = []
             pane.debugScopes = []
-        },
-        stepPane(pane: VmPane, stepIn: boolean) {
-            const session = pane.session
-            if (!session || pane.state !== 'paused') return
-
-            const allFrames = session.getFrames()
-            const topUserFrame = allFrames.find(f => !f.isNative && pane.progMap.has(f.progId))
-            const startProgId = topUserFrame ? topUserFrame.progId : session.getCurrentProgId()
-            const startPc = topUserFrame ? topUserFrame.pc : session.getCurrentPc()
-            const startPos = this.resolveVisiblePos(pane, startProgId, startPc)
-            const startDepth = topUserFrame ? topUserFrame.stackIndex + 1 : session.getFrameCount()
-            this.finishStepFrom(pane, startProgId, startPos, startDepth, stepIn)
-        },
-        finishStepFrom(
-            pane: VmPane,
-            startProgId: number,
-            startPos: [number, number, number, number] | undefined,
-            startDepth: number,
-            stepIn: boolean
-        ) {
-            const session = pane.session
-            if (!session) return
-
-            for (let isFirst = true; ; isFirst = false) {
-                const st = session.step(1)
-                if (st === VM_STATUS.DEBUGGER_PAUSE && !isFirst) {
-                    break
-                }
-                if (st === VM_STATUS.HOST_CALL && pane.pendingHostAction === 'fork') {
-                    pane.pendingHostAction = null
-                    this.performFork(pane, true, { startProgId, startPos, startDepth, stepIn })
-                    continue
-                }
-                if (st !== VM_STATUS.YIELD_FUEL && st !== VM_STATUS.DEBUGGER_PAUSE) {
-                    this.handleStepStatus(pane, st)
-                    return
-                }
-                const progId = session.getCurrentProgId()
-                const pc = session.getCurrentPc()
-                const pos = this.getPosAtPc(pane, progId, pc)
-                const depth = session.getFrameCount()
-                const deeper = !stepIn && depth > startDepth
-                if (!deeper && pos && !this.isInternalAtPc(pane, progId, pc) && !sameSourceLoc(progId, pos, startProgId, startPos)) {
-                    break
-                }
-            }
-
-            pane.state = 'paused'
-            this.syncDebuggerPanels(pane)
+            pane.props.clear()
         },
     },
 })
@@ -936,7 +681,7 @@ export default defineComponent({
     color: var(--ok);
 }
 
-.status-waiting {
+.status-waiting, .status-blocked {
     color: var(--warn);
 }
 

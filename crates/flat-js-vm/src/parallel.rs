@@ -263,3 +263,70 @@ pub extern "C" fn vm_sync_deadline() -> f64 {
 pub extern "C" fn vm_expire_sync_wait(now: f64) -> u32 {
     poll_sync(now)
 }
+
+#[no_mangle]
+pub extern "C" fn vm_barrier_address() -> usize {
+    arena::BARRIER
+}
+
+#[no_mangle]
+pub extern "C" fn vm_try_barrier(phase: u32) -> u32 {
+    arena::try_barrier(phase) as u32
+}
+
+#[no_mangle]
+pub extern "C" fn vm_arena_image_len() -> usize {
+    arena::image_len()
+}
+
+#[no_mangle]
+pub extern "C" fn vm_arena_restore(group: u32, len: usize) -> u32 {
+    arena::restore_group(group, len) as u32
+}
+
+#[no_mangle]
+pub extern "C" fn vm_arena_parcel(index: usize) -> u64 {
+    arena::parcel(index)
+}
+
+#[no_mangle]
+pub extern "C" fn vm_arena_parcel_order(id: u32) -> u32 {
+    arena::parcel_order(id)
+}
+
+#[no_mangle]
+pub extern "C" fn vm_resume_agent(group: u32, agent: u32) -> u32 {
+    (AGENT.get() == agent && arena::image_len() != 0 && arena::attach(group, agent)) as u32
+}
+
+/// Rebind a private image copied at a suspended host call. The group generation
+/// and a never-reused agent ID together identify a new child.
+#[no_mangle]
+pub extern "C" fn vm_post_fork(agent: u32, generation: u32) -> u32 {
+    let Some(slot) = (unsafe { super::get_slot_mut(0) }) else {
+        return 0;
+    };
+    if !active() || slot.vm.pending_host_call().is_none() || !arena::attach(generation, agent) {
+        return 0;
+    }
+    AGENT.set(agent);
+    // USED and the local Rc counts were copied with memory 0. Each unique
+    // owner needs exactly one additional physical pin in memory 1.
+    OWNERS.with_borrow(|owners| {
+        for owner in owners.values() {
+            if let Some(owner) = owner.upgrade() {
+                owner.inherit();
+            }
+        }
+    });
+    WAITS.with_borrow_mut(|q| {
+        for pending in q.drain(..) {
+            // This is a duplicate handle to the parent's queue slot and pin.
+            // Dropping it would unlink the original. Release only the local Rc.
+            std::mem::forget(pending.wait);
+        }
+    });
+    agents::clear_fork_completions();
+    slot.vm.heap.wait_resolvers.clear();
+    1
+}

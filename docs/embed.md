@@ -392,6 +392,8 @@ session.evaluateModule(`
 
 ## Snapshots
 
+For parallel workers, use [group snapshots](parallel.md#group-snapshots) to save all the sessions, their shared buffers, waiters and outstanding parcels together. The single-session API below applies to the ordinary VM.
+
 A snapshot holds everything, including paused scripts, promises, timers and modules:
 
 ```js

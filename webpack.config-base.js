@@ -19,6 +19,11 @@ module.exports = (dev = false) => ({
       exprContextCritical: false,
       rules: [
         {
+          test: /(?:coi-serviceworker|fork-isolation)\.js$/,
+          type: 'asset/resource',
+          generator: { filename: '[name][ext]' },
+        },
+        {
           test: /\.vue$/,
           loader: 'vue-loader'
         },

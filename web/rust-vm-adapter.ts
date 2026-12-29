@@ -20,6 +20,7 @@ export const VM_STATUS = {
     COMPILE_REQUEST: 4,
     DEBUGGER_PAUSE: 5,
     TIME_REQUEST: 6,
+    WAITING: 7,
     ERROR: -1,
 } as const
 
@@ -633,13 +634,10 @@ export class RustVmSession {
     private finishStep(st: VmStepStatus, fuel: number): VmStepStatus {
         while (true) {
             if (st === VM_STATUS.TIME_REQUEST) {
-                this.exp.vm_host_return_f64(this.handle, Date.now())
+                this.exp.vm_host_return_f64(this.handle, this.exp.vm_host_call_argc(this.handle) ? performance.now() : Date.now())
             } else if (st === VM_STATUS.HOST_CALL) {
                 if (!this.handleHostCall()) {
                     return VM_STATUS.HOST_CALL
-                }
-                if (this.hostYieldCheck?.()) {
-                    return VM_STATUS.YIELD_FUEL
                 }
             } else if (st === VM_STATUS.COMPILE_REQUEST) {
                 const status = this.handleCompileRequest()
@@ -647,6 +645,7 @@ export class RustVmSession {
             } else {
                 return st
             }
+            if (this.hostYieldCheck?.()) return VM_STATUS.YIELD_FUEL
             st = this.exp.vm_step(this.handle, fuel) as VmStepStatus
         }
     }
@@ -655,21 +654,18 @@ export class RustVmSession {
         while (true) {
             const st = this.exp.vm_drain_microtasks(this.handle, fuel) as VmStepStatus
             if (st === VM_STATUS.TIME_REQUEST) {
-                this.exp.vm_host_return_f64(this.handle, Date.now())
-                continue
-            }
-            if (st === VM_STATUS.HOST_CALL) {
+                this.exp.vm_host_return_f64(this.handle, this.exp.vm_host_call_argc(this.handle) ? performance.now() : Date.now())
+            } else if (st === VM_STATUS.HOST_CALL) {
                 if (!this.handleHostCall()) {
                     return VM_STATUS.HOST_CALL
                 }
-                continue
-            }
-            if (st === VM_STATUS.COMPILE_REQUEST) {
+            } else if (st === VM_STATUS.COMPILE_REQUEST) {
                 const status = this.handleCompileRequest()
                 if (status !== VM_STATUS.YIELD_FUEL) return status
-                continue
+            } else {
+                return st
             }
-            return st
+            if (this.hostYieldCheck?.()) return VM_STATUS.YIELD_FUEL
         }
     }
 

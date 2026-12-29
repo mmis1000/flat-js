@@ -26,6 +26,7 @@ A JavaScript compiler that turns source into flat bytecode, and two virtual mach
 | [Overview](docs/README.md) | Which runtime to use, and what each entry point of the package contains |
 | [Compiler](docs/compiler.md) | `compile`, `compileModule`, worker compilers, stored bytecode, the CLI |
 | [Embedding API](docs/embed.md) | Sessions in the Rust VM: host functions, limits, modules, snapshots |
+| [Parallel sessions](docs/parallel.md) | Shared memory, group snapshots and the [fork demo](docs/parallel.md#fork-demo) |
 | [TypeScript runtime](docs/typescript-runtime.md) | `run`, replacing functions, module loader, stepping, snapshots |
 
 ---
@@ -89,6 +90,8 @@ npm run build:tsc    # type-check/compile src TypeScript
 npm run build        # assemble bundled runtime + compile TypeScript to lib/
 rustup target add wasm32-unknown-unknown   # once, for the Rust VM
 npm run build:rust-vm   # Rust VM → lib/wasm-lab/core-rust-linear.wasm
+npm run build:parallel  # Worker VM for shared memory and the web demo
+npm run build-web       # Build dist-web, including fork-demo.html
 npm run build:compiler-bundle
 npm run check:selfhost-compiler
 npm run watch        # compile TypeScript in watch mode

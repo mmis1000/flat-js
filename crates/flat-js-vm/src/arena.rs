@@ -6,7 +6,7 @@
 use crate::mem1::{self, cas, load, store, wake};
 
 const MAGIC: usize = 0;
-const ABI: u32 = 0x464a5301;
+const ABI: u32 = 0x464a5302;
 const GROUP: usize = 4;
 const SIZE: usize = 8;
 const ALLOC: usize = 12;
@@ -18,6 +18,9 @@ const FREE_PARCELS: usize = 32;
 const FREE_WAITS: usize = 36;
 const HEAD: usize = 40;
 const TAIL: usize = 44;
+pub const BARRIER: usize = 48;
+const SEND_SEQUENCE: usize = 52;
+const PAUSE: u32 = 8;
 
 const AGENTS: usize = 64;
 const N_AGENTS: usize = 4096;
@@ -145,6 +148,75 @@ pub fn init(group: u32) -> bool {
 
 fn ready() -> bool {
     mem1::size() >= DATA && get(MAGIC) == ABI && ptr(SIZE) == mem1::size()
+}
+
+/// A paused waiter stays in the same FIFO position. Change its physical wait
+/// word under QUEUE so parking after the coordinator's signal cannot miss it.
+pub fn try_barrier(phase: u32) -> bool {
+    let Some(_guard) = try_lock(QUEUE) else {
+        return false;
+    };
+    // Publish a pause before waking waiters and clear it only after all
+    // pending wait words can be used for parking again.
+    if phase != 0 {
+        set(BARRIER, phase as usize);
+    }
+    let mut at = ptr(HEAD);
+    while at != 0 {
+        set(
+            at + STATE,
+            (PENDING | if phase == 0 { 0 } else { PAUSE }) as usize,
+        );
+        if phase != 0 {
+            wake(at + STATE);
+        }
+        at = ptr(at + NEXT);
+    }
+    if phase == 0 {
+        set(BARRIER, 0);
+    }
+    wake(BARRIER);
+    true
+}
+
+/// These reads are only valid with every group member outside the VM.
+pub fn image_len() -> usize {
+    if !ready() || get(ALLOC) != 0 || get(QUEUE) != 0 || get(BARRIER) == 0 {
+        return 0;
+    }
+    ptr(HIGH_WATER)
+}
+
+pub fn restore_group(group: u32, len: usize) -> bool {
+    if len < DATA || len != image_len() || len > mem1::size() {
+        return false;
+    }
+    set(GROUP, group as usize);
+    // Each restored agent must claim its slot exactly once. Preserve retired IDs.
+    for i in 0..N_AGENTS {
+        let addr = AGENTS + 4 * i;
+        if get(addr) & 3 == ACTIVE {
+            set(addr, 0);
+        }
+    }
+    true
+}
+
+pub fn parcel(index: usize) -> u64 {
+    if index >= N_PARCELS {
+        return u64::MAX;
+    }
+    let slot = PARCELS + index * PARCEL_SIZE;
+    let recipient = get(slot + RECIPIENT);
+    if recipient == 0 {
+        return 0;
+    }
+    (recipient as u64) << 32 | ((get(slot + GEN) << PARCEL_BITS) as u64 | index as u64)
+}
+
+/// The free-list link holds the send order while this parcel is live.
+pub fn parcel_order(id: u32) -> u32 {
+    parcel_slot(id).map_or(0, |slot| get(slot + NEXT))
 }
 
 // Agent IDs are issued monotonically by the coordinator. Never recycle them.
@@ -316,6 +388,11 @@ pub fn live() -> usize {
 }
 
 impl Block {
+    /// The parent stays suspended with a live pin until the child acknowledges.
+    pub fn inherit(&self) {
+        let _guard = lock(ALLOC);
+        pin(self.slot).expect("overflow of inherited pins");
+    }
     pub fn key(&self) -> u64 {
         (get(self.slot + GEN) as u64) << 32 | self.slot as u64
     }
@@ -352,6 +429,10 @@ impl Block {
         }
         pin(self.slot)?;
         let parcel = take(FREE_PARCELS).unwrap();
+        // Retiring every slot at LAST_PARCEL_GEN bounds all sends below 2^31.
+        let sequence = ptr(SEND_SEQUENCE) + 1;
+        set(SEND_SEQUENCE, sequence);
+        set(parcel + NEXT, sequence);
         set(parcel + RECIPIENT, recipient as usize);
         set(parcel + PAYLOAD, self.slot);
         let index = (parcel - PARCELS) / PARCEL_SIZE;
@@ -498,7 +579,10 @@ impl Block {
         set(slot + AGENT, agent as usize);
         set(slot + BUFFER, self.slot);
         set(slot + OFFSET, at);
-        set(slot + STATE, PENDING as usize);
+        set(
+            slot + STATE,
+            (PENDING | if get(BARRIER) != 0 { PAUSE } else { 0 }) as usize,
+        );
         let tail = ptr(TAIL);
         set(if tail == 0 { HEAD } else { tail + NEXT }, slot);
         set(TAIL, slot);
@@ -529,7 +613,7 @@ impl Wait {
     }
 
     pub fn state(&self) -> u32 {
-        get(self.address())
+        get(self.address()) & !PAUSE
     }
 
     pub fn timeout(&self) {
@@ -654,6 +738,25 @@ mod tests {
         assert!(attach(7, 1));
         assert!(!attach(7, 1));
         guard
+    }
+
+    #[test]
+    fn checkpoint_wakeup_keeps_fifo_and_cannot_lose_a_late_wait() {
+        let _scope = fresh();
+        let b = alloc(16, None).unwrap();
+        let first = b.wait(0, 4, 0, 1).unwrap().unwrap();
+        assert!(try_barrier(1));
+        assert_eq!(first.state(), PENDING);
+        assert_eq!(get(first.address()), PENDING | PAUSE);
+        let next = b.wait(0, 8, 0, 1).unwrap().unwrap();
+        assert_eq!(get(next.address()), PENDING | PAUSE);
+        assert_eq!(b.notify(0, 1), 1);
+        assert_eq!(first.state(), NOTIFIED);
+        assert!(try_barrier(2));
+        assert_eq!(image_len(), DATA + 16);
+        assert!(try_barrier(0));
+        assert_eq!(get(next.address()), PENDING);
+        assert_eq!(b.notify(0, 1), 1);
     }
 
     #[test]

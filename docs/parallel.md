@@ -28,7 +28,7 @@ const init = group.add(worker)
 worker.postMessage(init)
 ```
 
-The host engine must support multiple Wasm memories, shared memory, Wasm atomic instructions and `Atomics.waitAsync`. Startup checks reject unsupported configurations. Each worker receives its own attachment and the same compiled module. Send these by structured clone without a transfer list. Keep the attachment and the shared Wasm memory in trusted host code since they give access to the entire group.
+The host engine must support multiple Wasm memories, shared memory, Wasm atomic instructions, `Atomics.waitAsync` and `BroadcastChannel`. Each worker receives its own attachment and the same compiled module. Send these by structured clone without a transfer list. Keep the attachment and the shared Wasm memory in trusted host code since they give access to the entire group.
 
 The `ParallelAgent` attachment carries the arena `memory`, `group` identifier, `agent` ID, `canBlock` policy and `heartbeatMs` interval. Pass these fields unchanged. Each `SharedParcel` has the same `group` identifier, a `recipient` agent ID and a single-use `id`.
 
@@ -39,6 +39,8 @@ The `ParallelAgent` attachment carries the arena `memory`, `group` identifier, `
 | `await group.release(parcel)` | Drop a message that will never be delivered. A consumed or already released parcel has no remaining pin. |
 | `await group.stats()` | Read `live` logical bytes, `reserved` payload bytes including future growth, and total payload `capacity`. Aliases count once. Alignment gaps consume capacity. |
 | `await group.cancel(agent)` | Signal cancellation and wake any waits. A running VM checks cancellation between slices. The worker closes its session and releases its pins. |
+| `await group.snapshot()` | Pause the workers together, take a [group snapshot](#group-snapshots) and resume them. |
+| `await ParallelGroup.restore(wasm, image, start, options?)` | Create a separate group from an image. The host starts a worker for each saved agent. |
 | `group.close()` | Stop remaining workers and discard this arena. `closed` becomes true. After a failure, `failure` holds the error. |
 
 A normal departure calls `session.close()` before the worker exits. Other agents keep running. Once the session has closed, the host can reuse the worker or close its message port so it can exit.
@@ -68,7 +70,34 @@ The arena has a fixed size of 3 to 65,535 pages of 64 KiB. The default 256 pages
 
 `Atomics.wait` stops guest execution and counts toward `timeMs` and `totalMs`. An asynchronous evaluation leaves the host worker able to handle an abort or `session.close()`. During `evaluateSync` the worker itself blocks, so use `group.cancel` from the coordinator. Setting `canBlock: false` makes synchronous waits throw while `Atomics.waitAsync` remains available. Parallel wait deadlines use a monotonic host clock independent of the guest's `Date.now`.
 
-Both snapshot formats and restoration into a parallel session are rejected. A private heap image cannot describe concurrent mutations, outstanding parcels and waiters in other workers.
+## Group snapshots
+
+Use `group.snapshot()` for a group of parallel sessions. Each worker pauses outside the VM at a fuel boundary, at a host suspension or while idle. A parked wait wakes for the checkpoint and keeps its place in the FIFO queue. The coordinator copies the shared arena once and resumes the group. Taking a snapshot of just one parallel session or restoring an ordinary session into a group still throws.
+
+```ts
+const image = await group.snapshot()
+const workers = new Map()
+const copy = await ParallelGroup.restore(wasm, image, (id, init, inbox) => {
+    const worker = new Worker(workerUrl)
+    workers.set(id, worker)
+    worker.postMessage({ init, inbox })
+    return worker
+})
+```
+
+The worker receives the usual `init` object with an opaque `parallel.resume` field. Pass it to `createSession(init)` or `new Session(init)` with the same module loader and host callbacks. Reinstall shared senders and receivers by name with the same destinations before yielding to the event loop. Use the supplied `inbox` for any parcels that a resumed job could consume right away. Read `session.unfinished` for pending evaluations and `session.pendingHostCalls` for calls awaiting an answer. The VM continues the saved jobs automatically. A loaded import keeps its position in the queue. A dynamic import still loading asks the loader again.
+
+The restored group has its own identity. It keeps the original agent IDs, retired IDs, shared descriptor generations, memory capacity, limits, `allowEval` and `canBlock`. Restored timers and waits use their remaining time, excluding storage and worker startup. `copy.restoredParcels` lists all SAB references pending at capture in send order, including those supplied in each worker's `inbox`. Deliver each token once, or pass unwanted tokens to `copy.release`. A parcel for a future agent can wait for that registration. The host owns any application messages outside the VM and should pause its own dispatch during capture.
+
+A `ParallelSnapshot` is a structured-cloneable object for the same Wasm build and embedding kernel. Store it with a format that preserves typed arrays and maps, such as IndexedDB. Its `version`, `build`, `pages`, `next`, `arena`, `sum` and `agents` fields describe the format, build, arena capacity, next agent ID, shared bytes through the high-water mark, checksum and private worker images. **Only restore trusted snapshots.** A raw image contains the private heaps and may include bytes from released allocations.
+
+Wait for every registered worker to attach. A second capture or new registration during capture fails. A nested synchronous host evaluation, an uncompiled queued script or an outstanding root module load also rejects capture. The group releases the other workers on a rejected capture. A failed restore discards the new group.
+
+## Fork demo
+
+Build both Wasm modules and run `npm run build-web`. Serve `dist-web/fork-demo.html` over HTTPS or localhost. On an isolated page, **Shared workers** runs each pane in a dedicated worker. Choose **Shared memory + fork()**, run it, and submit the parent's prompt when the child shows **Waiting on Atomics**. Close the parent and submit in the child. The private values are 11 and 12, the shared counter reaches 3, and only the parent resolves the pre-fork asynchronous wait.
+
+The parent holds its shared allocations until the child has attached and acquired its own pins. The child copies the private heap and discards inherited wait registrations. On static hosts, the demo registers a service worker to set isolation headers on the demo and worker scripts. If isolation or shared Wasm is unavailable, **Private copies** runs the ordinary fork examples on the page.
 
 ## Verification
 
@@ -81,4 +110,4 @@ cargo test --manifest-path crates/flat-js-vm/Cargo.toml --locked --features para
 node scripts/bench-parallel.cjs
 ```
 
-For browser coverage, run `node scripts/test-parallel-browser.cjs` with Playwright Chromium installed. Set `PLAYWRIGHT_CORE` to the package path if `playwright-core` is outside this checkout. The test exercises actual dedicated workers and checks startup rejection on a page without isolation.
+With Playwright Chromium installed, run `node scripts/test-parallel-browser.cjs` for group restore and isolation checks. After building the web demo, run `npm run test:fork-demo` to exercise the static-host service worker and private fallback. Use `npm run test:fork-demo -- --headers` for server-supplied headers. Set `PLAYWRIGHT_CORE` to the package path if `playwright-core` is outside this checkout.
