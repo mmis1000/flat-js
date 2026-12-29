@@ -13,6 +13,7 @@ module.exports = (dev = false) => ({
       main: './web/index.ts',
       rust: './web/rust.ts',
       rustRepl: './web/rust-repl.ts',
+      forkDemo: './web/fork-demo.ts',
     },
     module: {
       exprContextCritical: false,
@@ -78,6 +79,11 @@ module.exports = (dev = false) => ({
         template: path.join(__dirname, 'web/rust-repl.html'),
         filename: 'rust-repl.html',
         chunks: ['rustRepl'],
+      }),
+      new HtmlWebpackPlugin({
+        template: path.join(__dirname, 'web/fork-demo.html'),
+        filename: 'fork-demo.html',
+        chunks: ['forkDemo'],
       }),
       new MonacoWebpackPlugin({
         languages: ['javascript', 'typescript']

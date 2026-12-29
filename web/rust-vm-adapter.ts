@@ -5,7 +5,7 @@
 
 import type { CompileOptions, DebugInfo } from '../src/compiler'
 import { EvalFlag, getProgramFunctionSpans, getProgramSource } from '../src/compiler/shared'
-import { decodeSource, instantiate, Program, VM, writeWords, type VmExports } from '../src/embed/image'
+import { decodeSource, instantiate, loadImage, Program, saveImage, VM, writeWords, type VmExports } from '../src/embed/image'
 import { loadPortable, savePortable } from '../src/embed/portable'
 import { boot } from '../src/embed/session'
 import { compileModule, type CompiledModule, type ModuleRequest } from '../src/modules'
@@ -99,6 +99,7 @@ export interface RustVmExports {
     vm_host_return_bits(handle: number, bits: bigint): number
     vm_host_return_string(handle: number, len: number): number
     vm_host_return_f64(handle: number, v: number): number
+    vm_host_throw(handle: number, classLen: number, msgLen: number): number
     vm_host_return_new_realm_global(handle: number): number
     vm_gc_live_count(handle: number): number
     vm_module_alloc(handle: number, urlLen: number): number
@@ -179,6 +180,8 @@ export type RustHostHandler = (ctx: {
     returnNumber(v: number): void
     returnString(s: string): void
     returnBits(bits: bigint): void
+    /** Leave the host call unanswered so the VM stays suspended until `resumeHost*` is called. */
+    suspend(): void
 }) => void
 
 export interface RustVmCompileRequest {
@@ -235,7 +238,45 @@ export class RustVmSession {
     restore(image: Uint8Array, hostFunctions: RustHostHandler[]): void {
         if (!this.snapshotVm) throw new Error('This VM has no snapshots')
         loadPortable(this.snapshotVm, image)
+        this.bindHostFunctions(hostFunctions)
+    }
+
+    /** Fast same-build binary image snapshot of the entire VM state, including a suspended host call. */
+    snapshotImage(module: WebAssembly.Module): Uint8Array {
+        if (!this.snapshotVm) throw new Error('This VM has no snapshots')
+        return saveImage(module, this.snapshotVm, '')
+    }
+
+    /** Attach host handlers (in original registration order) to a session restored from `loadImage`. */
+    bindHostFunctions(hostFunctions: RustHostHandler[]): void {
         for (const handler of hostFunctions) this.hostHandlers.set(this.nextHostId++, handler)
+    }
+
+    /** Answer a previously suspended host call with a string. */
+    resumeHostString(s: string): void {
+        const len = this.writeIoString(s)
+        this.exp.vm_host_return_string(this.handle, len)
+    }
+
+    /** Answer a previously suspended host call with a number. */
+    resumeHostNumber(v: number): void {
+        this.exp.vm_host_return_f64(this.handle, v)
+    }
+
+    /** Answer a previously suspended host call with `undefined`. */
+    resumeHostUndefined(): void {
+        this.exp.vm_host_return_bits(this.handle, TAG_UNDEFINED)
+    }
+
+    /** Answer a previously suspended host call by throwing an error in the guest. */
+    resumeHostThrow(className: string, message: string): void {
+        const clsBytes = enc.encode(className)
+        const msgBytes = enc.encode(message)
+        const ptr = this.exp.vm_io_buf_alloc(this.handle, clsBytes.length + msgBytes.length)
+        const mem = new Uint8Array(this.exp.memory.buffer, ptr, clsBytes.length + msgBytes.length)
+        mem.set(clsBytes, 0)
+        mem.set(msgBytes, clsBytes.length)
+        this.exp.vm_host_throw(this.handle, clsBytes.length, msgBytes.length)
     }
 
     private readIoString(len: number): string {
@@ -457,15 +498,16 @@ export class RustVmSession {
         return this.readIoString(this.exp.vm_format_vm_error(this.handle))
     }
 
-    private handleHostCall(): void {
+    private handleHostCall(): boolean {
         const hostId = this.exp.vm_host_call_id(this.handle)
         const handler = this.hostHandlers.get(hostId)
         if (!handler) {
             this.exp.vm_host_return_bits(this.handle, TAG_UNDEFINED)
-            return
+            return true
         }
         const argc = this.exp.vm_host_call_argc(this.handle)
         let returned = false
+        let suspended = false
         handler({
             hostId,
             argc,
@@ -505,10 +547,16 @@ export class RustVmSession {
                 returned = true
                 this.exp.vm_host_return_bits(this.handle, bits)
             },
+            suspend: () => {
+                if (returned) return
+                returned = true
+                suspended = true
+            },
         })
         if (!returned) {
             this.exp.vm_host_return_bits(this.handle, TAG_UNDEFINED)
         }
+        return !suspended
     }
 
     /** Gives `THROWN` if the code was refused and nothing in the VM catches the error. The VM must not run on then. */
@@ -587,7 +635,9 @@ export class RustVmSession {
             if (st === VM_STATUS.TIME_REQUEST) {
                 this.exp.vm_host_return_f64(this.handle, Date.now())
             } else if (st === VM_STATUS.HOST_CALL) {
-                this.handleHostCall()
+                if (!this.handleHostCall()) {
+                    return VM_STATUS.HOST_CALL
+                }
                 if (this.hostYieldCheck?.()) {
                     return VM_STATUS.YIELD_FUEL
                 }
@@ -609,7 +659,9 @@ export class RustVmSession {
                 continue
             }
             if (st === VM_STATUS.HOST_CALL) {
-                this.handleHostCall()
+                if (!this.handleHostCall()) {
+                    return VM_STATUS.HOST_CALL
+                }
                 continue
             }
             if (st === VM_STATUS.COMPILE_REQUEST) {

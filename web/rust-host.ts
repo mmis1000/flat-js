@@ -1,5 +1,6 @@
 import { compile } from '../src'
 import { EvalFlag } from '../src/compiler/shared'
+import { loadImage } from '../src/embed/image'
 import { boot } from '../src/embed/session'
 import { RustVmSession, VM_STATUS, type RustHostHandler } from './rust-vm-adapter'
 
@@ -29,10 +30,18 @@ function newSession(vm: ConstructorParameters<typeof RustVmSession>[0]): RustVmS
     })
 }
 
-/** Continue from a snapshot of a session that had the same functions. */
+/** Continue from a portable snapshot of a session that had the same functions. */
 export function restoreRustSession(wasmModule: WebAssembly.Module, { functions }: RustHostApi, image: Uint8Array): RustVmSession {
     const session = newSession(boot(wasmModule))
     session.restore(image, Object.values(functions))
+    return session
+}
+
+/** Clone a session from a fast same-build `snapshotImage` (works even while suspended at a host call). */
+export function cloneRustSession(wasmModule: WebAssembly.Module, { functions }: RustHostApi, image: Uint8Array): RustVmSession {
+    const { vm } = loadImage(wasmModule, image)
+    const session = newSession(vm)
+    session.bindHostFunctions(Object.values(functions))
     return session
 }
 
