@@ -1026,6 +1026,53 @@ test('nested calls keep separate bindings on return, construction and exceptiona
     expectSameAsNode(source)
 })
 
+test('deep calls can publish their scopes for a host call under a tight heap limit', () => {
+    for (const fuel of [1_031, 7_500, 1_000_000]) {
+        const vm = new RustVmSession()
+        let hits = 0
+        vm.defineHostCapability('pause', () => ++hits)
+        vm.loadSource(`
+            (function () {
+                function sum(n) { return n === 0 ? pause() : n + sum(n - 1) }
+                return sum(5000)
+            })()
+        `)
+        vm.exp.vm_set_limits(0, 20_000, 5.5 * 1024 * 1024, 400_000_000)
+        expect(vm.runToCompletion(fuel)).toBe(12_502_501)
+        expect(hits).toBe(1)
+        vm.dispose()
+    }
+})
+
+test('recursive calls can publish locals between groups of allocations', () => {
+    for (const [count, setup, term] of [
+        [1250, '', 'n'],
+        [1000, '"use strict"', 'arguments[0]'],
+        [1000, 'const item = new Item()', 'n'],
+    ] as const) {
+        // Shift the next collection across the allocations in one activation.
+        for (let offset = 0; offset < 5; ++offset) {
+            const vm = new RustVmSession()
+            vm.defineHostCapability('pause', () => 1)
+            vm.loadSource(`
+                (function () {
+                    const keep = [${Array(offset).fill('{}').join(',')}]
+                    function Item() {}
+                    function sum(n) {
+                        ${setup}
+                        const pair = [{}, {}]
+                        return n ? ${term} + sum(n - 1) : pause(n)
+                    }
+                    return sum(${count}) + keep.length
+                })()
+            `)
+            vm.exp.vm_set_limits(0, 10_000, 5 * 1024 * 1024, 400_000_000)
+            expect(vm.runToCompletion(1_000_000)).toBe(count * (count + 1) / 2 + 1 + offset)
+            vm.dispose()
+        }
+    }
+})
+
 test('strict local and computed tail calls release frames while the debugger retains them', () => {
     for (const fuel of [1, 41, 100_000]) {
         for (const debug of [false, true]) {

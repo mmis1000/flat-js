@@ -32,15 +32,28 @@ struct CallerScopes(Vec<(usize, JsEnv)>);
 
 impl CallerScopes {
     #[inline]
-    fn save(&mut self, depth: usize, local: &mut Option<JsEnv>) {
+    fn save(&mut self, vm: &mut Vm, local: &mut Option<JsEnv>) {
         if let Some(env) = local.take() {
-            self.0.push((depth, env));
+            // Publishing temporarily needs both the saved scopes and their
+            // heap slots. Bound that overlap even during deep recursion.
+            const BATCH: usize = 64;
+            if self.0.len() == BATCH { self.publish(vm); }
+            self.0.push((vm.frames.len() - 1, env));
         }
     }
 
     #[inline]
     fn restore(&mut self, depth: usize) -> Option<JsEnv> {
         self.0.pop_if(|(at, _)| *at == depth).map(|(_, env)| env)
+    }
+
+    #[cold]
+    fn collect(&mut self, vm: &mut Vm) {
+        // The scopes have already been published. Release their scratch
+        // space before accounting for the bytes retained by this collection.
+        debug_assert!(self.0.is_empty());
+        self.0 = Vec::new();
+        vm.collect_at_safepoint();
     }
 
     #[cold]
@@ -105,6 +118,17 @@ macro_rules! active_program {
 }
 
 impl Vm {
+    #[inline(never)]
+    fn enter_block(&mut self, scope: GcRef, sp: &mut usize, op_pc: usize, op: i32) -> GcRef {
+        self.pop_names_and_flags(sp);
+        let mut env = JsEnv::new_with_flags(Some(scope), &self.name_scratch, &self.flag_scratch);
+        if op == op::ENTER_BODY_SCOPE {
+            env.env_kind = ENV_VAR;
+        }
+        self.remember_scope(op_pc, &env);
+        self.heap.alloc(HeapObj::Env(env))
+    }
+
     // No reads here may call JS. A rejected pair runs from the first literal,
     // so TDZ checks, conversions and errors happen in the ordinary order.
     #[inline(never)]
@@ -372,9 +396,9 @@ impl Vm {
         // held in a Rust local is not a root.
         macro_rules! maybe_gc {
             () => {
-                if self.needs_gc(counters.collection_is_due()) {
+                if self.needs_gc(counters.collection_is_due(), callers.0.len() + usize::from(local.is_some())) {
                     sync_to_self!();
-                    self.collect_at_safepoint();
+                    callers.collect(self);
                     if crate::limits::exceeded() {
                         return self.end_slice();
                     }
@@ -762,13 +786,7 @@ impl Vm {
                 op::ENTER_SCOPE | op::ENTER_BODY_SCOPE => {
                     materialize!();
                     maybe_gc!();
-                    self.pop_names_and_flags(&mut sp);
-                    let mut env = JsEnv::new_with_flags(Some(scope), &self.name_scratch, &self.flag_scratch);
-                    if op == op::ENTER_BODY_SCOPE {
-                        env.env_kind = ENV_VAR;
-                    }
-                    self.remember_scope(op_pc, &env);
-                    scope = self.heap.alloc(HeapObj::Env(env));
+                    scope = self.enter_block(scope, &mut sp, op_pc, op);
                     program = active_program!(self);
                     continue;
                 }
@@ -1011,7 +1029,7 @@ impl Vm {
                         self.sp = sp - 1;
                         self.scope = scope;
                         self.enter_constructor(callee, proto, arg_start, count);
-                        callers.save(self.frames.len() - 1, &mut local);
+                        callers.save(self, &mut local);
                         sync_from_self!();
                         continue;
                     }
@@ -1096,7 +1114,7 @@ impl Vm {
                     if self.try_enter_plain_function(callee, this_val, arg_start, count, ret_dst)
                         || !watch_pc && allow_tail && self.forward_plain(callee, this_val, arg_start, count, ret_dst).is_some()
                     {
-                        callers.save(self.frames.len() - 1, &mut local);
+                        callers.save(self, &mut local);
                         sync_from_self!();
                         continue;
                     }

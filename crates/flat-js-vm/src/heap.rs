@@ -2342,7 +2342,12 @@ impl Heap {
 
     #[inline(always)]
     pub fn should_collect(&self) -> bool {
-        self.live_count >= self.gc_threshold
+        self.should_collect_after(0)
+    }
+
+    #[inline(always)]
+    pub(crate) fn should_collect_after(&self, allocations: usize) -> bool {
+        self.live_count + allocations >= self.gc_threshold
     }
 
     #[inline(always)]
@@ -2405,17 +2410,28 @@ impl Heap {
             slot.ext = None;
             GcRef(idx)
         } else {
-            let idx = self.slots.len() as u32;
-            self.slots.push(HeapSlot {
-                obj: Some(obj),
-                marked: false,
-                changed: false,
-                boot: false,
-                htmldda: false,
-                ext: None,
-            });
-            GcRef(idx)
+            self.append_slot(obj)
         }
+    }
+
+    #[inline(never)]
+    fn append_slot(&mut self, obj: HeapObj) -> GcRef {
+        let idx = self.slots.len() as u32;
+        // An instruction can allocate several objects before a GC safepoint.
+        // Allow one small extension when the arena fills at the threshold.
+        // Further growth before collection uses the ordinary doubling policy.
+        if self.slots.len() == self.gc_threshold && self.slots.len() == self.slots.capacity() {
+            self.slots.reserve_exact(64);
+        }
+        self.slots.push(HeapSlot {
+            obj: Some(obj),
+            marked: false,
+            changed: false,
+            boot: false,
+            htmldda: false,
+            ext: None,
+        });
+        GcRef(idx)
     }
 
     pub fn hash_value(&self, key: JsValue) -> u32 {

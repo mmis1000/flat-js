@@ -15,23 +15,28 @@ fn entry_index(program: usize, start: usize) -> usize {
     (start ^ (start >> 9) ^ program.wrapping_mul(197)) % CAPACITY
 }
 
+#[derive(Default)]
 pub(super) struct Entries(Vec<Option<Box<Entry>>>);
-
-impl Default for Entries {
-    fn default() -> Self {
-        Self((0..CAPACITY).map(|_| None).collect())
-    }
-}
 
 impl Entries {
     #[inline(always)]
     fn get(&self, program: usize, start: usize) -> Option<&Entry> {
-        let entry = self.0[entry_index(program, start)].as_deref()?;
+        let entry = self.0.get(entry_index(program, start))?.as_deref()?;
         (entry.program == program && entry.start == start).then_some(entry)
     }
 
     pub(super) fn clear(&mut self) {
-        self.0.fill_with(|| None);
+        // A full collection can recycle names. Release the table and
+        // allocate it again once another entry warms up.
+        self.0 = Vec::new();
+    }
+
+    fn insert(&mut self, entry: Entry) {
+        if self.0.is_empty() {
+            self.0.resize_with(CAPACITY, || None);
+        }
+        let i = entry_index(entry.program, entry.start);
+        self.0[i] = Some(Box::new(entry));
     }
 }
 
@@ -176,7 +181,7 @@ impl Vm {
 
     fn save_entry(&mut self, start: usize, pc: usize, layout: JsEnv, function: Option<Parameters>) {
         let entry = Entry { program: self.prog_id, start, end: pc + 1, layout, function };
-        self.entries.0[entry_index(self.prog_id, start)] = Some(Box::new(entry));
+        self.entries.insert(entry);
         let hints = if self.prog_id == 0 { &mut self.hints } else { &mut self.extra_programs[self.prog_id - 1].hints };
         hints[start] = Hint::Entry;
     }
