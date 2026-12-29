@@ -826,6 +826,41 @@ pub struct JsEnv {
     bindings: Bindings,
 }
 
+/// Fresh activations can grow their own lists. Only reusable layouts pay
+/// for reference counts. An activation detaches the first time it edits a list.
+#[derive(Clone)]
+enum BindingList<T> {
+    Private(Vec<T>),
+    Shared(Rc<[T]>),
+}
+
+impl<T> std::ops::Deref for BindingList<T> {
+    type Target = [T];
+    #[inline(always)]
+    fn deref(&self) -> &[T] {
+        match self {
+            Self::Private(data) => data,
+            Self::Shared(data) => data,
+        }
+    }
+}
+
+impl<T: Copy> BindingList<T> {
+    fn share(&mut self) {
+        if let Self::Private(data) = self {
+            *self = Self::Shared(Rc::from(data.as_slice()));
+        }
+    }
+
+    fn private(&mut self) -> &mut Vec<T> {
+        if let Self::Shared(data) = self {
+            *self = Self::Private(data.to_vec());
+        }
+        let Self::Private(data) = self else { unreachable!() };
+        data
+    }
+}
+
 /// Small scopes keep their bindings inline. Only larger scopes need the three growable lists.
 #[derive(Clone)]
 enum Bindings {
@@ -837,10 +872,17 @@ enum Bindings {
     },
     // Clones of a cached layout share names and unchanged flags. Values
     // belong to the activation, even when all names and flags match.
-    Large { names: Rc<Vec<StrRef>>, slots: Vec<JsValue>, flags: Rc<Vec<u8>> },
+    Large { names: BindingList<StrRef>, slots: Vec<JsValue>, flags: BindingList<u8> },
 }
 
 impl JsEnv {
+    pub(crate) fn share_layout(&mut self) {
+        if let Bindings::Large { names, flags, .. } = &mut self.bindings {
+            names.share();
+            flags.share();
+        }
+    }
+
     #[inline]
     pub fn new(parent: Option<GcRef>, names: &[StrRef]) -> Self {
         let len = names.len();
@@ -855,9 +897,9 @@ impl JsEnv {
             }
         } else {
             Bindings::Large {
-                names: Rc::new(names.to_vec()),
+                names: BindingList::Private(names.to_vec()),
                 slots: vec![JsValue::UNDEFINED; len],
-                flags: Rc::new(vec![0; len]),
+                flags: BindingList::Private(vec![0; len]),
             }
         };
         Self { parent, with_obj: None, env_kind: ENV_BLOCK, indirect: None, bindings }
@@ -873,7 +915,7 @@ impl JsEnv {
         let mut env = Self::new(parent, names);
         match &mut env.bindings {
             Bindings::Inline { flags: dst, .. } => dst[..names.len()].copy_from_slice(flags),
-            Bindings::Large { flags: dst, .. } => Rc::make_mut(dst).copy_from_slice(flags),
+            Bindings::Large { flags: dst, .. } => dst.private().copy_from_slice(flags),
         }
         env
     }
@@ -900,16 +942,16 @@ impl JsEnv {
                 v
             }
             self.bindings = Bindings::Large {
-                names: Rc::new(grow(names)),
+                names: BindingList::Private(grow(names)),
                 slots: grow(slots),
-                flags: Rc::new(grow(flags)),
+                flags: BindingList::Private(grow(flags)),
             };
         }
         let Bindings::Large { names, slots, flags } = &mut self.bindings else { unreachable!() };
         let idx = names.len();
-        Rc::make_mut(names).push(name);
+        names.private().push(name);
         slots.push(value);
-        Rc::make_mut(flags).push(flag);
+        flags.private().push(flag);
         idx
     }
 
@@ -922,7 +964,7 @@ impl JsEnv {
         if idx < self.len() {
             match &mut self.bindings {
                 Bindings::Inline { names, .. } => names[idx] = StrRef(u32::MAX),
-                Bindings::Large { names, .. } => Rc::make_mut(names)[idx] = StrRef(u32::MAX),
+                Bindings::Large { names, .. } => names.private()[idx] = StrRef(u32::MAX),
             }
             self.set_slot(idx, JsValue::UNDEFINED);
             self.set_flag(idx, 0);
@@ -990,7 +1032,7 @@ impl JsEnv {
         match &mut self.bindings {
             Bindings::Inline { flags, .. } => flags[idx] = value,
             Bindings::Large { flags, .. } => {
-                if flags[idx] != value { Rc::make_mut(flags)[idx] = value; }
+                if flags[idx] != value { flags.private()[idx] = value; }
             }
         }
     }
@@ -3136,11 +3178,17 @@ mod tests {
     fn large_activations_can_change_their_bindings_independently() {
         let n = INLINE_ENV_CAP + 1;
         let keys = (0..n).map(|i| StrRef(i as u32)).collect::<Vec<_>>();
-        let layout = JsEnv::new_with_flags(None, &keys, &vec![SLOT_TDZ; n]);
+        let mut layout = JsEnv::new_with_flags(None, &keys, &vec![SLOT_TDZ; n]);
+        layout.share_layout();
         let mut a = layout.clone();
         let mut b = layout.clone();
+        assert!(core::ptr::eq(a.names(), b.names()));
+        assert!(core::ptr::eq(a.flags(), b.flags()));
         a.set_slot(0, JsValue::TRUE);
         a.set_flag(0, 0);
+        assert!(core::ptr::eq(a.names(), b.names()));
+        assert_eq!(a.get_flag(0), 0);
+        assert_eq!(b.get_flag(0), SLOT_TDZ);
         a.delete_slot(1);
         b.push_binding(StrRef(42), JsValue::FALSE, SLOT_VAR);
 

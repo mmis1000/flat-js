@@ -1044,6 +1044,23 @@ test('deep calls can publish their scopes for a host call under a tight heap lim
     }
 })
 
+test('single stepping deep calls keeps uncached binding lists private', () => {
+    const vm = new RustVmSession()
+    vm.defineHostCapability('pause', () => 1)
+    vm.loadSource(`
+        (function () {
+            function sum(n) {
+                let a, b, c, d, e, f, g, h, i, j
+                return n ? n + sum(n - 1) : pause(n)
+            }
+            return sum(5000)
+        })()
+    `)
+    vm.exp.vm_set_limits(0, 20_000, 5.5 * 1024 * 1024, 400_000_000)
+    expect(vm.runToCompletion(1)).toBe(12_502_501)
+    vm.dispose()
+})
+
 test('recursive calls can publish locals between groups of allocations', () => {
     for (const [count, setup, term] of [
         [1250, '', 'n'],

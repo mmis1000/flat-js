@@ -179,7 +179,8 @@ impl Vm {
         }
     }
 
-    fn save_entry(&mut self, start: usize, pc: usize, layout: JsEnv, function: Option<Parameters>) {
+    fn save_entry(&mut self, start: usize, pc: usize, mut layout: JsEnv, function: Option<Parameters>) {
+        layout.share_layout();
         let entry = Entry { program: self.prog_id, start, end: pc + 1, layout, function };
         self.entries.insert(entry);
         let hints = if self.prog_id == 0 { &mut self.hints } else { &mut self.extra_programs[self.prog_id - 1].hints };
