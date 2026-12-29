@@ -341,10 +341,26 @@ impl Vm {
         self.fast_set(target, key, next, pc).then_some(if op::is_postfix(op) { old } else { next })
     }
 
+    /// A negative integer can name an ordinary array property. A typed
+    /// array instead treats it as an out-of-bounds index.
+    #[inline(always)]
+    fn indexed_value(&mut self, r: GcRef, index: i32) -> Option<JsValue> {
+        match self.heap.get(r) {
+            HeapObj::Array(a) => a.get_present(usize::try_from(index).ok()?),
+            HeapObj::TypedArray(_) => Some(self.read_typed_array(r, index as usize)),
+            _ => None,
+        }
+    }
+
     /// Read the current value at a cached position. A known absence
     /// starts lookup at the receiver's current prototype.
     #[inline(always)]
     pub(super) fn get_at_site(&mut self, target: JsValue, key: JsValue, pc: usize) -> Option<JsValue> {
+        if key.is_int32() {
+            if let Some(r) = target.as_obj() {
+                return self.indexed_value(r, key.as_i32_unchecked());
+            }
+        }
         if let (Some(r), Some(name)) = (target.as_obj(), key.as_str()) {
             let o = match self.heap.get(r) {
                 HeapObj::Object(o) if o.mapped_args.is_none() && o.module_ns.is_none() && o.primitive.is_none() => o,
@@ -443,12 +459,10 @@ impl Vm {
                 PropKind::Accessor { .. } => None,
             };
         };
+        if key.is_int32() { return self.indexed_value(r, key.as_i32_unchecked()); }
         match self.heap.get(r) {
             HeapObj::Env(_) => self.fast_get_name(r, key.as_str()?, None),
             HeapObj::Array(a) => {
-                if key.is_int32() {
-                    return a.get_present(usize::try_from(key.as_i32_unchecked()).ok()?);
-                }
                 let name = key.as_str()?;
                 if name == self.wk.length {
                     return Some(JsValue::from_number(a.len() as f64));
@@ -462,7 +476,6 @@ impl Vm {
             HeapObj::Object(_) | HeapObj::Fn(_) | HeapObj::NativeFn(_) | HeapObj::RegExp(_) | HeapObj::Map(_) | HeapObj::Set(_) => {
                 self.fast_get_chain(r, key.as_str()?, pc)
             }
-            HeapObj::TypedArray(_) if key.is_int32() => Some(self.read_typed_array(r, key.as_i32_unchecked() as usize)),
             _ => None,
         }
     }
@@ -477,6 +490,7 @@ impl Vm {
         }
         if key.is_int32() {
             let Ok(idx) = usize::try_from(key.as_i32_unchecked()) else { return false };
+            if self.heap.overwrite_dense(r, idx, val) { return true; }
             match self.heap.get(r) {
                 HeapObj::TypedArray(t) if !t.is_immutable(&self.heap) => {
                     let big = matches!(t.kind, TypedArrayKind::BigInt64 | TypedArrayKind::BigUint64);

@@ -3,6 +3,42 @@
 use super::*;
 
 impl Vm {
+    // Keep the numeric representation of dynamic assignments. Subtraction
+    // and multiplication here always produce a floating-point result.
+    #[inline]
+    fn property_arithmetic(op: i32, x: f64, y: f64) -> JsValue {
+        match op {
+            op::B_MINUS_EQUAL => JsValue::from_f64(x - y),
+            op::B_SLASH_EQUAL => JsValue::from_f64(x / y),
+            op::B_ASTERISK_EQUAL => JsValue::from_f64(x * y),
+            op::B_GREATER_THAN_GREATER_THAN_GREATER_THAN_EQUAL => {
+                let au = to_uint32_f64(x);
+                let bu = to_uint32_f64(y) & 0x1F;
+                JsValue::from_number((au >> bu) as f64)
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    /// The reference and old value were evaluated before the RHS. Only
+    /// attempt a write that can finish without another call or conversion.
+    #[inline(never)]
+    pub(in crate::vm) fn update_data(&mut self, op: i32, sp: usize, pc: usize) -> Option<JsValue> {
+        let (target, key, a, b) = (self.stack[sp - 4], self.stack[sp - 3], self.stack[sp - 2], self.stack[sp - 1]);
+        let r = target.as_obj()?;
+        if !a.is_number_bool_or_nullish() || !b.is_number_bool_or_nullish() || r == self.realm.global_obj
+            || !matches!(self.heap.get(r), HeapObj::Array(_) | HeapObj::Object(_) | HeapObj::TypedArray(_))
+        {
+            return None;
+        }
+        let result = if op == op::B_PLUS_EQUAL {
+            fast_number_binop(op::B_PLUS, a, b)?
+        } else {
+            Self::property_arithmetic(op, a.to_f64(), b.to_f64())
+        };
+        self.fast_set(target, key, result, pc).then_some(result)
+    }
+
     /// Compound assignments, `++` and `--`
     pub(super) fn op_update(&mut self, op: i32) -> StepResult {
         let op_pc = self.pc;
@@ -57,17 +93,7 @@ impl Vm {
                             Err(err) => handle_throw!(err),
                         }
                     } else {
-                        match op {
-                            op::B_MINUS_EQUAL => JsValue::from_f64(value_to_f64(a, &self.strings) - value_to_f64(b, &self.strings)),
-                            op::B_SLASH_EQUAL => JsValue::from_f64(value_to_f64(a, &self.strings) / value_to_f64(b, &self.strings)),
-                            op::B_ASTERISK_EQUAL => JsValue::from_f64(value_to_f64(a, &self.strings) * value_to_f64(b, &self.strings)),
-                            op::B_GREATER_THAN_GREATER_THAN_GREATER_THAN_EQUAL => {
-                                let au = to_uint32_f64(value_to_f64(a, &self.strings));
-                                let bu = to_uint32_f64(value_to_f64(b, &self.strings)) & 0x1F;
-                                JsValue::from_number((au >> bu) as f64)
-                            }
-                            _ => unreachable!(),
-                        }
+                        Self::property_arithmetic(op, value_to_f64(a, &self.strings), value_to_f64(b, &self.strings))
                     };
                     match self.set_property_or_env(target, key, res, false) {
                         Ok(PropSet::Done) => {

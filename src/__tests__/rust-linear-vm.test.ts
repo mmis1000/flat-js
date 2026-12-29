@@ -568,6 +568,114 @@ test('paired reads and updates keep the original coercion order, exceptions and 
     expectSameAsNode(source)
 })
 
+test('indexed reads and writes fall back on holes, inherited setters and restricted elements', () => {
+    const source = `
+        const log = []
+        function read(a, i) { return a[i] }
+        function write(a, i, x) { "use strict"; return a[i] = x }
+        const a = [1, 2, 3]
+        for (let i = 0; i < 12; ++i) log.push(write(a, i % 3, i), read(a, i % 3))
+        const proto = {
+            get 1() { log.push(this === a); return 20 },
+            set 1(x) { log.push(this === a, x) }
+        }
+        Object.setPrototypeOf(a, proto)
+        delete a[1]
+        log.push(write(a, 1, 4), read(a, 1))
+        Object.defineProperty(a, 2, { value: 21, writable: false })
+        Object.preventExtensions(a)
+        for (const i of [0, 1, 2, 3, -1]) {
+            try { log.push(write(a, i, 42)) } catch (e) { log.push(e.name) }
+            log.push(read(a, i))
+        }
+        const sparse = []
+        sparse[4294967294] = 10
+        sparse[-2] = 11
+        log.push(read(sparse, -2), read(sparse, 4294967294), sparse.length)
+        log.join("|")
+    `
+    compareSlices(source, runInNewContext(source))
+    expectSameAsNode(source)
+})
+
+test('static stores and shifts retain expression results, errors and conversion order', () => {
+    const source = `
+        const out = []
+        function f(x, k) {
+            out.push(x ^= k, x |= k, x &= k, x <<= k, x >>= k, x >>>= k, x)
+        }
+        for (const x of [-0, -1, 0.5, 2 ** 33, Infinity, NaN, null, true]) f(x, 33)
+        const a = { valueOf() { out.push("a"); return -2 } }
+        const b = { valueOf() { out.push("b"); return 0 } }
+        function shift(x, k) { return x >>>= k }
+        for (const x of [-1, -1, -1, a, 1n, Symbol()]) {
+            try { out.push(shift(x, b)) } catch (e) { out.push(e.name) }
+        }
+        function assign(x, y) {
+            const z = 4
+            try { z = x ^ y } catch (e) { out.push(e.name) }
+            try { z >>>= y } catch (e) { out.push(e.name) }
+            try { later = x & y } catch (e) { out.push(e.name) }
+            let later
+            out.push(z, later)
+        }
+        assign(7, 1); assign(8, 1); assign(9, 1)
+        out.join("|")
+    `
+    compareSlices(source, runInNewContext(source))
+    expectSameAsNode(source)
+})
+
+test('indexing uses the current buffer length for fixed and tracking typed arrays', () => {
+    const source = `
+        const buf = new ArrayBuffer(24, { maxByteLength: 64 })
+        const a = new Uint16Array(buf, 4, 6)
+        const b = new Uint16Array(buf, 4)
+        const log = []
+        function access(t, i, v) { t[i] = v; return t[i] }
+        for (const n of [16, 15, 8, 3, 4, 19, 0, 30]) {
+            buf.resize(n)
+            for (const t of [a,b]) log.push(t.length, access(t, 0, n), access(t, 5, n + 1))
+        }
+        log.push(access(b, 4, { valueOf() { buf.resize(8); return 7 } }))
+        buf.transfer()
+        log.push(access(a, 0, 42), access(b, 0, 42))
+        log.join("|")
+    `
+    compareSlices(source, runInNewContext(source))
+    expectSameAsNode(source)
+})
+
+test('compound properties write to the live destination after the right hand side', () => {
+    const source = `
+        const out = []
+        function update(o, k, delta) { "use strict"; return o[k] += delta() }
+        const p = { n: 1 }
+        const a = [1]
+        const t = new Uint8Array([254])
+        for (let i = 0; i < 8; i++) {
+            const delta = () => 2
+            out.push(update(p, "n", delta), update(a, 0, delta), update(t, 0, delta), t[0])
+        }
+        out.push(update(p, "n", () => {
+            Object.defineProperty(p, "n", { set(n) { out.push(this === p, n) }, configurable: true })
+            return 1
+        }))
+        Object.setPrototypeOf(a, { set 0(n) { out.push(this === a, n) } })
+        out.push(update(a, 0, () => { delete a[0]; return 2 }))
+        try { update(t, 0, () => 2n) } catch (e) { out.push(e.name) }
+        const obj = { value: 1 }
+        try { update(obj, "value", () => { Object.freeze(obj); return 2 }) } catch (e) { out.push(e.name) }
+        const q = { x: 0, y: 1, z: -1 }
+        for (let i = 0; i < 8; ++i) {
+            out.push(Object.is(q.x *= -1, -0), q.y -= 3, q.z >>>= i)
+        }
+        out.join("|")
+    `
+    compareSlices(source, runInNewContext(source))
+    expectSameAsNode(source)
+})
+
 test('dense iteration keeps the original next method, refreshes elements and closes on an abrupt exit', () => {
     const source = `
         const trace = []

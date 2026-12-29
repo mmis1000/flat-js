@@ -402,27 +402,12 @@ impl Vm {
     }
 
     pub(super) fn read_typed_array(&mut self, ta_ref: GcRef, idx: usize) -> JsValue {
-        let (buf_ref, kind, byte_offset, len) = match self.heap.get(ta_ref) {
-            HeapObj::TypedArray(t) => {
-                let Some(eff) = t.effective_length(&self.heap) else {
-                    return JsValue::UNDEFINED;
-                };
-                (t.buffer, t.kind, t.byte_offset, eff)
-            }
-            _ => return JsValue::UNDEFINED,
-        };
-        if idx >= len {
-            return JsValue::UNDEFINED;
-        }
-        let data = match self.heap.get(buf_ref) {
-            HeapObj::ArrayBuffer(ab) if !ab.detached => &ab.data,
-            _ => return JsValue::UNDEFINED,
-        };
-        let esize = kind.elem_size();
-        let off = byte_offset + idx * esize;
-        if off + esize > data.len() {
-            return JsValue::UNDEFINED;
-        }
+        let HeapObj::TypedArray(t) = self.heap.get(ta_ref) else { return JsValue::UNDEFINED };
+        let Some((ab, len)) = t.view(&self.heap) else { return JsValue::UNDEFINED };
+        if idx >= len { return JsValue::UNDEFINED; }
+        let data = &ab.data;
+        let kind = t.kind;
+        let off = t.byte_offset + idx * kind.elem_size();
         match kind {
             TypedArrayKind::Int8 => JsValue::from_i32(data[off] as i8 as i32),
             TypedArrayKind::Uint8 | TypedArrayKind::Uint8Clamped => JsValue::from_i32(data[off] as i32),
@@ -468,18 +453,10 @@ impl Vm {
     }
 
     pub(super) fn write_typed_array(&mut self, ta_ref: GcRef, idx: usize, val: JsValue) {
-        let (buf_ref, kind, byte_offset, len) = match self.heap.get(ta_ref) {
-            HeapObj::TypedArray(t) => {
-                let Some(eff) = t.effective_length(&self.heap) else {
-                    return;
-                };
-                (t.buffer, t.kind, t.byte_offset, eff)
-            }
-            _ => return,
-        };
-        if idx >= len {
-            return;
-        }
+        let HeapObj::TypedArray(t) = self.heap.get(ta_ref) else { return };
+        let Some((ab, len)) = t.view(&self.heap) else { return };
+        if idx >= len || ab.immutable { return; }
+        let (buf_ref, kind, byte_offset) = (t.buffer, t.kind, t.byte_offset);
         let bi_i64 = if let Some(br) = val.as_bigint() {
             match self.heap.get(br) {
                 HeapObj::BigInt(bi) => Some(bi.to_i64_wrapping()),
@@ -488,13 +465,10 @@ impl Vm {
         } else {
             None
         };
-        let f = value_to_f64(val, &self.strings);
+        let f = if val.is_number() { val.to_f64() } else { value_to_f64(val, &self.strings) };
         let esize = kind.elem_size();
         let off = byte_offset + idx * esize;
         if let HeapObj::ArrayBuffer(ab) = self.heap.get_mut(buf_ref) {
-            if ab.detached || ab.immutable || off + esize > ab.data.len() {
-                return;
-            }
             match (kind, bi_i64) {
                 (TypedArrayKind::BigInt64 | TypedArrayKind::BigUint64, Some(v)) => {
                     ab.data[off..off + 8].copy_from_slice(&v.to_le_bytes());

@@ -18,6 +18,8 @@ pub(super) enum Hint {
     ReadThis,
     Static,
     ReadProperty,
+    ReadElement,
+    SetElement,
     NextIteration,
     StepBack,
     IteratorBinding,
@@ -31,6 +33,7 @@ pub(super) enum Hint {
     ArrayLoop,
     MergeLoop,
     LocalPair,
+    StorePair,
     LocalUpdate,
     ArrayNext,
     IteratorValue,
@@ -173,6 +176,11 @@ pub(super) fn analyze(code: &[i32], negative_zero: &[bool]) -> (Vec<Hint>, PoolI
                 | op::PREFIX_MINUS_MINUS_STATIC | op::PREFIX_MINUS_MINUS_STATIC_UNCHECKED)
         {
             hints[pc - 4] = Hint::Static;
+            // A bitwise compound assignment such as x ^= y is emitted as
+            // two reads, a binary operation and a separate store.
+            if pc >= 15 && matches!(op, op::SET_STATIC | op::SET_STATIC_UNCHECKED) && hints[pc - 15] == Hint::LocalPair {
+                hints[pc - 15] = Hint::StorePair;
+            }
             // A single let binding carried across iterations. The sequence reads the
             // old slot, replaces the scope and initializes the new slot to that value.
             if op == op::GET_STATIC && matches!(code[pc - 4..],
@@ -223,6 +231,9 @@ pub(super) fn analyze(code: &[i32], negative_zero: &[bool]) -> (Vec<Hint>, PoolI
                     }
                     hints[pc - 10] = Hint::LocalPair;
                 }
+                op::GET_STATIC | op::GET_STATIC_UNCHECKED if matches!(op, op::GET | op::GET_KEEP_CTX) => {
+                    hints[pc - 10] = Hint::ReadElement;
+                }
                 op::GET_STATIC_KEEP_CTX | op::GET_STATIC_UNCHECKED_KEEP_CTX if super::compound_operator(op).is_some() => {
                     hints[pc - 10] = Hint::LocalUpdate;
                 }
@@ -248,6 +259,10 @@ pub(super) fn analyze(code: &[i32], negative_zero: &[bool]) -> (Vec<Hint>, PoolI
                 && matches!(code[pc - 1], op::GET_STATIC | op::GET_STATIC_UNCHECKED)
             {
                 hints[pc - 7] = Hint::SetProperty;
+            } else if pc >= 15 && op != op::DEFINE_KEEP_CTX && [5, 10, 15].iter().all(|&n| {
+                hints[pc - n] == Hint::Static && matches!(code[pc - n + 4], op::GET_STATIC | op::GET_STATIC_UNCHECKED)
+            }) {
+                hints[pc - 15] = Hint::SetElement;
             } else if pc >= 4 && hints[pc - 4] == Hint::Pool
                 && matches!(hints[pc - 2], Hint::Integer | Hint::NegativeZero | Hint::Pool)
             {

@@ -758,8 +758,22 @@ fn compound_operator(op: i32) -> Option<i32> {
         op::B_MINUS_EQUAL_STATIC | op::B_MINUS_EQUAL_STATIC_UNCHECKED => op::B_MINUS,
         op::B_SLASH_EQUAL_STATIC | op::B_SLASH_EQUAL_STATIC_UNCHECKED => op::B_SLASH,
         op::B_ASTERISK_EQUAL_STATIC | op::B_ASTERISK_EQUAL_STATIC_UNCHECKED => op::B_ASTERISK,
+        op::B_GREATER_THAN_GREATER_THAN_GREATER_THAN_EQUAL_STATIC
+        | op::B_GREATER_THAN_GREATER_THAN_GREATER_THAN_EQUAL_STATIC_UNCHECKED => op::B_GREATER_THAN_GREATER_THAN_GREATER_THAN,
         _ => return None,
     })
+}
+
+/// The loop hints recognize just these four relational operators.
+#[inline(always)]
+fn compare_numbers(op: i32, x: f64, y: f64) -> bool {
+    match op {
+        op::B_LESS_THAN => x < y,
+        op::B_LESS_THAN_EQUALS => x <= y,
+        op::B_GREATER_THAN => x > y,
+        op::B_GREATER_THAN_EQUALS => x >= y,
+        _ => unreachable!(),
+    }
 }
 
 /// Numeric operations on numbers, booleans, null and undefined. All take
@@ -800,8 +814,15 @@ fn fast_number_binop(op: i32, a: JsValue, b: JsValue) -> Option<JsValue> {
         op::B_ASTERISK => JsValue::from_f64(x * y),
         op::B_SLASH => JsValue::from_f64(x / y),
         op::B_PERCENT => JsValue::from_f64(x % y),
-        _ => return number_bitwise(op, to_int32_f64(x), to_int32_f64(y)),
+        _ => return float_bitwise(op, x, y),
     })
+}
+
+// Converting a general number to int32 has uncommon large and non-finite
+// cases. Keep that conversion out of integer arithmetic and comparisons.
+#[inline(never)]
+fn float_bitwise(op: i32, x: f64, y: f64) -> Option<JsValue> {
+    number_bitwise(op, to_int32_f64(x), to_int32_f64(y))
 }
 
 #[inline]

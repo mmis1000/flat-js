@@ -133,14 +133,7 @@ impl ActiveProgram<'_> {
         let mut i = value.as_i32_unchecked();
         let mut left = fuel;
         while left >= cost {
-            let take = match code[body - 2] {
-                op::B_LESS_THAN => (i as f64) < limit,
-                op::B_LESS_THAN_EQUALS => (i as f64) <= limit,
-                op::B_GREATER_THAN => (i as f64) > limit,
-                op::B_GREATER_THAN_EQUALS => (i as f64) >= limit,
-                _ => unreachable!(),
-            };
-            if !take { break; }
+            if !compare_numbers(code[body - 2], i as f64, limit) { break; }
             let Some(next) = i.checked_add(delta) else { break };
             let x = if rhs == (0, index) { JsValue::from_i32(i) } else if rhs == (depth, dst) { total } else { fixed };
             total = fast_number_binop(op, total, x)?;

@@ -1555,24 +1555,31 @@ pub struct JsTypedArray {
 }
 
 impl JsTypedArray {
+    #[inline]
     pub fn is_immutable(&self, heap: &Heap) -> bool {
         matches!(heap.get(self.buffer), HeapObj::ArrayBuffer(ab) if ab.immutable)
     }
 
     /// Returns `Some(effective_len)` if in-bounds and buffer not detached, or `None` if detached/out-of-bounds.
+    #[inline]
     pub fn effective_length(&self, heap: &Heap) -> Option<usize> {
-        let HeapObj::ArrayBuffer(ab) = heap.get(self.buffer) else { return None; };
+        self.view(heap).map(|(_, length)| length)
+    }
+
+    /// Check the view against the live buffer once, including after a resize.
+    #[inline]
+    pub(crate) fn view<'a>(&self, heap: &'a Heap) -> Option<(&'a JsArrayBuffer, usize)> {
+        let HeapObj::ArrayBuffer(ab) = heap.get(self.buffer) else { return None };
         if ab.detached { return None; }
-        let bl = ab.data.len();
-        let esize = self.kind.elem_size();
-        if self.length_tracking {
-            if self.byte_offset > bl { return None; }
-            Some((bl - self.byte_offset) / esize)
+        let available = ab.data.len().checked_sub(self.byte_offset)?;
+        let size = self.kind.elem_size();
+        let length = if self.length_tracking {
+            available / size
         } else {
-            let end = self.byte_offset.checked_add(self.length.checked_mul(esize)?)?;
-            if end > bl { return None; }
-            Some(self.length)
-        }
+            if self.length.checked_mul(size)? > available { return None; }
+            self.length
+        };
+        Some((ab, length))
     }
 }
 
@@ -2496,6 +2503,20 @@ impl Heap {
     #[inline(always)]
     pub fn get_mut(&mut self, r: GcRef) -> &mut HeapObj {
         self.writable_slot(r).obj.as_mut().expect("dangling GcRef")
+    }
+
+    /// Overwrite a plain dense element. A miss must not mark unrelated
+    /// objects as changed. A hit uses the same write barrier as get_mut.
+    #[inline(always)]
+    pub(crate) fn overwrite_dense(&mut self, r: GcRef, index: usize, value: JsValue) -> bool {
+        let slot = &mut self.slots[r.0 as usize];
+        let Some(HeapObj::Array(a)) = &mut slot.obj else { return false };
+        if a.props.is_some() { return false; }
+        let Some(element) = a.elements.get_mut(index) else { return false };
+        if element.is_empty() { return false; }
+        *element = value;
+        slot.changed = true;
+        true
     }
 
     #[inline(always)]

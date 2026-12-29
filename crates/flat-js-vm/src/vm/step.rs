@@ -433,7 +433,7 @@ impl Vm {
                 let mut hint = if watch_pc || fuel == 0 { Hint::None } else { program.hints[op_pc] };
                 pc += 1;
                 match hint {
-                    Hint::Static | Hint::NextIteration | Hint::ReadProperty if fuel >= 2 => {
+                    Hint::Static | Hint::NextIteration | Hint::ReadProperty | Hint::ReadElement | Hint::SetElement if fuel >= 2 => {
                         if hint == Hint::NextIteration && fuel >= 11 {
                             if self.next_iteration(&mut scope, &mut local, program.cached(op_pc + 7), unescaped) {
                                 pc = op_pc + 19;
@@ -451,13 +451,32 @@ impl Vm {
                             push!(value);
                             pc += 3;
                             fuel -= 2;
-                            if hint != Hint::ReadProperty || fuel < 2 { continue; }
-                            let Ok(key) = program.literal(pc) else { continue };
-                            push!(key);
-                            op_pc = pc + 2;
-                            op = code[op_pc];
-                            pc = op_pc + 1;
-                            fuel -= 2;
+                            match hint {
+                                Hint::ReadProperty if fuel >= 2 => {
+                                    let Ok(key) = program.literal(pc) else { continue };
+                                    push!(key);
+                                    pc += 2;
+                                    fuel -= 1;
+                                }
+                                Hint::ReadElement | Hint::SetElement if fuel >= 4 => {
+                                    let Some(key) = static_value!(code, pc) else { continue };
+                                    push!(key);
+                                    pc += 5;
+                                    fuel -= 3;
+                                    if hint == Hint::SetElement {
+                                        if fuel < 4 { continue; }
+                                        let Some(rhs) = static_value!(code, pc) else { continue };
+                                        push!(rhs);
+                                        pc += 5;
+                                        fuel -= 3;
+                                    }
+                                }
+                                _ => continue,
+                            }
+                            op_pc = pc;
+                            op = code[pc];
+                            pc += 1;
+                            fuel -= 1;
                         } else {
                             push!(JsValue::from_i32(word));
                             push!(JsValue::from_i32(code[pc + 1]));
@@ -558,7 +577,7 @@ impl Vm {
                                     continue;
                                 }
                             }
-                            Hint::LocalPair | Hint::LocalUpdate if fuel >= 6 => {
+                            Hint::LocalPair | Hint::StorePair | Hint::LocalUpdate if fuel >= 6 => {
                                 let update = hint == Hint::LocalUpdate;
                                 if let Some(result) = self.local_pair(code, op_pc, scope, local.as_ref(), update) {
                                     if update {
@@ -567,6 +586,15 @@ impl Vm {
                                     }
                                     fuel -= 6;
                                     pc = op_pc + 11;
+                                    if hint == Hint::StorePair && fuel >= 3 {
+                                        let (env, global) = binding_env!(code[pc + 1] as u32);
+                                        let idx = code[pc + 3] as usize;
+                                        if !global && env.get_flag(idx) & (SLOT_TDZ | SLOT_FN_NAME | SLOT_FROZEN) == 0 {
+                                            env.set_slot(idx, result);
+                                            pc += 5;
+                                            fuel -= 3;
+                                        }
+                                    }
                                     if fuel != 0 && code.get(pc) == Some(&op::POP) {
                                         fuel -= 1;
                                         pc += 1;
@@ -581,10 +609,9 @@ impl Vm {
                                 let slot = code[op_pc + 5] as usize;
                                 let lhs = env.get_slot(slot);
                                 if lhs.is_number() && (code[op_pc + 6] == op::GET_STATIC_UNCHECKED || env.get_flag(slot) & SLOT_TDZ == 0) {
-                                    let rhs = JsValue::from_i32(code[op_pc + 8]);
-                                    let result = fast_number_binop(code[op_pc + 9], lhs, rhs).unwrap();
+                                    let result = compare_numbers(code[op_pc + 9], lhs.to_f64(), code[op_pc + 8] as f64);
                                     fuel -= 6;
-                                    if result.as_bool_unchecked() == (code[op_pc + 10] == op::JUMP_IF) {
+                                    if result == (code[op_pc + 10] == op::JUMP_IF) {
                                         jump_to!(word as usize, op_pc + 10);
                                     } else {
                                         pc = op_pc + 11;
@@ -787,7 +814,9 @@ impl Vm {
                 }
                 op::SET | op::SET_KEEP_CTX => {
                     let val = self.stack[sp - 1];
-                    if self.fast_set(self.stack[sp - 3], self.stack[sp - 2], val, op_pc) {
+                    let target = self.stack[sp - 3];
+                    let key = self.stack[sp - 2];
+                    if self.fast_set(target, key, val, op_pc) {
                         program = active_program!(self);
                         sp -= 2;
                         if op == op::SET {
@@ -1081,11 +1110,21 @@ impl Vm {
                     self.stack[sp - 1] = JsValue::from_bool(same == (op == op::B_EQUALS_EQUALS_EQUALS));
                     continue;
                 }
+                op::B_PLUS_EQUAL | op::B_MINUS_EQUAL | op::B_SLASH_EQUAL | op::B_ASTERISK_EQUAL
+                | op::B_GREATER_THAN_GREATER_THAN_GREATER_THAN_EQUAL => {
+                    if let Some(result) = self.update_data(op, sp, op_pc) {
+                        sp -= 3;
+                        self.stack[sp - 1] = result;
+                        program = active_program!(self);
+                        continue;
+                    }
+                }
                 // Static compound assignments
                 op::B_PLUS_EQUAL_STATIC | op::B_PLUS_EQUAL_STATIC_UNCHECKED | op::B_MINUS_EQUAL_STATIC
                 | op::B_MINUS_EQUAL_STATIC_UNCHECKED | op::B_SLASH_EQUAL_STATIC
                 | op::B_SLASH_EQUAL_STATIC_UNCHECKED | op::B_ASTERISK_EQUAL_STATIC
-                | op::B_ASTERISK_EQUAL_STATIC_UNCHECKED => {
+                | op::B_ASTERISK_EQUAL_STATIC_UNCHECKED | op::B_GREATER_THAN_GREATER_THAN_GREATER_THAN_EQUAL_STATIC
+                | op::B_GREATER_THAN_GREATER_THAN_GREATER_THAN_EQUAL_STATIC_UNCHECKED => {
                     let b = self.stack[sp - 1];
                     let a = self.stack[sp - 2];
                     let idx = self.stack[sp - 3].to_i32_fast() as usize;
