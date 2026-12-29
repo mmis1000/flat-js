@@ -1184,6 +1184,75 @@ test('a cached property miss follows the live prototype and preserves the receiv
     compareSlices(source, runInNewContext(source))
 })
 
+test('ordinary layouts grow through inline storage and keep live descriptors after conversion', () => {
+    const fields = Array.from({ length: 64 }, (_, i) => 'p' + i)
+    const source = `
+        function Record(v) { ${fields.map(k => 'this.' + k + ' = v').join('; ')} }
+        const log = []
+        function read(o) { return o.p0 + o.p3 + o.p4 + o.p31 + o.p63 }
+        for (let i = 0; i < 10; ++i) {
+            const a = new Record(i)
+            const b = new Record(i + 1)
+            const d = Object.getOwnPropertyDescriptor(a, "p3")
+            a.p3++
+            a.p64 = 5
+            a.p65 = 6
+            delete a.p0
+            a.p0 = 2
+            Object.defineProperty(b, "p4", { get() { return this.p63 + 3 } })
+            log.push(d.value, a.p3, b.p3, read(a), read(b), Object.keys(a).slice(-3), Object.keys(b).length)
+            if (i === 5) Object.defineProperty(Record.prototype, "p63", {
+                set(v) { this.alt = v + 1 }, get() { return this.alt }
+            })
+        }
+        const c = { p0: 0 }
+        for (let i = 1; i <= 66; ++i) {
+            const key = "p" + i
+            c[key] = i
+            if ([3, 4, 5, 63, 64, 65].includes(i)) {
+                const d = Object.getOwnPropertyDescriptor(c, key)
+                c[key] += 100
+                log.push(d.value, Object.getOwnPropertyDescriptor(c, key).value, Object.keys(c).length)
+            }
+        }
+        JSON.stringify([log, read(c)])
+    `
+    compareSlices(source, runInNewContext(source))
+    expectSameAsNode(source)
+})
+
+test('prototype reads check every link and the current descriptor at a reused dictionary position', () => {
+    const source = `
+        const out = []
+        const base = { x: 7, y: 8, f() { return this.k + this.x } }
+        const parent = Object.create(base)
+        const a = { __proto__: parent, k: 10 }, b = { __proto__: parent, k: 20 }
+        const { proxy, revoke } = Proxy.revocable(base, {
+            get(o, k, receiver) { out.push("trap", k, receiver.k); return Reflect.get(o, k, receiver) }
+        })
+        function read(o, k) { return [o.x, o[k], o.f()] }
+        for (let i = 0; i < 12; ++i) {
+            if (i === 3) Object.defineProperty(parent, "x", { value: 4, writable: true, configurable: true })
+            if (i === 4) parent.x = 5
+            if (i === 5) Object.defineProperty(parent, "x", {
+                get() { out.push("x", this.k); return this.k }, configurable: true
+            })
+            if (i === 6) { delete parent.x; parent.y = 12 }
+            if (i === 7) Object.setPrototypeOf(parent, proxy)
+            if (i === 8) revoke()
+            if (i === 9) Object.setPrototypeOf(parent, base)
+            if (i === 10) b.f = function () { return -this.k }
+            if (i === 11) delete base.f
+            for (const o of [a, b]) {
+                try { out.push(read(o, i % 2 === 0 ? "x" : "y")) } catch (e) { out.push(e.name) }
+            }
+        }
+        JSON.stringify(out)
+    `
+    compareSlices(source, runInNewContext(source))
+    expectSameAsNode(source)
+})
+
 test('shared data properties preserve key order, descriptors, identity and JSON semantics', () => {
     const source = `
         function make(i) { return { z:i, "11":i, "4":i, a:i, z:i+1 } }

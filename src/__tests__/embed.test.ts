@@ -1308,6 +1308,33 @@ describe('snapshots', () => {
         expect(copy.pendingHostCalls).toHaveLength(0)
     })
 
+    test.each(kinds)('restore shared data before and after it outgrows an object layout (%s)', (_, portable) => {
+        const session = start()
+        session.evaluateSync(`
+            const tag = { name: "before" }
+            const small = { a: tag, b: 1, c: tag, d: 3 }
+            const large = { a: tag }
+            for (let i = 1; i <= 63; i++) large["k" + i] = i
+            Object.getOwnPropertyDescriptor(small, "c")
+            Object.getOwnPropertyDescriptor(large, "k63")
+            0
+        `)
+        const copy = restoreSession(session.snapshot({ portable }))
+        open.push(copy)
+        expect(copy.evaluateSync(`
+            small.e = large.a
+            large.k64 = tag
+            large.k65 = 65
+            small.a.name = "after"
+            large.k63++
+            delete large.k31
+            large.k31 = 123
+            ;[small.e === small.c, large.k64 === small.a, large.k64.name,
+              Object.getOwnPropertyDescriptor(large, "k63").value, Object.keys(large).slice(-3)]
+        `)).toEqual([true, true, 'after', 64, ['k64', 'k65', 'k31']])
+        expect(session.evaluateSync('tag.name')).toBe('before')
+    })
+
     test.each(kinds)('property sites read current values after restoring objects and changing prototypes (%s)', (_, portable) => {
         const session = start()
         session.evaluateSync(`

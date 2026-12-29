@@ -2,6 +2,9 @@
 
 use super::*;
 
+// Keep a receiver miss separate from its inherited property position.
+const PROTOTYPE_SITE: usize = 0x139;
+
 #[inline]
 fn property_site(program: usize, pc: usize) -> usize {
     pc ^ program.wrapping_mul(197)
@@ -352,8 +355,8 @@ impl Vm {
         }
     }
 
-    /// Read the current value at a cached position. A known absence
-    /// starts lookup at the receiver's current prototype.
+    /// Recheck each live prototype and descriptor. Cache only positions,
+    /// so a prototype change never needs to invalidate a saved object.
     #[inline(always)]
     pub(super) fn get_at_site(&mut self, target: JsValue, key: JsValue, pc: usize) -> Option<JsValue> {
         if key.is_int32() {
@@ -362,19 +365,27 @@ impl Vm {
             }
         }
         if let (Some(r), Some(name)) = (target.as_obj(), key.as_str()) {
-            let o = match self.heap.get(r) {
-                HeapObj::Object(o) if o.mapped_args.is_none() && o.module_ns.is_none() && o.primitive.is_none() => o,
-                _ => return self.fast_get(target, key, pc),
-            };
-            let site = property_site(self.prog_id, pc);
-            match o.props.cached_value(&self.strings.shapes, site, name) {
-                Some(Some(value)) => return Some(value),
-                Some(None) => {
-                    let Some(proto) = o.proto else { return Some(JsValue::UNDEFINED) };
-                    return self.fast_get_from(r, proto, name, pc);
+            let own = property_site(self.prog_id, pc);
+            let hint = self.prop_cache[name.0 as usize % PROP_CACHE_LEN];
+            let mut cur = r;
+            let mut site = own;
+            loop {
+                let o = match self.heap.get(cur) {
+                    HeapObj::Object(o) if o.mapped_args.is_none() && o.module_ns.is_none() && o.primitive.is_none() => o,
+                    _ if cur == r => return self.fast_get(target, key, pc),
+                    _ => break,
+                };
+                match o.props.cached_value(&self.strings.shapes, site, name, hint) {
+                    Some(Some(value)) => return Some(value),
+                    Some(None) => {
+                        let Some(next) = o.proto else { return Some(JsValue::UNDEFINED) };
+                        cur = next;
+                        site = own ^ PROTOTYPE_SITE;
+                    }
+                    None => break,
                 }
-                None => {}
             }
+            return self.fast_get_from(r, cur, name, pc);
         }
         self.fast_get(target, key, pc)
     }
@@ -393,7 +404,7 @@ impl Vm {
             let read = |props: Option<&PropList>, hint: &mut u32| Some(props?.get_hinted(name, hint)?.kind);
             let (kind, proto) = match self.heap.get(cur) {
                 HeapObj::Object(o) if o.mapped_args.is_none() && o.module_ns.is_none() && o.primitive.is_none() => {
-                    let index = if cur == start { site } else { site ^ 0x139 };
+                    let index = if cur == start { site } else { site ^ PROTOTYPE_SITE };
                     (o.props.read(name, &mut self.strings.shapes, index, hint), o.proto)
                 }
                 // The caller checked the elements and `length` of `start` itself

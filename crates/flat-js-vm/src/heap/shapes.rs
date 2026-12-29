@@ -7,15 +7,50 @@ use crate::portable::codec::{Portable, Reader, Res, Writer};
 use std::ops::{Deref, DerefMut};
 use std::rc::Rc;
 
-const MAX_KEYS: usize = 16;
+const MAX_KEYS: usize = 64;
 const EDGES: usize = 1024;
 const SITES: usize = 512;
 const ABSENT: u8 = u8::MAX;
+const _: () = assert!(MAX_KEYS <= ABSENT as usize);
 
 struct Shape {
     id: u32,
     parent: u32,
     keys: Box<[StrRef]>,
+    positions: OnceCell<Box<[u8; MAX_KEYS * 2]>>,
+}
+
+impl Shape {
+    // Cache only slot numbers. The immutable keys are traced by the
+    // objects sharing this layout. At most half of the buckets are used.
+    #[inline]
+    fn position(&self, name: StrRef) -> Option<usize> {
+        if self.keys.len() <= 16 {
+            return self.keys.iter().position(|&k| k == name);
+        }
+        self.wide_position(name)
+    }
+
+    fn wide_position(&self, name: StrRef) -> Option<usize> {
+        const N: usize = 2 * MAX_KEYS;
+        let hash = |k: StrRef| (k.0 as usize).wrapping_mul(53) % N;
+        let slots = self.positions.get_or_init(|| {
+            let mut slots = Box::new([ABSENT; N]);
+            for (i, &k) in self.keys.iter().enumerate() {
+                let mut at = hash(k);
+                while slots[at] != ABSENT { at = (at + 1) % N; }
+                slots[at] = i as u8;
+            }
+            slots
+        });
+        let mut at = hash(name);
+        while slots[at] != ABSENT {
+            let i = slots[at] as usize;
+            if self.keys[i] == name { return Some(i); }
+            at = (at + 1) % N;
+        }
+        None
+    }
 }
 
 /// A checked list of distinct fields for an ordinary constructor. Its
@@ -27,8 +62,9 @@ impl FieldLayout {
 
     pub(crate) fn keys(&self) -> &[StrRef] { &self.0.keys }
 
-    pub(crate) fn bind(&self, values: Vec<JsValue>) -> ObjectProps {
+    pub(crate) fn bind(&self, values: impl ExactSizeIterator<Item = JsValue>) -> ObjectProps {
         assert_eq!(self.0.keys.len(), values.len());
+        let values = Values::from_values(values);
         ObjectProps(Storage::Shared { shape: self.0.clone(), values, view: OnceCell::new() })
     }
 }
@@ -95,16 +131,28 @@ impl Shapes {
         let mut list = Vec::with_capacity(keys.len() + 1);
         list.extend_from_slice(keys);
         list.push(name);
-        let next = Rc::new(Shape { id: self.next, parent, keys: list.into_boxed_slice() });
+        let next = Rc::new(Shape {
+            id: self.next,
+            parent,
+            keys: list.into_boxed_slice(),
+            positions: OnceCell::new(),
+        });
         *edge = Some(next.clone());
         Some(next)
     }
 
     #[inline]
-    fn position(&mut self, shape: &Shape, name: StrRef, site: usize) -> Option<usize> {
+    fn position(&mut self, shape: &Shape, name: StrRef, site: usize, hint: &mut u32) -> Option<usize> {
         let entry = &mut self.sites[site % SITES];
         let slot = entry.cached(shape.id, name).unwrap_or_else(|| {
-            let slot = shape.keys.iter().position(|&k| k == name).map_or(ABSENT, |i| i as u8);
+            let slot = if shape.keys.get(*hint as usize) == Some(&name) {
+                *hint as u8
+            } else if let Some(i) = shape.position(name) {
+                *hint = i as u32;
+                i as u8
+            } else {
+                ABSENT
+            };
             if entry.name == name.0 {
                 entry.ids.copy_within(0..3, 1);
                 entry.slots.copy_within(0..3, 1);
@@ -128,9 +176,72 @@ enum Storage {
     Dictionary(PropList),
     Shared {
         shape: Rc<Shape>,
-        values: Vec<JsValue>,
+        values: Values,
         view: OnceCell<Box<PropList>>,
     },
+}
+
+// Small ordinary objects can use the space already reserved for larger
+// heap variants. Keep overflow in a growable list for later additions.
+const INLINE: usize = 4;
+
+enum Values {
+    Inline { len: u8, slots: [JsValue; INLINE] },
+    Large(Vec<JsValue>),
+}
+
+impl Values {
+    fn from_values(values: impl ExactSizeIterator<Item = JsValue>) -> Self {
+        let len = values.len();
+        if len > INLINE { return Self::Large(values.collect()); }
+        let mut slots = [JsValue::UNDEFINED; INLINE];
+        for (to, value) in slots.iter_mut().zip(values) { *to = value; }
+        Self::Inline { len: len as u8, slots }
+    }
+
+    fn push(&mut self, value: JsValue) {
+        match self {
+            Self::Inline { len, slots } if (*len as usize) < INLINE => {
+                slots[*len as usize] = value;
+                *len += 1;
+            }
+            Self::Inline { slots, .. } => {
+                let mut values = Vec::with_capacity(INLINE * 2);
+                values.extend_from_slice(slots);
+                values.push(value);
+                *self = Self::Large(values);
+            }
+            Self::Large(values) => values.push(value),
+        }
+    }
+}
+
+impl Deref for Values {
+    type Target = [JsValue];
+    #[inline(always)]
+    fn deref(&self) -> &[JsValue] {
+        match self {
+            Self::Inline { len, slots } => &slots[..*len as usize],
+            Self::Large(values) => values,
+        }
+    }
+}
+
+impl DerefMut for Values {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut [JsValue] {
+        match self {
+            Self::Inline { len, slots } => &mut slots[..*len as usize],
+            Self::Large(values) => values,
+        }
+    }
+}
+
+impl<'a> IntoIterator for &'a Values {
+    type Item = &'a JsValue;
+    type IntoIter = std::slice::Iter<'a, JsValue>;
+
+    fn into_iter(self) -> Self::IntoIter { self.iter() }
 }
 
 impl From<PropList> for ObjectProps {
@@ -139,7 +250,13 @@ impl From<PropList> for ObjectProps {
 
 impl ObjectProps {
     fn expand(shape: &Shape, values: &[JsValue]) -> PropList {
-        shape.keys.iter().zip(values).map(|(&k, &v)| (PropKey::Str(k), PropDesc::data(v))).collect()
+        // Grow the index as on an ordinary dictionary. Starting the index
+        // at the full layout size would double it on the next addition.
+        let mut props = PropList::with_capacity(values.len());
+        for (&name, &value) in shape.keys.iter().zip(values) {
+            props.push((PropKey::Str(name), PropDesc::data(value)));
+        }
+        props
     }
 
     #[inline]
@@ -159,13 +276,30 @@ impl ObjectProps {
         }
     }
 
-    /// None means the site needs a fresh lookup. Some(None) means the site
-    /// already recorded ABSENT, a slot outside the range of any shared layout.
+    /// None requests normal lookup. Some(None) confirms absence through
+    /// a cached ABSENT slot or an empty dictionary.
     #[inline(always)]
-    pub(crate) fn cached_value(&self, table: &Shapes, site: usize, name: StrRef) -> Option<Option<JsValue>> {
-        let Storage::Shared { shape, values, .. } = &self.0 else { return None };
-        let slot = table.sites[site % SITES].cached(shape.id, name)?;
-        Some(values.get(slot as usize).copied())
+    pub(crate) fn cached_value(&self, table: &Shapes, site: usize, name: StrRef, hint: u32) -> Option<Option<JsValue>> {
+        match &self.0 {
+            Storage::Shared { shape, values, .. } => {
+                // Sites may collide, especially in large unrolled programs.
+                // A name hint is valid only if this layout confirms the key.
+                let slot = match table.sites[site % SITES].cached(shape.id, name) {
+                    Some(slot) => slot,
+                    None if shape.keys.get(hint as usize) == Some(&name) => hint as u8,
+                    None => return None,
+                };
+                Some(values.get(slot as usize).copied())
+            }
+            // Prototypes with methods often have non-default descriptors.
+            // A position is usable only if both its key and kind still match.
+            Storage::Dictionary(p) => match p.at(hint as usize) {
+                Some((key, PropDesc { kind: PropKind::Data { value, .. }, .. }))
+                    if *key == PropKey::Str(name) => Some(Some(*value)),
+                _ if p.is_empty() => Some(None),
+                _ => None,
+            },
+        }
     }
 
     pub(crate) fn trace(&self, tracer: &mut Tracer) {
@@ -183,7 +317,7 @@ impl ObjectProps {
         match &self.0 {
             Storage::Dictionary(p) => Some(p.get(PropKey::Str(name))?.kind),
             Storage::Shared { shape, values, .. } => {
-                let i = shape.keys.iter().position(|&k| k == name)?;
+                let i = shape.position(name)?;
                 Some(PropKind::Data { value: values[i], writable: true })
             }
         }
@@ -194,7 +328,7 @@ impl ObjectProps {
         match &self.0 {
             Storage::Dictionary(p) => Some(p.get_hinted(name, hint)?.kind),
             Storage::Shared { shape, values, .. } => {
-                let i = table.position(shape, name, site)?;
+                let i = table.position(shape, name, site, hint)?;
                 Some(PropKind::Data { value: values[i], writable: true })
             }
         }
@@ -209,7 +343,7 @@ impl ObjectProps {
                 _ => return Some(false),
             },
             Storage::Shared { shape, values, view } => {
-                let i = table.position(shape, name, site)?;
+                let i = table.position(shape, name, site, hint)?;
                 values[i] = val;
                 view.take();
             }
@@ -222,8 +356,7 @@ impl ObjectProps {
         match &mut self.0 {
             Storage::Dictionary(p) if p.is_empty() => {
                 if let Some(shape) = table.extend(None, name) {
-                    let mut values = Vec::with_capacity(4);
-                    values.push(val);
+                    let values = Values::from_values(std::iter::once(val));
                     self.0 = Storage::Shared { shape, values, view: OnceCell::new() };
                     return;
                 }
@@ -235,7 +368,7 @@ impl ObjectProps {
                     values.push(val);
                     return;
                 }
-                if let Some(i) = shape.keys.iter().position(|&k| k == name) {
+                if let Some(i) = shape.position(name) {
                     view.take();
                     values[i] = val;
                     return;
@@ -289,6 +422,43 @@ impl Portable for ObjectProps {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_positions_follow_growth_and_descriptor_changes() {
+        let mut table = Shapes::default();
+        let mut props = ObjectProps::from(PropList::new());
+        let site = 13;
+        let mut hint = 0;
+        // Force every wide-layout lookup to start in the same bucket.
+        let name = |i: usize| StrRef((2 * MAX_KEYS * i) as u32);
+        let key = name(1);
+        for n in 0..MAX_KEYS {
+            props.define(name(n), JsValue::from_i32(n as i32), &mut table);
+            let found = props.read(key, &mut table, site, &mut hint);
+            let value = (n > 0).then_some(JsValue::from_i32(1));
+            assert_eq!(found.is_some(), value.is_some());
+            assert_eq!(props.cached_value(&table, site, key, hint), Some(value));
+            assert_eq!(props.shared_data().unwrap().1.len(), n + 1);
+        }
+        assert!(props.kind(name(MAX_KEYS)).is_none());
+        assert!(matches!(props.kind(name(MAX_KEYS - 1)), Some(PropKind::Data { value, .. })
+            if value == JsValue::from_i32(MAX_KEYS as i32 - 1)));
+        assert_eq!(props.write(key, JsValue::TRUE, &mut table, site, &mut hint), Some(true));
+        assert_eq!(props.cached_value(&table, site, key, hint), Some(Some(JsValue::TRUE)));
+        props.define(StrRef(1000), JsValue::NULL, &mut table);
+        assert!(props.shared_data().is_none());
+        props.read(key, &mut table, site, &mut hint).unwrap();
+        assert_eq!(props.cached_value(&table, site, key, hint), Some(Some(JsValue::TRUE)));
+        let name = PropKey::Str(key);
+        props.get_mut(name).unwrap().kind = PropKind::Accessor { get: None, set: None };
+        assert_eq!(props.cached_value(&table, site, key, hint), None);
+        prop_list_delete(&mut props, name);
+        assert_eq!(props.cached_value(&table, site, key, hint), None);
+        props.define(key, JsValue::FALSE, &mut table);
+        assert_eq!(props.cached_value(&table, site, key, hint), None);
+        props.read(key, &mut table, site, &mut hint).unwrap();
+        assert_eq!(props.cached_value(&table, site, key, hint), Some(Some(JsValue::FALSE)));
+    }
 
     #[test]
     fn share_keys_without_sharing_values_or_views() {

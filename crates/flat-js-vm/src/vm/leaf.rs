@@ -82,7 +82,7 @@ impl Fields {
         let values = self.sources.iter().map(|field| match field {
             Initializer::Parameter(i) => args.get(*i as usize).copied().unwrap_or(JsValue::UNDEFINED),
             Initializer::Literal(v) => *v,
-        }).collect();
+        });
         obj.props = self.layout.bind(values);
         obj
     }
