@@ -1059,7 +1059,8 @@ impl Vm {
                         && (this_val.is_str() && self.stack[arg_start].is_obj()
                             || matches!(this_val.as_obj().map(|r| self.heap.get(r)), Some(HeapObj::RegExp(_))))
                     {
-                        if let Some(value) = self.regexp_call(callee, this_val, self.stack[arg_start]) {
+                        let second = if count > 1 { self.stack[arg_start + 1] } else { JsValue::UNDEFINED };
+                        if let Some(value) = self.regexp_call(callee, this_val, self.stack[arg_start], second) {
                             self.new_target = JsValue::UNDEFINED;
                             self.stack[ret_dst] = value;
                             sp = ret_dst + 1;

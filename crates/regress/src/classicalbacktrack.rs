@@ -24,10 +24,6 @@ use core::ops::Range;
 
 #[derive(Clone, Debug)]
 enum BacktrackInsn<Input: InputIndexer> {
-    /// Nothing more to backtrack.
-    /// This "backstops" our stack.
-    Exhausted,
-
     /// Restore the IP and position.
     SetPosition { ip: IP, pos: Input::Position },
 
@@ -81,7 +77,7 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
     pub(crate) fn new(re: &'a CompiledRegex, entry: Input::Position) -> Self {
         Self {
             re,
-            bts: vec![BacktrackInsn::Exhausted],
+            bts: Vec::new(),
             s: State {
                 loops: vec![LoopData::new(entry); re.loops as usize],
                 groups: vec![GroupData::new(); re.groups as usize],
@@ -96,13 +92,7 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
 
     #[inline(always)]
     fn pop_backtrack(&mut self) {
-        // Note we never pop the last instruction so this will never be empty.
-        debug_assert!(!self.bts.is_empty());
-        if cfg!(feature = "prohibit-unsafe") {
-            self.bts.pop();
-        } else {
-            unsafe { self.bts.set_len(self.bts.len() - 1) }
-        }
+        self.bts.pop();
     }
 
     fn prepare_to_enter_loop(
@@ -488,16 +478,13 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
         // Temporarily defeat backtracking.
         let saved_groups = self.s.groups.iat(range.clone()).to_vec();
 
-        // Start with an "empty" backtrack stack.
-        // TODO: consider using a stack-allocated array.
-        let mut saved_bts = vec![BacktrackInsn::Exhausted];
-        core::mem::swap(&mut self.bts, &mut saved_bts);
+        // A lookaround cannot backtrack into the enclosing pattern.
+        let saved_bts = core::mem::take(&mut self.bts);
 
         // Enter into the lookaround's instruction stream.
         let matched = budget::with_counter(|counter| self.try_at_pos(*input, ip, pos, Dir::new(), counter)).is_some();
 
-        // Put back our bts.
-        core::mem::swap(&mut self.bts, &mut saved_bts);
+        self.bts = saved_bts;
 
         // If we are a positive lookahead that successfully matched, retain the
         // capture groups (but we need to set up backtracking). Otherwise restore
@@ -527,20 +514,12 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
         counter: &core::cell::Cell<u64>,
     ) -> bool {
         if counter.get() == 0 {
-            self.bts.truncate(1);
+            self.bts.clear();
             return false;
         }
         loop {
-            // We always have a single Exhausted instruction backstopping our stack,
-            // so we do not need to check for empty bts.
-            debug_assert!(!self.bts.is_empty(), "Backtrack stack should not be empty");
-            let bt = match self.bts.last_mut() {
-                Some(bt) => bt,
-                None => rs_unreachable!("BT stack should never be empty"),
-            };
+            let Some(bt) = self.bts.last_mut() else { return false };
             match bt {
-                BacktrackInsn::Exhausted => return false,
-
                 BacktrackInsn::SetPosition {
                     ip: saved_ip,
                     pos: saved_pos,
@@ -664,10 +643,7 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
         dir: Dir,
         counter: &core::cell::Cell<u64>,
     ) -> Option<Input::Position> {
-        debug_assert!(
-            self.bts.len() == 1,
-            "Should be only initial exhausted backtrack insn"
-        );
+        debug_assert!(self.bts.is_empty());
         // TODO: we are inconsistent about passing Input by reference or value.
         let input = &inp;
         let re = self.re;
@@ -1006,8 +982,7 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
                     }
 
                     Insn::Goal => {
-                        // Keep all but the initial give-up bts.
-                        self.bts.truncate(1);
+                        self.bts.clear();
                         return Some(pos);
                     }
 
@@ -1023,7 +998,7 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
                 continue 'nextinsn;
             } else {
                 // We have exhausted the backtracking stack.
-                debug_assert!(self.bts.len() == 1, "Should have exhausted backtrack stack");
+                debug_assert!(self.bts.is_empty(), "Should have exhausted backtrack stack");
                 return None;
             }
         }

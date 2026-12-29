@@ -160,24 +160,12 @@ impl JsRegExp {
     }
 
     fn each_match_unmetered(&self, s: &JsString, start: usize, f: impl FnMut(regress::Match) -> bool) {
-        let wide;
-        let units: &[u16] = match s {
-            JsString::Latin1(b) if b.is_ascii() => {
-                let text = core::str::from_utf8(b).unwrap_or("");
-                self.compiled.regex.find_from(text, start).all(f);
-                return;
-            }
-            JsString::Latin1(_) => {
-                wide = s.to_utf16();
-                &wide
-            }
-            JsString::Utf16(u) => u,
+        let regex = &self.compiled.regex;
+        match s {
+            JsString::Latin1(b) => regex.find_from_latin1(b, start).all(f),
+            JsString::Utf16(u) if self.unicode || self.unicode_sets => regex.find_from_utf16(u, start).all(f),
+            JsString::Utf16(u) => regex.find_from_ucs2(u, start).all(f),
         };
-        if self.unicode || self.unicode_sets {
-            self.compiled.regex.find_from_utf16(units, start).all(f);
-        } else {
-            self.compiled.regex.find_from_ucs2(units, start).all(f);
-        }
     }
 }
 
@@ -555,49 +543,103 @@ pub fn regexp_match(
     let names = &compiled.names;
 
     let index = JsValue::from_i32(whole.start as i32);
-    let ranges: Vec<Option<Range<usize>>> = core::iter::once(Some(whole)).chain(captures).collect();
-    let values: Vec<JsValue> = ranges
-        .iter()
-        .map(|g| g.clone().map_or(JsValue::UNDEFINED, |g| slice(strings, s, g)))
+    // Borrow the capture spans for both arrays. Only the d flag needs
+    // the second pass, and neither pass needs a copy of the span list.
+    let ranges = || core::iter::once(Some(whole.clone())).chain(captures.iter().cloned());
+    let values: Vec<JsValue> = ranges()
+        .map(|g| g.map_or(JsValue::UNDEFINED, |g| slice(strings, s, g)))
         .collect();
     let groups = groups_object(names, &values, heap, strings);
-    let out = heap.alloc(HeapObj::Array(JsArray::from_vec(values, Some(realm.array_proto))));
-    let mut define = |heap: &mut Heap, obj: GcRef, name: &str, v: JsValue| {
-        let key = strings.intern_str(name);
-        heap.define_own_str_prop(obj, key, PropDesc::data(v));
-    };
-    define(heap, out, "index", index);
-    define(heap, out, "input", JsValue::from_str(s));
-    define(heap, out, "groups", groups);
+    let mut out = JsArray::from_vec(values, Some(realm.array_proto));
+    let mut props = PropList::with_capacity(3 + has_indices as usize);
+    let groups_key = PropKey::Str(strings.intern_str("groups"));
+    props.push((PropKey::Str(strings.intern_str("index")), PropDesc::data(index)));
+    props.push((PropKey::Str(strings.intern_str("input")), PropDesc::data(JsValue::from_str(s))));
+    props.push((groups_key, PropDesc::data(groups)));
     if has_indices {
-        let mut pairs = Vec::with_capacity(ranges.len());
-        for g in ranges {
+        let mut pairs = Vec::with_capacity(captures.len() + 1);
+        for g in ranges() {
             pairs.push(g.map_or(JsValue::UNDEFINED, |g| {
                 let pair = vec![JsValue::from_i32(g.start as i32), JsValue::from_i32(g.end as i32)];
                 JsValue::from_obj(heap.alloc(HeapObj::Array(JsArray::from_vec(pair, Some(realm.array_proto)))))
             }));
         }
         let groups = groups_object(names, &pairs, heap, strings);
-        let indices = heap.alloc(HeapObj::Array(JsArray::from_vec(pairs, Some(realm.array_proto))));
-        let key = strings.intern_str("groups");
-        heap.define_own_str_prop(indices, key, PropDesc::data(groups));
-        let key = strings.intern_str("indices");
-        heap.define_own_str_prop(out, key, PropDesc::data(JsValue::from_obj(indices)));
+        let mut indices = JsArray::from_vec(pairs, Some(realm.array_proto));
+        indices.props = Some(Box::new([(groups_key, PropDesc::data(groups))].into_iter().collect()));
+        let indices = JsValue::from_obj(heap.alloc(HeapObj::Array(indices)));
+        props.push((PropKey::Str(strings.intern_str("indices")), PropDesc::data(indices)));
     }
-    Ok(JsValue::from_obj(out))
+    out.props = Some(Box::new(props));
+    Ok(JsValue::from_obj(heap.alloc(HeapObj::Array(out))))
 }
 
 fn groups_object(names: &[(String, Vec<usize>)], values: &[JsValue], heap: &mut Heap, strings: &mut StringPool) -> JsValue {
     if names.is_empty() {
         return JsValue::UNDEFINED;
     }
+    // scan_groups already combined duplicate names across disjunctions.
     let mut obj = JsObject::new(None);
+    let mut props = PropList::with_capacity(names.len());
     for (name, indexes) in names {
         let value = indexes.iter().filter_map(|&i| values.get(i)).find(|v| !v.is_undefined());
         let key = PropKey::Str(strings.intern_str(name));
-        prop_list_define(&mut obj.props, key, PropDesc::data(value.copied().unwrap_or(JsValue::UNDEFINED)));
+        props.push((key, PropDesc::data(value.copied().unwrap_or(JsValue::UNDEFINED))));
     }
+    obj.props = props.into();
     JsValue::from_obj(heap.alloc(HeapObj::Object(obj)))
+}
+
+/// Match short literal replacements without running the JS dispatcher.
+/// A global empty pattern can match at every offset, including the end.
+/// Bound both the range list and the worst case result before scanning.
+pub(crate) fn replace_literal(
+    r: GcRef, input: StrRef, replacement: StrRef, heap: &mut Heap, strings: &mut StringPool, realm: &Realm,
+) -> Option<JsValue> {
+    let HeapObj::RegExp(re) = heap.get(r) else { return None };
+    if re.sticky || !re.global && !re.last_index().0.is_number() { return None; }
+    let len = strings.len_of(input);
+    let size = strings.len_of(replacement);
+    if len >= limits::LONG || size >= limits::LONG { return None; }
+    let matches = if re.global { len + 1 } else { 1 };
+    let max = len + matches * size;
+    if max >= limits::LONG { return None; }
+    let literal = strings.get(replacement);
+    let has_substitution = match literal {
+        JsString::Latin1(b) => b.contains(&b'$'),
+        JsString::Utf16(u) => u.contains(&(b'$' as u16)),
+    };
+    if has_substitution { return None; }
+    let text = strings.get(input);
+    let range_bytes = matches.max(4).next_power_of_two() * size_of::<Range<usize>>();
+    if !limits::fits(max * 4 + range_bytes) { return None; }
+    let mut last = None;
+    let mut ranges = Vec::new();
+    // There is no user code between the guarded lastIndex write and the
+    // final failed match. Publish the reset once the scan has succeeded.
+    re.each_match(text, 0, |m| {
+        last = Some(LastSpans::new(&m.range(), &m.captures));
+        ranges.push(m.range());
+        re.global
+    });
+    if limits::exceeded() { return Some(JsValue::UNDEFINED); }
+    let home = re.legacy_home;
+    let out = if ranges.is_empty() {
+        None
+    } else {
+        let parts = [Part::Literal(0..size)];
+        let template = if size == 0 { &[][..] } else { &parts[..] };
+        let Some(result) = substitute(text, literal, template, &ranges, &[], 0) else {
+            return limits::exceeded().then_some(JsValue::UNDEFINED);
+        };
+        Some(result)
+    };
+    if re.global {
+        let HeapObj::RegExp(re) = heap.get_mut(r) else { unreachable!() };
+        re.set_last_index(JsValue::ZERO, None);
+    }
+    if let Some(spans) = last { note_match(home, input, spans, heap, realm); }
+    Some(JsValue::from_str(out.map_or(input, |s| strings.intern_js(s))))
 }
 
 // Modes of `__vm__.regexpScan`, explained in `regexp.js`
@@ -892,6 +934,41 @@ fn next_char(text: &JsString, i: usize, re: &JsRegExp) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn latin1_preserves_spans_and_matcher_work() {
+        let mut bytes: Vec<u8> = (0..=255).collect();
+        bytes.extend_from_slice(b"aaabAab");
+        let wide: Vec<u16> = bytes.iter().copied().map(u16::from).collect();
+        let spans = |m: regress::Match| (m.range(), m.captures);
+        for (pattern, flags) in [
+            (r"(?<=(.))([À-ÿ])", "iu"),
+            (r"(.)\1|[\s\d]", "i"),
+            (r"(?:a|ab)+(?=b)", "u"),
+            (r"(?<!x)([A-Z])|()", "iu"),
+            (r"[\q{ä|xy}]", "iv"),
+        ] {
+            let mut options = regress::Flags::from(flags);
+            options.unicode |= options.unicode_sets;
+            let re = regress::Regex::with_flags(pattern, options).unwrap();
+            for start in [0, 7, 64, 191, 233, 252, 255, bytes.len(), bytes.len() + 1] {
+                for budget in [3, 100, 100_000] {
+                    regress::budget::set(budget);
+                    let actual: Vec<_> = re.find_from_latin1(&bytes, start).map(spans).collect();
+                    let left = regress::budget::left();
+                    regress::budget::set(budget);
+                    let expected: Vec<_> = if options.unicode {
+                        re.find_from_utf16(&wide, start).map(spans).collect()
+                    } else {
+                        re.find_from_ucs2(&wide, start).map(spans).collect()
+                    };
+                    assert_eq!(actual, expected, "{pattern} at {start} with {budget}");
+                    assert_eq!(left, regress::budget::left(), "{pattern} at {start} with {budget}");
+                    regress::budget::set(u64::MAX);
+                }
+            }
+        }
+    }
 
     #[test]
     fn templates() {

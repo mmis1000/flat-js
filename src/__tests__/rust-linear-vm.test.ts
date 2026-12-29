@@ -438,6 +438,80 @@ test('string positions stay wide through bounds checks and preserve UTF-16 units
     expectSameAsNode(source)
 })
 
+test('Latin-1 matching preserves captures, indices, backreferences and UTF-16 offsets', () => {
+    const source = String.raw`
+        const log = []
+        for (const text of ["ÉèÉÉaÀ", "Ääaa", "aÆÇÉÂéé", "µΜKk", "Ŋ🔥Ée", "\ud800é\udc00"]) {
+            for (const re of [/(?<letter>[à-ÿ])(.)?/dgi, /(.)\1/dgiu, /(?<=É)./dgiu, /[\p{Letter}&&\p{ASCII}]/dgiv]) {
+                const m = re.exec(text)
+                log.push([m && [m.index, m[0], m[1], m.groups, m.indices, m.indices.groups], re.lastIndex])
+            }
+            log.push(text.replace(/é/giu, "O"), text.split(/é/iu))
+        }
+        const re = /(?<a>é)|(x)/dgi
+        const a = re.exec("Éx"), b = re.exec("Éx")
+        log.push(a.indices[1] === a.indices.groups.a, b.groups.a === undefined, a.groups !== b.groups,
+            Object.keys(a), Object.keys(a.indices), Object.getPrototypeOf(a.groups) === null)
+        JSON.stringify(log)
+    `
+    compareSlices(source, runInNewContext(source))
+    expectSameAsNode(source)
+    // With iv, Kelvin sign and k have the same simple case fold. The
+    // operands of a set intersection are folded before intersection.
+    compareSlices(String.raw`/[\p{Letter}&&\p{ASCII}]/iv.exec("µΜKk").index`, 2)
+    // UnicodeSets with IgnoreCase folds every character in a string disjunction.
+    compareSlices(String.raw`"Ää".replace(/[\q{ä}]/giv, "X")`, 'XX')
+})
+
+test('short literal replacements honor live flags, symbol methods, empty matches and lastIndex', () => {
+    const source = `
+        const log = []
+        const re = /(ä)/gi
+        re.lastIndex = 2
+        const text = "BxäÄ"
+        log.push(text.replace(re, "é"), re.lastIndex, RegExp.$1, RegExp.leftContext)
+        log.push(text.replace(/(?:)/g, "-"), "🔥a".replace(/(?:)/gu, "界"), "é".replace(/x/g, ""))
+        log.push("aaa".replace(/a/g, "$&!"), "aaa".replace(/a/g, (_, i) => String(i)))
+        const proto = RegExp.prototype
+        const replace = proto[Symbol.replace], exec = proto.exec
+        proto[Symbol.replace] = function (s, v) { log.push(this === re); return "hook" }
+        log.push(text.replace(re, "x"))
+        proto[Symbol.replace] = replace
+        proto.exec = function (s) { log.push(this.lastIndex); return exec.call(this, s) }
+        log.push(text.replace(re, "x"))
+        proto.exec = exec
+        const plain = /x/
+        plain.lastIndex = { valueOf() { log.push("index"); return 1 } }
+        log.push(text.replace(plain, "z"))
+        Object.defineProperty(re, "lastIndex", { writable: false })
+        try { text.replace(re, "") } catch (e) { log.push(e.name) }
+        JSON.stringify(log)
+    `
+    compareSlices(source, runInNewContext(source))
+    expectSameAsNode(source)
+    compareSlices(`
+        let count = 0
+        const proto = RegExp.prototype
+        const get = Object.getOwnPropertyDescriptor(proto, "flags").get
+        Object.defineProperty(proto, "flags", { get() { count++; return get.call(this) } })
+        "aaaa".replace(/a/g, "x") + count
+    `, 'xxxx1')
+})
+
+test('large replacements stop at the work limit before allocating the output', () => {
+    const vm = new RustVmSession()
+    try {
+        vm.exp.vm_set_limits(0, 1000, 1e8, 6000)
+        vm.loadSource('"a".repeat(999).replace(/(?:)/g, "x".repeat(999)).length')
+        vm.exp.vm_compact(0)
+        const before = vm.exp.vm_memory_used()
+        expect(() => vm.runToCompletion(1_000_000)).toThrow('LimitExceeded(Work)')
+        expect(vm.exp.vm_memory_used() - before).toBeLessThan(999_999)
+    } finally {
+        vm.dispose()
+    }
+})
+
 test('RegExp calls recheck exec, flags and symbol methods without changing public identities', () => {
     const source = `
         const out = []

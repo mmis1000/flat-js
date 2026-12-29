@@ -1123,16 +1123,23 @@ impl<'a> InputIndexer for Utf16Input<'a> {
     }
 }
 
+// Both encodings advance one code unit per character. Widen a unit only
+// when matching it, keeping offsets and Unicode character tests identical.
+#[cfg(feature = "utf16")]
+pub type Ucs2Input<'a> = CodeUnitInput<'a, u16>;
+#[cfg(feature = "utf16")]
+pub type Latin1Input<'a> = CodeUnitInput<'a, u8>;
+
 #[cfg(feature = "utf16")]
 #[derive(Debug, Copy, Clone)]
-pub struct Ucs2Input<'a> {
-    input: &'a [u16],
+pub struct CodeUnitInput<'a, U> {
+    input: &'a [U],
     unicode: bool,
 }
 
 #[cfg(feature = "utf16")]
-impl<'a> Ucs2Input<'a> {
-    pub fn new(s: &'a [u16], unicode: bool) -> Self {
+impl<'a, U: Copy + core::fmt::Debug + PartialEq + Into<u32>> CodeUnitInput<'a, U> {
+    pub fn new(s: &'a [U], unicode: bool) -> Self {
         Self { input: s, unicode }
     }
 
@@ -1144,7 +1151,7 @@ impl<'a> Ucs2Input<'a> {
 }
 
 #[cfg(feature = "utf16")]
-impl<'a> InputIndexer for Ucs2Input<'a> {
+impl<'a, U: Copy + core::fmt::Debug + PartialEq + Into<u32>> InputIndexer for CodeUnitInput<'a, U> {
     type Position = IndexPosition<'a>;
     type Element = u32;
     type CharProps = matchers::Utf16CharProperties;
@@ -1156,11 +1163,11 @@ impl<'a> InputIndexer for Ucs2Input<'a> {
     }
 
     #[inline(always)]
-    fn subinput(&self, range: ops::Range<Self::Position>) -> Ucs2Input<'a> {
+    fn subinput(&self, range: ops::Range<Self::Position>) -> CodeUnitInput<'a, U> {
         self.debug_assert_valid_pos(range.start);
         self.debug_assert_valid_pos(range.end);
         debug_assert!(range.end >= range.start);
-        Ucs2Input {
+        CodeUnitInput {
             input: &self.input[core::ops::Range {
                 start: self.pos_to_offset(range.start),
                 end: self.pos_to_offset(range.end),

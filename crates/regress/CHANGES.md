@@ -2,6 +2,10 @@ This is a copy of the `regress` crate, version 0.10.5, without its tests and too
 
 Changes:
 
+- `src/api.rs` and `src/indexing.rs` support direct Latin-1 input through the same fixed-width
+  matcher as UCS-2. Match positions count code units in either representation.
+- `src/classicalbacktrack.rs` treats an empty backtracking stack as exhaustion. Searches and
+  lookarounds allocate this stack only when they push a choice or a saved state.
 - `src/budget.rs` is new. The backtracking matcher counts its steps there and gives up when the caller's
   budget is used up, so that a slow pattern cannot block the sandbox.
 - `src/classicalbacktrack.rs` looks up the thread-local budget once per search. Candidate positions,

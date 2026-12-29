@@ -18,12 +18,15 @@ pub(super) struct RegExpMethods {
     flags: usize,
     match_symbol: usize,
     string_match: usize,
+    replace_symbol: usize,
+    string_replace: usize,
 }
 
 impl RegExpMethods {
     pub(super) fn from_builtins(vm: &mut Vm) -> Option<Self> {
         let test = vm.strings.intern_str("test");
         let match_name = vm.strings.intern_str("match");
+        let replace_name = vm.strings.intern_str("replace");
         let entry = |proto, key| {
             let method = match vm.heap.own_props(proto)?.get(key)?.kind {
                 PropKind::Data { value, .. } => value.as_obj()?,
@@ -38,6 +41,8 @@ impl RegExpMethods {
             flags: entry(proto, PropKey::Str(vm.wk.regexp_flags_key))?,
             match_symbol: entry(proto, PropKey::Sym(crate::heap::SYM_MATCH))?,
             string_match: entry(vm.realm.string_proto, PropKey::Str(match_name))?,
+            replace_symbol: entry(proto, PropKey::Sym(crate::heap::SYM_REPLACE))?,
+            string_replace: entry(vm.realm.string_proto, PropKey::Str(replace_name))?,
         })
     }
 }
@@ -80,20 +85,24 @@ impl Vm {
     }
 
     #[inline(never)]
-    pub(super) fn regexp_call(&mut self, callee: JsValue, receiver: JsValue, input: JsValue) -> Option<JsValue> {
+    pub(super) fn regexp_call(
+        &mut self, callee: JsValue, receiver: JsValue, input: JsValue, second: JsValue,
+    ) -> Option<JsValue> {
         let methods = self.regexp_methods.as_ref()?;
         let entry = self.regexp_entry(callee.as_obj()?)?;
         let test = entry == methods.test;
         let string_match = entry == methods.string_match;
         let is_match = string_match || entry == methods.match_symbol;
-        if !is_match && !test && entry != methods.exec { return None; }
-        let (receiver, input) = if string_match { (input, receiver) } else { (receiver, input) };
+        let string_replace = entry == methods.string_replace;
+        let is_replace = string_replace || entry == methods.replace_symbol;
+        if !is_match && !is_replace && !test && entry != methods.exec { return None; }
+        let (receiver, input) = if string_match || string_replace { (input, receiver) } else { (receiver, input) };
         if !self.regexp_intrinsics_allowed() || !input.is_str() { return None; }
         let r = receiver.as_obj()?;
         let HeapObj::RegExp(re) = self.heap.get(r) else { return None };
         let (index, writable) = re.last_index();
         if (re.global || re.sticky) && !writable { return None; }
-        if test || is_match {
+        if test || is_match || is_replace {
             // RegExpExec does Get(R, "exec") after converting the input.
             let key = PropKey::Str(self.wk.regexp_exec);
             if re.proto != Some(self.realm.regexp_proto) || re.props.as_ref().is_some_and(|p| p.get(key).is_some()) {
@@ -102,15 +111,30 @@ impl Vm {
             let proto = self.heap.own_props(self.realm.regexp_proto)?;
             let PropKind::Data { value, .. } = proto.get(key)?.kind else { return None };
             if self.regexp_entry(value.as_obj()?)? != methods.exec { return None; }
-            if is_match {
+            if is_match || is_replace {
                 // Only lastIndex is present on R. Require the original flags
                 // accessor, each individual flag and the actual dispatch method.
                 if !crate::builtins::original_flags(re, &self.heap, &self.wk, &self.realm) { return None; }
                 let PropKind::Accessor { get: Some(get), .. } = proto.get(PropKey::Str(self.wk.regexp_flags_key))?.kind else { return None };
                 if self.regexp_entry(get)? != methods.flags { return None; }
-                if string_match {
-                    let PropKind::Data { value, .. } = proto.get(PropKey::Sym(crate::heap::SYM_MATCH))?.kind else { return None };
-                    if self.regexp_entry(value.as_obj()?)? != methods.match_symbol { return None; }
+                if string_match || string_replace {
+                    let (sym, expected) = if string_match {
+                        (crate::heap::SYM_MATCH, methods.match_symbol)
+                    } else {
+                        (crate::heap::SYM_REPLACE, methods.replace_symbol)
+                    };
+                    let PropKind::Data { value, .. } = proto.get(PropKey::Sym(sym))?.kind else { return None };
+                    if self.regexp_entry(value.as_obj()?)? != expected { return None; }
+                }
+                if is_replace {
+                    // Leave room for the JS dispatch, conversion and flag
+                    // helpers when the program is close to its depth limit.
+                    if self.frames.len() + 8 >= self.max_depth { return None; }
+                    let value = crate::regexp::replace_literal(
+                        r, input.as_str()?, second.as_str()?, &mut self.heap, &mut self.strings, &self.realm,
+                    )?;
+                    self.count_native_work(JsValue::UNDEFINED, receiver, &Ok(value));
+                    return Some(value);
                 }
                 if re.global {
                     // Global @@match resets lastIndex before the first search.

@@ -11,7 +11,7 @@ use std::iter::FusedIterator;
 #[cfg(feature = "utf16")]
 use crate::{
     classicalbacktrack::MatchAttempter,
-    indexing::{InputIndexer, Ucs2Input, Utf16Input},
+    indexing::{InputIndexer, Latin1Input, Ucs2Input, Utf16Input},
 };
 
 #[cfg(feature = "backend-pikevm")]
@@ -477,6 +477,24 @@ impl Regex {
     ) -> exec::Matches<super::classicalbacktrack::BacktrackExecutor<'r, indexing::Ucs2Input<'t>>>
     {
         let input = Ucs2Input::new(text, self.cr.flags.unicode);
+        exec::Matches::new(
+            super::classicalbacktrack::BacktrackExecutor::new(
+                input,
+                MatchAttempter::new(&self.cr, input.left_end()),
+            ),
+            start,
+        )
+    }
+
+    /// Match Latin-1 code units directly, including Unicode case folding.
+    #[cfg(feature = "utf16")]
+    pub fn find_from_latin1<'r, 't>(
+        &'r self,
+        text: &'t [u8],
+        start: usize,
+    ) -> exec::Matches<super::classicalbacktrack::BacktrackExecutor<'r, indexing::Latin1Input<'t>>>
+    {
+        let input = Latin1Input::new(text, self.cr.flags.unicode);
         exec::Matches::new(
             super::classicalbacktrack::BacktrackExecutor::new(
                 input,
