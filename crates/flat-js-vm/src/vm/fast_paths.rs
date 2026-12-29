@@ -501,10 +501,17 @@ impl Vm {
                     return true;
                 }
                 HeapObj::Array(a) if a.props.is_none() => {
-                    if a.get_present(idx).is_none()
-                        && (!a.extensible || idx > a.elements.len() || self.inherits_indexes(a.proto))
-                    {
-                        return false;
+                    if a.get_present(idx).is_none() {
+                        if !a.extensible || idx > a.elements.len() { return false; }
+                        // Only the usual prototype chain has a cached check
+                        // for indexed properties. Use a keyed lookup elsewhere.
+                        if let Some(proto) = a.proto {
+                            if proto != self.realm.array_proto || self.heap.proto_of(proto) != Some(self.realm.object_proto)
+                                || self.inherits_indexes(a.proto)
+                            {
+                                return false;
+                            }
+                        }
                     }
                     if let HeapObj::Array(a) = self.heap.get_mut(r) {
                         a.set(idx, val);

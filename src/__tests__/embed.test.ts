@@ -1281,6 +1281,33 @@ describe('the time zone', () => {
 })
 
 describe('snapshots', () => {
+    test.each(kinds)('a host pause keeps the bindings of recursive callers across restore (%s)', async (_, portable) => {
+        const session = start()
+        session.injectHostFunction('pause')
+        session.onHostCall(() => {})
+        session.evaluate(`
+            function Cell(n) { this.value = n }
+            function sum(n, pause) {
+                const cell = new Cell(n)
+                if (!n) return pause ? host__pause(cell.value) : 0
+                const child = sum(n - 1, pause)
+                return child + cell.value
+            }
+            for (let i = 0; i < 5; ++i) sum(4, false)
+            sum(24, true)
+        `).catch(() => {})
+        await until(() => session.pendingHostCalls.length === 1)
+        const image = session.snapshot({ portable })
+        session.close()
+        const copy = restoreSession(image)
+        open.push(copy)
+        const [{ args, callId }] = copy.pendingHostCalls
+        expect(args).toEqual([0])
+        copy.resolveHostCall(callId, 7)
+        await expect(copy.unfinished[0]).resolves.toBe(307)
+        expect(copy.pendingHostCalls).toHaveLength(0)
+    })
+
     test.each(kinds)('property sites read current values after restoring objects and changing prototypes (%s)', (_, portable) => {
         const session = start()
         session.evaluateSync(`

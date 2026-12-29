@@ -5,8 +5,15 @@ use super::*;
 use super::program::Hint;
 
 // Bounded even for a program which executes many different functions only once.
-const CAPACITY: usize = 512;
+const CAPACITY: usize = 2048;
 const MAX_BINDINGS: usize = 128;
+
+// Use bits from the whole instruction address. Functions in different
+// programs frequently start at the same offset.
+#[inline(always)]
+fn entry_index(program: usize, start: usize) -> usize {
+    (start ^ (start >> 9) ^ program.wrapping_mul(197)) % CAPACITY
+}
 
 pub(super) struct Entries(Vec<Option<Box<Entry>>>);
 
@@ -17,6 +24,12 @@ impl Default for Entries {
 }
 
 impl Entries {
+    #[inline(always)]
+    fn get(&self, program: usize, start: usize) -> Option<&Entry> {
+        let entry = self.0[entry_index(program, start)].as_deref()?;
+        (entry.program == program && entry.start == start).then_some(entry)
+    }
+
     pub(super) fn clear(&mut self) {
         self.0.fill_with(|| None);
     }
@@ -36,9 +49,22 @@ struct Parameters {
     this: Option<u8>,
     home: Option<u8>,
     self_slot: Option<u8>,
+    arguments: Option<Arguments>,
     new_target: Option<u8>,
     leaf: Option<leaf::Leaf>,
     fields: Option<Box<leaf::Fields>>,
+}
+
+struct Arguments {
+    slot: u8,
+    in_class_init: u8,
+}
+
+pub(super) struct Activation {
+    pub(super) end: usize,
+    pub(super) env: JsEnv,
+    pub(super) strict: bool,
+    pub(super) arguments: Option<u8>,
 }
 
 impl Vm {
@@ -78,7 +104,10 @@ impl Vm {
 
     /// Called after building a plain activation. Names and flags belong to the layout.
     /// Values (including the parent, receiver and home object) belong to each invocation.
-    pub(super) fn remember_function(&mut self, pc: usize, env: GcRef, params: usize, sp: usize, self_slot: Option<usize>) {
+    pub(super) fn remember_function(
+        &mut self, pc: usize, env: GcRef, params: usize, sp: usize,
+        self_slot: Option<usize>, plain_arguments: bool,
+    ) {
         let count = (self.sp - sp) * 2;
         let Some(start) = pc.checked_sub(count) else { return };
         if params > MAX_BINDINGS || self.heap.get_env(env).len() > MAX_BINDINGS || !self.warm_entry(start, pc) {
@@ -90,8 +119,16 @@ impl Vm {
             return;
         };
         let this = slot(self.wk.special_this);
+        let arguments = if plain_arguments {
+            let Some(idx) = slot(self.wk.arguments) else { return };
+            let Some(in_class_init) = slot(self.wk.special_in_class_init) else { return };
+            Some(Arguments { slot: idx, in_class_init })
+        } else {
+            None
+        };
         let mut function = Parameters {
-            leaf: leaf::Leaf::recognize(self, start, pc + 1, &slots, this.is_some()),
+            arguments,
+            leaf: if plain_arguments { None } else { leaf::Leaf::recognize(self, start, pc + 1, &slots, this.is_some()) },
             fields: None,
             slots,
             strict: self.strict,
@@ -102,7 +139,7 @@ impl Vm {
         };
         let mut layout = JsEnv::new_with_flags(None, env.names(), env.flags());
         layout.env_kind = env.env_kind;
-        if function.this.is_some() && function.new_target.is_some() {
+        if !plain_arguments && function.this.is_some() && function.new_target.is_some() {
             function.fields = leaf::Fields::recognize(self, start, pc + 1, &function.slots);
         }
         self.save_entry(start, pc, layout, Some(function));
@@ -131,7 +168,7 @@ impl Vm {
                 hints[start] = Hint::Warm;
                 false
             }
-            Hint::Entry if self.entries.0[start % CAPACITY].as_ref().is_some_and(|e| e.start == start && e.program == self.prog_id) => false,
+            Hint::Entry if self.entries.get(self.prog_id, start).is_some() => false,
             Hint::Warm | Hint::Entry => code[start..pc].chunks_exact(2).all(|pair| pair[0] == op::LITERAL),
             _ => false,
         }
@@ -139,7 +176,7 @@ impl Vm {
 
     fn save_entry(&mut self, start: usize, pc: usize, layout: JsEnv, function: Option<Parameters>) {
         let entry = Entry { program: self.prog_id, start, end: pc + 1, layout, function };
-        self.entries.0[start % CAPACITY] = Some(Box::new(entry));
+        self.entries.0[entry_index(self.prog_id, start)] = Some(Box::new(entry));
         let hints = if self.prog_id == 0 { &mut self.hints } else { &mut self.extra_programs[self.prog_id - 1].hints };
         hints[start] = Hint::Entry;
     }
@@ -177,10 +214,10 @@ impl Vm {
     #[inline(always)]
     pub(super) fn inline_leaf(&self, callee: JsValue, return_pc: Option<usize>) -> Option<(leaf::Leaf, GcRef)> {
         let HeapObj::Fn(f) = self.heap.get(callee.as_obj()?) else { return None };
-        let e = self.entries.0[f.entry % CAPACITY].as_ref()?;
+        let e = self.entries.get(f.prog_id, f.entry)?;
         let params = e.function.as_ref()?;
         let leaf = params.leaf?;
-        if e.start != f.entry || e.program != f.prog_id || f.realm_id != self.cur_realm_id
+        if f.realm_id != self.cur_realm_id
             || !matches!(f.fn_type, fn_type::FUNCTION_DECLARATION..=fn_type::SET_ACCESSOR)
             || self.frames.len() >= self.max_depth || self.pending_new_target.is_some() || self.debug_enabled
             || self.strict && return_pc.is_some_and(|pc| self.returns_next(pc))
@@ -198,10 +235,10 @@ impl Vm {
     #[inline(never)]
     pub(super) fn init_fields(&mut self, callee: JsValue, proto: GcRef, start: usize, count: usize, fuel: u32) -> Option<(JsValue, u32)> {
         let HeapObj::Fn(f) = self.heap.get(callee.as_obj()?) else { return None };
-        let e = self.entries.0[f.entry % CAPACITY].as_ref()?;
+        let e = self.entries.get(f.prog_id, f.entry)?;
         let params = e.function.as_ref()?;
         let fields = params.fields.as_deref()?;
-        if e.start != f.entry || e.program != f.prog_id || params.new_target.is_none()
+        if params.new_target.is_none()
             || self.frames.len() >= self.max_depth || params.self_slot.is_some_and(|i| e.layout.names()[i as usize] != f.name)
         {
             return None;
@@ -214,9 +251,9 @@ impl Vm {
 
     /// Only run the entire prologue. A short slice still executes the original literal instructions.
     #[inline(never)]
-    pub(super) fn cached_entry(&self, pc: usize, scope: GcRef, fuel: u32) -> Option<(usize, JsEnv, bool)> {
-        let e = self.entries.0[pc % CAPACITY].as_ref()?;
-        if e.start != pc || e.program != self.prog_id || fuel < ((e.end - pc) / 2) as u32 {
+    pub(super) fn cached_entry(&self, pc: usize, scope: GcRef, fuel: u32) -> Option<Activation> {
+        let e = self.entries.get(self.prog_id, pc)?;
+        if fuel < ((e.end - pc) / 2) as u32 {
             return None;
         }
         let activation = || {
@@ -224,7 +261,9 @@ impl Vm {
             layout.parent = Some(scope);
             layout
         };
-        let Some(f) = &e.function else { return Some((e.end, activation(), self.strict)) };
+        let Some(f) = &e.function else {
+            return Some(Activation { end: e.end, env: activation(), strict: self.strict, arguments: None });
+        };
         if self.is_eval || self.is_top_level || self.debug_enabled
             || self.frames.len() + self.gen_callers.len() > self.max_depth
         {
@@ -269,6 +308,12 @@ impl Vm {
                 _ => return None,
             }
         }
-        Some((e.end, layout, f.strict))
+        let arguments = if let Some(args) = &f.arguments {
+            layout.set_slot(args.in_class_init as usize, JsValue::from_bool(callee.in_class_init));
+            Some(args.slot)
+        } else {
+            None
+        };
+        Some(Activation { end: e.end, env: layout, strict: f.strict, arguments })
     }
 }

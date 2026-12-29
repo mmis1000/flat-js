@@ -2,6 +2,22 @@
 
 use super::*;
 
+#[test]
+fn compound_writes_only_overwrite_present_elements() {
+    let mut vm = Vm::new();
+    let proto = vm.heap.alloc(HeapObj::Object(JsObject::new(None)));
+    let array = JsArray::from_vec(vec![JsValue::EMPTY, JsValue::from_i32(4)], Some(proto));
+    let target = JsValue::from_obj(vm.heap.alloc(HeapObj::Array(array)));
+    vm.stack[..4].copy_from_slice(&[target, JsValue::from_i32(0), JsValue::from_i32(4), JsValue::from_i32(1)]);
+    assert_eq!(vm.update_data(op::B_PLUS_EQUAL, 4, 0), None);
+    assert!(!vm.fast_set(target, JsValue::from_i32(0), JsValue::TRUE, 0));
+    vm.stack[1] = JsValue::from_i32(1);
+    assert_eq!(vm.update_data(op::B_PLUS_EQUAL, 4, 0), Some(JsValue::from_i32(5)));
+    let HeapObj::Array(a) = vm.heap.get(target.as_obj().unwrap()) else { unreachable!() };
+    assert_eq!(a.get_present(0), None);
+    assert_eq!(a.get_present(1), Some(JsValue::from_i32(5)));
+}
+
 impl Vm {
     // Keep the numeric representation of dynamic assignments. Subtraction
     // and multiplication here always produce a floating-point result.
@@ -26,9 +42,7 @@ impl Vm {
     pub(in crate::vm) fn update_data(&mut self, op: i32, sp: usize, pc: usize) -> Option<JsValue> {
         let (target, key, a, b) = (self.stack[sp - 4], self.stack[sp - 3], self.stack[sp - 2], self.stack[sp - 1]);
         let r = target.as_obj()?;
-        if !a.is_number_bool_or_nullish() || !b.is_number_bool_or_nullish() || r == self.realm.global_obj
-            || !matches!(self.heap.get(r), HeapObj::Array(_) | HeapObj::Object(_) | HeapObj::TypedArray(_))
-        {
+        if !a.is_number_bool_or_nullish() || !b.is_number_bool_or_nullish() || r == self.realm.global_obj {
             return None;
         }
         let result = if op == op::B_PLUS_EQUAL {
@@ -36,7 +50,17 @@ impl Vm {
         } else {
             Self::property_arithmetic(op, a.to_f64(), b.to_f64())
         };
-        self.fast_set(target, key, result, pc).then_some(result)
+        let written = match self.heap.get(r) {
+            // The RHS may have deleted the element. Let set_element look
+            // up that specific key instead of scanning prototype indices.
+            HeapObj::Array(_) if key.is_int32() => {
+                let i = usize::try_from(key.as_i32_unchecked()).ok()?;
+                self.heap.overwrite_dense(r, i, result)
+            }
+            HeapObj::Object(_) | HeapObj::TypedArray(_) => self.fast_set(target, key, result, pc),
+            _ => false,
+        };
+        written.then_some(result)
     }
 
     /// Compound assignments, `++` and `--`

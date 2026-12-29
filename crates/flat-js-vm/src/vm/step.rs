@@ -22,6 +22,37 @@ struct SourceStep {
     used: u32,
 }
 
+/// Only a plain frame in the current dispatch can own a deferred scope.
+/// A closure or a reference to the environment would already have caused
+/// it to be allocated. The frame temporarily holds its parent instead.
+/// Publish every deferred scope before GC, unwinding, a slow opcode, or
+/// a return to the host, so all externally visible frames use heap handles.
+#[derive(Default)]
+struct CallerScopes(Vec<(usize, JsEnv)>);
+
+impl CallerScopes {
+    #[inline]
+    fn save(&mut self, depth: usize, local: &mut Option<JsEnv>) {
+        if let Some(env) = local.take() {
+            self.0.push((depth, env));
+        }
+    }
+
+    #[inline]
+    fn restore(&mut self, depth: usize) -> Option<JsEnv> {
+        self.0.pop_if(|(at, _)| *at == depth).map(|(_, env)| env)
+    }
+
+    #[cold]
+    fn publish(&mut self, vm: &mut Vm) {
+        for (depth, env) in self.0.drain(..) {
+            let caller = &mut vm.frames[depth];
+            debug_assert_eq!(env.parent, Some(caller.scope));
+            caller.scope = vm.heap.alloc(HeapObj::Env(env));
+        }
+    }
+}
+
 const BREAKPOINT: u32 = 1 << 31;
 
 #[inline(always)]
@@ -238,6 +269,7 @@ impl Vm {
         // While it is here, `scope` is its parent. At every observable boundary the heap
         // and the VM registers have the same representation as for single stepping.
         let mut local: Option<JsEnv> = None;
+        let mut callers = CallerScopes::default();
         // A nested block or a try frame needs a parent handle. The parent can
         // still be reused until a call, slow operation or VM boundary exposes it.
         let mut unescaped = None;
@@ -301,9 +333,11 @@ impl Vm {
         let mut program = active_program!(self);
 
         macro_rules! sync_to_self {
-            () => {{
+            () => { sync_to_self!(pc) };
+            ($at:expr) => {{
+                if !callers.0.is_empty() { callers.publish(self); }
                 materialize!();
-                self.pc = pc;
+                self.pc = $at;
                 self.sp = sp;
                 self.scope = scope;
             }};
@@ -550,15 +584,21 @@ impl Vm {
                         match hint {
                             Hint::Entry => {
                                 keep_parent!();
-                                if let Some((end, env, strict)) = self.cached_entry(op_pc, scope, fuel) {
+                                if let Some(mut entry) = self.cached_entry(op_pc, scope, fuel) {
                                     // The current program roots the names, the callee roots its home and
                                     // all arguments and the receiver are still in the current frame.
                                     maybe_gc!();
+                                    self.strict = entry.strict;
+                                    if let Some(slot) = entry.arguments {
+                                        // Allocate after the safepoint. No parameter is mapped,
+                                        // and every invocation gets its own arguments object.
+                                        let args = self.create_arguments_object(entry.strict, true, scope, &[], &[]);
+                                        entry.env.set_slot(slot as usize, JsValue::from_obj(args));
+                                    }
                                     program = active_program!(self);
-                                    self.strict = strict;
-                                    local = Some(env);
-                                    fuel -= ((end - op_pc) / 2) as u32;
-                                    pc = end;
+                                    local = Some(entry.env);
+                                    fuel -= ((entry.end - op_pc) / 2) as u32;
+                                    pc = entry.end;
                                     continue;
                                 }
                             }
@@ -706,10 +746,7 @@ impl Vm {
                     continue;
                 }
                 op::ENTER_FUNCTION => {
-                    materialize!();
-                    self.pc = op_pc;
-                    self.sp = sp;
-                    self.scope = scope;
+                    sync_to_self!(op_pc);
                     if let Err(err) = self.enter_function() {
                         if !self.throw_value(err) {
                             self.last_error = err;
@@ -948,7 +985,7 @@ impl Vm {
                 }
                 op::RETURN => {
                     if self.try_return_to_plain_frame(self.stack[sp - 1]) {
-                        local = None;
+                        local = callers.restore(self.frames.len());
                         sync_from_self!();
                         continue;
                     }
@@ -969,11 +1006,12 @@ impl Vm {
                                 continue;
                             }
                         }
-                        materialize!();
+                        if watch_pc { materialize!(); }
                         self.pc = pc;
                         self.sp = sp - 1;
                         self.scope = scope;
                         self.enter_constructor(callee, proto, arg_start, count);
+                        callers.save(self.frames.len() - 1, &mut local);
                         sync_from_self!();
                         continue;
                     }
@@ -1045,13 +1083,19 @@ impl Vm {
                             continue;
                         }
                     }
-                    materialize!();
+                    if watch_pc || self.debug_enabled { materialize!(); }
                     self.pc = pc;
                     self.sp = sp - 1;
                     self.scope = scope;
-                    if (allow_tail && self.try_replace_function(callee, this_val, arg_start, count))
-                        || self.try_enter_plain_function(callee, this_val, arg_start, count, ret_dst)
+                    if allow_tail && self.try_replace_function(callee, this_val, arg_start, count) {
+                        local = None;
+                        sync_from_self!();
+                        continue;
+                    }
+                    if self.try_enter_plain_function(callee, this_val, arg_start, count, ret_dst)
+                        || !watch_pc && allow_tail && self.forward_plain(callee, this_val, arg_start, count, ret_dst).is_some()
                     {
+                        callers.save(self.frames.len() - 1, &mut local);
                         sync_from_self!();
                         continue;
                     }
@@ -1190,10 +1234,7 @@ impl Vm {
                 _ => {}
             }
 
-            materialize!();
-            self.pc = op_pc;
-            self.sp = sp;
-            self.scope = scope;
+            sync_to_self!(op_pc);
             self.ensure_stack(sp + 8);
             let result = self.step_slow();
             if let Some(err) = self.uncaught.take() {

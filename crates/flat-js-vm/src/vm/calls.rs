@@ -1304,24 +1304,23 @@ impl Vm {
     ) -> GcRef {
         let (arg_base, arg_count) = (self.arg_base, self.arg_count);
         let mut args_obj = JsObject::new(Some(self.realm.object_proto));
+        // All indices are fresh. The three fixed properties are distinct
+        // from the indices and from one another.
+        let mut props = PropList::with_capacity(arg_count + 3);
         for i in 0..arg_count {
             let idx_k = self.strings.intern_index(i);
-            args_obj.props.push((PropKey::Str(idx_k), PropDesc::data(self.stack[arg_base + i])));
+            props.push((PropKey::Str(idx_k), PropDesc::data(self.stack[arg_base + i])));
         }
-        args_obj.props.push((
+        props.push((
             PropKey::Str(self.wk.length),
             PropDesc::method(JsValue::from_i32(arg_count as i32), false),
         ));
         args_obj.cls = crate::heap::CLS_ARGUMENTS;
         let values = JsValue::from_obj(self.realm.array_values);
-        prop_list_define(&mut args_obj.props, PropKey::Sym(SYM_ITERATOR), PropDesc::method(values, false));
+        props.push((PropKey::Sym(SYM_ITERATOR), PropDesc::method(values, false)));
         let callee_k = self.wk.callee;
         if !strict && simple_param_list {
-            prop_list_define(
-                &mut args_obj.props,
-                PropKey::Str(callee_k),
-                PropDesc::method(self.callee, false),
-            );
+            props.push((PropKey::Str(callee_k), PropDesc::method(self.callee, false)));
             if !param_keys.is_empty() && arg_count > 0 {
                 let mut seen: Vec<StrRef> = Vec::with_capacity(param_keys.len());
                 let mut map: Vec<(PropKey, usize)> = Vec::with_capacity(param_keys.len().min(arg_count));
@@ -1341,16 +1340,16 @@ impl Vm {
             }
         } else {
             let tte = self.realm.throw_type_error;
-            prop_list_define(
-                &mut args_obj.props,
+            props.push((
                 PropKey::Str(callee_k),
                 PropDesc {
                     kind: PropKind::Accessor { get: Some(tte), set: Some(tte) },
                     enumerable: false,
                     configurable: false,
                 },
-            );
+            ));
         }
+        args_obj.props = props.into();
         self.heap.alloc(HeapObj::Object(args_obj))
     }
 
@@ -1469,6 +1468,7 @@ impl Vm {
             }
         }
 
+        let mut plain_arguments = false;
         // Bind `[this]`, `[newTarget]`, `[super]` (for derived ctors), and `arguments`
         if fn_type != fn_type::ARROW_FUNCTION && fn_type != fn_type::ASYNC_ARROW_FUNCTION {
             let effective_this = if strict {
@@ -1497,6 +1497,8 @@ impl Vm {
                     }));
             // Bind spec-compliant `arguments` object for real functions when not shadowed
             if args_needed {
+                // No parameter aliases an element in either case.
+                plain_arguments = simple_param_list && (strict || param_count == 0);
                 let args_ref = self.create_arguments_object(
                     strict, simple_param_list, scope, &param_keys, &param_slots,
                 );
@@ -1541,16 +1543,81 @@ impl Vm {
         }
         if !self.is_eval && !self.is_top_level && !self.debug_enabled
             && (self.invoke_type == INVOKE_APPLY || self.new_target == self.callee)
-            && !binds_arguments && !has_param_exprs && rest_idx < 0
+            && (!binds_arguments || plain_arguments) && !has_param_exprs && rest_idx < 0
             && (matches!(fn_type, fn_type::FUNCTION_DECLARATION | fn_type::ARROW_FUNCTION
                 | fn_type::METHOD_DECLARATION | fn_type::GET_ACCESSOR | fn_type::SET_ACCESSOR)
                 || fn_type == fn_type::FUNCTION_EXPRESSION && self_slot.is_some())
         {
-            self.remember_function(op_pc, scope, param_count as usize, sp, self_slot);
+            self.remember_function(op_pc, scope, param_count as usize, sp, self_slot, plain_arguments);
         }
         self.sp = sp;
         self.scope = private_scope.unwrap_or(scope);
         Ok(())
+    }
+
+    /// The fast call and the forwarding built-ins must agree on exactly
+    /// which functions can enter without a realm switch or a continuation.
+    #[inline(always)]
+    fn plain_target(&self, callee: JsValue) -> Option<(usize, usize, GcRef)> {
+        let HeapObj::Fn(f) = self.heap.get(callee.as_obj()?) else { return None };
+        if !matches!(f.fn_type, fn_type::FUNCTION_DECLARATION..=fn_type::SET_ACCESSOR)
+            || f.realm_id != self.cur_realm_id || self.pending_new_target.is_some()
+        {
+            return None;
+        }
+        Some((f.prog_id, f.entry, f.capture))
+    }
+
+    /// Forward a short list of own data properties without a temporary
+    /// allocation. Keep every operand intact until all reads have succeeded.
+    /// Observable reads, tail calls and other realms use normal dispatch.
+    #[inline(never)]
+    pub(super) fn forward_plain(
+        &mut self, callee: JsValue, receiver: JsValue, start: usize, count: usize, dst: usize,
+    ) -> Option<()> {
+        use crate::heap::{CLS_ARGUMENTS, FB_LIST_1, FB_LIST_2};
+        let HeapObj::NativeFn(f) = self.heap.get(callee.as_obj()?) else { return None };
+        if !matches!(f.id, B_FN_CALL | B_FN_APPLY | B_REFLECT_APPLY)
+            || f.realm_id != self.cur_realm_id || self.native_depth >= MAX_NATIVE_DEPTH
+            || self.debug_enabled || self.strict && self.returns_next(self.pc)
+        {
+            return None;
+        }
+        let args = &self.stack[start..start + count];
+        let (func, this, list, base) = match f.id {
+            B_FN_CALL if f.fb_mode == 0 => {
+                let this = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+                let len = count.saturating_sub(1);
+                return self.try_enter_plain_function(receiver, this, self.sp - len, len, dst).then_some(());
+            }
+            B_FN_APPLY if f.fb_mode & !FB_LIST_1 == 0 && count >= 2 => (receiver, args[0], args[1], dst),
+            B_REFLECT_APPLY if f.fb_mode & !FB_LIST_2 == 0 && count >= 3 => (args[0], args[1], args[2], self.sp),
+            _ => return None,
+        };
+        let target = self.plain_target(func)?;
+        const MAX: usize = 16;
+        let mut items = [JsValue::UNDEFINED; MAX];
+        let len = match self.heap.get(list.as_obj()?) {
+            HeapObj::Array(a) if a.sparse.is_none() && a.len() <= MAX && !a.elements.iter().any(|v| v.is_empty()) => {
+                items[..a.len()].copy_from_slice(&a.elements);
+                a.len()
+            }
+            HeapObj::Object(o) if o.cls == CLS_ARGUMENTS && o.mapped_args.is_none() => {
+                let PropKind::Data { value, .. } = o.props.kind(self.wk.length)? else { return None };
+                if !value.is_int32() { return None; }
+                let n = value.as_i32_unchecked() as usize;
+                for (i, slot) in items.get_mut(..n)?.iter_mut().enumerate() {
+                    *slot = self.argument_at(o, i)?;
+                }
+                n
+            }
+            _ => return None,
+        };
+        self.ensure_stack(base + len + if f.id == B_FN_APPLY { 1 } else { 2 });
+        self.stack[base..base + len].copy_from_slice(&items[..len]);
+        self.sp = base + len;
+        self.enter_plain_frame(target, func, this, base, len, dst, INVOKE_APPLY);
+        Some(())
     }
 
     /// Enter a plain (non-generator, non-async, non-constructor) JS function of the current realm.
@@ -1564,12 +1631,7 @@ impl Vm {
         arg_count: usize,
         ret_dst: usize,
     ) -> bool {
-        let Some(cr) = callee_val.as_obj() else { return false };
-        let HeapObj::Fn(f) = self.heap.get(cr) else { return false };
-        if !matches!(f.fn_type, fn_type::FUNCTION_DECLARATION..=fn_type::SET_ACCESSOR) || f.realm_id != self.cur_realm_id || self.pending_new_target.is_some() {
-            return false;
-        }
-        let target = (f.prog_id, f.entry, f.capture);
+        let Some(target) = self.plain_target(callee_val) else { return false };
         self.enter_plain_frame(target, callee_val, this_val, arg_start, arg_count, ret_dst, INVOKE_APPLY);
         true
     }

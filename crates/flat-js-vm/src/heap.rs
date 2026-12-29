@@ -4,6 +4,7 @@
 
 use std::cell::{Cell, OnceCell};
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::rc::Rc;
 
 use crate::builtins::same_value_zero_heap;
 use crate::index::{hash_value, Entries, Entry};
@@ -834,7 +835,9 @@ enum Bindings {
         slots: [JsValue; INLINE_ENV_CAP],
         flags: [u8; INLINE_ENV_CAP],
     },
-    Large { names: Vec<StrRef>, slots: Vec<JsValue>, flags: Vec<u8> },
+    // Clones of a cached layout share names and unchanged flags. Values
+    // belong to the activation, even when all names and flags match.
+    Large { names: Rc<Vec<StrRef>>, slots: Vec<JsValue>, flags: Rc<Vec<u8>> },
 }
 
 impl JsEnv {
@@ -851,7 +854,11 @@ impl JsEnv {
                 flags: [0; INLINE_ENV_CAP],
             }
         } else {
-            Bindings::Large { names: names.to_vec(), slots: vec![JsValue::UNDEFINED; len], flags: vec![0; len] }
+            Bindings::Large {
+                names: Rc::new(names.to_vec()),
+                slots: vec![JsValue::UNDEFINED; len],
+                flags: Rc::new(vec![0; len]),
+            }
         };
         Self { parent, with_obj: None, env_kind: ENV_BLOCK, indirect: None, bindings }
     }
@@ -866,7 +873,7 @@ impl JsEnv {
         let mut env = Self::new(parent, names);
         match &mut env.bindings {
             Bindings::Inline { flags: dst, .. } => dst[..names.len()].copy_from_slice(flags),
-            Bindings::Large { flags: dst, .. } => dst.copy_from_slice(flags),
+            Bindings::Large { flags: dst, .. } => Rc::make_mut(dst).copy_from_slice(flags),
         }
         env
     }
@@ -892,13 +899,17 @@ impl JsEnv {
                 v.extend_from_slice(a);
                 v
             }
-            self.bindings = Bindings::Large { names: grow(names), slots: grow(slots), flags: grow(flags) };
+            self.bindings = Bindings::Large {
+                names: Rc::new(grow(names)),
+                slots: grow(slots),
+                flags: Rc::new(grow(flags)),
+            };
         }
         let Bindings::Large { names, slots, flags } = &mut self.bindings else { unreachable!() };
         let idx = names.len();
-        names.push(name);
+        Rc::make_mut(names).push(name);
         slots.push(value);
-        flags.push(flag);
+        Rc::make_mut(flags).push(flag);
         idx
     }
 
@@ -911,7 +922,7 @@ impl JsEnv {
         if idx < self.len() {
             match &mut self.bindings {
                 Bindings::Inline { names, .. } => names[idx] = StrRef(u32::MAX),
-                Bindings::Large { names, .. } => names[idx] = StrRef(u32::MAX),
+                Bindings::Large { names, .. } => Rc::make_mut(names)[idx] = StrRef(u32::MAX),
             }
             self.set_slot(idx, JsValue::UNDEFINED);
             self.set_flag(idx, 0);
@@ -978,7 +989,9 @@ impl JsEnv {
     pub fn set_flag(&mut self, idx: usize, value: u8) {
         match &mut self.bindings {
             Bindings::Inline { flags, .. } => flags[idx] = value,
-            Bindings::Large { flags, .. } => flags[idx] = value,
+            Bindings::Large { flags, .. } => {
+                if flags[idx] != value { Rc::make_mut(flags)[idx] = value; }
+            }
         }
     }
 
@@ -3101,6 +3114,28 @@ mod tests {
         heap.collect(&mut strings, &mut ProgramMarks::new(0), &[], &[weak], false);
         assert_eq!(heap.live_count(), 1);
         assert_eq!(strings.len(), 0);
+    }
+
+    #[test]
+    fn large_activations_can_change_their_bindings_independently() {
+        let n = INLINE_ENV_CAP + 1;
+        let keys = (0..n).map(|i| StrRef(i as u32)).collect::<Vec<_>>();
+        let layout = JsEnv::new_with_flags(None, &keys, &vec![SLOT_TDZ; n]);
+        let mut a = layout.clone();
+        let mut b = layout.clone();
+        a.set_slot(0, JsValue::TRUE);
+        a.set_flag(0, 0);
+        a.delete_slot(1);
+        b.push_binding(StrRef(42), JsValue::FALSE, SLOT_VAR);
+
+        assert_eq!(layout.names(), keys);
+        assert_eq!(layout.flags(), vec![SLOT_TDZ; n]);
+        assert_eq!(a.len(), n);
+        assert_eq!(a.names()[1], StrRef(u32::MAX));
+        assert_eq!(b.names()[1], keys[1]);
+        assert_eq!(b.get_flag(0), SLOT_TDZ);
+        assert!(b.get_slot(0).is_undefined());
+        assert_eq!(b.get_slot(n), JsValue::FALSE);
     }
 
     #[test]

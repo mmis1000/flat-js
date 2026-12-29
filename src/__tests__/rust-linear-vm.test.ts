@@ -160,6 +160,69 @@ test('eval reads the receiver from its lexical environment after repeated method
     `)
 })
 
+test('warm calls get fresh arguments with the correct parameter aliases and callee descriptor', () => {
+    const source = `
+        const log = []
+        const plain = function () { return arguments }
+        function mapped(x) {
+            x++
+            arguments[0]++
+            return x
+        }
+        function strict(x) {
+            "use strict"
+            const list = arguments
+            x++
+            list[0] += 10
+            try { list.callee } catch (e) { log.push(e.name) }
+            return [x, list[0], list === arguments, list[Symbol.iterator] === Array.prototype.values]
+        }
+        function Box() {
+            this.read = () => [arguments[0], arguments.length, new.target === Box]
+        }
+        const boxes = []
+        for (let n = 0; n < 7; ++n) {
+            const a = plain(n, 2), b = plain(n + 1)
+            a[0] = 33
+            log.push(a !== b, b[0], a.callee === plain, a.callee.name, Object.getOwnPropertyNames(b), mapped(n), strict(n))
+            boxes.push(new Box(n, n + 1))
+        }
+        JSON.stringify([log, boxes.map(b => b.read())])
+    `
+    compareSlices(source, runInNewContext(source))
+    expectSameAsNode(source)
+})
+
+test('forwarded calls recheck changing lists, receivers and targets before entering a frame', () => {
+    const source = `
+        const log = []
+        function read(a, b) { return [this.k, a, b, arguments.length] }
+        function forward(fn, ctx, args) {
+            const before = ctx.k
+            const a = fn.apply(ctx, args)
+            const b = Reflect.apply(fn, ctx, args)
+            return [before, a, b, fn.call(ctx, 42), ctx.k]
+        }
+        const list = [1, 2], ctx = { k: 3 }
+        let fn = read
+        for (let i = 0; i < 10; ++i) {
+            if (i === 4) list.push(...Array(16).fill(0))
+            if (i === 5) {
+                list.length = 2
+                delete list[0]
+                Object.setPrototypeOf(list, { get 0() { ctx.k++; list[1]++; return -1 } })
+            }
+            if (i === 6) fn = read.bind({ k: 4 })
+            if (i === 7) fn = new Proxy(read, { apply(f, t, a) { log.push(a.length); return Reflect.apply(f, t, a) } })
+            if (i === 8) Object.defineProperty(list, "1", { get() { throw ctx.k } })
+            try { log.push(forward(fn, ctx, list)) } catch (e) { log.push("caught", e) }
+        }
+        JSON.stringify(log)
+    `
+    compareSlices(source, runInNewContext(source))
+    expectSameAsNode(source)
+})
+
 test('apply and construct observe only the requested argument indices, in order', () => {
     const source = `
         const out = []
@@ -855,6 +918,35 @@ test('numeric guards return early only on the selected branch with all fuel acco
         out.push(guarded(p, {valueOf() { out.push("convert"); return 3 }}), guarded(p, NaN))
         try { guarded(p, Symbol()) } catch (e) { out.push(e.name) }
         out.join("|")
+    `
+    compareSlices(source, runInNewContext(source))
+    expectSameAsNode(source)
+})
+
+test('nested calls keep separate bindings on return, construction and exceptional exits', () => {
+    const source = `
+        const log = []
+        function tail(x, stop) { "use strict"; return end(x, stop) }
+        function end(x, stop) { if (stop) throw x; return x * 2 }
+        function Row(n, stop) {
+            const k = n + 1
+            this.result = n ? visit(n - 1, stop, k) + k : tail(k, stop)
+        }
+        function visit(n, stop, a, b, c, d, e, f, g) {
+            const first = a + n
+            const child = new Row(n, stop)
+            return first + child.result + (g || 0)
+        }
+        function wrap(i) {
+            const local = i * 10
+            try { log.push(visit(5, i === 5, i, 1, 2, 3, 4, 5, 6) + local) }
+            catch (e) { log.push(e + local) }
+            finally { log.push(local) }
+            return () => local
+        }
+        const reads = []
+        for (let i = 0; i < 8; ++i) reads.push(wrap(i))
+        log.join() + "/" + reads.map(f => f()).join()
     `
     compareSlices(source, runInNewContext(source))
     expectSameAsNode(source)
