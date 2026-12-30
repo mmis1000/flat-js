@@ -21,6 +21,7 @@ const links = [
     { title: 'JS arena', href: '' },
     { title: 'Rust arena', href: 'rust.html' },
     { title: 'Rust REPL', href: 'rust-repl.html' },
+    { title: 'Rust fork', href: 'fork-demo.html' },
     { title: 'Serialization', href: 'example/serialization-playground.html' },
     { title: 'Examples', href: 'example/' },
     { title: 'GitHub', href: 'https://github.com/mmis1000/flat-js' },

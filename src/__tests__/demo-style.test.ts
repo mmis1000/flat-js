@@ -75,12 +75,14 @@ test('text can be read on every background', () => {
 })
 
 test('all pages link to the same pages in the same order', () => {
+    const base = 'https://host/flat-js/'
     const component = [...read('web/components/site-header.vue').matchAll(/title: '([^']+)', href: '([^']*)'/g)]
-        .map(([, title, href]) => [title, new URL(href, 'https://host/').href])
-    expect(component).toHaveLength(6)
+        .map(([, title, href]) => [title, new URL(href, base).href])
+    expect(component).toHaveLength(7)
+    expect(component).toContainEqual(['Rust fork', base + 'fork-demo.html'])
     for (const page of pages.filter(page => !page.includes('serialization'))) {
         const nav = /<nav[\s\S]*?<\/nav>/.exec(read(page))![0]
-        const links = [...nav.matchAll(/href="([^"]+)"[^>]*>([^<]+)</g)].map(([, href, title]) => [title, new URL(href, 'https://host/example/').href])
+        const links = [...nav.matchAll(/href="([^"]+)"[^>]*>([^<]+)</g)].map(([, href, title]) => [title, new URL(href, base + page).href])
         expect(links).toEqual(component)
     }
 })

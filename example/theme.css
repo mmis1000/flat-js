@@ -304,6 +304,10 @@ pre {
     .site-header .badge {
         display: none;
     }
+
+    .site-header nav {
+        gap: var(--space-2);
+    }
 }
 
 .site-header a {
