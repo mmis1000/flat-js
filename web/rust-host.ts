@@ -14,7 +14,7 @@ export interface RustHostApi {
     setup: string
 }
 
-function newSession(vm: ConstructorParameters<typeof RustVmSession>[0]): RustVmSession {
+function newSession(vm: ConstructorParameters<typeof RustVmSession>[0], restoringImage = false): RustVmSession {
     return new RustVmSession(vm, (src, flags, hasPrivateName) => {
         const [words] = compile(src, {
             evalMode: true,
@@ -27,7 +27,7 @@ function newSession(vm: ConstructorParameters<typeof RustVmSession>[0]): RustVmS
             hasPrivateName,
         })
         return words
-    })
+    }, restoringImage)
 }
 
 /** Continue from a portable snapshot of a session that had the same functions. */
@@ -38,14 +38,14 @@ export function restoreRustSession(wasmModule: WebAssembly.Module, { functions }
 }
 
 /** Clone a session from a fast same-build `snapshotImage` (works even while suspended at a host call). */
-export function cloneRustSession(wasmModule: WebAssembly.Module, { functions }: RustHostApi, image: Uint8Array): RustVmSession {
+export function cloneRustSession(wasmModule: WebAssembly.Module, { functions }: RustHostApi, image: Uint8Array, restoringImage = false): RustVmSession {
     const { vm } = loadImage(wasmModule, image)
-    return bindRustSession(vm, functions)
+    return bindRustSession(vm, functions, restoringImage)
 }
 
 /** The worker already restored its private memory and rebound the shared descriptors. */
-export function bindRustSession(vm: VmExports, functions: RustHostApi['functions']): RustVmSession {
-    const session = newSession(vm)
+export function bindRustSession(vm: VmExports, functions: RustHostApi['functions'], restoringImage = false): RustVmSession {
+    const session = newSession(vm, restoringImage)
     session.bindHostFunctions(Object.values(functions))
     return session
 }

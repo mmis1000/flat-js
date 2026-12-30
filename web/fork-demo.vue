@@ -1,12 +1,13 @@
 <template>
     <site-header title="Rust fork" badge="Rust WASM" />
-    <div class="fork-toolbar pane-title">
+    <div class="fork-toolbar pane-title" :data-save="saveState">
         <div class="controls">
             <label class="field">
                 Snippet
                 <select
                     v-model="selectedPresetId"
                     class="snippet-select"
+                    :disabled="restoring"
                     @change="applyPreset"
                 >
                     <option
@@ -20,12 +21,15 @@
             </label>
         </div>
         <div class="controls">
-            <span class="badge">{{ sharedMode ? 'Shared workers' : 'Private copies' }}</span>
-            <button type="button" @click="resetAll">Reset</button>
+            <span v-if="saveProblem" class="save-problem" :title="saveProblem" role="status">Not saved</span>
+            <span v-if="restoring" role="status">Restoring…</span>
+            <span v-else class="badge">{{ sharedMode ? 'Shared workers' : 'Private copies' }}</span>
+            <button type="button" :disabled="restoring" @click="resetAll">Reset</button>
         </div>
     </div>
 
-    <div class="fork-stage">
+    <div v-if="restoreProblem" class="restore-problem" role="status">{{ restoreProblem }}</div>
+    <div v-if="!restoring" class="fork-stage">
         <div class="panes-row">
             <section
                 v-for="pane in panes"
@@ -184,39 +188,40 @@ import { type ComponentPublicInstance, defineComponent, markRaw, nextTick, react
 import SiteHeader from './components/site-header.vue'
 import Monaco from './components/monaco.vue'
 import RustDebugger from './components/rust-debugger.vue'
-import type { Expansion } from './components/rust-debugger-expansion'
 import type { ListedFrame } from './rust-debug-frames'
 import { entryName, sourceFile, type SourceFile } from './module-project'
 import { loadRustVmModule, type RustDebugBinding, type RustDebugScope } from './rust-vm-adapter'
-import { ForkPane, type ForkImage, type PaneCommand, type PaneEvent, type PaneState } from './fork-pane'
+import { ForkPane, type ForkImage, type PaneCommand, type PaneEvent, type PaneState, type PrivateImage } from './fork-pane'
+import { checkPanes, ForkStorage, type ForkMachines, type ForkView, type SavedPane } from './fork-storage'
 import { paneWorker } from './fork-browser'
-import { ParallelGroup } from '../src/embed/parallel'
+import { ParallelGroup, type ParallelSnapshot } from '../src/embed/parallel'
 import wasmUrl from '../lib/wasm-lab/core-rust-linear.wasm'
 import parallelUrl from '../lib/wasm-lab/core-rust-parallel.wasm'
 
-type Driver = { send(command: PaneCommand): void }
-type EditorInstance = ComponentPublicInstance & { revealHighlight?: () => void }
-
-interface PendingQuestion {
-    prompt: string
-    draft: string
+interface Driver {
+    send(command: PaneCommand): void
+    agent?: number
+    snapshotPrivate?(): PrivateImage
 }
 
-interface VmPane {
-    pid: number
-    parentPid: number | null
+interface Connection {
+    paused?: boolean
+    image?: ForkImage
+    acknowledge?: (pid: number, error?: string) => void
+    restore?: {
+        elapsed: number
+        local?: PrivateImage
+        shared?: { worker: Worker; init: ReturnType<ParallelGroup['add']> }
+    }
+}
+type EditorInstance = ComponentPublicInstance & { revealHighlight?: () => void }
+
+interface VmPane extends Omit<SavedPane, 'agent' | 'code' | 'breakpoints'> {
     file: SourceFile
-    state: PaneState
-    output: string
     highlights: [number, number, number, number][]
-    showDebug: boolean
     debugFrames: ListedFrame[]
     debugScopes: RustDebugScope[]
-    debugExpansion: Expansion
-    selectedFrameIndex: number
     refreshKey: number
-    pendingQuestion: PendingQuestion | null
-    snapshotKb: number | null
     driver: Raw<Driver> | null
     handoff: boolean
     props: Map<number, RustDebugBinding[]>
@@ -325,6 +330,17 @@ export default defineComponent({
         return {
             sharedMode,
             group: null as Raw<ParallelGroup> | null,
+            storage: null as Raw<ForkStorage> | null,
+            restoring: true,
+            restoreProblem: '',
+            saveProblem: '',
+            saving: false,
+            // Execution and changes to the worker list need a new image. Text edits reuse it.
+            revision: 0,
+            savedRevision: 0,
+            barrier: null as Promise<ParallelSnapshot> | null,
+            // A removed pane still belongs to the group until its worker closes.
+            retiring: new Set<Driver>(),
             presets,
             selectedPresetId: presets[0].id,
             wasmModule: null as WebAssembly.Module | null,
@@ -337,13 +353,155 @@ export default defineComponent({
             inputRefs: new Map<number, HTMLInputElement>(),
         }
     },
-    created() {
-        this.panes = [this.createPane(1, null, this.presets[0].code)]
+    computed: {
+        view(): ForkView | null {
+            if (this.restoring || this.retiring.size) return null
+            if (this.panes.some(p => p.handoff || p.state === 'running' || (p.state === 'error' && p.driver))) return null
+            return {
+                preset: this.selectedPresetId,
+                nextPid: this.nextPid,
+                panes: this.panes.map(p => ({
+                    pid: p.pid,
+                    parentPid: p.parentPid,
+                    agent: p.driver?.agent,
+                    code: p.file.code,
+                    breakpoints: [...p.file.breakpoints],
+                    state: p.state,
+                    output: p.output,
+                    showDebug: p.showDebug,
+                    debugExpansion: { ...p.debugExpansion },
+                    selectedFrameIndex: p.selectedFrameIndex,
+                    pendingQuestion: p.pendingQuestion && { ...p.pendingQuestion },
+                    snapshotKb: p.snapshotKb,
+                })),
+            }
+        },
+        saveState(): string {
+            if (this.restoring) return 'loading'
+            if (this.saveProblem) return 'error'
+            if (!this.view) return 'running'
+            return this.saving ? 'saving' : 'saved'
+        },
+    },
+    async mounted() {
+        try {
+            this.storage = markRaw(await ForkStorage.open())
+            await this.restoreSaved(this.storage)
+        } catch (error) {
+            this.saveProblem = String(error)
+        }
+        if (!this.panes.length) this.panes = [this.createPane(1, null, this.presets[0].code)]
+        this.restoring = false
+        this.$watch('view', this.saveView)
+        addEventListener('pagehide', this.leave)
+        for (const pane of this.panes) this.scrollOutput(pane.pid)
+        const waiting = this.panes.find(p => p.pendingQuestion)
+        if (waiting) this.focusQuestionInput(waiting.pid)
     },
     beforeUnmount() {
+        removeEventListener('pagehide', this.leave)
+        this.restoring = true
         this.disposeAllPanes()
     },
     methods: {
+        leave() {
+            if (this.view && this.revision === this.savedRevision) {
+                try {
+                    this.storage?.leave()
+                } catch (error) {
+                    this.saveProblem = String(error)
+                }
+            }
+        },
+        async capture(): Promise<ForkMachines | null> {
+            if (!this.panes.some(p => p.driver)) return null
+            if (this.group) {
+                this.barrier = this.group.snapshot()
+                try {
+                    return { group: await this.barrier }
+                } finally {
+                    this.barrier = null
+                }
+            }
+            const images = new Map<number, PrivateImage>()
+            for (const pane of this.panes) {
+                if (pane.driver?.snapshotPrivate) images.set(pane.pid, pane.driver.snapshotPrivate())
+            }
+            return { private: images }
+        },
+        async saveView() {
+            const storage = this.storage
+            let view = this.view
+            if (this.saving || !storage || !view) return
+            this.saving = true
+            const revision = this.revision
+            const capturedAt = performance.now()
+            try {
+                let machines: ForkMachines | null | undefined
+                if (revision !== this.savedRevision) {
+                    machines = await this.capture()
+                    // A command, a timeout or Reset may have changed the group while it was pausing.
+                    if (revision !== this.revision || !this.view) return
+                    view = this.view
+                    checkPanes(view, machines ?? undefined)
+                }
+                await storage.save(view, machines, capturedAt)
+                this.savedRevision = revision
+                this.saveProblem = ''
+            } catch (error) {
+                if (revision === this.revision && this.view) this.saveProblem = String(error)
+            } finally {
+                this.saving = false
+                // Coalesce any edits made during the transaction into one follow-up save.
+                if (this.view && this.view !== view) void this.saveView()
+            }
+        },
+        async restoreSaved(storage: ForkStorage) {
+            const record = await storage.load()
+            if (!record) return
+            const { saved, machines, elapsed, compatible } = record
+            this.nextPid = saved.nextPid
+            this.selectedPresetId = saved.preset
+            this.panes = saved.panes.map(row => {
+                const { pid, parentPid, code, breakpoints, agent, ...display } = row
+                return Object.assign(this.createPane(pid, parentPid, code, breakpoints), display)
+            })
+            try {
+                if (!compatible) throw new Error('The fork demo format changed')
+                checkPanes(saved, machines)
+                if (!machines) return
+                if ('group' in machines) {
+                    if (!this.sharedMode) throw new Error('Shared workers are unavailable in this tab')
+                    const wasm = await this.ensureWasm()
+                    if (!this.sharedMode) throw new Error('This browser could not load shared Wasm memory')
+                    this.group = markRaw(await ParallelGroup.restore(wasm, machines.group, (id, init) => {
+                        const pane = this.panes[saved.panes.findIndex(row => row.agent === id)]
+                        const worker = paneWorker()
+                        this.connect(pane, { restore: { elapsed, shared: { worker, init } } })
+                        return worker
+                    }, { onFailure: this.groupFailed }))
+                } else {
+                    this.sharedMode = false
+                    this.presets = PRESETS
+                    await this.ensureWasm()
+                    await Promise.all([...machines.private].map(([pid, local]) => new Promise<void>((resolve, reject) => {
+                        const pane = this.panes.find(p => p.pid === pid)!
+                        this.connect(pane, {
+                            restore: { elapsed, local },
+                            acknowledge: (id, error) => id < 0 ? reject(new Error(error)) : resolve(),
+                        })
+                    })))
+                }
+                storage.resumed(elapsed)
+            } catch (error) {
+                this.disposeAllPanes()
+                this.panes.forEach((p, i) => {
+                    this.killPane(p)
+                    p.output = saved.panes[i].output
+                })
+                this.restoreProblem = 'Could not resume execution. The code and console were kept. ' + String(error)
+            }
+        },
         setEditorRef(pid: number, el: unknown) {
             if (el) this.editorRefs.set(pid, el as EditorInstance)
             else this.editorRefs.delete(pid)
@@ -361,7 +519,7 @@ export default defineComponent({
                 const input = this.inputRefs.get(pid)
                 if (input) {
                     input.focus()
-                    input.select()
+                    input.setSelectionRange(input.value.length, input.value.length)
                 }
             })
         },
@@ -427,13 +585,17 @@ export default defineComponent({
             this.panes = [this.createPane(1, null, code, bp)]
         },
         disposePane(pane: VmPane) {
+            this.revision++
+            if (pane.driver && this.group) this.retiring.add(pane.driver)
             pane.driver?.send({ type: 'close' })
             pane.driver = null
         },
         disposeAllPanes() {
+            this.restoreProblem = ''
             for (const p of this.panes) this.disposePane(p)
             this.group?.close()
             this.group = null
+            this.retiring.clear()
         },
         closePane(pid: number) {
             const idx = this.panes.findIndex(p => p.pid === pid)
@@ -472,7 +634,7 @@ export default defineComponent({
                     } catch {
                         this.sharedMode = false
                         this.presets = PRESETS
-                        if (this.selectedPresetId === sharedPreset.id) {
+                        if (!this.restoring && this.selectedPresetId === sharedPreset.id) {
                             this.selectedPresetId = PRESETS[0].id
                             if (this.panes[0]?.file.code === sharedPreset.code) {
                                 this.panes[0].file.code = PRESETS[0].code
@@ -489,30 +651,44 @@ export default defineComponent({
         },
         async startPane(pane: VmPane, paused: boolean) {
             this.killPane(pane)
+            this.restoreProblem = ''
             pane.output = ''
             pane.snapshotKb = null
             pane.state = 'running'
             try {
                 await this.ensureWasm()
-                if (this.panes.includes(pane) && pane.state === 'running') this.connect(pane, paused)
+                if (this.barrier) await this.barrier.catch(() => {})
+                if (this.panes.includes(pane) && pane.state === 'running') this.connect(pane, { paused })
             } catch (err) {
                 this.paneError(pane, String(err))
             }
         },
         paneError(pane: VmPane, text: string) {
+            this.revision++
             pane.state = 'error'
             pane.output += text + '\n'
             pane.pendingQuestion = null
             pane.handoff = false
             this.scrollOutput(pane.pid)
         },
-        connect(pane: VmPane, paused: boolean, image?: ForkImage, acknowledge?: (pid: number) => void) {
+        groupFailed(error: Error) {
+            for (const p of this.panes) {
+                if (p.driver) this.paneError(p, error.message)
+                p.driver = null
+            }
+            this.retiring.clear()
+            this.group = null
+        },
+        connect(pane: VmPane, { paused = false, image, acknowledge, restore }: Connection) {
             const wasm = this.wasmModule!
             let driver: Driver
+            let resuming = !!restore
             const receive = (event: PaneEvent) => {
+                if (event.type === 'closed') this.retiring.delete(driver)
                 if (pane.driver !== driver) return
                 if (acknowledge && (event.type === 'ready' || event.type === 'error')) {
-                    acknowledge(event.type === 'ready' ? pane.pid : -1)
+                    if (event.type === 'error') acknowledge(-1, event.text)
+                    else acknowledge(pane.pid)
                     acknowledge = undefined
                 }
                 switch (event.type) {
@@ -520,6 +696,11 @@ export default defineComponent({
                         pane.handoff = false
                         return
                     case 'state':
+                        if (resuming) {
+                            resuming = false
+                            if (event.state === pane.state) return
+                        }
+                        this.revision++
                         pane.state = event.state
                         if (event.state === 'paused') pane.showDebug = true
                         if (event.prompt !== undefined) {
@@ -552,41 +733,40 @@ export default defineComponent({
                 }
             }
             const file = { name: pane.file.name, code: pane.file.code, breakpoints: [...pane.file.breakpoints] }
+            const resume = restore && { frame: pane.selectedFrameIndex, elapsed: restore.elapsed, local: restore.local }
             if (this.sharedMode) {
-                if (!this.group)
-                    this.group = markRaw(
-                        new ParallelGroup(wasm, {
-                            onFailure: error => {
-                                for (const p of this.panes) {
-                                    if (p.driver) this.paneError(p, error.message)
-                                    p.driver = null
-                                }
-                                this.group = null
-                            },
-                        })
-                    )
-                const worker = paneWorker()
+                const worker = restore?.shared?.worker ?? paneWorker()
+                let init = restore?.shared?.init
+                if (!init) {
+                    this.group ??= markRaw(new ParallelGroup(wasm, { onFailure: this.groupFailed }))
+                    init = this.group.add(worker)
+                }
                 worker.onmessage = ({ data }) => receive(data)
-                driver = markRaw({ send: (command: PaneCommand) => worker.postMessage(command) })
+                driver = markRaw({ agent: init.parallel.agent, send: (command: PaneCommand) => worker.postMessage(command) })
                 pane.driver = driver
-                const init = this.group.add(worker)
-                const command: PaneCommand = { type: 'start', ...init, file, paused, image }
-                worker.postMessage(command, image ? [image.bytes.buffer] : [])
+                const command: PaneCommand = { type: 'start', ...init, file, paused, image, restore: resume }
+                const heap = image?.bytes ?? init.parallel.resume?.heap
+                worker.postMessage(command, heap ? [heap.buffer] : [])
             } else {
                 const local = new ForkPane(event => queueMicrotask(() => receive(event)))
-                driver = markRaw({ send: (command: PaneCommand) => local.dispatch(command) })
+                driver = markRaw({
+                    send: (command: PaneCommand) => local.dispatch(command),
+                    snapshotPrivate: () => local.snapshotPrivate(),
+                })
                 pane.driver = driver
-                driver.send({ type: 'start', wasm, file, paused, image })
+                driver.send({ type: 'start', wasm, file, paused, image, restore: resume })
             }
         },
-        spawnChild(parent: VmPane, image: ForkImage) {
+        async spawnChild(parent: VmPane, image: ForkImage) {
             const driver = parent.driver!
             if (this.panes.length >= MAX_PANES) {
-                parent.handoff = false
+                parent.handoff = !!parent.pendingQuestion
                 return driver.send({ type: 'forked', pid: -1 })
             }
             // The parent must retain its pins until vm_post_fork has acquired the child's.
             parent.handoff = true
+            if (this.barrier) await this.barrier.catch(() => {})
+            if (parent.driver !== driver) return
             const child = this.createPane(this.nextPid++, parent.pid, parent.file.code, parent.file.breakpoints)
             child.output = parent.output
             child.showDebug = parent.showDebug
@@ -596,11 +776,11 @@ export default defineComponent({
             this.panes.splice(this.panes.indexOf(parent) + 1, 0, child)
             const acknowledge = (pid: number) => {
                 if (parent.driver !== driver) return
-                parent.handoff = false
+                parent.handoff = !!parent.pendingQuestion
                 driver.send({ type: 'forked', pid })
             }
             try {
-                this.connect(child, false, image, acknowledge)
+                this.connect(child, { image, acknowledge })
             } catch (error) {
                 acknowledge(-1)
                 this.paneError(child, String(error))
@@ -615,15 +795,18 @@ export default defineComponent({
             if (!pane.pendingQuestion || pane.handoff) return
             const answer = pane.pendingQuestion.draft
             pane.pendingQuestion = null
+            pane.state = 'running'
             pane.driver?.send({ type: 'answer', answer })
         },
         pausePane(pane: VmPane) {
             pane.driver?.send({ type: 'pause' })
         },
         resumePane(pane: VmPane) {
+            pane.state = 'running'
             pane.driver?.send({ type: 'resume' })
         },
         stepPane(pane: VmPane, into: boolean) {
+            pane.state = 'running'
             pane.driver?.send({ type: 'step', into })
         },
         killPane(pane: VmPane) {
@@ -643,6 +826,15 @@ export default defineComponent({
 <style scoped>
 .fork-toolbar {
     border-bottom: 1px solid var(--line);
+}
+
+.save-problem, .restore-problem {
+    color: var(--warn);
+    font-size: var(--size-small);
+}
+
+.restore-problem {
+    padding: var(--space-2) var(--space-3);
 }
 
 .fork-stage {

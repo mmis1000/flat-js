@@ -9,16 +9,32 @@ import type { SourceFile } from './module-project'
 export type PaneState = 'idle' | 'running' | 'waiting' | 'blocked' | 'paused' | 'done' | 'error'
 type Range = [number, number, number, number]
 type Step = { location: number; depth: number }
-export type ForkImage = {
-    bytes: Uint8Array
+type PaneProgram = {
     prog: number
     info: DebugInfo
     prompt?: string
     stepping?: Step
     draining: boolean
 }
+export type ForkImage = PaneProgram & { bytes: Uint8Array }
+export type PaneCheckpoint = PaneProgram & {
+    state: 'waiting' | 'blocked' | 'paused' | 'done'
+    sourceStop: boolean
+    skipStop: boolean
+    waitClock: number
+}
+export type PrivateImage = { bytes: Uint8Array; host: PaneCheckpoint }
+type Start = {
+    type: 'start'
+    wasm: WebAssembly.Module
+    parallel?: ParallelAgent
+    file: SourceFile
+    paused: boolean
+    image?: ForkImage
+    restore?: { local?: PrivateImage; frame: number; elapsed: number }
+}
 export type PaneCommand =
-    | { type: 'start'; wasm: WebAssembly.Module; parallel?: ParallelAgent; file: SourceFile; paused: boolean; image?: ForkImage }
+    | Start
     | { type: 'forked'; pid: number }
     | { type: 'answer'; answer: string }
     | { type: 'step'; into: boolean }
@@ -113,7 +129,7 @@ export class ForkPane {
                     return
                 case 'forked':
                     this.forking = false
-                    if (this.prompt !== undefined) return
+                    if (this.prompt !== undefined) return this.send({ type: 'ready' })
                     // Throw in the guest wrapper so Promise jobs reject through the usual path.
                     this.session.resumeHostNumber(command.pid)
                     break
@@ -148,7 +164,7 @@ export class ForkPane {
         }
     }
 
-    private start({ wasm, parallel, file, paused, image }: Extract<PaneCommand, { type: 'start' }>) {
+    private start({ wasm, parallel, file, paused, image, restore }: Start) {
         this.module = wasm
         this.file = file
         const log =
@@ -172,15 +188,21 @@ export class ForkPane {
             },
             setup,
         }
+        const saved = (parallel?.resume?.host ?? restore?.local?.host) as PaneCheckpoint | undefined
+        if (restore && !saved) throw new Error('Missing pane checkpoint')
+        // Only a new fork acquires new pins and returns 0. A reload resumes the original agent.
         if (parallel) this.runtime = new ParallelRuntime(wasm, parallel, () => this.close(), image?.bytes)
-        if (image) {
-            this.session = this.runtime ? bindRustSession(this.runtime.vm, api.functions) : cloneRustSession(wasm, api, image.bytes)
-            this.prog = image.prog
-            this.info = image.info
-            this.prompt = image.prompt
-            this.draining = image.draining
-            this.stepping = image.stepping
-            if (image.prompt === undefined) this.session.resumeHostNumber(0)
+        const program = saved ?? image
+        if (program) {
+            this.session = this.runtime
+                ? bindRustSession(this.runtime.vm, api.functions, !!saved)
+                : cloneRustSession(wasm, api, (restore?.local ?? image!).bytes, !!saved)
+            this.prog = program.prog
+            this.info = program.info
+            this.prompt = program.prompt
+            this.draining = program.draining
+            this.stepping = program.stepping
+            if (image && image.prompt === undefined) this.session.resumeHostNumber(0)
         } else {
             const [words, info] = compile(file.code, { evalMode: true, range: true, preserveRuntimeBindingNames: true })
             this.session = createRustSession(wasm, api, true, this.runtime?.vm)
@@ -194,6 +216,17 @@ export class ForkPane {
         }
         this.installStops()
         this.session.setHostYieldCheck(() => this.output.length > 0 || performance.now() >= this.sliceEnd)
+        this.runtime?.enableSnapshots(() => this.checkpoint(), !!saved)
+        if (saved && restore) {
+            this.session.restoreWaitClock(saved.waitClock + restore.elapsed)
+            this.sourceStop = saved.sourceStop
+            this.skipStop = saved.skipStop
+            this.send({ type: 'ready' })
+            if (saved.state === 'blocked') {
+                return this.runtime!.vm.vm_sync_address() >= 0 ? this.park(restore.frame) : this.drainWaits(restore.frame)
+            }
+            return this.update(saved.state, restore.frame)
+        }
         // Only now can the parent release its pins or continue mutating private state.
         this.send({ type: 'ready' })
         if (this.prompt !== undefined) return this.update('waiting')
@@ -222,10 +255,10 @@ export class ForkPane {
         this.send({ type: 'debug', frames, scopes, selected: selected?.index ?? 0, highlight })
     }
 
-    private update(state: PaneState) {
+    private update(state: PaneState, frame?: number) {
         this.state = state
         this.send({ type: 'state', state, prompt: this.prompt })
-        if (state !== 'running') this.debug()
+        if (state !== 'running') this.debug(frame)
     }
 
     private run() {
@@ -296,54 +329,69 @@ export class ForkPane {
         this.schedule()
     }
 
+    private program(): PaneProgram {
+        const { info, prog, prompt, stepping, draining } = this
+        return { info, prog, prompt, stepping, draining }
+    }
+
+    private checkpoint(): PaneCheckpoint {
+        const { state, sourceStop, skipStop } = this
+        if (this.closed || this.forking || state === 'idle' || state === 'running' || state === 'error') {
+            throw new Error('The pane is still changing')
+        }
+        return { ...this.program(), state, sourceStop, skipStop, waitClock: this.session.waitNow() }
+    }
+
+    snapshotPrivate(): PrivateImage {
+        if (this.runtime) throw new Error('Shared workers need a group snapshot')
+        return { host: this.checkpoint(), bytes: this.session.snapshotImage(this.module) }
+    }
+
     private fork() {
         this.forking = true
         const bytes = this.runtime ? new Uint8Array(this.runtime.vm.memory.buffer).slice() : this.session.snapshotImage(this.module)
-        this.send({
-            type: 'fork',
-            image: {
-                bytes,
-                info: this.info,
-                prog: this.prog,
-                prompt: this.prompt,
-                stepping: this.stepping,
-                draining: this.draining,
-            },
-        })
+        this.send({ type: 'fork', image: { ...this.program(), bytes } })
     }
 
-    private park() {
+    private park(frame?: number) {
         if (!this.runtime) throw new Error('A synchronous wait needs shared workers')
-        const { vm, words } = this.runtime
+        const runtime = this.runtime
+        const { vm, words } = runtime
         const address = vm.vm_sync_address()
         if (address < 0) throw new Error('Missing waiter')
-        this.update('blocked')
-        const timeout = Math.max(0, vm.vm_sync_deadline() - performance.now())
-        const wait = Atomics.waitAsync(words, address / 4, 1, timeout)
+        this.update('blocked', frame)
+        const arm = () => {
+            const timeout = Math.max(0, vm.vm_sync_deadline() - this.session.waitNow())
+            const wait = Atomics.waitAsync(words, address / 4, 1, timeout)
+            if (wait.async) void wait.value.then(resume)
+            else queueMicrotask(resume)
+        }
         const resume = () => {
             if (this.closed) return
-            vm.vm_expire_sync_wait(performance.now())
+            // A barrier wakes the host wait while the guest keeps its original FIFO slot.
+            runtime.checkpoint()
+            vm.vm_expire_sync_wait(this.session.waitNow())
+            if (vm.vm_sync_address() >= 0) return arm()
             this.run()
         }
-        if (wait.async) void wait.value.then(resume)
-        else resume()
+        arm()
     }
 
-    private drainWaits() {
+    private drainWaits(frame?: number) {
         const vm = this.runtime?.vm
         if (!vm || vm.vm_wait_deadline(0) < 0) return this.update('done')
         this.watching = true
-        this.update('blocked')
+        this.update('blocked', frame)
         const resume = () => {
             if (this.closed || !this.watching) return
             this.watching = false
-            vm.vm_expire_waits(0, performance.now())
+            vm.vm_expire_waits(0, this.session.waitNow())
             this.run()
         }
         this.runtime!.watch(resume)
         const deadline = vm.vm_wait_deadline(0)
         if (Number.isFinite(deadline)) {
-            this.scheduled = setTimeout(resume, Math.max(0, Math.min(2147483647, Math.ceil(deadline - performance.now()))))
+            this.scheduled = setTimeout(resume, Math.max(0, Math.min(2147483647, Math.ceil(deadline - this.session.waitNow()))))
         }
     }
 

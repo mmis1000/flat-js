@@ -199,12 +199,14 @@ export class RustVmSession {
     private hostYieldCheck: (() => boolean) | null = null
     private readonly stops = new SourceStops()
     private readonly snapshotVm?: VmExports
+    private waitOffset = 0
 
     /** A module reuses the initial image. An empty instance creates its own VM.
      * Only the embedding API's booted exports support portable snapshots. */
     constructor(
         vm: WebAssembly.Module | WebAssembly.Instance | VmExports,
-        compileFn?: (src: string, flags: number, hasPrivate: (name: string) => boolean) => number[]
+        compileFn?: (src: string, flags: number, hasPrivate: (name: string) => boolean) => number[],
+        restoringImage = false
     ) {
         // Modules and instances can come from another window or realm.
         if ('exports' in vm) {
@@ -217,7 +219,16 @@ export class RustVmSession {
             this.handle = VM
         }
         this.compileFn = compileFn
-        this.exp.vm_seed_random(this.handle, crypto.getRandomValues(new BigUint64Array(1))[0])
+        if (!restoringImage) this.exp.vm_seed_random(this.handle, crypto.getRandomValues(new BigUint64Array(1))[0])
+    }
+
+    /** Wait deadlines use the worker's monotonic clock. A replacement worker has a new time origin. */
+    restoreWaitClock(now: number) {
+        this.waitOffset = now - performance.now()
+    }
+
+    waitNow(): number {
+        return performance.now() + this.waitOffset
     }
 
     dispose(): void {
@@ -634,7 +645,7 @@ export class RustVmSession {
     private finishStep(st: VmStepStatus, fuel: number): VmStepStatus {
         while (true) {
             if (st === VM_STATUS.TIME_REQUEST) {
-                this.exp.vm_host_return_f64(this.handle, this.exp.vm_host_call_argc(this.handle) ? performance.now() : Date.now())
+                this.exp.vm_host_return_f64(this.handle, this.exp.vm_host_call_argc(this.handle) ? this.waitNow() : Date.now())
             } else if (st === VM_STATUS.HOST_CALL) {
                 if (!this.handleHostCall()) {
                     return VM_STATUS.HOST_CALL
@@ -654,7 +665,7 @@ export class RustVmSession {
         while (true) {
             const st = this.exp.vm_drain_microtasks(this.handle, fuel) as VmStepStatus
             if (st === VM_STATUS.TIME_REQUEST) {
-                this.exp.vm_host_return_f64(this.handle, this.exp.vm_host_call_argc(this.handle) ? performance.now() : Date.now())
+                this.exp.vm_host_return_f64(this.handle, this.exp.vm_host_call_argc(this.handle) ? this.waitNow() : Date.now())
             } else if (st === VM_STATUS.HOST_CALL) {
                 if (!this.handleHostCall()) {
                     return VM_STATUS.HOST_CALL

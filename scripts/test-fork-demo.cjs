@@ -43,21 +43,19 @@ async function check(browser, url, fallback, scoped = false) {
     const panes = page.locator('.vm-pane')
     const button = (name, parent = page) => parent.getByRole('button', { name, exact: true })
     const preset = name => page.locator('.snippet-select').selectOption(name)
+    const saved = () => page.locator('.fork-toolbar[data-save="saved"]').waitFor()
+    const reload = async () => {
+        await saved()
+        await page.reload({ waitUntil: 'domcontentloaded' })
+        await saved()
+        assert.equal(await page.locator('.save-problem').count(), 0)
+        assert.equal(await page.locator('.restore-problem').count(), 0)
+    }
     const edit = async source => {
         await preset('basic-fork')
         await page.locator('.monaco-editor .view-lines').first().click()
         await page.keyboard.press('Control+a')
         await page.keyboard.insertText(source)
-    }
-    const closeParent = async () => {
-        const workers = []
-        for (const worker of page.workers()) {
-            if ((await worker.evaluate(() => self.name)) === 'flat-js fork') workers.push(worker)
-        }
-        assert.equal(workers.length, 2)
-        const closed = workers[0].waitForEvent('close')
-        await button('Close', panes.first()).click()
-        await closed
     }
     try {
         await page.goto(url, { waitUntil: 'domcontentloaded' })
@@ -80,6 +78,26 @@ async function check(browser, url, fallback, scoped = false) {
                 .getByText(/Message too long/)
                 .waitFor()
             await input.fill(message)
+            if (!scoped) {
+                await saved()
+                const other = await context.newPage()
+                try {
+                    await other.goto(url)
+                    await other.locator('.state-idle').waitFor()
+                    await other.locator('.snippet-select').selectOption('basic-fork')
+                    await other.locator('.fork-toolbar[data-save="saved"]').waitFor()
+                } finally {
+                    await other.close()
+                }
+            }
+            for (let attempt = 0; attempt < 2; attempt++) {
+                await reload()
+                assert.equal(await input.inputValue(), message)
+                assert.equal(await input.evaluate(el => el.selectionStart), message.length)
+                assert.match(await parent.locator('.question-prompt').innerText(), /Message too long/)
+                assert.equal(await child.locator('.status-blocked').count(), 1)
+                assert.equal(await panes.count(), 2)
+            }
             assert.equal(await child.locator('.status-blocked').count(), 1)
             assert.doesNotMatch(await child.locator('pre.result').innerText(), /Child received/)
             await button('Submit', parent).click()
@@ -90,9 +108,19 @@ async function check(browser, url, fallback, scoped = false) {
             const received = await child.locator('pre.result').innerText()
             assert(received.includes('Your message woke the child.'))
             assert(received.includes('Child received “' + message + '”'))
+            assert.equal(sent.match(/delivery receipt/g).length, 1)
+            assert.equal(received.match(/Child is waiting/g).length, 1)
+            assert.equal(received.match(/Child received/g).length, 1)
             assert.doesNotMatch(received, /delivery receipt/)
             assert.equal(await child.locator('.question-input').count(), 0)
             assert(await child.locator('.result-pane').evaluate(el => el.scrollTop + el.clientHeight >= el.scrollHeight - 1))
+            await reload()
+            assert.deepEqual(await page.locator('pre.result').allInnerTexts(), [sent, received])
+            await button('Reset').click()
+            await reload()
+            assert.equal(await panes.count(), 1)
+            assert.equal(await page.locator('.state-idle').count(), 1)
+            assert.equal(await page.locator('pre.result').textContent(), '')
 
             // Hold the child before its wait. The published length survives an early notify,
             // even when the user submits an empty string.
@@ -107,6 +135,8 @@ async function check(browser, url, fallback, scoped = false) {
             await page.locator('.breakpoint-glyph').first().waitFor()
             await button('Run').click()
             await button('Resume', child).waitFor()
+            await reload()
+            await child.locator('.breakpoint-glyph').first().waitFor()
             await button('Submit', parent).click()
             await parent.locator('pre.result').filter({ hasText: 'Parent sent “”' }).waitFor()
             await button('Resume', child).click()
@@ -124,8 +154,13 @@ async function check(browser, url, fallback, scoped = false) {
             const receiver = panes.nth(2)
             const full = '🌕'.repeat(512)
             await clone.locator('.question-input').fill(full)
+            await reload()
+            assert.equal(await clone.locator('.question-input').inputValue(), full)
+            assert.equal(await parent.locator('.question-input').inputValue(), '')
+            assert.match(await clone.locator('.pane-title').first().innerText(), /PID #3\s+from #1/)
             await button('Submit', clone).click()
             await receiver.locator('.status-done').waitFor()
+            await reload()
             await input.fill('second message')
             await button('Submit', parent).click()
             await parent.locator('pre.result').filter({ hasText: 'Another pane already sent' }).waitFor()
@@ -149,23 +184,54 @@ if (fork() === 0) {
     Atomics.add(inherited, 0, 1)
     console.log(privateValue)
 }`)
+            const workers = []
+            const track = worker => {
+                if (worker.url().includes('/fork-demo-pane.')) workers.push(worker)
+            }
+            page.on('worker', track)
             await button('Run').click()
             await button('Resume', child).waitFor()
             await parent.locator('.status-done').waitFor()
             assert.equal((await parent.locator('pre.result').innerText()).trim(), '11')
-            await closeParent()
+            page.off('worker', track)
+            assert.equal(workers.length, 2)
+            const closed = workers[0].waitForEvent('close')
+            await button('Close', parent).click()
+            await closed
+            await reload()
+            assert.match(await panes.first().locator('.pane-title').first().innerText(), /PID #2\s+from #1/)
             await button('Resume').click()
             await page.locator('.state-done').waitFor()
             assert.equal((await panes.first().locator('pre.result').innerText()).trim(), '12 3 100')
             if (scoped) {
                 assert.deepEqual(isolatedWorkers, new Set(['editor', 'vm']))
                 await verifyScope(page, url)
+            } else {
+                // Both wait clocks should exclude time away, and retain the time already spent waiting.
+                await edit(`const a = new Int32Array(new SharedArrayBuffer(4))
+if (fork() === 0) console.log("sync", Atomics.wait(a, 0, 0, 4000))
+else Atomics.waitAsync(a, 0, 0, 4000).value.then(v => console.log("async", v))`)
+                await button('Run').click()
+                await page.locator('.state-blocked').nth(1).waitFor()
+                await saved()
+                await page.waitForTimeout(1800)
+                await page.goto(new URL('other.html', url).href)
+                await page.waitForTimeout(2500)
+                await page.goto(url, { waitUntil: 'domcontentloaded' })
+                await page.locator('.state-blocked').nth(1).waitFor()
+                const start = Date.now()
+                await page.locator('.state-done').nth(1).waitFor()
+                const elapsed = Date.now() - start
+                assert(elapsed > 800 && elapsed < 3300, 'Remaining wait time was ' + elapsed + ' ms')
+                assert.deepEqual(await page.locator('pre.result').allTextContents(), ['async timed-out\n', 'sync timed-out\n'])
             }
         } else assert.equal(await page.locator('option[value=shared-fork]').count(), 0)
 
         await preset('basic-fork')
         await button('Run and pause').click()
         const pc = await page.locator('.frame-pc').first().innerText()
+        await reload()
+        assert.equal(await page.locator('.frame-pc').first().innerText(), pc)
         await button('Step').click()
         await page.waitForFunction(
             pc =>
@@ -175,9 +241,13 @@ if (fork() === 0) {
         )
         if (await button('Resume').isVisible()) await button('Resume').click()
         await page.locator('.question-input').waitFor()
+        await page.locator('.question-input').fill('Ada')
+        await reload()
+        assert.equal(await page.locator('.question-input').inputValue(), 'Ada')
         await button('Fork here').click()
         await page.locator('.question-input').nth(1).waitFor()
-        await page.locator('.question-input').first().fill('Ada')
+        await reload()
+        assert.equal(await page.locator('.question-input').first().inputValue(), 'Ada')
         await button('Submit', panes.first()).click()
         await page.getByText(/hi Ada, spawned child/).waitFor()
         await page.getByText(/hi Ada, I'm the clone/).waitFor()
@@ -185,17 +255,45 @@ if (fork() === 0) {
         await button('Run').click()
         await page.locator('.state-paused').nth(3).waitFor()
         const paths = await page.locator('pre.result').allTextContents()
+        await reload()
+        assert.deepEqual(await page.locator('pre.result').allTextContents(), paths)
+        assert.equal(await page.locator('.state-paused').count(), 4)
         assert.equal(new Set(paths).size, 4)
         assert(paths.every(p => p.includes('timeline: root')))
 
         await edit('debugger; let x=1; debugger; console.log("continued",x)')
         await button('Run and pause').click()
         const firstStop = await page.locator('.frame-pc').first().innerText()
+        await reload()
+        assert.equal(await page.locator('.frame-pc').first().innerText(), firstStop)
         await button('Resume').click()
         await page.waitForFunction(pc => (document.querySelector('.state-paused .frame-pc')?.innerText ?? pc) !== pc, firstStop)
+        await reload()
         await button('Resume').click()
         await page.locator('.state-done').waitFor()
         assert.match(await page.locator('pre.result').innerText(), /continued 1/)
+
+        await edit('console.log("stopped"); debugger; console.log("moving"); while (true) {}')
+        await reload()
+        await button('Run').click()
+        await button('Resume').waitFor()
+        await button('Hide debug').click()
+        await saved()
+        await button('Resume').click()
+        await page.locator('pre.result').filter({ hasText: 'moving' }).waitFor()
+        await page.reload({ waitUntil: 'domcontentloaded' })
+        await button('Resume').waitFor()
+        await button('Show debug').waitFor()
+        assert.equal(await page.locator('pre.result').textContent(), 'stopped\n')
+        await saved()
+        await incompatibleImage(page)
+        await page.reload({ waitUntil: 'domcontentloaded' })
+        await page.locator('.restore-problem').waitFor()
+        assert.equal(await page.locator('pre.result').textContent(), 'stopped\n')
+        await page.locator('.view-line').filter({ hasText: 'moving' }).first().waitFor()
+        await button('Reset').click()
+        await reload()
+        await button('Run').waitFor()
 
         if (!fallback) {
             await edit(
@@ -214,6 +312,31 @@ if (fork() === 0) {
     } finally {
         await context.close()
     }
+}
+
+async function incompatibleImage(page) {
+    await page.evaluate(async () => {
+        const db = await new Promise((resolve, reject) => {
+            const req = indexedDB.open('flat-js-rust-fork')
+            req.onsuccess = () => resolve(req.result)
+            req.onerror = () => reject(req.error)
+        })
+        const tab = sessionStorage.getItem('flat-js-rust-fork-tab')
+        const tx = db.transaction('images', 'readwrite')
+        const store = tx.objectStore('images')
+        const req = store.get(tab)
+        req.onsuccess = () => {
+            const image = req.result
+            if (image.group) image.group.build = 'different-build'
+            else image.private.get(1).bytes[0] ^= 1
+            store.put(image, tab)
+        }
+        await new Promise((resolve, reject) => {
+            tx.oncomplete = resolve
+            tx.onabort = () => reject(tx.error)
+        })
+        db.close()
+    })
 }
 
 async function verifyScope(page, url) {
@@ -282,6 +405,57 @@ async function unavailableModule(browser, url) {
     }
 }
 
+async function unavailableStorage(browser, url) {
+    const page = await browser.newPage()
+    try {
+        await page.addInitScript(() => {
+            Object.defineProperty(window, 'indexedDB', { get() { throw new Error('Storage disabled') } })
+        })
+        await page.goto(url)
+        assert.match(await page.locator('.save-problem').getAttribute('title'), /Storage disabled/)
+        await page.getByRole('button', { name: 'Run', exact: true }).click()
+        await page.locator('.question-input').fill('unsaved')
+        await page.getByRole('button', { name: 'Submit', exact: true }).click()
+        await page.locator('.state-done').nth(1).waitFor()
+        assert.match(await page.locator('pre.result').nth(1).textContent(), /Child received “unsaved”/)
+        console.log('Storage disabled passed shared messaging')
+    } finally {
+        await page.context().close()
+    }
+}
+
+async function failedWrite(browser, url) {
+    const page = await browser.newPage()
+    try {
+        await page.goto(url)
+        await page.getByRole('button', { name: 'Run', exact: true }).click()
+        await page.locator('.state-blocked').waitFor()
+        await page.locator('.question-input').fill('keep this draft')
+        await page.locator('.fork-toolbar[data-save="saved"]').waitFor()
+        // Fail the image write after the new console and pane records were queued.
+        await page.evaluate(() => {
+            const put = IDBObjectStore.prototype.put
+            IDBObjectStore.prototype.put = function (...args) {
+                if (this.name === 'images') throw new DOMException('Storage full', 'QuotaExceededError')
+                return put.apply(this, args)
+            }
+        })
+        await page.getByRole('button', { name: 'Submit', exact: true }).click()
+        await page.locator('.state-done').nth(1).waitFor()
+        assert.match(await page.locator('.save-problem').getAttribute('title'), /Storage full/)
+        await page.reload()
+        await page.locator('.state-blocked').waitFor()
+        assert.equal(await page.locator('.question-input').inputValue(), 'keep this draft')
+        assert.doesNotMatch(await page.locator('pre.result').nth(1).textContent(), /Child received/)
+        await page.getByRole('button', { name: 'Submit', exact: true }).click()
+        await page.locator('.state-done').nth(1).waitFor()
+        await page.locator('.fork-toolbar[data-save="saved"]').waitFor()
+        console.log('Failed write preserved the last complete checkpoint')
+    } finally {
+        await page.context().close()
+    }
+}
+
 async function main() {
     let legacy = false
     const server = createServer(async (req, res) => {
@@ -318,8 +492,11 @@ async function main() {
         browser = await chromium.launch()
         const headers = process.argv.includes('--headers')
         await check(browser, url, false, !headers)
-        if (headers) await unavailableModule(browser, url)
-        else {
+        if (headers) {
+            await unavailableModule(browser, url)
+            await unavailableStorage(browser, url)
+            await failedWrite(browser, url)
+        } else {
             await checkMigration(browser, url, enabled => {
                 legacy = enabled
             })

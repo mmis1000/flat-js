@@ -149,3 +149,11 @@ Upgrade [fork-demo.vue](../web/fork-demo.vue) so parent and child panes forked v
 **Gate** In an isolated browser page, fork a pane that allocated a `SharedArrayBuffer` before `fork()`, verify private JS variables diverge while `Atomics.add`/`wait`/`notify` synchronize across parent and child workers, close the parent while the child continues using the SAB, and verify fallback mode still works without isolation.
 
 **Implemented and verified.** The [pane driver](../web/fork-pane.ts) suspends the parent until [vm_post_fork](../crates/flat-js-vm/src/parallel.rs) has rebound the worker and pinned the copied owner table. Agent IDs are never reused within the arena generation. The child drops copied asynchronous registrations without unlinking the parent's waits. The [production demo test](../scripts/test-fork-demo.cjs) checks a real synchronous wake, parent-only async resolution, independent private values, shared mutations after parent exit and a separate allocation in the child. It also exercises debugger stops, the pane limit, server-supplied headers, static hosting under a repository path and the private fallback.
+
+### 6.3 Reload the fork demo
+
+Save the last settled group in this tab. Execution and a fork handoff keep the preceding checkpoint available. Keep the existing loader and runtime exports unchanged.
+
+**Gate** Reload the shared preset twice while the parent has a draft and the child waits. Submit once and observe a single wake and receipt. Preserve pane order, IDs, output, breakpoints and debugger stops across reload, including a fork after restore and a closed parent. Restore finite waits with the time they had left, and repeat the prompt and debugger cases with private copies. Reset must retire old images. An incompatible image must leave the source and console available with an explanation. A storage failure must leave the demo usable.
+
+**Implemented and verified.** The [pane driver](../web/fork-pane.ts) resumes each original agent at the group barrier and re-arms its waits. The [tab store](../web/fork-storage.ts) commits the pane list and images together. The [browser tests](../scripts/test-fork-demo.cjs) exercise repeated reloads with the scoped service worker, host isolation headers and private copies, including incompatible images and disabled storage.

@@ -103,6 +103,16 @@ The parent holds its shared allocations until the child has attached and acquire
 
 For static hosting, run `npm run build-web` and serve `dist-web` over HTTPS or localhost. Hosts that support extensionless URLs can serve `fork-demo.html` at `fork-demo` too. On GitHub Pages, the first visit registers a service worker and reloads once. Its scope is the URL prefix `/flat-js/fork-demo`, covering both page URLs and the VM and Monaco worker entry scripts. It adds the isolation headers to these responses. The Wasm and editor bundles stay at the project root. Visiting the demo also retires its previous project-wide registration.
 
+### Reloading the demo
+
+Try a refresh while the parent asks for a message and the child says **Waiting on Atomics**. The draft returns, the child keeps waiting, and **Submit** delivers the message once. You can also refresh while stopped at a breakpoint and continue with **Step** or **Resume**.
+
+The page saves a checkpoint in IndexedDB for this tab when every pane is idle, paused, waiting, finished or stopped with an error. A refresh during execution or a fork handoff returns to the last completed save. **Reset** clears the saved workers and console and keeps the first pane’s code and breakpoints.
+
+Shared workers save one group image with the shared arena and each worker’s private heap. Private copies save one image per live pane. The page records pane order, parent IDs, source, breakpoints, debugger selections, output and question drafts separately so typing does not copy the heaps again. On a normal refresh, finite waits keep their remaining time and exclude time away from the page.
+
+If the browser cannot save, the toolbar shows **Not saved**. If a different Wasm build or missing isolation prevents resuming a saved group, the demo explains the problem and keeps the code and console available.
+
 ## Verification
 
 Run `npm run build:rust-vm` as well as the builds above for the ordinary-module comparison. Then run
