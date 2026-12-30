@@ -226,32 +226,42 @@ const MAX_PANES = 8
 const sharedPreset = {
     id: 'shared-fork',
     label: 'Shared memory + fork()',
-    code: `const shared = new Int32Array(new SharedArrayBuffer(12))
-let privateValue = 10
-let role = "parent"
-Atomics.waitAsync(shared, 2, 0).value.then(() => console.log("Async resolved in", role))
-const pid = fork()
+    code: `const LENGTH = 0, RECEIPTS = 1, CLAIMED = 2
+const buffer = new SharedArrayBuffer(12 + 2 * 1024)
+const state = new Int32Array(buffer, 0, 3)
+const text = new Uint16Array(buffer, state.byteLength)
+Atomics.store(state, LENGTH, -1) // An empty message has length 0.
 
-if (pid === 0) {
-    role = "child"
-    privateValue += 2
-    Atomics.add(shared, 0, 1)
-    console.log("Async notifications", Atomics.notify(shared, 2))
-    console.log("Child wake", Atomics.wait(shared, 1, 0))
-    console.log("Child private", privateValue)
-    console.log("Shared count", Atomics.load(shared, 0))
-    question("Close the parent pane and submit to increment again.")
-    const fresh = new Int32Array(new SharedArrayBuffer(12))
-    fresh[0] = 100
-    console.log("Child continued", Atomics.add(shared, 0, 1) + 1)
-    console.log("Fresh count", fresh[0])
+let role = "Parent"
+const receipt = Atomics.waitAsync(state, RECEIPTS, 0)
+receipt.value.then(() => console.log(role + " got a delivery receipt."))
+
+if (fork() === 0) {
+    role = "Child"
+    console.log(role + " is waiting for your message…")
+    const wake = Atomics.wait(state, LENGTH, -1)
+    const length = Atomics.load(state, LENGTH)
+    const message = String.fromCharCode(...text.subarray(0, length))
+    console.log(wake === "ok" ? "Your message woke the child." : "Your message was already waiting.")
+    console.log(role + " received “" + message + "”")
+
+    Atomics.add(state, RECEIPTS, 1)
+    Atomics.notify(state, RECEIPTS)
 } else {
-    privateValue += 1
-    Atomics.add(shared, 0, 1)
-    console.log("Parent private", privateValue)
-    question("When the child shows Waiting on Atomics, submit to wake it.")
-    Atomics.store(shared, 1, 1)
-    console.log("Woken", Atomics.notify(shared, 1))
+    let message = question("Type a message to wake the child worker.")
+    while (message.length > text.length) {
+        message = question("Message too long. Try up to " + text.length + " UTF-16 code units.")
+    }
+
+    // If you use Fork here, only the first sender writes the message.
+    if (Atomics.compareExchange(state, CLAIMED, 0, 1) === 0) {
+        for (let i = 0; i < message.length; i++) text[i] = message.charCodeAt(i)
+        Atomics.store(state, LENGTH, message.length)
+        Atomics.notify(state, LENGTH)
+        console.log(role + " sent “" + message + "”")
+    } else {
+        console.log("Another pane already sent the message.")
+    }
 }`,
 }
 

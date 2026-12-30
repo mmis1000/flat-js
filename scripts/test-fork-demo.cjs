@@ -40,38 +40,108 @@ async function check(browser, url, fallback) {
         await page.keyboard.press('Control+a')
         await page.keyboard.insertText(source)
     }
+    const closeParent = async () => {
+        const workers = []
+        for (const worker of page.workers()) {
+            if ((await worker.evaluate(() => self.name)) === 'flat-js fork') workers.push(worker)
+        }
+        assert.equal(workers.length, 2)
+        const closed = workers[0].waitForEvent('close')
+        await button('Close', panes.first()).click()
+        await closed
+    }
     try {
         await page.goto(url, { waitUntil: 'domcontentloaded' })
         await page.getByText(fallback ? 'Private copies' : 'Shared workers', { exact: true }).waitFor()
         assert.equal(await page.evaluate(() => crossOriginIsolated), !fallback)
         if (!fallback) {
+            await page.setViewportSize({ width: 1280, height: 720 })
+            await preset('basic-fork')
+            await preset('shared-fork')
+            const parent = panes.first()
+            const child = panes.nth(1)
+            const input = parent.locator('.question-input')
+            const message = 'Hello from the parent — 你好 👋 "quoted"'
+            await button('Run').click()
+            await child.getByText('Waiting on Atomics', { exact: true }).waitFor()
+            await input.fill('x'.repeat(1025))
+            await button('Submit', parent).click()
+            await parent.locator('.question-prompt').getByText(/Message too long/).waitFor()
+            await input.fill(message)
+            assert.equal(await child.locator('.status-blocked').count(), 1)
+            assert.doesNotMatch(await child.locator('pre.result').innerText(), /Child received/)
+            await button('Submit', parent).click()
+            await page.locator('.state-done').nth(1).waitFor()
+            const sent = await parent.locator('pre.result').innerText()
+            assert(sent.includes('Parent sent “' + message + '”'))
+            assert(sent.includes('Parent got a delivery receipt.'))
+            const received = await child.locator('pre.result').innerText()
+            assert(received.includes('Your message woke the child.'))
+            assert(received.includes('Child received “' + message + '”'))
+            assert.doesNotMatch(received, /delivery receipt/)
+            assert.equal(await child.locator('.question-input').count(), 0)
+            assert(await child.locator('.result-pane').evaluate(el => el.scrollTop + el.clientHeight >= el.scrollHeight - 1))
+
+            // Hold the child before its wait. The published length survives an early notify,
+            // even when the user submits an empty string.
+            await page.setViewportSize({ width: 1440, height: 900 })
+            await preset('basic-fork')
+            await preset('shared-fork')
+            await page.locator('.view-line').filter({ hasText: 'Atomics.wait(' }).click({ position: { x: 40, y: 8 } })
+            await page.locator('.line-numbers.active-line-number').click()
+            await page.locator('.breakpoint-glyph').first().waitFor()
+            await button('Run').click()
+            await button('Resume', child).waitFor()
+            await button('Submit', parent).click()
+            await parent.locator('pre.result').filter({ hasText: 'Parent sent “”' }).waitFor()
+            await button('Resume', child).click()
+            await page.locator('.state-done').nth(1).waitFor()
+            assert.match(await child.locator('pre.result').innerText(), /Your message was already waiting\.\s+Child received “”/)
+            assert((await parent.locator('pre.result').innerText()).includes('Parent got a delivery receipt.'))
+
+            // Cloning a prompt creates two possible senders. The first submission owns the slot.
             await preset('basic-fork')
             await preset('shared-fork')
             await button('Run').click()
-            await panes.nth(1).getByText('Waiting on Atomics', { exact: true }).waitFor()
-            await panes.first().getByText('Parent private 11', { exact: false }).waitFor()
-            await button('Submit', panes.first()).click()
-            await panes.nth(1).locator('.question-input').waitFor()
-            await panes.first().getByText('Async resolved in parent', { exact: false }).waitFor()
-            assert.match(await panes.first().locator('pre.result').innerText(), /Woken 1/)
-            assert.match(
-                await panes.nth(1).locator('pre.result').innerText(),
-                /Async notifications 1\s+Child wake ok\s+Child private 12\s+Shared count 2/
-            )
-            const workers = []
-            for (const worker of page.workers()) {
-                if ((await worker.evaluate(() => self.name)) === 'flat-js fork') workers.push(worker)
-            }
-            assert.equal(workers.length, 2)
-            const closed = workers[0].waitForEvent('close')
-            await button('Close', panes.first()).click()
-            await closed
-            await button('Submit').click()
+            await child.getByText('Waiting on Atomics', { exact: true }).waitFor()
+            await button('Fork here', parent).click()
+            const clone = panes.nth(1)
+            const receiver = panes.nth(2)
+            const full = '🌕'.repeat(512)
+            await clone.locator('.question-input').fill(full)
+            await button('Submit', clone).click()
+            await receiver.locator('.status-done').waitFor()
+            await input.fill('second message')
+            await button('Submit', parent).click()
+            await parent.locator('pre.result').filter({ hasText: 'Another pane already sent' }).waitFor()
+            const delivered = await receiver.locator('pre.result').textContent()
+            assert(delivered.includes('Child received “' + full + '”'))
+            assert.doesNotMatch(delivered, /second message/)
+
+            // A same-sized allocation must leave the child's inherited extent intact
+            // after the parent has released all its pins.
+            await edit(`const inherited = new Int32Array(new SharedArrayBuffer(4))
+let privateValue = 10
+if (fork() === 0) {
+    privateValue += 2
+    Atomics.add(inherited, 0, 1)
+    debugger
+    const fresh = new Int32Array(new SharedArrayBuffer(4))
+    fresh[0] = 100
+    console.log(privateValue, Atomics.add(inherited, 0, 1) + 1, fresh[0])
+} else {
+    privateValue++
+    Atomics.add(inherited, 0, 1)
+    console.log(privateValue)
+}`)
+            await button('Run').click()
+            await button('Resume', child).waitFor()
+            await parent.locator('.status-done').waitFor()
+            assert.equal((await parent.locator('pre.result').innerText()).trim(), '11')
+            await closeParent()
+            await button('Resume').click()
             await page.locator('.state-done').waitFor()
-            const output = await panes.first().locator('pre.result').innerText()
-            assert.match(output, /Child continued 3\s+Fresh count 100/)
-            assert.doesNotMatch(output, /Async resolved/)
-            assert.equal(await panes.count(), 1)
+            assert.equal((await panes.first().locator('pre.result').innerText()).trim(), '12 3 100')
         } else assert.equal(await page.locator('option[value=shared-fork]').count(), 0)
 
         await preset('basic-fork')
