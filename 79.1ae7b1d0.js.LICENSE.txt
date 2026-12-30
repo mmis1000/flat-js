@@ -1,0 +1,11 @@
+/**
+ * @license
+ * Copyright 2010-2026 Three.js Authors
+ * SPDX-License-Identifier: MIT
+ */
+
+/**
+* @vue/runtime-dom v3.5.48
+* (c) 2018-present Yuxi (Evan) You and Vue contributors
+* @license MIT
+**/

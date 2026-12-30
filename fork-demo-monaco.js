@@ -1,0 +1,1 @@
+importScripts("typescript"===self.name||"javascript"===self.name?"./ts.worker.js":"./editor.worker.js");

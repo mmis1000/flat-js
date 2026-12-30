@@ -1,0 +1,21 @@
+import * as ts from 'typescript';
+import { type ParentMap, type Scopes } from '../analysis';
+import { OpCode } from '../shared';
+import type { Op, Segment } from './types';
+export type VariableRuntimeNameResolver = (scopeNode: ts.Node, name: string) => string;
+export declare function abort(msg: string): never;
+export declare function headOf<T>(arr: T[]): T;
+export declare function getNameOfKind(kind: ts.SyntaxKind): string;
+export declare function op(op: OpCode.Nop, length: 0, preData?: never[]): Op<OpCode>;
+export declare function op(op: OpCode.NodeOffset, length?: number, preData?: (Op | ts.Node | string)[]): Op<OpCode>;
+export declare function op(op: Exclude<OpCode, OpCode.NodeOffset | OpCode.Nop>, length?: number, preData?: any[]): Op<OpCode>;
+export declare function markInternals(ops: Op<OpCode>[]): Op<OpCode>[];
+export declare function markInternal(op: Op<OpCode>): Op<OpCode>;
+export declare function getNodeSourceSpan(node: ts.Node, sf: ts.SourceFile): [number, number];
+export declare function getScopeDebugNames(node: ts.Node, scopes: Scopes): string[];
+export declare function generateVariableList(node: ts.Node, scopes: Scopes, getRuntimeName?: VariableRuntimeNameResolver): Op[];
+export declare function generateEnterScope(node: ts.Node, scopes: Scopes, getRuntimeName?: VariableRuntimeNameResolver): Op<OpCode>[];
+export declare function generateLeaveScope(): Op<OpCode>[];
+export declare function generateSetStrict(isStrict: boolean): Segment;
+/** Whether `node`, or the code that contains it, is strict */
+export declare function isStrictRoot(node: ts.Node, parentMap: ParentMap, withStrict: boolean): boolean;

@@ -1,0 +1,1 @@
+const demo=new URL("fork-demo",self.location.href);self.addEventListener("fetch",e=>{const t=new URL(e.request.url),o=t.pathname===demo.pathname||t.pathname===demo.pathname+".html",a="worker"===e.request.destination&&t.pathname.startsWith(demo.pathname+"-");t.origin===demo.origin&&(o||a)||e.stopImmediatePropagation()}),importScripts("./coi-serviceworker.js");

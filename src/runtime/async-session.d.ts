@@ -1,0 +1,197 @@
+import type { DebugCallback } from "./opcodes/types";
+import { type Execution, type RuntimeAdmitValue, type RuntimeAsyncExecutionRequest, type RuntimeAsyncHost, type Scope } from "./shared";
+export type VmPromiseState = 'pending' | 'fulfilled' | 'rejected';
+export type VmPromiseRecord = {
+    id: number;
+    promise: object;
+    state: VmPromiseState;
+    value: unknown;
+    fulfillReactions: VmPromiseReaction[];
+    rejectReactions: VmPromiseReaction[];
+};
+export type VmPromiseReactionKind = 'fulfilled' | 'rejected';
+export type VmPromiseThenReaction = {
+    type: 'then';
+    kind: VmPromiseReactionKind;
+    handler: unknown;
+    result: VmPromiseRecord;
+};
+export type VmPromiseAwaitReaction = {
+    type: 'await';
+    kind: VmPromiseReactionKind;
+    task: VmAsyncTask;
+};
+export type VmPromiseReaction = VmPromiseThenReaction | VmPromiseAwaitReaction;
+export type VmThenJob = {
+    id: number;
+    type: 'then';
+    reaction: VmPromiseThenReaction;
+    argument: unknown;
+    execution?: Execution;
+};
+export type VmAsyncContinuationJob = {
+    id: number;
+    type: 'asyncContinuation';
+    task: VmAsyncTask;
+    kind: VmPromiseReactionKind;
+    argument: unknown;
+};
+export type VmAsyncStartJob = {
+    id: number;
+    type: 'asyncStart';
+    task: VmAsyncTask;
+};
+export type VmJob = VmThenJob | VmAsyncContinuationJob | VmAsyncStartJob;
+export type VmAsyncTask = {
+    id: number;
+    execution: Execution;
+    promise: VmPromiseRecord;
+};
+export type VmTimerRecord = {
+    id: number;
+    dueTick: number;
+    promise: VmPromiseRecord;
+    value: unknown;
+};
+export type VmAsyncSessionBuiltinId = 'Promise' | 'Promise.prototype' | 'Promise.prototype.then' | 'Promise.prototype.catch' | 'Promise.resolve' | 'Promise.reject' | 'vmSleep';
+export type VmAsyncSessionSerializableState = {
+    program: number[];
+    globalThis: object;
+    mainExecution: Execution;
+    promises: VmPromiseRecord[];
+    asyncTasks: VmAsyncTask[];
+    jobs: VmJob[];
+    timers: VmTimerRecord[];
+    activeJob: VmJob | null;
+    currentTick: number;
+    nextPromiseId: number;
+    nextJobId: number;
+    nextTimerId: number;
+    nextAsyncTaskId: number;
+    mainDone: boolean;
+    paused: boolean;
+    pausedPtr: number | undefined;
+    pausedExecution: Execution | null;
+};
+export type VmAsyncSessionRestoreShellOptions = {
+    globalThis?: object;
+    compileFunction?: typeof import('../compiler').compile;
+    functionRedirects?: WeakMap<Function, Function>;
+    admitValue?: RuntimeAdmitValue;
+    hostPromisePolicy?: VmAsyncSessionHostPromisePolicy;
+    onPause?: (info: VmAsyncSessionPauseInfo) => void;
+};
+export type VmAsyncSessionHostPromisePolicy = {
+    createHostThenableRejection(value: unknown, cause?: unknown): unknown;
+};
+type VmAsyncSessionInternalOptions = {
+    skipMainExecution?: boolean;
+};
+export type VmAsyncSessionRunResult = {
+    paused: boolean;
+    mainDone: boolean;
+    queuedJobs: number;
+    pendingTimers: number;
+};
+export type VmAsyncSessionAdvanceResult = {
+    currentTick: number;
+    settledTimers: number;
+};
+export type VmAsyncSessionPauseInfo = {
+    ptr: number | undefined;
+    execution: Execution | null;
+};
+export type VmAsyncSessionOptions = {
+    entryPoint?: number;
+    globalThis: object;
+    scopes?: Scope[];
+    args?: unknown[];
+    compileFunction?: typeof import('../compiler').compile;
+    functionRedirects?: WeakMap<Function, Function>;
+    admitValue?: RuntimeAdmitValue;
+    hostPromisePolicy?: VmAsyncSessionHostPromisePolicy;
+    onPause?: (info: VmAsyncSessionPauseInfo) => void;
+};
+export declare class VmAsyncSession implements RuntimeAsyncHost {
+    readonly Promise: Function;
+    readonly vmSleep: (ticks?: unknown, value?: unknown) => object;
+    mainExecution: Execution;
+    private programValue;
+    private globalThisValue;
+    private readonly compileFunction;
+    private readonly functionRedirects;
+    private readonly admitValue;
+    private readonly TypeErrorCtor;
+    private readonly hostPromisePolicy;
+    private readonly onPause?;
+    private readonly promisePrototype;
+    private readonly promiseRecords;
+    private readonly promises;
+    private readonly asyncTasks;
+    private readonly jobs;
+    private readonly timers;
+    private readonly serializationBuiltinIds;
+    private readonly serializationBuiltinValues;
+    private readonly serializationBuiltinBaselines;
+    private currentTickValue;
+    private nextPromiseId;
+    private nextJobId;
+    private nextTimerId;
+    private nextAsyncTaskId;
+    private mainDoneValue;
+    private pausedValue;
+    private pausedPtrValue;
+    private pausedExecutionValue;
+    private activeJob;
+    constructor(program: number[], options: VmAsyncSessionOptions, internalOptions?: VmAsyncSessionInternalOptions);
+    get paused(): boolean;
+    get pausedPtr(): number | undefined;
+    get pausedExecution(): Execution | null;
+    get activeExecution(): Execution;
+    get debugExecution(): Execution;
+    get currentTick(): number;
+    getSerializableState(): VmAsyncSessionSerializableState;
+    restoreSerializableState(state: VmAsyncSessionSerializableState): void;
+    getDebugFunctionForSerialization(): () => null | DebugCallback;
+    getSerializationBuiltinId(value: unknown): VmAsyncSessionBuiltinId | undefined;
+    getSerializationBuiltinValue(id: VmAsyncSessionBuiltinId): unknown;
+    getSerializationBuiltinMutationReason(value: unknown): string | undefined;
+    getPromiseRecordForSerialization(value: unknown): VmPromiseRecord | undefined;
+    runUntilIdleOrPause(): VmAsyncSessionRunResult;
+    resume(): VmAsyncSessionRunResult;
+    advanceTime(ticks: number): VmAsyncSessionAdvanceResult;
+    sleep(ticks?: unknown, value?: unknown): object;
+    createAsyncFromExecution(request: RuntimeAsyncExecutionRequest): unknown;
+    private readonly getDebugFunction;
+    private registerSerializationBuiltin;
+    private captureSerializationBuiltinBaselines;
+    private createPromiseConstructor;
+    private installGlobals;
+    private resolve;
+    private reject;
+    private then;
+    private initializePromiseObject;
+    private createPromiseRecord;
+    private promiseRecordFor;
+    private resolveRecord;
+    private fulfillRecord;
+    private rejectRecord;
+    private settleRecord;
+    private addReaction;
+    private enqueueReaction;
+    private runMain;
+    private runActiveJob;
+    private runReactionJob;
+    private runAsyncJob;
+    private runAsyncTask;
+    private forgetAsyncTask;
+    private attachAwaitContinuation;
+    private awaitableRecord;
+    private stepableDescriptor;
+    private runExecutionUntilAwait;
+    private runExecution;
+    private result;
+}
+export declare const createVmAsyncSession: (program: number[], options: VmAsyncSessionOptions) => VmAsyncSession;
+export declare const createRestoredVmAsyncSession: (options?: VmAsyncSessionRestoreShellOptions) => VmAsyncSession;
+export {};
