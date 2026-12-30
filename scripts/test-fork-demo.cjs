@@ -17,7 +17,7 @@ const types = {
     '.ttf': 'font/ttf',
 }
 
-async function check(browser, url, fallback) {
+async function check(browser, url, fallback, scoped = false) {
     const context = await browser.newContext({
         serviceWorkers: fallback ? 'block' : 'allow',
         viewport: { width: 1440, height: 900 },
@@ -26,6 +26,15 @@ async function check(browser, url, fallback) {
     const page = await context.newPage()
     page.setDefaultTimeout(15000)
     const errors = []
+    const isolatedWorkers = new Set()
+    if (scoped)
+        page.on('response', response => {
+            const path = new URL(response.url()).pathname
+            if (response.fromServiceWorker() && response.headers()['cross-origin-embedder-policy'] === 'require-corp') {
+                if (path.endsWith('/fork-demo-monaco.js')) isolatedWorkers.add('editor')
+                if (path.includes('/fork-demo-pane.')) isolatedWorkers.add('vm')
+            }
+        })
     page.on('requestfailed', req => console.log('request failed', req.url(), req.failure()?.errorText))
     page.on('pageerror', error => errors.push(error.message))
     page.on('console', msg => {
@@ -66,7 +75,10 @@ async function check(browser, url, fallback) {
             await child.getByText('Waiting on Atomics', { exact: true }).waitFor()
             await input.fill('x'.repeat(1025))
             await button('Submit', parent).click()
-            await parent.locator('.question-prompt').getByText(/Message too long/).waitFor()
+            await parent
+                .locator('.question-prompt')
+                .getByText(/Message too long/)
+                .waitFor()
             await input.fill(message)
             assert.equal(await child.locator('.status-blocked').count(), 1)
             assert.doesNotMatch(await child.locator('pre.result').innerText(), /Child received/)
@@ -87,7 +99,10 @@ async function check(browser, url, fallback) {
             await page.setViewportSize({ width: 1440, height: 900 })
             await preset('basic-fork')
             await preset('shared-fork')
-            await page.locator('.view-line').filter({ hasText: 'Atomics.wait(' }).click({ position: { x: 40, y: 8 } })
+            await page
+                .locator('.view-line')
+                .filter({ hasText: 'Atomics.wait(' })
+                .click({ position: { x: 40, y: 8 } })
             await page.locator('.line-numbers.active-line-number').click()
             await page.locator('.breakpoint-glyph').first().waitFor()
             await button('Run').click()
@@ -142,6 +157,10 @@ if (fork() === 0) {
             await button('Resume').click()
             await page.locator('.state-done').waitFor()
             assert.equal((await panes.first().locator('pre.result').innerText()).trim(), '12 3 100')
+            if (scoped) {
+                assert.deepEqual(isolatedWorkers, new Set(['editor', 'vm']))
+                await verifyScope(page, url)
+            }
         } else assert.equal(await page.locator('option[value=shared-fork]').count(), 0)
 
         await preset('basic-fork')
@@ -197,6 +216,50 @@ if (fork() === 0) {
     }
 }
 
+async function verifyScope(page, url) {
+    const scope = new URL('fork-demo', url).href
+    await page.waitForFunction(async expected => {
+        const registrations = await navigator.serviceWorker.getRegistrations()
+        return (
+            registrations.length === 1 &&
+            registrations[0].scope === expected &&
+            registrations[0].active &&
+            registrations[0].active === navigator.serviceWorker.controller
+        )
+    }, scope)
+    assert(await page.evaluate(() => crossOriginIsolated && typeof SharedArrayBuffer === 'function'))
+}
+
+async function checkMigration(browser, url, useLegacyScript) {
+    const page = await browser.newPage()
+    page.setDefaultTimeout(15000)
+    const sibling = new URL('other.html', url).href
+    try {
+        // Simulate a browser with the old registration at the repository root.
+        useLegacyScript(true)
+        await page.goto(sibling)
+        await page.evaluate(async () => {
+            await navigator.serviceWorker.register('./fork-isolation.js')
+            await navigator.serviceWorker.ready
+        })
+        useLegacyScript(false)
+        await page.goto(url, { waitUntil: 'domcontentloaded' })
+        await page.getByText('Shared workers', { exact: true }).waitFor()
+        await verifyScope(page, url)
+        const response = await page.goto(url + '.html?revisit', { waitUntil: 'domcontentloaded' })
+        assert(response.fromServiceWorker())
+        assert.equal(response.headers()['cross-origin-opener-policy'], 'same-origin')
+        assert.equal(response.headers()['cross-origin-embedder-policy'], 'require-corp')
+        await verifyScope(page, url)
+        await page.goto(sibling)
+        assert(await page.evaluate(() => !crossOriginIsolated && !navigator.serviceWorker.controller))
+        console.log('Scoped service worker passed migration, both URLs and sibling page checks')
+    } finally {
+        useLegacyScript(false)
+        await page.context().close()
+    }
+}
+
 async function unavailableModule(browser, url) {
     const page = await browser.newPage()
     try {
@@ -220,13 +283,24 @@ async function unavailableModule(browser, url) {
 }
 
 async function main() {
+    let legacy = false
     const server = createServer(async (req, res) => {
-        const name = new URL(req.url, 'http://localhost').pathname.slice('/flat-js/'.length)
+        const file = new URL(req.url, 'http://localhost').pathname.slice('/flat-js/'.length)
+        const name = file === 'fork-demo' ? 'fork-demo.html' : file
         if (process.argv.includes('--headers')) {
             res.setHeader('Cross-Origin-Opener-Policy', 'same-origin')
             res.setHeader('Cross-Origin-Embedder-Policy', 'require-corp')
         }
         if (req.url === '/favicon.ico') return res.writeHead(204).end()
+        if (name === 'other.html') return res.writeHead(200, { 'Content-Type': 'text/html' }).end('<title>Other page</title>')
+        if (legacy && name === 'fork-isolation.js') {
+            return res.writeHead(200, { 'Content-Type': 'text/javascript' }).end(`
+                self.addEventListener('fetch', e => {
+                    if (!new URL(e.request.url).pathname.endsWith('/fork-demo.html')) e.stopImmediatePropagation()
+                })
+                importScripts('./coi-serviceworker.js')
+            `)
+        }
         try {
             if (!name || name !== path.basename(name)) throw Error('Bad asset name')
             const content = await readFile(path.join(root, name))
@@ -238,13 +312,19 @@ async function main() {
     })
     server.listen(0, '127.0.0.1')
     await once(server, 'listening')
-    const url = 'http://127.0.0.1:' + server.address().port + '/flat-js/fork-demo.html'
+    const url = 'http://127.0.0.1:' + server.address().port + '/flat-js/fork-demo'
     let browser
     try {
         browser = await chromium.launch()
-        await check(browser, url, false)
-        if (process.argv.includes('--headers')) await unavailableModule(browser, url)
-        else await check(browser, url, true)
+        const headers = process.argv.includes('--headers')
+        await check(browser, url, false, !headers)
+        if (headers) await unavailableModule(browser, url)
+        else {
+            await checkMigration(browser, url, enabled => {
+                legacy = enabled
+            })
+            await check(browser, url + '.html', true)
+        }
     } finally {
         await browser?.close()
         server.close()

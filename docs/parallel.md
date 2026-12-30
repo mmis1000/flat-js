@@ -95,11 +95,13 @@ Wait for every registered worker to attach. A second capture or new registration
 
 ## Fork demo
 
-Build both Wasm modules and run `npm run build-web`. Serve `dist-web/fork-demo.html` over HTTPS or localhost. On an isolated page, **Shared workers** runs each pane in a dedicated worker. Choose **Shared memory + fork()**, click **Run**, type a message in the parent, and click **Submit**. The child prints your message, the parent confirms delivery and both panes finish automatically.
+Open the [live fork demo](https://mmis1000.me/flat-js/fork-demo) or build both Wasm modules and run `npm run dev-web` to open [the local demo](http://localhost:9000/fork-demo). On an isolated page, **Shared workers** runs each pane in a dedicated worker. Choose **Shared memory + fork()**, click **Run**, type a message in the parent, and click **Submit**. The child prints your message, the parent confirms delivery and both panes finish automatically.
 
 The parent writes up to 1,024 UTF-16 code units into a shared `Uint16Array`, publishes the length with `Atomics.store`, then calls `Atomics.notify`. The initial length is −1 so an empty string is a valid message. A child already waiting wakes on submission. A child that reaches `Atomics.wait` later sees the published length and reads the message immediately. The child acknowledges receipt through the parent's pre-fork `waitAsync`. If you choose **Fork here** at the prompt, the first pane to claim the single message slot wins.
 
-The parent holds its shared allocations until the child has attached and acquired its own pins. The child copies the private heap and discards inherited wait registrations. On static hosts, the demo registers a service worker to set isolation headers on the demo and worker scripts. If isolation or shared Wasm is unavailable, **Private copies** runs the ordinary fork examples on the page.
+The parent holds its shared allocations until the child has attached and acquired its own pins. The child copies the private heap and discards inherited wait registrations. If isolation or shared Wasm is unavailable, **Private copies** runs the ordinary fork examples on the page.
+
+For static hosting, run `npm run build-web` and serve `dist-web` over HTTPS or localhost. Hosts that support extensionless URLs can serve `fork-demo.html` at `fork-demo` too. On GitHub Pages, the first visit registers a service worker and reloads once. Its scope is the URL prefix `/flat-js/fork-demo`, covering both page URLs and the VM and Monaco worker entry scripts. It adds the isolation headers to these responses. The Wasm and editor bundles stay at the project root. Visiting the demo also retires its previous project-wide registration.
 
 ## Verification
 

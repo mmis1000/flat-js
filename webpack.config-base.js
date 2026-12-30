@@ -19,7 +19,7 @@ module.exports = (dev = false) => ({
       exprContextCritical: false,
       rules: [
         {
-          test: /(?:coi-serviceworker|fork-isolation)\.js$/,
+          test: /(?:coi-serviceworker|fork-isolation|fork-demo-monaco)\.js$/,
           type: 'asset/resource',
           generator: { filename: '[name][ext]' },
         },
