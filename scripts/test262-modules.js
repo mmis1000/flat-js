@@ -6,10 +6,11 @@ const fs = require('node:fs')
 const path = require('node:path')
 const vm = require('node:vm')
 const TestStream = require('test262-stream')
-const { compile } = require('../lib/compiler')
+const native = process.argv.includes('--native-compiler')
+const { compile, compileModule } = require('./compiler-backend.cjs').compilerBackend(native)
 const { nativeAwait, registerRealmAwait } = require('../lib/runtime')
 
-const { compileModule, createModuleLoader } = require('../lib/modules')
+const { createModuleLoader } = require('../lib/modules')
 const root = path.resolve(__dirname, '../node_modules/test262')
 const moduleDirectories = /^test[/\\]language[/\\](?:module-code|import|export|expressions[/\\](?:dynamic-import|import\.meta))[/\\]/
 const isModuleTest = test => test.attrs.flags.module || moduleDirectories.test(test.file)
@@ -31,6 +32,7 @@ async function execute(test) {
     const context = createTestRealm(test)
     const globalThis = context
     const options = {
+        compiler: native ? { compile, compileModule } : undefined,
         globalThis,
         resolve(specifier, from, request) {
             const target = path.resolve(path.dirname(from), specifier)
@@ -134,7 +136,7 @@ async function check(test) {
 
 async function main() {
     process.on('unhandledRejection', onRejection)
-    const paths = process.argv.slice(2)
+    const paths = process.argv.slice(2).filter(arg => arg !== '--native-compiler')
     if (paths[0] === '--class-elements') {
         paths.shift()
         for (const kind of ['statements', 'expressions']) {

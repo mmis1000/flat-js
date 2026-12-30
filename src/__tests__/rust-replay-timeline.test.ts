@@ -1,5 +1,4 @@
-import * as fs from 'fs'
-import * as path from 'path'
+import { rustModules } from './rust-web-modules'
 import { createSimulationSession } from '../../web/game/sim'
 import { resetVmMathRandom, vmMathRandom } from '../../web/vm-deterministic-math'
 import { createRustSession } from '../../web/rust-host'
@@ -36,8 +35,7 @@ for (let i = 0; i < 3; i++) {
 `
 
 test('RustReplayPlayer scrubs backward and forward with exact sim, output, and VM scopes', async () => {
-    const wasmBytes = fs.readFileSync(path.resolve(__dirname, '../../lib/wasm-lab/core-rust-linear.wasm'))
-    const wasmModule = await WebAssembly.compile(wasmBytes)
+    const { wasm: wasmModule } = rustModules
 
     resetVmMathRandom()
     const { sim, runner } = createSimulationSession({ stageMode: 'default' })
@@ -51,7 +49,7 @@ test('RustReplayPlayer scrubs backward and forward with exact sim, output, and V
         }
     }
 
-    const session = createRustSession(wasmModule, {
+    const session = createRustSession(rustModules, {
         setup: HOST_SETUP,
         functions: {
             random: ctx => {

@@ -1,5 +1,4 @@
-import { readFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { rustModules, vmBytes as bytes } from './rust-web-modules'
 import { runInNewContext } from 'node:vm'
 import { compile } from '../compiler'
 import { BREAKPOINT, Breakpoints, SourceStops } from '../../web/breakpoints'
@@ -7,15 +6,14 @@ import { sourceFile } from '../../web/module-project'
 import { createRustSession } from '../../web/rust-host'
 import { linkAndLoadRustModules, RustVmSession, VM_STATUS, type VmStepStatus } from '../../web/rust-vm-adapter'
 
-const bytes = readFileSync(join(__dirname, '../../lib/wasm-lab/core-rust-linear.wasm'))
-const wasm = new WebAssembly.Module(bytes)
+const { wasm } = rustModules
 
 test('arena sessions accept Wasm modules and instances created in another realm', () => {
     const foreign: WebAssembly.Module = runInNewContext('new WebAssembly.Module(bytes)', { bytes })
     const instance: WebAssembly.Instance = runInNewContext('new WebAssembly.Instance(foreign)', { foreign })
     const api = { functions: {}, setup: '(_, publish) => publish("answer", 42)' }
-    const a = createRustSession(foreign, api)
-    const b = createRustSession(foreign, api)
+    const a = createRustSession({ ...rustModules, wasm: foreign }, api)
+    const b = createRustSession({ ...rustModules, wasm: foreign }, api)
     const c = new RustVmSession(instance)
     try {
         expect(c.exp.memory).toBe(instance.exports.memory)
@@ -35,7 +33,7 @@ test('arena sessions accept Wasm modules and instances created in another realm'
 })
 
 test('bare arena sessions retain their own memory and host setup', () => {
-    const make = (n: number) => createRustSession(wasm, {
+    const make = (n: number) => createRustSession(rustModules, {
         functions: { value(ctx) { ctx.returnNumber(n) } },
         setup: '(host, publish) => publish("answer", host.value)',
     })
@@ -82,7 +80,7 @@ function project() {
     files[1].breakpoints = [2]
     const log: number[] = []
     let barrier = false
-    const vm = createRustSession(wasm, {
+    const vm = createRustSession(rustModules, {
         functions: {
             report(ctx) {
                 const n = ctx.argNumber(0)
@@ -178,7 +176,7 @@ test.each(['play', 'step', 'step in'])('source stops agree with individual steps
 })
 
 test.each(['extra', 'module'])('a main program replaces debugger locations from a previous %s', kind => {
-    const vm = new RustVmSession(wasm)
+    const vm = new RustVmSession(wasm, rustModules.compiler)
     const name = 'main.js'
     const source = 'var first = 1;\n++first'
     const files = [sourceFile(name, source)]
@@ -217,7 +215,7 @@ test.each(['extra', 'module'])('a main program replaces debugger locations from 
 })
 
 test('failed source stop uploads can be retried or replaced', () => {
-    const vm = new RustVmSession(wasm)
+    const vm = new RustVmSession(wasm, rustModules.compiler)
     const name = 'test.js'
     const source = '1 + 2'
     const [words, info] = compile(source, { range: true })
@@ -253,7 +251,7 @@ test('a rejected breakpoint edit keeps the last accepted stop table until retry'
 })
 
 test('a breakpoint stops within one range and a new program drops stale locations', () => {
-    const vm = createRustSession(wasm, { functions: {}, setup: '() => {}' })
+    const vm = createRustSession(rustModules, { functions: {}, setup: '() => {}' })
     const source = 'var x = 3; x++'
     const [words, info] = compile(source, { range: true })
     try {

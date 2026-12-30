@@ -2,6 +2,21 @@
 
 Generated: 2026-04-28
 
+## Compiler comparison on 2026-12-30
+
+The Rust VM ran all 45,158 language scenarios and 1,377 Annex B scenarios with both compilers. All passed with identical phases. The JavaScript runtime checked 44,354 language scenarios per compiler on Node 26.15.1 with immutable buffers enabled.
+
+| Compiler | Passed within the default worker limit | Timed out | Skipped | Passed including individual reruns |
+|---|---:|---:|---:|---:|
+| TypeScript | 44,342 | 12 | 0 | 44,354 |
+| Native Rust | 44,343 | 11 | 0 | 44,354 |
+
+These runs were consecutive, with no concurrent builds. Ten comment and regexp timeouts were shared. The reference also timed out on the strict scenarios of `comments/S7.4_A6.js` and `statements/switch/tco-case-body-dflt.js`. The native run timed out on the strict scenario of `expressions/tagged-template/tco-call.js`. Both tail-call files passed individually with the usual ten-second worker limit on both compilers. The comment and regexp files passed through the same `check` function in `scripts/test262-modules.js` without the language runner's worker watchdog.
+
+During concurrent builds, the same suite had 18 timeouts with TypeScript and 24 with Rust. Every interrupted scenario passed in isolation. The separate module suite passed 2,574 scenarios with both compilers.
+
+Use `--native-compiler` with either JavaScript runner to select the Rust compiler. The [compiler plan](native-shrinkable-compiler-plan.md#5-execution-and-verification) describes the Rust VM differential run.
+
 ## Language scan on 2026-12-16
 
 The pinned Test262 language tree ran on Node 26.15.0 with `node --js-immutable-arraybuffer scripts/test262-language.js` after `npm run build`. Four workers run the Flat JS compiler and runtime in fresh realms with host harness helpers. The runner checks the error phase and type for negative tests. It terminates a worker after ten seconds per scenario. These counts use scenarios, while the May summary below grouped script failures by file.

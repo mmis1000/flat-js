@@ -1,6 +1,7 @@
 import { describeProgram, type Bytecode } from './bytecode'
 import { bytesToText, decode, decodeThrown, encode, GuestError, textToBytes, type Encoded, type Parcel } from './codec'
 import type { Compiler } from './compiler'
+import { linkedCompiler } from './native-compiler'
 import {
     checksum, damaged, encodeSource, instantiate, instantiateFrom, loadImage, prepare, Program, readIo, findPrivateNames, readSource, readText, saveImage, VM, VmStatus, writeMessage, writeText, writeWords,
     type Prepared, type VmExports,
@@ -55,6 +56,8 @@ export interface SessionOptions {
     parallel?: ParallelAgent
     /** Turns source into bytecode. Without it the session runs only bytecode, and has no `eval`. */
     compiler?: Compiler
+    /** Compile in a VM built with the compiler feature. */
+    compileInVm?: boolean
     /** Whether guest code may use `eval` and `new Function`. Default: true */
     allowEval?: boolean
     /** Web globals to define. `true` stands for all of them. Default: none */
@@ -206,6 +209,7 @@ export class Session {
     /** A sync pump may first run an older asynchronous job with its own AbortSignal. */
     #syncJob?: Job
     #dead: SessionError | undefined
+    #linkedCompiler?: Compiler
     readonly #options: SessionOptions
     readonly #limits: Required<Limits>
     /** The modules of each realm: the main one, and one for every `ShadowRealm` that imported something */
@@ -335,6 +339,12 @@ export class Session {
 
     #applyLimits(vm: VmExports) {
         const { callDepth, memoryBytes, operationUnits } = this.#limits
+        if (this.#options.compileInVm) {
+            if (!vm.vm_internal_compiler) throw new TypeError('compileInVm requires a VM built with the compiler feature')
+            this.#linkedCompiler = linkedCompiler(vm)
+        }
+        vm.vm_internal_compiler?.(VM, this.#options.compileInVm && this.#options.allowEval !== false ? 1 : 0,
+            Math.min(this.#limits.sourceLength, 0xffff_ffff))
         vm.vm_set_limits(VM, callDepth, Math.min(memoryBytes, 0xffff_ffff), operationUnits)
     }
 
@@ -493,9 +503,10 @@ export class Session {
     }
 
     #compilerFor(source: string): Compiler {
-        if (!this.#options.compiler) throw new Error('The session has no compiler and only runs bytecode')
+        const compiler = this.#linkedCompiler ?? this.#options.compiler
+        if (!compiler) throw new Error('The session has no compiler and only runs bytecode')
         if (source.length > this.#limits.sourceLength) throw new RangeError('The source is too long')
-        return this.#options.compiler
+        return compiler
     }
 
     #hooksOf(realm: number): ModuleHooks {

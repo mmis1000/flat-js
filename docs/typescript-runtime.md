@@ -91,6 +91,7 @@ loader.import('main').then(namespace => console.log(namespace.n)) // 1
 
 | Property of `host` | |
 |---|---|
+| `compiler` | Optional `{ compile, compileModule }` for scripts, eval and dependencies. For the [native compiler](compiler.md#native-compiler), use `{ compile: nativeCompile(wasm), compileModule: nativeModule(wasm) }` from `flat-js-next/embed/native-compiler`. |
 | `load(id, request)` | Returns the source, a [`CompiledModule`](compiler.md#compilemodule), or `{ default: value }` for data of the host such as JSON. It is synchronous, so fetch the files first. |
 | `resolve(specifier, referrer, request)` | Returns the ID of a dependency. By default that is the specifier. Modules are cached by ID, so put import attributes that matter into it. |
 | `globalThis` | Global object of the modules, by default the one of the host |

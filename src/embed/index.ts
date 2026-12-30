@@ -4,6 +4,7 @@ import { Session, type SessionOptions } from './session'
 
 export * from './runtime'
 export { compiler }
+export { createNativeCompiler } from './native-compiler'
 
 export type CreateOptions = Omit<SessionOptions, 'compiler'> & { compiler?: SessionOptions['compiler'] | null }
 

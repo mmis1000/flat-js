@@ -7,10 +7,55 @@ The compiler turns JavaScript into flat bytecode. Both VMs run the same bytecode
 | [`compile`](#compile) | `[program, debugInfo]` | scripts in the TypeScript runtime |
 | [`compileModule`](#compilemodule) | `CompiledModule` | modules in the TypeScript runtime |
 | [`compiler`](#the-compiler-of-the-embedding-api) | `Bytecode` | the Rust VM |
+| [`createNativeCompiler`](#native-compiler) | `Bytecode`, synchronously | the Rust VM with a WebAssembly compiler |
 | [`createWorkerCompiler`](#createworkercompiler) | `Bytecode`, in a promise | the Rust VM, for untrusted source |
 | [CLI](#cli) | a file | the TypeScript runtime, in a build |
 
 If you only call `session.evaluate(source)`, you need none of them, because a session compiles source itself.
+
+## Native compiler
+
+Pass a compiled WebAssembly module to `createNativeCompiler` and use the resulting synchronous compiler in `createSession` or `restoreSession`. The default session still uses the TypeScript compiler. A native session can run without loading TypeScript or Acorn.
+
+```js
+const { readFileSync } = require('node:fs')
+const { createSession, createNativeCompiler } = require('flat-js-next/embed')
+const bytes = readFileSync(require.resolve('flat-js-next/wasm/compiler'))
+const compiler = createNativeCompiler(new WebAssembly.Module(bytes))
+const session = createSession({ compiler })
+try {
+    console.log(session.evaluateSync('let x = 41; eval("x + 1")')) // 42
+} finally {
+    session.close()
+}
+```
+
+For a browser bundle, import `Session` from `flat-js-next/embed/runtime` and `createNativeCompiler` from `flat-js-next/embed/native-compiler`. Serve the VM and compiler files with the `application/wasm` media type. The two imports keep the default parser out of the bundle.
+
+```ts
+import { Session } from 'flat-js-next/embed/runtime'
+import { createNativeCompiler } from 'flat-js-next/embed/native-compiler'
+
+async function main() {
+    const wasm = await WebAssembly.compileStreaming(fetch('/core-rust-linear.wasm'))
+    const compiler = createNativeCompiler(await WebAssembly.compileStreaming(fetch('/flat-js-compiler.wasm')))
+    const session = new Session({ wasm, compiler })
+    try {
+        console.log(session.evaluateSync('6 * 7')) // 42
+    } finally {
+        session.close()
+    }
+}
+main()
+```
+
+In a checkout, `npm run build:rust-compiler` builds the full binary. Adding `-- --slim` also builds a script-only binary. The [Rust compiler guide](../crates/flat-js-compiler/README.md) lists feature flags and the native CLI.
+
+To link the compiler into one VM, run `npm run build:rust-vm -- --compiler`. Supply the compiled `lib/wasm-lab/core-rust-compiler.wasm` as `wasm` and set `compileInVm: true`. The linked compiler takes precedence over `compiler` and handles guest eval requests internally. `allowEval: false` disables guest code generation.
+
+Temporary allocations in the linked compiler count toward the session’s `memoryBytes` limit. The compiler releases the input before packing the result. The adapter releases the result before returning or reporting a syntax error.
+
+Native compilation is synchronous. The session checks source length. A worker compiler supports independent cancellation and time limits. Native syntax errors expose one-based `line` and `column` fields. Their wording can differ from the default compiler.
 
 ## Which source it accepts
 

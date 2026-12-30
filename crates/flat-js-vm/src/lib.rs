@@ -12,6 +12,8 @@ mod bridge;
 mod text;
 pub mod builtins;
 pub mod bytecode;
+#[cfg(feature = "compiler")]
+pub use flat_js_compiler as compiler;
 pub mod debug;
 pub mod heap;
 mod index;
@@ -54,6 +56,8 @@ struct VmSlot {
     vm: Vm,
     io_buf: Vec<u8>,
     debug_steps: u32,
+    #[cfg(feature = "compiler")]
+    compiler_limit: Option<usize>,
     /// See `vm_portable`
     inputs: Vec<Vec<u8>>,
 }
@@ -80,6 +84,8 @@ pub extern "C" fn vm_new() -> u32 {
             vm: Vm::new(),
             io_buf: Vec::new(),
             debug_steps: 0,
+            #[cfg(feature = "compiler")]
+            compiler_limit: Some(5_000_000),
             inputs: Vec::new(),
         };
         let id = table.iter().position(Option::is_none).unwrap_or(table.len());
@@ -302,7 +308,27 @@ pub extern "C" fn vm_step(handle: u32, fuel: u32) -> i32 {
     }
 }
 
+#[cfg(feature = "compiler")]
+#[no_mangle]
+pub extern "C" fn vm_internal_compiler(handle: u32, enabled: u32, max_units: u32) {
+    unsafe {
+        if let Some(slot) = get_slot_mut(handle) {
+            slot.compiler_limit = (enabled != 0).then_some(max_units as usize);
+        }
+    }
+}
+
+#[cfg(feature = "compiler")]
+fn complete_compile(slot: &mut VmSlot, result: StepResult) -> StepResult {
+    if let (Some(limit), StepResult::CompileRequest) = (slot.compiler_limit, &result) {
+        return slot.vm.compile_pending(limit);
+    }
+    result
+}
+
 fn step_status(slot: &mut VmSlot, result: StepResult) -> i32 {
+    #[cfg(feature = "compiler")]
+    let result = complete_compile(slot, result);
     match result {
         StepResult::Done(v) => {
             slot.vm.last_result = v;
@@ -889,7 +915,14 @@ pub extern "C" fn vm_gc_live_count(handle: u32) -> u32 {
 pub extern "C" fn vm_drain_microtasks(handle: u32, fuel: u32) -> i32 {
     unsafe {
         match get_slot_mut(handle) {
-            Some(slot) => match { limits::start_slice(); if !slot.vm.resume_wait() { return STATUS_WAITING; } slot.vm.drain_microtasks(fuel) } {
+            Some(slot) => match {
+                limits::start_slice();
+                if !slot.vm.resume_wait() { return STATUS_WAITING; }
+                let result = slot.vm.drain_microtasks(fuel);
+                #[cfg(feature = "compiler")]
+                let result = complete_compile(slot, result);
+                result
+            } {
                 StepResult::Done(_) => STATUS_DONE,
                 StepResult::Yielded => STATUS_YIELD_FUEL,
                 StepResult::HostCall(vm::HOST_ID_TIME) => STATUS_TIME_REQUEST,

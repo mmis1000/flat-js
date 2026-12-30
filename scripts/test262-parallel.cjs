@@ -81,7 +81,7 @@ function createCluster({ exp, arena, closing }, h, text, reply, data) {
         const { port1, port2 } = new MessageChannel()
         const signal = new Int32Array(new SharedArrayBuffer(8))
         const worker = new Worker(require.resolve('./test262-rust.cjs'), {
-            workerData: { module: data.module, arena, agent, source, parent: { port: port2, signal, read: 1 } },
+            workerData: { compare: data.compare, compiler: data.compiler, module: data.module, arena, agent, source, parent: { port: port2, signal, read: 1 } },
             transferList: [port2],
         })
         const child = { agent, worker, port: port1, signal, read: 0 }

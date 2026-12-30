@@ -26,7 +26,8 @@ if (parentPort) {
 }
 
 async function main() {
-    const paths = process.argv.slice(2)
+    const native = process.argv.includes('--native-compiler')
+    const paths = process.argv.slice(2).filter(arg => arg !== '--native-compiler')
     if (!paths.length) paths.push('test/language')
     const stream = new TestStream(path.resolve(__dirname, '../node_modules/test262'), { paths, omitRuntime: true })
     const files = new Set()
@@ -44,7 +45,7 @@ async function main() {
                     unsupported++
                     continue
                 }
-                worker ??= new Worker(__filename)
+                worker ??= new Worker(__filename, { argv: native ? ['--native-compiler'] : [] })
                 const error = await new Promise(resolve => {
                     const timeout = setTimeout(() => resolve('Timed out'), 10000)
                     const finish = value => {

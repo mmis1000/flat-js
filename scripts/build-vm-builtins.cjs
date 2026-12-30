@@ -2,7 +2,6 @@
 
 const fs = require('node:fs')
 const path = require('node:path')
-const { compile } = require('../lib/compiler')
 const { checkBuiltins } = require('./check-vm-builtins.cjs')
 
 const dir = path.resolve(__dirname, '../crates/flat-js-vm/builtins-js')
@@ -39,7 +38,13 @@ if (problemCount > 0) process.exit(1)
 const outPath = path.resolve(__dirname, '../crates/flat-js-vm/src/precompiled_builtins.bin')
 
 // Snapshots refer to variables by name
-const [words, { functions }] = compile(sources.join('\n'), { preserveRuntimeBindingNames: true })
+const source = sources.join('\n')
+if (require.main !== module) {
+    module.exports = source
+    return
+}
+const { compile } = require('./compiler-backend.cjs').compilerBackend()
+const [words, { functions }] = compile(source, { preserveRuntimeBindingNames: true })
 
 // Read by `Vm::boot_precompiled_builtins`: one little-endian i32 per word
 const bytes = Buffer.alloc(words.length * 4)

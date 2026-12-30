@@ -6,6 +6,8 @@ import { RealmField, getRealmIntrinsics, markVmOwned, SCOPE_STATIC_SLOTS, SCOPE_
 export { compileModule, type CompiledModule, type ModuleRequest }
 export type ModuleNamespace = Readonly<Record<string, any>>
 export type ModuleHost = {
+    /** Supply both front ends for imports, scripts, and runtime evaluation. */
+    compiler?: { compile: typeof compile, compileModule: typeof compileModule }
     globalThis?: object
     resolve?: (specifier: string, referrer: string, request: ModuleRequest) => string
     load: (id: string, request?: ModuleRequest) => string | CompiledModule | { default: unknown }
@@ -161,7 +163,7 @@ export class ModuleRecord {
             Object.defineProperty(env, local, { get: () => read(binding) })
         }
         if (restoring) return
-        const execution = loader.host.createExecution?.(this) ?? getExecution(this.compiled.program, 0, loader.globalThis, [env], undefined, [], undefined, compile)
+        const execution = loader.host.createExecution?.(this) ?? getExecution(this.compiled.program, 0, loader.globalThis, [env], undefined, [], undefined, loader.host.compiler?.compile ?? compile)
         while (execution[Fields.ptr] !== this.compiled.bodyOffset) {
             if (execution[Fields.step]()[Fields.done]) throw new Error('Missing module body boundary')
         }
@@ -226,12 +228,12 @@ export class ModuleLoader {
             const input = this.host.load(id, request)
             if (input == null) throw new TypeError('Cannot load module ' + id)
             if (typeof input === 'object' && 'default' in input) {
-                const compiled = compileModule('')
+                const compiled = (this.host.compiler?.compileModule ?? compileModule)('')
                 compiled.exports.set('default', 'default')
                 record = new ModuleRecord(id, compiled)
                 record.synthetic = input
             } else {
-                record = new ModuleRecord(id, typeof input === 'string' ? compileModule(input) : input)
+                record = new ModuleRecord(id, typeof input === 'string' ? (this.host.compiler?.compileModule ?? compileModule)(input) : input)
             }
             this.records.set(id, record)
         }
@@ -391,6 +393,7 @@ export class ModuleLoader {
     }
 
     compileScript(source: string) {
+        if (this.host.compiler) return this.host.compiler.compile(source, { evalMode: true })[0]
         validateScript(source)
         return compile(source, { evalMode: true })[0]
     }
@@ -399,7 +402,7 @@ export class ModuleLoader {
         const program = typeof source === 'string' ? this.compileScript(source) : source
         const env = Object.create(null)
         this.installImports(env, id)
-        return run(program, 0, this.globalThis, [env], undefined, [], compile, undefined, undefined, this.globalThis)
+        return run(program, 0, this.globalThis, [env], undefined, [], this.host.compiler?.compile ?? compile, undefined, undefined, this.globalThis)
     }
 }
 

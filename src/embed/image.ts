@@ -18,6 +18,7 @@ export interface VmExports {
     vm_format_result(vm: number): number
     vm_format_error(vm: number): number
     vm_format_vm_error(vm: number): number
+    vm_internal_compiler?(vm: number, enabled: number, maxUnits: number): void
     vm_compile_source(vm: number): number
     vm_compile_flags(vm: number): number
     vm_compile_body_start(vm: number): number

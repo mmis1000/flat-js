@@ -153,12 +153,10 @@ import Monaco from './components/monaco.vue'
 import RustDebugger from './components/rust-debugger.vue'
 import { useWorkspace } from './workspace'
 import { entryName, sourceFile, SourceFile } from './module-project'
-import { compile } from '../src'
 import type { DebugInfo } from '../src/compiler'
 import { getProgramFunctionSpans, getProgramSource } from '../src/compiler/shared'
 import {
     linkAndLoadRustModules,
-    loadRustVmModule,
     RustDebugBinding,
     RustDebugScope,
     RustVmSession,
@@ -168,7 +166,8 @@ import {
 import { listFrames, type ListedFrame } from './rust-debug-frames'
 import { createRustSession, restoreRustSession, type RustHostApi } from './rust-host'
 import { loadPane, loadRepl, savePane, saveRepl, type SavedRepl } from './rust-repl-storage'
-import wasmUrl from '../lib/wasm-lab/core-rust-linear.wasm'
+import { loadRustModules } from './rust-wasm'
+import type { RustModules } from './rust-host'
 
 type State = 'play' | 'paused' | 'idle'
 
@@ -310,7 +309,7 @@ export default defineComponent({
             highlights: [] as [number, number, number, number][],
             highlighted: '',
             selectedSnippetId: REPL_SNIPPETS[0].id,
-            wasmModule: null as WebAssembly.Module | null,
+            rustModules: null as RustModules | null,
             /** The VM of the page. Scripts and the REPL share it, and only `resetVm` replaces it. */
             session: null as RustVmSession | null,
             /** Until the saved state is back */
@@ -546,12 +545,12 @@ export default defineComponent({
         },
         /** Save the VM and the texts. Called whenever the VM comes to rest. */
         saveVm() {
-            const { session, wasmModule } = this
+            const { session, rustModules } = this
             if (this.state === 'idle') this.syncDebuggerPanels()
             this.saveProblem = this.crashed ? 'The VM crashed' : ''
             if (this.crashed) return
             try {
-                this.image = session && wasmModule ? markRaw(session.snapshot(wasmModule, this.state === 'idle')) : undefined
+                this.image = session && rustModules ? markRaw(session.snapshot(rustModules.wasm, this.state === 'idle')) : undefined
             } catch (err) {
                 this.saveProblem = String(err)
                 return
@@ -620,8 +619,8 @@ export default defineComponent({
                 this.result += `[The saved VM can not be restored, so this is a new one: ${err instanceof Error ? err.message : err}]\n`
             }
         },
-        async loadWasm(): Promise<WebAssembly.Module> {
-            return this.wasmModule ??= markRaw(await loadRustVmModule(wasmUrl))
+        async loadWasm(): Promise<RustModules> {
+            return this.rustModules ??= markRaw(await loadRustModules())
         },
         hostApi(): RustHostApi {
             const print: RustHostHandler = ctx => {
@@ -914,9 +913,10 @@ export default defineComponent({
                 this.replText = ''
             }
         },
-        compileReplInput(text: string): number[] {
-            const options = this.state === 'paused' && this.session
-                ? this.session.frameCompileOptions(this.selectedFrameIndex) : { evalMode: true }
+        compileReplInput(text: string, session: Pick<RustVmSession, 'compiler' | 'frameCompileOptions'>): number[] {
+            const { compile } = session.compiler
+            const options = this.state === 'paused'
+                ? session.frameCompileOptions(this.selectedFrameIndex) : { evalMode: true }
             try {
                 const [words] = compile(text, options)
                 return words
@@ -942,36 +942,30 @@ export default defineComponent({
             this.replHistoryIdx = -1
             this.result += '> ' + text + '\n'
 
-            let evalWords: number[]
-            try {
-                evalWords = this.compileReplInput(text)
-            } catch (err) {
-                this.result += String(err) + '\n'
-                return
+            const paused = this.state === 'paused' && this.session
+            if (!paused) {
+                this.flushSave()
+                this.runId++
+                this.state = 'play'
             }
-
-            // When paused in debugger, evaluate in the selected call frame
-            if (this.state === 'paused' && this.session) {
+            const run = this.runId
+            try {
+                const rs = paused || await this.getSession()
+                if (this.runId !== run) return
+                let evalWords: number[]
                 try {
-                    const outcome = this.session.evalInFrame(this.selectedFrameIndex, evalWords)
-                    if (outcome.ok) {
-                        this.result += outcome.value + '\n'
-                    } else {
-                        this.result += outcome.error + '\n'
-                    }
-                } finally {
+                    evalWords = this.compileReplInput(text, rs)
+                } catch (err) {
+                    this.result += String(err) + '\n'
+                    return
+                }
+                if (paused) {
+                    const outcome = rs.evalInFrame(this.selectedFrameIndex, evalWords)
+                    this.result += (outcome.ok ? outcome.value : outcome.error) + '\n'
                     this.syncDebuggerPanels()
                     this.saveVm()
+                    return
                 }
-                return
-            }
-
-            this.flushSave()
-            const run = ++this.runId
-            this.state = 'play'
-            try {
-                const rs = await this.getSession()
-                if (this.runId !== run) return
                 const loadSt = rs.loadExtraProgram(
                     evalWords,
                     getProgramSource(evalWords),
@@ -995,8 +989,9 @@ export default defineComponent({
                 }
             } catch (err) {
                 this.printError(err)
+            } finally {
+                if (!paused) this.rest(run)
             }
-            this.rest(run)
         },
     },
 })

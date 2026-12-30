@@ -1,7 +1,8 @@
 import { compile } from '../compiler'
 import { Fields, getExecution, getScopeDebugEntries } from '../runtime'
 import { createHostRegistry, restoreExecution, snapshotExecution, snapshotVmAsyncSession, restoreVmAsyncSession } from '../serialization'
-import { linkProject, sourceFile, snapshotExample, timerExample } from '../../web/module-project'
+import { sourceFile, snapshotExample, timerExample } from '../../web/module-project'
+import { linkProject } from '../../web/link-project'
 import { createSnapshotProject, packProject, unpackProject } from '../../web/snapshot-project'
 
 function setup() {

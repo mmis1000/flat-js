@@ -1,0 +1,53 @@
+[package]
+name = "flat-js-compiler"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.100"
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+flat-js-bytecode = { path = "../flat-js-bytecode" }
+oxc_allocator = "0.165.1"
+oxc_ast = "0.165.1"
+oxc_parser = "0.165.1"
+oxc_span = "0.165.1"
+oxc_syntax = { version = "0.165.1", features = ["to_js_string"] }
+oxc_semantic = "0.165.1"
+
+[features]
+default = [
+  "modules",
+  "debug-info",
+  "eval-context",
+  "decorators",
+  "resources",
+  "annexb",
+  "function-table",
+]
+modules = []
+debug-info = []
+eval-context = []
+decorators = []
+resources = []
+annexb = []
+function-table = []
+wasm = []
+cli = []
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.release-small]
+inherits = "release"
+opt-level = "z"
+
+[[bin]]
+name = "flat_js_compile"
+path = "src/bin/flat_js_compile.rs"
+required-features = ["cli"]

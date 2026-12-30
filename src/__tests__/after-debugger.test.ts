@@ -1,12 +1,10 @@
-import { readFileSync } from 'fs'
-import { join } from 'path'
+import { rustModules } from './rust-web-modules'
 import { compile } from '../compiler'
 import { Fields, getExecution } from '../runtime'
 import { sourceFile } from '../../web/module-project'
 import { createRustSession } from '../../web/rust-host'
 import { linkAndLoadRustModules, VM_STATUS } from '../../web/rust-vm-adapter'
 
-const wasm = new WebAssembly.Module(readFileSync(join(__dirname, '../../lib/wasm-lab/core-rust-linear.wasm')))
 const DEBUGGER = 'debugger'
 
 /** The text at the place where each stop leaves the program, with `null` for internal code */
@@ -28,7 +26,7 @@ function stops(code: string): { js: (string | null)[], rust: (string | null)[] }
     }
 
     const rust: (string | null)[] = []
-    const session = createRustSession(wasm, { functions: {}, setup: '() => {}' })
+    const session = createRustSession(rustModules, { functions: {}, setup: '() => {}' })
     session.setDebugEnabled(true)
     const { order, progMap } = linkAndLoadRustModules(session, [sourceFile('main.js', code)], 'main.js')
     session.moduleStartEvaluate(order[0].vmModId)

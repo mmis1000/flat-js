@@ -8,10 +8,16 @@ description = "Linear-memory WebAssembly / Rust execution backend for flat-js"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+flat-js-compiler = { path = "../flat-js-compiler", optional = true, default-features = false, features = ["eval-context", "debug-info", "annexb", "modules", "resources", "decorators", "wasm"] }
+flat-js-bytecode = { path = "../flat-js-bytecode" }
 regress = { path = "../regress", default-features = false, features = ["std", "utf16"] }
 unicode-normalization = "0.1"
 
+[build-dependencies]
+flat-js-bytecode = { path = "../flat-js-bytecode" }
+
 [features]
+compiler = ["dep:flat-js-compiler"]
 parallel = []
 default = []
 unicode-full = ["regress/utf16"]

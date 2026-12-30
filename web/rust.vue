@@ -281,7 +281,6 @@ import type { Expansion } from './components/rust-debugger-expansion'
 import GameCanvas from './components/game-canvas.vue'
 import { useWorkspace } from './workspace'
 import { arenaExample, entryName, sourceFile } from './module-project'
-import { compile } from '../src'
 import type { DebugInfo } from '../src/compiler'
 import { createSimulationSession, Sim, SimulationRunner, StageMode, TICKS_PER_SECOND } from './game/sim'
 import { CODE_SNIPPETS, CodeSnippet } from './game/code-snippets'
@@ -291,7 +290,6 @@ import { createRustSession } from './rust-host'
 import {
     linkAndLoadRustModules,
     LoadedRustModule,
-    loadRustVmModule,
     RustDebugBinding,
     RustDebugScope,
     RustVmSession,
@@ -299,7 +297,8 @@ import {
 } from './rust-vm-adapter'
 import { listFrames, type ListedFrame } from './rust-debug-frames'
 import { RustReplayPlayer, RustReplayRecorder } from './rust-replay-timeline'
-import wasmUrl from '../lib/wasm-lab/core-rust-linear.wasm'
+import { loadRustModules } from './rust-wasm'
+import type { RustModules } from './rust-host'
 
 type State = 'play' | 'paused' | 'idle'
 
@@ -350,7 +349,7 @@ export default defineComponent({
             sim: null as Sim | null,
             simRunner: null as SimulationRunner | null,
             session: null as RustVmSession | null,
-            wasmModule: null as WebAssembly.Module | null,
+            rustModules: null as RustModules | null,
             /** >1 shortens wait between sim/VM steps (wall-clock); scales runExecution waitTick delays. */
             gameSpeedMultiplier: 1,
             /** Stage preset for the current run. */
@@ -613,7 +612,7 @@ export default defineComponent({
             )
         },
         enterReplayMode(): boolean {
-            if (!this.replayRecorder || !this.session || !this.sim || !this.wasmModule) {
+            if (!this.replayRecorder || !this.session || !this.sim || !this.rustModules) {
                 return false
             }
             const trace = this.replayRecorder.finish(
@@ -626,7 +625,7 @@ export default defineComponent({
             this.replayRecorder = null
             if (!trace || trace.frames.length === 0) return false
 
-            const player = markRaw(new RustReplayPlayer(this.wasmModule, trace))
+            const player = markRaw(new RustReplayPlayer(this.rustModules.wasm, trace))
             this.replayPlayer = player
             this.progMap = markRaw(trace.progMap)
             this.replayMaxFrame = Math.max(0, player.frameCount - 1)
@@ -723,9 +722,9 @@ export default defineComponent({
             this.runTotalSteps = 0
             this.runStepsSinceCheckpoint = 0
             try {
-                if (!this.wasmModule) {
-                    this.result += 'Loading Rust WASM VM...\n'
-                    this.wasmModule = await loadRustVmModule(wasmUrl)
+                if (!this.rustModules) {
+                    this.result += 'Loading Rust compiler and VM...\n'
+                    this.rustModules = markRaw(await loadRustModules())
                     this.result = ''
                 }
                 const { sim, runner } = createSimulationSession({ stageMode: this.stageMode })
@@ -739,7 +738,7 @@ export default defineComponent({
                     if (liveSession) this.recordReplayCheckpoint(liveSession, sim)
                 }
 
-                const session = createRustSession(this.wasmModule, {
+                const session = createRustSession(this.rustModules, {
                     setup: HOST_SETUP,
                     functions: {
                         random: ctx => {
@@ -1159,7 +1158,7 @@ export default defineComponent({
 
             let evalWords: number[]
             try {
-                [evalWords] = compile(text, session.frameCompileOptions(this.selectedFrameIndex))
+                [evalWords] = session.compiler.compile(text, session.frameCompileOptions(this.selectedFrameIndex))
             } catch (err) {
                 this.result += String(err) + '\n'
                 return

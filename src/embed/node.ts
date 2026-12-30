@@ -5,6 +5,7 @@ import { createSession as create, restoreSession as restore, type CreateOptions 
 import type { Session } from './runtime'
 
 export * from './runtime'
+export { createNativeCompiler } from './native-compiler'
 export { compiler } from './compiler'
 export { createWorkerCompiler, type WorkerCompiler, type WorkerCompilerOptions } from './worker-compiler'
 

@@ -1,16 +1,14 @@
-import { readFileSync } from 'fs'
-import { join } from 'path'
+import { rustModules } from './rust-web-modules'
 import { compile } from '../compiler'
 import { getProgramFunctionSpans, getProgramSource } from '../compiler/shared'
 import { createRustSession } from '../../web/rust-host'
 import { VM_STATUS } from '../../web/rust-vm-adapter'
 
-const wasm = new WebAssembly.Module(readFileSync(join(__dirname, '../../lib/wasm-lab/core-rust-linear.wasm')))
 const printed: string[] = []
 
 function run(code: string) {
     printed.length = 0
-    const session = createRustSession(wasm, {
+    const session = createRustSession(rustModules, {
         functions: { log: ctx => { printed.push(Array.from({ length: ctx.argc }, (_, i) => ctx.argInspect(i)).join(' ')) } },
         setup: '({ log }, publish) => { publish("log", log) }',
     })

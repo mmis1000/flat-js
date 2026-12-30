@@ -1,15 +1,12 @@
 //! Pack the runtime's built-in image for Wasm. Guest bytecode is unchanged.
 
-#[allow(dead_code)]
-#[path = "src/bytecode.rs"]
-mod bytecode;
+use flat_js_bytecode as bytecode;
 
 use std::{env, fs, path::PathBuf};
 
 fn main() {
     const INPUT: &str = "src/precompiled_builtins.bin";
     println!("cargo:rerun-if-changed={INPUT}");
-    println!("cargo:rerun-if-changed=src/bytecode.rs");
     let bytes = fs::read(INPUT).unwrap();
     let (words, tail) = bytes.as_chunks::<4>();
     assert!(tail.is_empty());

@@ -65,8 +65,15 @@ function buildOther() {
     }
     const node = (...args) => run(process.execPath, args)
     node('scripts/build-runtime-inline.js')
-    node('scripts/build-vm-builtins.cjs')
-    node('scripts/build-embed-prelude.cjs')
+    const flags = []
+    if (process.argv.includes('--native-compiler')) {
+        const file = 'lib/wasm-lab/flat-js-compiler.wasm'
+        fs.mkdirSync(path.dirname(path.join(other, file)), { recursive: true })
+        fs.copyFileSync(path.join(root, file), path.join(other, file))
+        flags.push('--native-compiler')
+    }
+    node('scripts/build-vm-builtins.cjs', ...flags)
+    node('scripts/build-embed-prelude.cjs', ...flags)
     node('scripts/build-runtime-inline.js')
     node('scripts/build-rust-vm.js')
     assert(fs.existsSync(target))
@@ -96,8 +103,12 @@ const CASES = {
 const WAITING = `(async () => {
     function deep(n) { return n > 0 ? deep(n - 1) + n : host__ask(1) }
     const all = [await host__later(0)]
-    all.push(deep(3), await new Promise(done => setTimeout(done, 5, 'timer')))
+    all.push(deep(3))
+    const timer = new Promise(done => setTimeout(done, 5, 'timer'))
+    await host__later('timer')
+    all.push(await timer)
     for await (const x of [host__later(2), 3]) all.push(x)
+    await host__later('done')
     return all.join()
 })()`
 
@@ -105,9 +116,13 @@ async function check() {
     const builds = [path.join(root, 'lib'), path.join(other, 'lib')].map(lib => require(path.join(lib, 'embed/node.js')))
     const [one, two] = builds
     const options = { globals: true, randomSeed: 1n }
+    if (process.argv.includes('--native-compiler')) {
+        const bytes = fs.readFileSync(path.join(root, 'lib/wasm-lab/flat-js-compiler.wasm'))
+        options.compiler = one.createNativeCompiler(new WebAssembly.Module(bytes))
+    }
     assert.notDeepEqual(...[root, other].map(dir => createHash('sha256').update(fs.readFileSync(path.join(dir, 'lib/wasm-lab/core-rust-linear.wasm'))).digest('hex')))
-    assert.equal(two.createSession().evaluateSync('[].brandNew(1)'), 2)
-    assert.throws(() => two.restoreSession(one.createSession().snapshot()), /another version/)
+    assert.equal(two.createSession(options).evaluateSync('[].brandNew(1)'), 2)
+    assert.throws(() => two.restoreSession(one.createSession(options).snapshot()), /another version/)
 
     let count = 0
     for (const [from, to, direction] of [[one, two, 'to the other build'], [two, one, 'back'], [one, one, 'to the same build']]) {
@@ -125,8 +140,8 @@ async function check() {
             assert.deepEqual(move(session).evaluateSync(then), expected.evaluateSync(then), `${name}, ${direction}`)
         }
 
-        // It moves at another place each time: while it waits for a promise, for a call that paused it, or for a timer
-        for (let place = 0; place < 5; place++) {
+        // Each call holds the guest at a known point even when the host misses a timer tick.
+        for (const place of [0, 1, 'timer', 2, 'done']) {
             let session = from.createSession({ ...options, onHostCall() {} })
             session.injectHostFunction('ask')
             session.injectHostFunction('later', { deferred: true })
@@ -134,29 +149,30 @@ async function check() {
             let isDone = false
             const watch = job => job.then(value => { result = value }, () => {})
             watch(session.evaluate(WAITING))
-            for (let step = 0, turns = 0; result === undefined; step++) {
-                assert(turns++ < 5000, `the waiting session does not finish, ${direction}`)
+            for (let turns = 0; result === undefined; turns++) {
+                assert(turns < 5000, `the waiting session does not finish, ${direction}`)
                 await new Promise(done => setTimeout(done, 1))
                 if (result !== undefined) break
-                const isPaused = session.pendingHostCalls.some(call => call.name === 'ask')
-                if (step < place || isDone) {
-                    // Go on
-                } else if (isPaused && from !== to) {
-                    // The function that sent it is code of the embedding API
-                    assert.throws(() => move(session), /while functions of the embedding API ran/)
-                    isDone = true
-                } else {
-                    try {
-                        session = move(session, { onHostCall() {} })
-                    } catch (error) {
-                        // It is still at work, not waiting. How long that takes depends on the machine.
-                        assert.match(error.message, /while functions of the embedding API ran|still has scripts to run/)
-                        continue
+                const [call] = session.pendingHostCalls
+                if (!call) continue
+                if (call.args[0] === place) {
+                    if (!call.deferred && from !== to) {
+                        // The function that sent it is code of the embedding API
+                        assert.throws(() => move(session), /while functions of the embedding API ran/)
+                    } else {
+                        try {
+                            session = move(session, { onHostCall() {} })
+                        } catch (error) {
+                            // A time slice can end while the embedding API is still running.
+                            assert.match(error.message, /while functions of the embedding API ran|still has scripts to run/)
+                            continue
+                        }
+                        assert.deepEqual(session.pendingHostCalls, [call])
+                        watch(session.unfinished[0])
                     }
                     isDone = true
-                    watch(session.unfinished[0])
                 }
-                for (const call of session.pendingHostCalls) session.resolveHostCall(call.callId, call.name + call.args[0])
+                session.resolveHostCall(call.callId, call.name + call.args[0])
             }
             assert(isDone, `it never moved, ${place}, ${direction}`)
             assert.equal(result, 'later0,ask1123,timer,later2,3', `${place}, ${direction}`)

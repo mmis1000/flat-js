@@ -48,7 +48,8 @@ ${rows.join('\n')}
 module.exports = { generate, output }
 
 if (require.main === module) {
-    const text = generate(require('../lib/compiler'), require('../lib/compiler/module'))
+    const backend = require('./compiler-backend.cjs').compilerBackend()
+    const text = generate(backend, backend)
     if (!process.argv.includes('--check')) fs.writeFileSync(output, text)
     else if (fs.readFileSync(output, 'utf8').replace(/\r\n/g, '\n') !== text) {
         console.error('src/embed/prelude.ts is out of date: run npm run build:embed-prelude')

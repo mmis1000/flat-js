@@ -101,6 +101,8 @@ The parent writes up to 1,024 UTF-16 code units into a shared `Uint16Array`, pub
 
 The parent holds its shared allocations until the child has attached and acquired its own pins. The child copies the private heap and discards inherited wait registrations. If isolation or shared Wasm is unavailable, **Private copies** runs the ordinary fork examples on the page.
 
+The browser compiles the standalone Rust compiler module once and passes it to each fork worker. Private copies use the same compiler on the page. In addition to the parallel build above, run `npm run build:rust-compiler` and `npm run build:rust-vm`.
+
 For static hosting, run `npm run build-web` and serve `dist-web` over HTTPS or localhost. Hosts that support extensionless URLs can serve `fork-demo.html` at `fork-demo` too. On GitHub Pages, the first visit registers a service worker and reloads once. Its scope is the URL prefix `/flat-js/fork-demo`, covering both page URLs and the VM and Monaco worker entry scripts. It adds the isolation headers to these responses. The Wasm and editor bundles stay at the project root. Visiting the demo also retires its previous project-wide registration.
 
 ### Reloading the demo

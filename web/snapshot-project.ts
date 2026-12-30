@@ -2,7 +2,8 @@ import { compile, SpecialVariable } from '../src/compiler'
 import { Fields, getExecution, type Stack } from '../src/runtime'
 import { markVmOwned, type Execution, type ScopeWithInternals } from '../src/runtime/shared'
 import { createVmAsyncSession, type VmAsyncSession, type HostCapabilityRegistry } from '../src/serialization'
-import { entryName, linkProject, type SourceFile } from './module-project'
+import { entryName, type SourceFile } from './module-project'
+import { linkProject } from './link-project'
 
 type SavedModule = {
     scope: ScopeWithInternals

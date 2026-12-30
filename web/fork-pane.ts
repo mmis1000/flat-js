@@ -1,7 +1,7 @@
-import { type DebugInfo, compile } from '../src/compiler'
+import type { DebugInfo } from '../src/compiler'
 import { getProgramFunctionSpans, getProgramSource } from '../src/compiler/shared'
 import { type ParallelAgent, ParallelRuntime } from '../src/embed/parallel'
-import { bindRustSession, cloneRustSession, createRustSession, type RustHostApi } from './rust-host'
+import { bindRustSession, cloneRustSession, createRustSession, type RustHostApi, type RustModules } from './rust-host'
 import { RustVmSession, VM_STATUS, type RustDebugBinding, type RustDebugScope, type RustHostHandler } from './rust-vm-adapter'
 import { listFrames, type ListedFrame } from './rust-debug-frames'
 import type { SourceFile } from './module-project'
@@ -24,9 +24,8 @@ export type PaneCheckpoint = PaneProgram & {
     waitClock: number
 }
 export type PrivateImage = { bytes: Uint8Array; host: PaneCheckpoint }
-type Start = {
+type Start = RustModules & {
     type: 'start'
-    wasm: WebAssembly.Module
     parallel?: ParallelAgent
     file: SourceFile
     paused: boolean
@@ -164,7 +163,7 @@ export class ForkPane {
         }
     }
 
-    private start({ wasm, parallel, file, paused, image, restore }: Start) {
+    private start({ wasm, compiler, parallel, file, paused, image, restore }: Start) {
         this.module = wasm
         this.file = file
         const log =
@@ -195,8 +194,8 @@ export class ForkPane {
         const program = saved ?? image
         if (program) {
             this.session = this.runtime
-                ? bindRustSession(this.runtime.vm, api.functions, !!saved)
-                : cloneRustSession(wasm, api, (restore?.local ?? image!).bytes, !!saved)
+                ? bindRustSession(this.runtime.vm, compiler, api.functions, !!saved)
+                : cloneRustSession({ wasm, compiler }, api, (restore?.local ?? image!).bytes, !!saved)
             this.prog = program.prog
             this.info = program.info
             this.prompt = program.prompt
@@ -204,8 +203,8 @@ export class ForkPane {
             this.stepping = program.stepping
             if (image && image.prompt === undefined) this.session.resumeHostNumber(0)
         } else {
-            const [words, info] = compile(file.code, { evalMode: true, range: true, preserveRuntimeBindingNames: true })
-            this.session = createRustSession(wasm, api, true, this.runtime?.vm)
+            this.session = createRustSession({ wasm, compiler }, api, true, this.runtime?.vm)
+            const [words, info] = this.session.compiler.compile(file.code, { evalMode: true, range: true, preserveRuntimeBindingNames: true })
             this.session.setDebugEnabled(true)
             if (this.session.loadExtraProgram(words, getProgramSource(words), getProgramFunctionSpans(words)) !== VM_STATUS.DONE) {
                 throw new Error('Failed to load bytecode')

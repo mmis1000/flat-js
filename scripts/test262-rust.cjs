@@ -9,9 +9,27 @@ const TEST262_DIR = path.resolve(__dirname, '../node_modules/test262')
 const WASM_PATH = path.resolve(__dirname, '../lib/wasm-lab/core-rust-linear.wasm')
 
 if (parentPort) {
-    const { compile } = require('../lib/compiler')
+    const compiler = workerData?.compiler
+    let { compile, compileModule } = require('./compiler-backend.cjs').compilerBackend(compiler)
     const { getProgramFunctionSpans, getProgramSource } = require('../lib/compiler/shared')
-    const { compileModule } = require('../lib/modules')
+    let mismatch
+    if (workerData?.compare) {
+        const { compareCompiler } = require('./compare-compiler.cjs')
+        const report = error => { mismatch ??= error }
+        compile = compareCompiler(compile, require('../lib/compiler').compile, report)
+        compileModule = compareCompiler(compileModule, require('../lib/modules').compileModule, report)
+    }
+    const excluded = compiler && !workerData.compare && [
+        require.resolve('../lib/compiler/compile'),
+        require.resolve('../lib/compiler/module'),
+    ]
+    function runChecked(test, closing) {
+        const result = runOne(test, closing)
+        if (excluded && excluded.some(file => require.cache[file])) {
+            mismatch = 'Native run loaded the reference compiler'
+        }
+        return result
+    }
     const parallel = workerData?.module && require('./test262-parallel.cjs')
     let exp = parallel ? undefined : new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(WASM_PATH))).exports
     const dec = new TextDecoder('utf-8', { ignoreBOM: true })
@@ -198,10 +216,10 @@ $262.agent = {
         function (e) { __t262_root(1, typeof e === 'object' && e !== null ? (e.constructor && e.constructor.name || e.name) + ': ' + e.message : String(e)) })`
 
     const AMBIGUOUS = Symbol('ambiguous')
-    function linkAndValidateModuleGraph(entryAbsPath, entrySource, existingRecords, entryAttr) {
+    function linkAndValidateModuleGraph(entryAbsPath, entrySource, existingRecords, entryAttr, entryCompiled) {
         const records = existingRecords ? new Map(existingRecords) : new Map()
         const order = []
-        function loadRec(absPath, srcOverride, reqAttr) {
+        function loadRec(absPath, srcOverride, reqAttr, precompiled) {
             const attrType = (reqAttr && reqAttr.type) || 'js'
             const recKey = attrType !== 'js' ? absPath + '\0' + attrType : absPath
             if (records.has(recKey)) return records.get(recKey)
@@ -213,7 +231,9 @@ $262.agent = {
                 src = attrType === 'bytes' ? fs.readFileSync(absPath) : fs.readFileSync(absPath, 'utf8')
             }
             let compiled
-            if (attrType === 'json') {
+            if (precompiled) {
+                compiled = precompiled
+            } else if (attrType === 'json') {
                 JSON.parse(src) // validate JSON syntax per ES2025 JSON modules
                 compiled = compileModule(`export default JSON.parse(${JSON.stringify(src)});`)
             } else if (attrType === 'text') {
@@ -237,7 +257,7 @@ $262.agent = {
             order.push(rec)
             return rec
         }
-        const root = loadRec(entryAbsPath, entrySource, entryAttr)
+        const root = loadRec(entryAbsPath, entrySource, entryAttr, entryCompiled)
         function resolveExport(rec, name, seen = new Map()) {
             let names = seen.get(rec)
             if (!names) { names = new Set(); seen.set(rec, names) }
@@ -324,10 +344,13 @@ $262.agent = {
         let preludeWords = null
         let words
         let linkedModules = null
+        let phase = 'parse'
         try {
             if (isModule) {
-                linkedModules = linkAndValidateModuleGraph(testAbsPath, contents)
-                const mod = linkedModules.root.compiled
+                const mod = compileModule(contents)
+                phase = 'resolution'
+                linkedModules = linkAndValidateModuleGraph(testAbsPath, contents, undefined, undefined, mod)
+                phase = 'parse'
                 words = mod.program
                 if (preludeSrc) {
                     preludeSrc += `\nglobalThis.assert = assert; globalThis.Test262Error = Test262Error; if (typeof $DONOTEVALUATE !== 'undefined') globalThis.$DONOTEVALUATE = $DONOTEVALUATE; globalThis.$262 = $262; globalThis.__t262_import = __t262_import;\n`
@@ -337,7 +360,7 @@ $262.agent = {
                 ;[words] = compile(preludeSrc + contents, { evalMode: true })
             }
         } catch (e) {
-            return { ok: false, phase: 'parse', error: `${e.name || 'SyntaxError'}: ${e.message}` }
+            return { ok: false, phase, error: `${e.name || 'SyntaxError'}: ${e.message}` }
         }
 
         const group = parallel && parallel.attach(workerData, closing)
@@ -535,6 +558,7 @@ $262.agent = {
                                 return { ok: false, phase: 'runtime', error: 'prelude vm_compile_finish failed' }
                             }
                         } catch (e) {
+                            if (compiler && !(e instanceof SyntaxError)) return { ok: false, phase: 'compiler', error: String(e) }
                             const msgBytes = enc.encode(String(e?.message || e))
                             const msgPtr = exp.vm_io_buf_alloc(h, msgBytes.length)
                             new Uint8Array(exp.memory.buffer, msgPtr, msgBytes.length).set(msgBytes)
@@ -707,6 +731,7 @@ $262.agent = {
                         }
                         attachProgramSource(h, evalWords)
                     } catch (e) {
+                        if (compiler && !(e instanceof SyntaxError)) return { ok: false, phase: 'compiler', error: String(e) }
                         const msgBytes = enc.encode(String(e?.message || e))
                         const msgPtr = exp.vm_io_buf_alloc(h, msgBytes.length)
                         new Uint8Array(exp.memory.buffer, msgPtr, msgBytes.length).set(msgBytes)
@@ -735,21 +760,44 @@ $262.agent = {
     }
 
     if (workerData?.agent) {
-        parallel.runAgent(workerData, runOne)
+        parallel.runAgent(workerData, test => {
+            const result = runChecked(test)
+            return mismatch ? { ok: false, error: mismatch } : result
+        })
     } else parentPort.on('message', async (test) => {
         const closing = []
-        const res = runOne(test, closing)
+        mismatch = undefined
+        if (workerData.compare) {
+            // The runtime uses eval mode and appends harness code. Compare the unmodified
+            // test sources as well, with both stripped and portable debug output.
+            const module = test.attrs.flags.module
+            const source = !module && test.scenario === 'strict mode' ? '"use strict";\n' + test.contents : test.contents
+            for (const options of [{}, { range: true, preserveRuntimeBindingNames: true }]) {
+                try {
+                    if (module) compileModule(source, options)
+                    else compile(source, options)
+                } catch (e) {
+                    if (e.name !== 'SyntaxError') mismatch ??= String(e)
+                }
+            }
+        }
+        const res = runChecked(test, closing)
         if (closing.length) await Promise.all(closing)
+        if (mismatch) {
+            parentPort.postMessage({ ok: false, phase: 'compiler', error: mismatch })
+            return
+        }
         let ok = false
         if (test.attrs.negative) {
             if (!res.ok) {
-                const expectedType = test.attrs.negative.type
-                ok = !expectedType || res.error.includes(expectedType)
+                const { type, phase } = test.attrs.negative
+                ok = (!type || res.error.includes(type)) && (!phase || phase === res.phase)
+                if (phase && phase !== res.phase) res.error = `Expected ${phase}, got ${res.phase}. ${res.error}`
             }
         } else {
             ok = res.ok
         }
-        parentPort.postMessage({ ok, error: ok ? null : (res.error || 'ExpectedErrorButPassed') })
+        parentPort.postMessage({ ok, phase: res.phase, error: ok ? null : (res.error || 'ExpectedErrorButPassed') })
     })
 } else {
     main().catch((e) => {
@@ -761,10 +809,22 @@ $262.agent = {
 async function main() {
     const TestStream = require('test262-stream')
     const parallel = process.argv.includes('--parallel')
-    const paths = process.argv.slice(2).filter(arg => arg !== '--parallel')
-    const options = parallel ? { workerData: {
-        module: new WebAssembly.Module(fs.readFileSync(path.join(path.dirname(WASM_PATH), 'core-rust-parallel.wasm'))),
-    } } : undefined
+    const compare = process.argv.includes('--compare-compiler')
+    const native = compare || process.argv.includes('--native-compiler')
+    const report = process.env.TEST262_REPORT
+    const retry = process.argv.find(arg => arg.startsWith('--retry='))
+    const paths = process.argv.slice(2).filter(arg => arg !== '--parallel' && arg !== '--native-compiler' && arg !== '--compare-compiler' && arg !== retry)
+    if (retry) {
+        const results = fs.readFileSync(retry.slice(8), 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line))
+        paths.push(...new Set(results.filter(entry => !entry[2]).map(entry => entry[0])))
+        if (!paths.length) return
+    }
+    if (report) fs.writeFileSync(report, '')
+    const options = { workerData: {
+        module: parallel && new WebAssembly.Module(fs.readFileSync(path.join(path.dirname(WASM_PATH), 'core-rust-parallel.wasm'))),
+        compare,
+        compiler: native && new WebAssembly.Module(fs.readFileSync(path.join(path.dirname(WASM_PATH), 'flat-js-compiler.wasm'))),
+    } }
     if (!paths.length) {
         paths.push('test/harness', 'test/language', 'test/built-ins', 'test/staging', 'test/intl402')
     }
@@ -806,6 +866,7 @@ async function main() {
                         scenario: test.scenario,
                     })
                 })
+                if (report) fs.appendFileSync(report, JSON.stringify([test.file, test.scenario, result.ok, result.phase, result.error]) + '\n')
                 if (result.timedOut) {
                     await worker.terminate()
                     worker = null
@@ -832,7 +893,7 @@ async function main() {
     await Promise.all(Array.from({ length: numWorkers }, workerLoop))
     const total = passed + failed
     const dt = ((Date.now() - t0) / 1000).toFixed(1)
-    console.log(`\nFULL TEST262 (${parallel ? 'parallel' : 'cooperative'}) [${paths.join(', ')}] in ${dt}s: ${passed}/${total} passed (${((passed / Math.max(1, total)) * 100).toFixed(2)}%), ${failed} failed`)
+    console.log(`\nFULL TEST262 (${parallel ? 'parallel' : 'cooperative'}) [${retry ? 'retry' : paths.join(', ')}] in ${dt}s: ${passed}/${total} passed (${((passed / Math.max(1, total)) * 100).toFixed(2)}%), ${failed} failed`)
     const top = [...reasons.entries()].sort((a, b) => b[1] - a[1]).slice(0, 25)
     if (top.length > 0) {
         console.log('Top 25 failure reasons:')

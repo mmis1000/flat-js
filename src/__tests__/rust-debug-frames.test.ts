@@ -1,15 +1,13 @@
-import { readFileSync } from 'fs'
-import { join } from 'path'
+import { rustModules } from './rust-web-modules'
 import { sourceFile } from '../../web/module-project'
 import { listFrames } from '../../web/rust-debug-frames'
 import { createRustSession } from '../../web/rust-host'
 import { linkAndLoadRustModules, VM_STATUS } from '../../web/rust-vm-adapter'
 
-const wasm = new WebAssembly.Module(readFileSync(join(__dirname, '../../lib/wasm-lab/core-rust-linear.wasm')))
 const FUEL = 1e6
 
 function pause(code: string) {
-    const session = createRustSession(wasm, { functions: {}, setup: '() => {}' })
+    const session = createRustSession(rustModules, { functions: {}, setup: '() => {}' })
     session.setDebugEnabled(true)
     const { order, progMap } = linkAndLoadRustModules(session, [sourceFile('main.js', code)], 'main.js')
     session.moduleStartEvaluate(order[0].vmModId)

@@ -10,14 +10,14 @@ use crate::heap::fields::mix;
 const BUILTIN_FUNCTIONS: &str = include_str!("../builtin_functions.txt");
 const NATIVE_IDS: &str = include_str!("../builtins/ids.rs");
 
-/// Groups of constants that snapshots contain: modules of `bytecode.rs`, and what comes before the first `_` in other names.
+/// Groups of constants that snapshots contain: modules of `flat-js-bytecode`, and what comes before the first `_` in other names.
 /// Within each of them, new ones have to come last, or snapshots from before will be refused.
 const NUMBERED: [&str; 21] = [
     "op", "fn_type", "var_type", "set_flag", "literal_kind", "resolve_type", "eval_flag", SYMBOLS, "SLOT", "ENV", "CLS", "FB", "GEN", "PROMISE",
     "INVOKE", "DEFERRED", "MOD", "AWAIT", "ARRAY", "YS", "TP",
 ];
 const SYMBOLS: &str = "SYM";
-const NUMBERED_IN: [&str; 3] = [include_str!("../bytecode.rs"), include_str!("../heap.rs"), include_str!("../vm/mod.rs")];
+const NUMBERED_IN: [&str; 3] = [include_str!("../../../flat-js-bytecode/src/lib.rs"), include_str!("../heap.rs"), include_str!("../vm/mod.rs")];
 
 /// The value of a constant such as `16`, `0x10` or `1 << 4`
 fn parse_value(text: &str) -> Option<u32> {

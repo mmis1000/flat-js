@@ -24,7 +24,7 @@ A JavaScript compiler that turns source into flat bytecode, and two virtual mach
 | Page | What it covers |
 |---|---|
 | [Overview](docs/README.md) | Which runtime to use, and what each entry point of the package contains |
-| [Compiler](docs/compiler.md) | `compile`, `compileModule`, worker compilers, stored bytecode, the CLI |
+| [Compiler](docs/compiler.md) | `compile`, `compileModule`, [native WASM compilation](docs/compiler.md#native-compiler), worker compilers, stored bytecode, the CLI |
 | [Embedding API](docs/embed.md) | Sessions in the Rust VM: host functions, limits, modules, snapshots |
 | [Parallel sessions](docs/parallel.md) | Shared memory, group snapshots and the [fork demo](docs/parallel.md#fork-demo) |
 | [TypeScript runtime](docs/typescript-runtime.md) | `run`, replacing functions, module loader, stepping, snapshots |
@@ -37,6 +37,7 @@ A JavaScript compiler that turns source into flat bytecode, and two virtual mach
 |------|------|
 | `src/` | Compiler, TypeScript runtime, CLI entrypoint, and Jest tests (`npm run build` writes `lib/`). |
 | `src/embed/` | Embedding API for the Rust VM. |
+| `crates/flat-js-compiler/` | [Native Rust compiler](crates/flat-js-compiler/README.md) for scripts, modules and eval. Both compilers target the same VM instructions. |
 | `crates/` | The Rust VM with its built-ins in Rust and JavaScript (`flat-js-vm/builtins-js/`), and the regular expression engine with a work budget added. |
 | `web/` | Vue 3 app for both VMs: Monaco editor, debugger UI, REPL, optional **robot arena** (`web/game/sim.ts`, `web/components/game-canvas.vue`). |
 | `docs/` | [Documentation](docs/README.md) of the compiler and both runtimes. |
@@ -50,25 +51,27 @@ A JavaScript compiler that turns source into flat bytecode, and two virtual mach
 
 ### Rust VM
 
-**Test262 — 99,891 of 99,911 scenarios passed (99.98%)** on December 26, 2026:
+**Test262 — 99,895 of 99,915 scenarios passed (99.98%)** on December 30, 2026.
+
+The TypeScript and [native Rust compilers](crates/flat-js-compiler/README.md) produced identical results for every scenario, including all negative test phases. The [comparison procedure](plan/native-shrinkable-compiler-plan.md#full-comparison-in-powershell) also checks bytecode, source information and module records.
 
 | Folders | Scenarios passed |
 |---|---:|
 | `language`, `annexB` | 46,535 / 46,535 |
-| `built-ins`, `intl402` | 53,356 / 53,376 |
+| `built-ins`, `intl402` | 53,360 / 53,380 |
 
 The 20 failures are `%AbstractModuleSource%`, which does not exist (16), the plural rules of Manx (2) and the name of the era before the Islamic calendar (2). Known limits:
 
 - `Intl` has the data of 45 languages. Others fall back to English.
 - `import source` is not supported.
 
-The [parallel Rust VM](docs/parallel.md) passed **99,895 of 99,915** scenarios across those same folders. The runner now includes four previously skipped `CanBlockIsFalse` scenarios. The same 20 module and Intl failures reproduced on the ordinary VM. To run the broad parallel check, build both the TypeScript code and the parallel VM, then run `node scripts/test262-rust.cjs --parallel test/language test/annexB test/built-ins test/intl402`.
+The [parallel Rust VM](docs/parallel.md) passed **99,895 of 99,915** scenarios across those same folders. Both runners include the four previously skipped `CanBlockIsFalse` scenarios. To run the broad parallel check, build both the TypeScript code and the parallel VM, then run `node scripts/test262-rust.cjs --parallel test/language test/annexB test/built-ins test/intl402`.
 
 ### TypeScript runtime
 
 **Test262 language suite — 44,342 of 44,354 scenarios passed (99.97%).**
 
-The December 16, 2026 run covered 23,646 files. Twelve comment and regular expression stress scenarios exceeded the ten-second limit. There were **no other failures and no skips**. See the [scan details](plan/test262-language-fix-tracker.md#language-scan-on-2026-12-16).
+On December 30, 2026 the default compiler passed 44,342 scenarios within the ten-second worker limit. The native compiler passed 44,343. The remaining scenarios passed individually with both compilers. Neither run skipped a test. See the [scan details](plan/test262-language-fix-tracker.md#compiler-comparison-on-2026-12-30).
 
 | Focused Test262 suite | Scenarios passed | Files |
 |---|---:|---:|
@@ -84,11 +87,13 @@ The December 16, 2026 run covered 23,646 files. Twelve comment and regular expre
 
 ## Setup
 
+For Rust builds, rustup reads `rust-toolchain.toml` at the repository root and installs the specified toolchain and WebAssembly target.
+
 ```sh
 npm install
 npm run build:tsc    # type-check/compile src TypeScript
 npm run build        # assemble bundled runtime + compile TypeScript to lib/
-rustup target add wasm32-unknown-unknown   # once, for the Rust VM
+npm run build:rust-compiler  # Standalone compiler for the Rust demos
 npm run build:rust-vm   # Rust VM → lib/wasm-lab/core-rust-linear.wasm
 npm run build:parallel  # Worker VM for shared memory and the web demo
 npm run build-web       # Build dist-web, including fork-demo.html
@@ -154,6 +159,8 @@ npm run build-example   # regenerate example outputs (loader.js + *.bin.gz)
 
 ## Web app (debugger + game)
 
+The Rust arena, REPL and fork demo compile JavaScript with `flat-js-compiler.wasm`. The compiler runs separately from the VM, including in fork workers. The main page uses the TypeScript compiler. Run the Rust compiler, VM and parallel builds in [Setup](#setup) before starting the web app.
+
 ```sh
 npm run dev-web      # webpack dev server
 npm run build-web    # production bundle → dist-web/
@@ -202,7 +209,9 @@ When paused, a REPL at the bottom of the result pane evaluates expressions in th
 ## Testing
 
 ```sh
+npm run build:rust-compiler # standalone WebAssembly compiler
 npm test                  # Jest, all suites
+npm run test:native-compiler # compare native output and run Jest with the Rust compiler
 npm run test:slow         # Jest with RUN_SLOW_TESTS=1
 npm run test:bench        # visual stepping benchmark suite
 npm run test:coverage     # coverage
@@ -221,7 +230,9 @@ npm run test262           # broad Test262 harness run
 (cd crates/flat-js-vm && cargo test)   # unit tests of the Rust VM
 ```
 
-Jest covers both VMs and needs `npm run build:rust-vm`. The Rust VM has two Test262 runners, `test262:rust` for cooperative execution and `test262:parallel` for [parallel sessions](docs/parallel.md). To reproduce the cooperative result above, pass `test/language test/annexB test/built-ins test/intl402`, which takes about 20 minutes.
+Use Node 24 for Jest, as in CI. Some VM tests run the reference program in `node:vm` and depend on the host’s JavaScript support. Run `npm run build:rust-vm` and `npm run build:rust-compiler` before the suites. Jest covers both VMs and the native embedding examples.
+
+The Rust VM has two Test262 runners, `test262:rust` for cooperative execution and `test262:parallel` for [parallel sessions](docs/parallel.md). To reproduce the cooperative result above, pass `test/language test/annexB test/built-ins test/intl402`. Add `--native-compiler` to use the standalone WebAssembly compiler, or `--compare-compiler` to compare bytecode and metadata against TypeScript.
 
 The module suite needs `node --js-immutable-arraybuffer scripts/test262-modules.js` on Node 26 to include its five byte-import cases. Add a folder such as `test/language/module-code` to run a part.
 

@@ -190,12 +190,13 @@ import Monaco from './components/monaco.vue'
 import RustDebugger from './components/rust-debugger.vue'
 import type { ListedFrame } from './rust-debug-frames'
 import { entryName, sourceFile, type SourceFile } from './module-project'
-import { loadRustVmModule, type RustDebugBinding, type RustDebugScope } from './rust-vm-adapter'
+import type { RustDebugBinding, RustDebugScope } from './rust-vm-adapter'
 import { ForkPane, type ForkImage, type PaneCommand, type PaneEvent, type PaneState, type PrivateImage } from './fork-pane'
 import { checkPanes, ForkStorage, type ForkMachines, type ForkView, type SavedPane } from './fork-storage'
 import { paneWorker } from './fork-browser'
 import { ParallelGroup, type ParallelSnapshot } from '../src/embed/parallel'
-import wasmUrl from '../lib/wasm-lab/core-rust-linear.wasm'
+import { loadLinearVm, loadRustModules } from './rust-wasm'
+import type { RustModules } from './rust-host'
 import parallelUrl from '../lib/wasm-lab/core-rust-parallel.wasm'
 
 interface Driver {
@@ -343,7 +344,7 @@ export default defineComponent({
             retiring: new Set<Driver>(),
             presets,
             selectedPresetId: presets[0].id,
-            wasmModule: null as WebAssembly.Module | null,
+            rustModules: null as RustModules | null,
             loadingWasm: false,
             nextPid: 2,
             nextModelId: 1,
@@ -623,28 +624,30 @@ export default defineComponent({
         selectFrame(pane: VmPane, index: number) {
             pane.driver?.send({ type: 'frame', index })
         },
-        async ensureWasm(): Promise<WebAssembly.Module> {
-            if (this.wasmModule) return this.wasmModule
-            this.loadingWasm = true
-            try {
-                if (this.sharedMode) {
-                    try {
-                        this.wasmModule = markRaw(await WebAssembly.compileStreaming(fetch(parallelUrl)))
-                        return this.wasmModule
-                    } catch {
-                        this.sharedMode = false
-                        this.presets = PRESETS
-                        if (!this.restoring && this.selectedPresetId === sharedPreset.id) {
-                            this.selectedPresetId = PRESETS[0].id
-                            if (this.panes[0]?.file.code === sharedPreset.code) {
-                                this.panes[0].file.code = PRESETS[0].code
-                                this.panes[0].file.breakpoints = []
-                            }
+        async loadVm(): Promise<WebAssembly.Module> {
+            if (this.sharedMode) {
+                try {
+                    return await WebAssembly.compileStreaming(fetch(parallelUrl))
+                } catch {
+                    this.sharedMode = false
+                    this.presets = PRESETS
+                    if (!this.restoring && this.selectedPresetId === sharedPreset.id) {
+                        this.selectedPresetId = PRESETS[0].id
+                        if (this.panes[0]?.file.code === sharedPreset.code) {
+                            this.panes[0].file.code = PRESETS[0].code
+                            this.panes[0].file.breakpoints = []
                         }
                     }
                 }
-                this.wasmModule = markRaw(await loadRustVmModule(wasmUrl))
-                return this.wasmModule
+            }
+            return loadLinearVm()
+        },
+        async ensureWasm(): Promise<WebAssembly.Module> {
+            if (this.rustModules) return this.rustModules.wasm
+            this.loadingWasm = true
+            try {
+                this.rustModules = markRaw(await loadRustModules(this.loadVm()))
+                return this.rustModules.wasm
             } finally {
                 this.loadingWasm = false
             }
@@ -680,7 +683,7 @@ export default defineComponent({
             this.group = null
         },
         connect(pane: VmPane, { paused = false, image, acknowledge, restore }: Connection) {
-            const wasm = this.wasmModule!
+            const { wasm, compiler } = this.rustModules!
             let driver: Driver
             let resuming = !!restore
             const receive = (event: PaneEvent) => {
@@ -744,7 +747,7 @@ export default defineComponent({
                 worker.onmessage = ({ data }) => receive(data)
                 driver = markRaw({ agent: init.parallel.agent, send: (command: PaneCommand) => worker.postMessage(command) })
                 pane.driver = driver
-                const command: PaneCommand = { type: 'start', ...init, file, paused, image, restore: resume }
+                const command: PaneCommand = { type: 'start', ...init, compiler, file, paused, image, restore: resume }
                 const heap = image?.bytes ?? init.parallel.resume?.heap
                 worker.postMessage(command, heap ? [heap.buffer] : [])
             } else {
@@ -754,7 +757,7 @@ export default defineComponent({
                     snapshotPrivate: () => local.snapshotPrivate(),
                 })
                 pane.driver = driver
-                driver.send({ type: 'start', wasm, file, paused, image, restore: resume })
+                driver.send({ type: 'start', wasm, compiler, file, paused, image, restore: resume })
             }
         },
         async spawnChild(parent: VmPane, image: ForkImage) {

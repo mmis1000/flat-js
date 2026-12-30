@@ -1,5 +1,4 @@
-import { readFileSync } from 'fs'
-import { join } from 'path'
+import { rustModules } from './rust-web-modules'
 import { compile } from '../compiler'
 import { Fields, getExecution } from '../runtime'
 import { Breakpoints } from '../../web/breakpoints'
@@ -7,7 +6,6 @@ import { sourceFile } from '../../web/module-project'
 import { createRustSession } from '../../web/rust-host'
 import { linkAndLoadRustModules, VM_STATUS } from '../../web/rust-vm-adapter'
 
-const wasm = new WebAssembly.Module(readFileSync(join(__dirname, '../../lib/wasm-lab/core-rust-linear.wasm')))
 
 const code = `// About counters
 class Counter {
@@ -54,7 +52,7 @@ function arrivals(line: number): [number, number] {
         done = execution[Fields.step]()[Fields.done]
     }
 
-    const session = createRustSession(wasm, { functions: {}, setup: '() => {}' })
+    const session = createRustSession(rustModules, { functions: {}, setup: '() => {}' })
     session.setDebugEnabled(true)
     const { order, progMap } = linkAndLoadRustModules(session, [file], file.name)
     session.moduleStartEvaluate(order[0].vmModId)

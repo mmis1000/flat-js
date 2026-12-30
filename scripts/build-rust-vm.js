@@ -9,16 +9,20 @@ const path = require('node:path')
 
 const crate = path.resolve(__dirname, '../crates/flat-js-vm')
 const parallel = process.argv.includes('--parallel')
-const targetDir = path.join(crate, 'target', parallel ? 'parallel' : '')
-const output = path.resolve(__dirname, '../lib/wasm-lab', parallel ? 'core-rust-parallel.wasm' : 'core-rust-linear.wasm')
+const compiler = process.argv.includes('--compiler')
+const features = []
+if (parallel) features.push('parallel')
+if (compiler) features.push('compiler')
+const variant = features.join('-')
+const targetDir = path.join(crate, 'target', variant)
+const output = path.resolve(__dirname, '../lib/wasm-lab', `core-rust-${variant || 'linear'}.wasm`)
 
 execFileSync('cargo', [
     'build', '--release', '--locked',
-    ...(parallel ? ['--features', 'parallel'] : []),
+    ...(features.length ? ['--features', features.join(',')] : []),
     '--target', 'wasm32-unknown-unknown',
-    '--manifest-path', path.join(crate, 'Cargo.toml'),
     '--target-dir', targetDir,
-], { stdio: 'inherit' })
+], { cwd: crate, stdio: 'inherit' })
 
 fs.mkdirSync(path.dirname(output), { recursive: true })
 // Images of a VM's memory only fit the same build. A module cannot see its own bytes, so it gets a custom section with
@@ -26,7 +30,7 @@ fs.mkdirSync(path.dirname(output), { recursive: true })
 let binary = path.join(targetDir, 'wasm32-unknown-unknown/release/flat_js_vm.wasm')
 if (parallel) {
     const patched = path.join(targetDir, 'parallel.wasm')
-    execFileSync('cargo', ['run', '--locked', '--manifest-path', path.resolve(crate, '../parallel-glue/Cargo.toml'), '--', binary, patched], { stdio: 'inherit' })
+    execFileSync('cargo', ['run', '--locked', '--', binary, patched], { cwd: path.resolve(crate, '../parallel-glue'), stdio: 'inherit' })
     binary = patched
 }
 const wasm = fs.readFileSync(binary)

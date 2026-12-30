@@ -50,30 +50,36 @@ jobs:
           ${{ runner.os }}-
     - run: npm ci
     - run: npm run build --if-present
-    - run: rustup target add wasm32-unknown-unknown
     - run: npm run build:rust-vm
+    - run: npm run build:rust-compiler -- --slim
     - run: npm run build:parallel
     - run: npm run test:parallel
     - run: node scripts/test262-rust.cjs --parallel test/built-ins/Atomics test/built-ins/SharedArrayBuffer
     - run: cargo test --locked --features parallel --lib
       working-directory: crates/flat-js-vm
+    - run: cargo test --locked --features compiler --lib
+      working-directory: crates/flat-js-vm
     - run: cargo test --release --locked
       working-directory: crates/flat-js-vm
     - run: npm run typecheck:web
     - run: npm test
+    - run: cargo test --locked --all-features
+      working-directory: crates/flat-js-compiler
+    - run: npm run test:native-compiler
     # The module fixtures use Promise.withResolvers, disposal symbols and immutable buffers.
     - name: Use Node.js 26 for Test262 modules
       uses: actions/setup-node@v7
       with:
         node-version: 26.x
     - run: node --js-immutable-arraybuffer scripts/test262-modules.js
+    - run: node --js-immutable-arraybuffer scripts/test262-modules.js --native-compiler
     # Pull requests build the pages too, but only master is published.
     - name: Use Node.js ${{ matrix.node-version }} for the pages
       uses: actions/setup-node@v7
       with:
         node-version: ${{ matrix.node-version }}
     # `npm run build-web` without the type check, which ran above
-    - run: npx webpack --config webpack.config.js
+    - run: npm run bundle:web
     - run: npm run build-example
     - run: npm run build-example:self-contained-vm
     - run: npm run build-example:serialization-playground

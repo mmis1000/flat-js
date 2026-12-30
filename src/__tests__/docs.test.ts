@@ -7,6 +7,7 @@ import * as flatJs from '../index'
 import * as compilerModule from '../compiler'
 import * as embed from '../embed/node'
 import * as embedRuntime from '../embed/runtime'
+import * as nativeCompiler from '../embed/native-compiler'
 import * as runtime from '../runtime'
 import { Fields } from '../runtime'
 import * as serialization from '../serialization'
@@ -20,6 +21,7 @@ const modules: Record<string, unknown> = {
     'flat-js-next': flatJs,
     'flat-js-next/embed': embed,
     'flat-js-next/embed/runtime': embedRuntime,
+    'flat-js-next/embed/native-compiler': nativeCompiler,
     './lib/compiler': compilerModule,
     // `Fields` only exists while TypeScript compiles
     './lib/runtime': { ...runtime, Fields: { step: Fields.step, done: Fields.done, evalResult: Fields.evalResult, scopes: Fields.scopes } },
@@ -42,8 +44,18 @@ test.each(examples)('the example at %s', async (_, language, code) => {
     const script = language === 'js' ? code : ts.transpileModule(code, {
         compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ESNext },
     }).outputText
-    const load = (name: string) => modules[name] ?? require(name)
-    new Function('require', 'exports', 'console', script)(load, {}, { log: (...args: unknown[]) => { printed.push(format(...args)) } })
+    const load = Object.assign((name: string) => modules[name] ?? require(name), { resolve: require.resolve })
+    // Serve the packaged binaries at the URLs used by the browser examples.
+    const fetchWasm = async (url: string) => {
+        const files: Record<string, string> = {
+            '/core-rust-linear.wasm': 'flat-js-next/wasm',
+            '/flat-js-compiler.wasm': 'flat-js-next/wasm/compiler',
+        }
+        const bytes = fs.readFileSync(require.resolve(files[url]))
+        return new Response(new Uint8Array(bytes), { headers: { 'Content-Type': 'application/wasm' } })
+    }
+    const output = { log: (...args: unknown[]) => { printed.push(format(...args)) } }
+    new Function('require', 'exports', 'console', 'fetch', script)(load, {}, output, fetchWasm)
     // An example that prints too little is stopped by the time limit of the test
     const test = running = {}
     while (running === test && printed.length < expected.length) await new Promise(resolve => setImmediate(resolve))

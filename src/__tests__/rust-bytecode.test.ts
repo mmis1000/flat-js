@@ -26,7 +26,7 @@ const readModule = (source: string, name: string) => {
 
 describe('the numbers in the bytecode', () => {
     const shared = read('src/compiler/shared.ts')
-    const rust = read('crates/flat-js-vm/src/bytecode.rs')
+    const rust = read('crates/flat-js-bytecode/src/lib.rs')
 
     test.each([
         ['OpCode', 'op'],

@@ -1,5 +1,3 @@
-import { compile } from '../src'
-import { EvalFlag } from '../src/compiler/shared'
 import { loadImage, type VmExports } from '../src/embed/image'
 import { boot } from '../src/embed/session'
 import { RustVmSession, VM_STATUS, type RustHostHandler } from './rust-vm-adapter'
@@ -14,50 +12,39 @@ export interface RustHostApi {
     setup: string
 }
 
-function newSession(vm: ConstructorParameters<typeof RustVmSession>[0], restoringImage = false): RustVmSession {
-    return new RustVmSession(vm, (src, flags, hasPrivateName) => {
-        const [words] = compile(src, {
-            evalMode: true,
-            runtimeEval: (flags & EvalFlag.RuntimeEval) !== 0,
-            withStrict: (flags & EvalFlag.Strict) !== 0,
-            allowDirectEvalNewTarget: (flags & EvalFlag.NewTarget) !== 0,
-            allowDirectEvalSuperProperty: (flags & EvalFlag.SuperProperty) !== 0,
-            allowDirectEvalSuperCall: (flags & EvalFlag.SuperCall) !== 0,
-            inClassInitializer: (flags & EvalFlag.InClassInitializer) !== 0,
-            hasPrivateName,
-        })
-        return words
-    }, restoringImage)
+export interface RustModules {
+    wasm: WebAssembly.Module
+    compiler: WebAssembly.Module
 }
 
 /** Continue from a portable snapshot of a session that had the same functions. */
-export function restoreRustSession(wasmModule: WebAssembly.Module, { functions }: RustHostApi, image: Uint8Array): RustVmSession {
-    const session = newSession(boot(wasmModule))
+export function restoreRustSession({ wasm, compiler }: RustModules, { functions }: RustHostApi, image: Uint8Array): RustVmSession {
+    const session = new RustVmSession(boot(wasm), compiler)
     session.restore(image, Object.values(functions))
     return session
 }
 
 /** Clone a session from a fast same-build `snapshotImage` (works even while suspended at a host call). */
-export function cloneRustSession(wasmModule: WebAssembly.Module, { functions }: RustHostApi, image: Uint8Array, restoringImage = false): RustVmSession {
-    const { vm } = loadImage(wasmModule, image)
-    return bindRustSession(vm, functions, restoringImage)
+export function cloneRustSession({ wasm, compiler }: RustModules, { functions }: RustHostApi, image: Uint8Array, restoringImage = false): RustVmSession {
+    const { vm } = loadImage(wasm, image)
+    return bindRustSession(vm, compiler, functions, restoringImage)
 }
 
 /** The worker already restored its private memory and rebound the shared descriptors. */
-export function bindRustSession(vm: VmExports, functions: RustHostApi['functions'], restoringImage = false): RustVmSession {
-    const session = newSession(vm, restoringImage)
+export function bindRustSession(vm: VmExports, compiler: WebAssembly.Module, functions: RustHostApi['functions'], restoringImage = false): RustVmSession {
+    const session = new RustVmSession(vm, compiler, restoringImage)
     session.bindHostFunctions(Object.values(functions))
     return session
 }
 
 /** Create a VM whose only additional globals are the ones that `setup` publishes. Only a `saveable` one has snapshots. */
-export function createRustSession(wasmModule: WebAssembly.Module, { functions, setup }: RustHostApi, saveable = false, fresh?: VmExports): RustVmSession {
-    const session = newSession(saveable ? boot(wasmModule, fresh) : wasmModule)
+export function createRustSession({ wasm, compiler }: RustModules, { functions, setup }: RustHostApi, saveable = false, fresh?: VmExports): RustVmSession {
+    const session = new RustVmSession(saveable ? boot(wasm, fresh) : wasm, compiler)
     try {
         for (const [name, handler] of Object.entries(functions)) session.registerHostFunction(name, handler)
 
         // The VM can only define host functions as globals, so take them away before user code runs
-        const [program] = compile(`(() => {
+        const [program] = session.compiler.compile(`(() => {
             const host = { __proto__: null }
             for (const name of ${JSON.stringify(Object.keys(functions))}) {
                 host[name] = globalThis[name]

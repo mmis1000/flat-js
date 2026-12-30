@@ -8,7 +8,8 @@ import { EvalFlag, getProgramFunctionSpans, getProgramSource } from '../src/comp
 import { decodeSource, instantiate, loadImage, Program, saveImage, VM, writeWords, type VmExports } from '../src/embed/image'
 import { loadPortable, savePortable } from '../src/embed/portable'
 import { boot } from '../src/embed/session'
-import { compileModule, type CompiledModule, type ModuleRequest } from '../src/modules'
+import type { CompiledModule, ModuleRequest } from '../src/compiler/module'
+import { nativeCompilerBindings } from '../src/embed/native-compiler'
 import { resolveFile, type SourceFile } from './module-project'
 import { BREAKPOINT, SourceStops } from './breakpoints'
 
@@ -87,6 +88,7 @@ export interface RustVmExports {
     vm_inspect_arg(handle: number, i: number): number
     vm_compile_source(handle: number): number
     vm_compile_flags(handle: number): number
+    vm_compile_body_start(handle: number): number
     vm_has_private_name(handle: number, len: number): number
     vm_compile_finish(handle: number, end: number): number
     vm_compile_fail(handle: number, msgLen: number): number
@@ -136,20 +138,6 @@ const TAG_MASK = 0xffff_ffff_0000_0000n
 const dec = new TextDecoder('utf-8', { ignoreBOM: true })
 const enc = new TextEncoder()
 
-let cachedModule: Promise<WebAssembly.Module> | null = null
-
-export async function loadRustVmModule(wasmUrl: string): Promise<WebAssembly.Module> {
-    if (!cachedModule) {
-        cachedModule = fetch(wasmUrl)
-            .then(res => {
-                if (!res.ok) throw new Error(`Failed to fetch WASM (${res.status}): ${wasmUrl}`)
-                return res.arrayBuffer()
-            })
-            .then(bytes => WebAssembly.compile(bytes))
-    }
-    return cachedModule
-}
-
 export function decodeNanBoxPrimitive(rawBits: bigint): number | boolean | null | undefined {
     const bits = BigInt.asUintN(64, rawBits)
     if (bits < QNAN_TAG_BASE) {
@@ -195,7 +183,7 @@ export class RustVmSession {
     readonly handle: number
     private readonly hostHandlers = new Map<number, RustHostHandler>()
     private nextHostId = 100
-    private readonly compileFn?: (src: string, flags: number, hasPrivate: (name: string) => boolean) => number[]
+    private readonly sourceCompiler?: ReturnType<typeof nativeCompilerBindings>
     private hostYieldCheck: (() => boolean) | null = null
     private readonly stops = new SourceStops()
     private readonly snapshotVm?: VmExports
@@ -205,7 +193,7 @@ export class RustVmSession {
      * Only the embedding API's booted exports support portable snapshots. */
     constructor(
         vm: WebAssembly.Module | WebAssembly.Instance | VmExports,
-        compileFn?: (src: string, flags: number, hasPrivate: (name: string) => boolean) => number[],
+        compiler?: WebAssembly.Module,
         restoringImage = false
     ) {
         // Modules and instances can come from another window or realm.
@@ -218,8 +206,13 @@ export class RustVmSession {
             this.exp = vm as unknown as RustVmExports
             this.handle = VM
         }
-        this.compileFn = compileFn
+        if (compiler) this.sourceCompiler = nativeCompilerBindings(compiler)
         if (!restoringImage) this.exp.vm_seed_random(this.handle, crypto.getRandomValues(new BigUint64Array(1))[0])
+    }
+
+    get compiler() {
+        if (!this.sourceCompiler) throw new Error('This VM has no compiler')
+        return this.sourceCompiler
     }
 
     /** Wait deadlines use the worker's monotonic clock. A replacement worker has a new time origin. */
@@ -573,7 +566,7 @@ export class RustVmSession {
 
     /** Gives `THROWN` if the code was refused and nothing in the VM catches the error. The VM must not run on then. */
     private handleCompileRequest(): VmStepStatus {
-        if (!this.compileFn) {
+        if (!this.sourceCompiler) {
             const len = this.writeIoString('Dynamic eval compiler not configured')
             return this.exp.vm_compile_fail(this.handle, len) as VmStepStatus
         }
@@ -581,9 +574,16 @@ export class RustVmSession {
         const src = decodeSource(new Uint8Array(this.exp.memory.buffer, this.exp.vm_io_buf_ptr(this.handle), srcLen))
         const flags = this.exp.vm_compile_flags(this.handle)
         try {
-            const words = this.compileFn(src, flags, (name: string) => {
-                const len = this.writeIoString(name)
-                return this.exp.vm_has_private_name(this.handle, len) !== 0
+            const [words] = this.compiler.compile(src, {
+                evalMode: true,
+                runtimeEval: (flags & EvalFlag.RuntimeEval) !== 0,
+                withStrict: (flags & EvalFlag.Strict) !== 0,
+                allowDirectEvalNewTarget: (flags & EvalFlag.NewTarget) !== 0,
+                allowDirectEvalSuperProperty: (flags & EvalFlag.SuperProperty) !== 0,
+                allowDirectEvalSuperCall: (flags & EvalFlag.SuperCall) !== 0,
+                inClassInitializer: (flags & EvalFlag.InClassInitializer) !== 0,
+                dynamicBodyStart: this.exp.vm_compile_body_start(this.handle),
+                hasPrivateName: name => this.exp.vm_has_private_name(this.handle, this.writeIoString(name)) !== 0,
             })
             writeWords(this.exp, Program.Eval, words, this.handle)
             if (this.exp.vm_compile_finish(this.handle, words.length) === VM_STATUS.DONE) {
@@ -776,7 +776,7 @@ export function linkAndLoadRustModules(
         if (!file) throw new Error('Missing file ' + id)
         let compiled: CompiledModule
         try {
-            compiled = compileModule(file.code, { range: true })
+            compiled = session.compiler.compileModule(file.code, { range: true })
         } catch (err) {
             throw new Error(id + ' — ' + String(err))
         }

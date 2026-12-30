@@ -2,6 +2,8 @@
 //! unwinding, callback continuations, host-call trampoline, fuel metering,
 //! and precise GC safepoints.
 
+#[cfg(feature = "compiler")]
+mod compiler;
 mod array_callbacks;
 mod array_loops;
 mod calls;

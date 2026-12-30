@@ -138,3 +138,4 @@ plan/test262-dstr-*.json
 
 # Rust build artifacts
 crates/*/target/
+crates/flat-js-compiler/probe/target/

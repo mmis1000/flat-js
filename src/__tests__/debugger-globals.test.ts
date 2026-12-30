@@ -1,13 +1,11 @@
-import { readFileSync } from 'fs'
-import { join } from 'path'
+import { rustModules } from './rust-web-modules'
 import { compile } from '../compiler'
 import { createRustSession } from '../../web/rust-host'
 import { VM_STATUS } from '../../web/rust-vm-adapter'
 
-const wasm = new WebAssembly.Module(readFileSync(join(__dirname, '../../lib/wasm-lab/core-rust-linear.wasm')))
 
 function pausedIn(code: string) {
-    const session = createRustSession(wasm, { functions: {}, setup: '(host, publish) => publish("fromHost", 1)' })
+    const session = createRustSession(rustModules, { functions: {}, setup: '(host, publish) => publish("fromHost", 1)' })
     session.setDebugEnabled(true)
     session.loadExtraProgram(compile(code, { range: true, evalMode: true })[0])
     let status: number
@@ -47,7 +45,7 @@ test('the global scope lists the global variables, with the ones of the program 
 })
 
 test('the global scope is there while nothing runs', () => {
-    const session = createRustSession(wasm, { functions: {}, setup: '() => {}' })
+    const session = createRustSession(rustModules, { functions: {}, setup: '() => {}' })
     const run = (code: string) => {
         session.loadExtraProgram(compile(code, { range: true, evalMode: true })[0])
         while (session.step(5000) === VM_STATUS.YIELD_FUEL);
